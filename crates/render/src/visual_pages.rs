@@ -114,7 +114,13 @@ impl Planner {
                 volume.measure_glass(piece, stream);
             }
             match part {
-                Part::Own if gpu.loaded.is_none() => volume.find_panes(piece, piece.material.shading.unwrap_or_default(), stream),
+                Part::Own if gpu.loaded.is_none() => {
+                    // The cook puts the bodies in order. A page made before
+                    // that has no room for it, and draws them as one.
+                    if !volume.find_panes(piece, piece.material.shading.unwrap_or_default(), stream).is_empty() {
+                        volume.bodies.clear();
+                    }
+                }
                 Part::Own => {}
                 // The recognition looked at the coarse mesh alone.
                 Part::Detail => volume.panes = None,

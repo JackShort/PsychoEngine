@@ -185,6 +185,17 @@ const TRACER: &[u8] = b"fn path_trace(";
 /// Begins a line in the code or the shaders of every tool that is for
 /// authoring only, with the tool's name after it: `// pe-authoring-only: NAME`.
 const MARK: &[u8] = b"pe-authoring-only: ";
+/// Why a compiled player, for the web or the desktop, can't run the scripts that this engine
+/// compiles. The player's name goes before it, and after it how to build both.
+pub(crate) fn misfit(player: &[u8]) -> Option<&'static str> {
+    if after(player, world::SCRIPT_MARK.as_bytes()).next().is_some() {
+        None
+    } else if after(player, b"pe-script-modules:").next().is_some() {
+        Some("and this engine were built from different versions, so the player can't run the scripts of a game")
+    } else {
+        Some("is from before players named the scripts that they run, so nothing says whether it can run a game")
+    }
+}
 /// What a compiled player holds that is for authoring.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Authoring {
@@ -238,8 +249,11 @@ pub fn tracer() -> Result<(PathBuf, String)> {
 }
 fn tracer_in(root: &Path, found: Result<PathBuf>) -> Result<(PathBuf, String)> {
     let path = found.context("pathTrace draws with the native player and never in the browser")?;
-    let (held, sha) = held(&path)?;
+    let (held, sha, misfit) = held(&path)?;
     ensure!(held.tracer, "pathTrace needs the authoring player, and {} has no path tracer. {}", path.display(), authoring_build(root));
+    if let Some(why) = misfit {
+        bail!("{} {why}. {OLDER} {}", path.display(), authoring_build(root));
+    }
     Ok((path, sha))
 }
 /// The player that holds an authoring tool, and its SHA-256. It runs the tool
@@ -249,18 +263,20 @@ pub fn tool(name: &str) -> Result<(PathBuf, String)> {
 }
 fn tool_in(root: &Path, found: Result<PathBuf>, name: &str) -> Result<(PathBuf, String)> {
     let path = found.with_context(|| format!("{name} runs in the native authoring player"))?;
-    let (held, sha) = held(&path)?;
+    let (held, sha, _) = held(&path)?;
     ensure!(held.tools.iter().any(|t| t == name), "{name} runs in the authoring player, and {} does not have it. {}", path.display(), authoring_build(root));
     Ok((path, sha))
 }
+const OLDER: &str = "If the engine is the older one, run ./scripts/build.sh. Otherwise build the player again.";
 fn authoring_build(root: &Path) -> String {
     format!("{}. That makes the authoring player beside the one that ships. PSYCHOENGINE_PLAYER_BIN can name another", Target::host().build(root))
 }
-/// What a player holds and its SHA-256.
-fn held(path: &Path) -> Result<(Authoring, String)> {
+type Held = (Authoring, String, Option<&'static str>);
+/// What a player holds, its SHA-256, and why it can't run scripts of this engine.
+fn held(path: &Path) -> Result<Held> {
     let read = || format!("cannot read the native player {}", path.display());
     // Reading the file takes a moment, and a model's pictures ask often.
-    static LAST: Mutex<Option<((PathBuf, SystemTime, u64), (Authoring, String))>> = Mutex::new(None);
+    static LAST: Mutex<Option<((PathBuf, SystemTime, u64), Held)>> = Mutex::new(None);
     let info = fs::metadata(path).with_context(read)?;
     let key = (path.to_owned(), info.modified().with_context(read)?, info.len());
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -268,7 +284,7 @@ fn held(path: &Path) -> Result<(Authoring, String)> {
         Some((_, known)) => known.clone(),
         None => {
             let bytes = fs::read(path).with_context(read)?;
-            let known = (Authoring::of(&bytes), pack::sha(&bytes));
+            let known = (Authoring::of(&bytes), pack::sha(&bytes), misfit(&bytes));
             *last = Some((key, known.clone()));
             known
         }
@@ -353,6 +369,9 @@ fn open(root: &Path, path: &Path, bytes: Vec<u8>, target: Target) -> Result<Play
     ensure!(field("sha256") == pack::sha(&bytes), "{shown} differs from its build receipt. {}", again());
     let notices = fs::read(path.with_file_name(pack::NATIVE_NOTICES)).with_context(|| format!("missing {} beside {shown}. {}", pack::NATIVE_NOTICES, again()))?;
     ensure!(field("noticesSha256") == pack::sha(&notices), "{} beside {shown} belongs to another build. {}", pack::NATIVE_NOTICES, again());
+    if let Some(why) = misfit(&bytes) {
+        bail!("{shown} {why}. {OLDER} {}", again());
+    }
     let mut warnings = vec![];
     if source_digest(root)?.is_some_and(|now| now != field("sourceSha256")) {
         warnings.push(format!("the {target} player was built before the player's source last changed. {}", again()));

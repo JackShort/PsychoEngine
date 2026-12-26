@@ -81,7 +81,7 @@ export function handMath() {
       const q = qnorm(v.rotation ?? [0, 0, 0, 1]), scale = v.scale ?? [1, 1, 1], size = v.size ?? [1, 1, 1]
       const chain = [...above, { p: v.translation ?? [0, 0, 0], m: linear(q, scale) }]
       if (v.kind !== 'group') {
-        const pieces = next()?.pieces, own = [...chain, { p: [0, 0, 0], m: linear([0, 0, 0, 1], size) }]
+        const pieces = next(v)?.pieces, own = [...chain, { p: [0, 0, 0], m: linear([0, 0, 0, 1], size) }]
         if (pieces?.length && (v.asset || v.kind === 'model' || v.kind === 'mesh')) for (const x of pieces) reach(x.min, x.max, own)
         else reach([-0.5, v.kind === 'plane' ? 0 : -0.5, -0.5], [0.5, v.kind === 'plane' ? 0 : 0.5, 0.5], own)
       }
@@ -89,6 +89,30 @@ export function handMath() {
     }
     part(visual, [])
     return lo[0] <= hi[0] ? { lo, hi } : null
+  }
+
+  /**
+   * The box of a prefab in the space of its first object, and the turn and scale that object has.
+   * `models` gives `{lo, hi}` of a model by its name.
+   */
+  function prefabBox(prefabs, key, models) {
+    const part = (visual, at) => ({ kind: 'group', translation: at.translation, rotation: at.rotation, scale: at.scale, parts: visual })
+    const looks = c => [...(c?.Visual ? [c.Visual] : []), ...(c?.Prop?.kind === 'box' ? [{ kind: 'box', size: c.Prop.size }] : [])]
+    // Where the first object of a branch stands, and what it and the rest show in its space.
+    const branch = (node, depth) => {
+      if (!node || depth > 16) return { at: {}, parts: [] }
+      const base = node.prefab ? named(node.prefab, depth + 1) : { at: {}, parts: [] }, own = node.components?.Transform ?? {}
+      const at = { translation: node.at ?? own.translation ?? base.at.translation, rotation: node.rotation ?? own.rotation ?? base.at.rotation, scale: node.scale ?? own.scale ?? base.at.scale }
+      const below = Object.values(node.children ?? {}).map(n => branch(n, depth + 1)).map(b => part(b.parts, b.at))
+      return { at, parts: [...(looks(node.components).length ? looks(node.components) : base.parts.slice(0, base.own)), ...base.parts.slice(base.own ?? 0), ...below], own: looks(node.components).length || base.own || 0 }
+    }
+    const named = (name, depth) => {
+      const p = prefabs?.[name]
+      return branch(p?.tree ?? (p && { components: p }), depth)
+    }
+    const { at, parts } = named(key, 0)
+    const box = visualBox({ kind: 'group', parts }, v => { const m = v.asset && models(v.asset); return m && { pieces: [{ min: m.lo, max: m.hi }] } })
+    return { box, rotation: at.rotation ?? [0, 0, 0, 1], scale: at.scale ?? [1, 1, 1] }
   }
 
   /**
@@ -115,6 +139,7 @@ export function handMath() {
       const row = { id: e.id, name: e.name, parent: e.parent ?? null, tag: tags.get(e.id) ?? 2000 + i,
         t: at?.translation ?? [0, 0, 0], r: at?.rotation ?? [0, 0, 0, 1], s: at?.scale ?? [1, 1, 1] }
       if (body?.kind && body.kind !== 'static') row.body = body.kind
+      if (e.components.Light) row.light = true
       const box = visual && visualBox(visual, () => models?.[slots[slot++]])
       if (box) Object.assign(row, box)
       else if (prop?.kind === 'box') Object.assign(row, { lo: (prop.size ?? [1, 1, 1]).map(v => -v / 2), hi: (prop.size ?? [1, 1, 1]).map(v => v / 2) })
@@ -288,6 +313,33 @@ export function handMath() {
     const ids = rows.slice(0, 8).map(e => e.id).join(', ') + (rows.length > 8 ? ` and ${rows.length - 8} more` : '')
     return `${rows.length} ${stems.size === 1 && [...stems][0] ? '× ' + [...stems][0] : 'objects'}: ${ids}`
   }
+  /** `desk-3` becomes `desk-4`, or the next number that is free. `used` gets the new one. */
+  const nextName = (name, used, gap = '-') => {
+    const [, stem, , digits] = /^(.*?)([\s_-]?)(\d*)$/.exec(name), sep = digits ? /^(.*?)([\s_-]?)(\d*)$/.exec(name)[2] : gap
+    for (let n = digits ? Number(digits) + 1 : 2; ; n++) {
+      const next = (digits ? stem : name) + sep + String(n).padStart(digits.length, '0')
+      if (!used.has(next)) { used.add(next); return next }
+    }
+  }
+  const free = (name, used, gap) => { if (used.has(name)) return nextName(name, used, gap); used.add(name); return name }
+  /** `office-chair` becomes `Office chair`. */
+  const title = id => { const t = id.replace(/[-_]+/g, ' ').trim(); return t.charAt(0).toUpperCase() + t.slice(1) }
+  /** `Placed Chair (chair-2) at X 1, Y 0, Z 2 on desk-1` */
+  const placed = (rows, places) => {
+    const [head, list] = split(naming(rows)), [{ translation, on }] = places
+    return `Placed ${head}${rows.length > 1 ? '' : ` at ${['X', 'Y', 'Z'].map((a, i) => a + ' ' + plain(translation[i])).join(', ')}${on ? ' on ' + on : ''}`}${list}`.slice(0, 300)
+  }
+  /** `Copied 2 × Desk by 2 m along X: desk-1 → desk-3, desk-2 → desk-4` */
+  const copied = (rows, ids, by) => {
+    const [head] = split(naming(rows)), s = spread(by, ' m')
+    const pairs = rows.slice(0, 8).map((e, i) => `${e.id} → ${ids[i]}`).join(', ') + (rows.length > 8 ? ` and ${rows.length - 8} more` : '')
+    return `Copied ${rows.length === 1 ? rows[0].name || rows[0].id : head}${s ? ` by ${s.amount}${s.axis ? ' along ' + s.axis : ''}` : ''}: ${pairs}`.slice(0, 300)
+  }
+  /** `below` is how many objects hang on these and go with them. */
+  const deleted = (rows, below) => {
+    const [head, list] = split(naming(rows))
+    return `Deleted ${head}${below ? ` with ${below} object${below === 1 ? '' : 's'} on ${rows.length === 1 ? 'it' : 'them'}` : ''}${list}`.slice(0, 300)
+  }
   const spread = (by, unit, digits) => {
     const parts = ['X', 'Y', 'Z'].map((a, i) => [a, plain(by[i], digits)]).filter(p => p[1] !== '0')
     if (!parts.length) return null
@@ -304,8 +356,10 @@ export function handMath() {
     } else if (kind === 'turn') {
       const s = spread(by, '°', 1)
       text = s ? `Turned ${head} by ${s.amount}${s.axis ? ` about ${own ? 'its own ' : ''}${s.axis}` : ''}` : `Turned ${head}`
+    } else if (kind === 'put') {
+      text = `Set ${head} down on ${by.on}`
     } else if (kind === 'set') {
-      text = `Set the ${by.field} of ${head} to ${['X', 'Y', 'Z'].map((a, i) => a + ' ' + plain(by.value[i], 3)).join(', ')}${by.unit ?? ''}`
+      text = `Set the ${by.field} of ${head} to ${by.to ?? ['X', 'Y', 'Z'].map((a, i) => a + ' ' + plain(by.value[i], 3)).join(', ')}${by.unit ?? ''}`
     } else {
       const same = by.every(v => plain(v, 3) === plain(by[0], 3))
       text = `Scaled ${head} by ${same ? plain(by[0], 3) : ['X', 'Y', 'Z'].map((a, i) => [a, plain(by[i], 3)]).filter(p => p[1] !== '1').map(p => p.join(' ')).join(', ')}`
@@ -313,6 +367,18 @@ export function handMath() {
     return (text + list).slice(0, 300)
   }
   const split = name => { const i = /^\d+ /.test(name) ? name.indexOf(': ') : -1; return i < 0 ? [name, ''] : [name.slice(0, i), name.slice(i)] }
+
+  /** The line `text` for a change of `count` objects that others had changed since the hand saw them. `fields` are the parts. */
+  const overtaken = (text, rows, fields, count) => {
+    const did = { translation: 'moved', rotation: 'turned', scale: 'scaled' }
+    const what = rows.length === count ? (count === 1 ? 'it' : 'them') : rows.length === 1 ? naming(rows)
+      : rows.slice(0, 3).map(e => e.id).join(', ') + (rows.length > 3 ? ` and ${rows.length - 3} more` : '')
+    // The list of names of several objects stays at the end.
+    const i = count > 1 ? text.indexOf(': ') : -1, [head, list] = i < 0 ? [text, ''] : [text.slice(0, i), text.slice(i)]
+    return `${head}, after somebody else had ${fields.length === 1 ? did[fields[0]] : 'changed'} ${what}${list}`.slice(0, 300)
+  }
+  const missing = rows => `Nothing was changed: somebody else has removed ${naming(rows)}.`.slice(0, 300)
+  const rehung = rows => `Nothing was changed: somebody else has hung ${naming(rows)} on something else.`.slice(0, 300)
 
   // The camera's matrix has 16 numbers, column after column.
   /** Pixels and depth of a place, or null behind the camera. */
@@ -361,8 +427,91 @@ export function handMath() {
     const t = dot(normal, sub(origin, r.o)) / d
     return t > 0 ? add(r.o, mul(r.d, t)) : null
   }
+  /**
+   * The objects that lie wholly inside a frame of the picture, the nearest first. Without a box
+   * only a light counts, by its place. What hangs on one of them comes along with it.
+   */
+  const within = (at, [x0, y0, x1, y1], m, w, h) => {
+    const found = []
+    for (const e of at.rows.values()) {
+      if (!e.lo && !e.light) continue
+      let near = Infinity
+      const whole = at.corners(e.id).every(c => {
+        const p = project(c, m, w, h)
+        if (p) near = Math.min(near, p[2])
+        return p && p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1
+      })
+      if (whole) found.push([near, e.id])
+    }
+    const ids = found.sort((a, b) => a[0] - b[0]).map(f => f[1])
+    return at.topmost(ids)
+  }
+  /** The boxes in the world of all objects but these and what hangs on them. */
+  const others = (at, ids) => {
+    const mine = new Set(ids.flatMap(at.tree)), out = []
+    for (const e of at.rows.values()) {
+      if (!e.lo || mine.has(e.id)) continue
+      const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity]
+      for (const c of at.corners(e.id)) for (let i = 0; i < 3; i++) { lo[i] = Math.min(lo[i], c[i]); hi[i] = Math.max(hi[i], c[i]) }
+      out.push({ id: e.id, lo, hi })
+    }
+    return out
+  }
+  /**
+   * How far a box has to go along these axes until one of its sides, or its middle, lines up
+   * with that of a box at most `reach` away. `edges` tell where they meet.
+   */
+  const meet = (box, boxes, axes, tolerance, reach = 3) => {
+    const by = [0, 0, 0], edges = []
+    for (const i of axes) {
+      const [j, k] = [0, 1, 2].filter(a => a !== i), mine = [box.lo[i], box.hi[i], (box.lo[i] + box.hi[i]) / 2]
+      let best = null
+      for (const o of boxes) {
+        if (o.lo[i] > box.hi[i] + reach || o.hi[i] < box.lo[i] - reach) continue
+        const away = Math.max(0, o.lo[j] - box.hi[j], box.lo[j] - o.hi[j], o.lo[k] - box.hi[k], box.lo[k] - o.hi[k])
+        if (away > reach) continue
+        const its = [o.lo[i], o.hi[i], (o.lo[i] + o.hi[i]) / 2]
+        for (const [a, b] of [[0, 0], [0, 1], [1, 0], [1, 1], [2, 2]]) {
+          const d = its[b] - mine[a]
+          // Of two that are as near, the one beside it wins over the one farther off, and a side over the middle.
+          const cost = Math.abs(d) + away * 1e-3 + (a === 2 ? 1e-3 : 0)
+          if (Math.abs(d) <= tolerance && (!best || cost < best.cost)) best = { d, cost, value: its[b], o }
+        }
+      }
+      if (!best) continue
+      by[i] = best.d
+      const line = i === 1 ? 0 : i === 0 ? 2 : 0, rest = [0, 1, 2].find(a => a !== i && a !== line), a = [0, 0, 0], b = [0, 0, 0]
+      a[i] = b[i] = best.value
+      a[line] = Math.min(box.lo[line], best.o.lo[line]); b[line] = Math.max(box.hi[line], best.o.hi[line])
+      a[rest] = b[rest] = rest === 1 ? box.lo[1] : (box.lo[rest] + box.hi[rest]) / 2
+      edges.push({ axis: i, id: best.o.id, from: a, to: b })
+    }
+    return { by, edges }
+  }
+  /** How far a box can go along an axis until it touches the next one, or null. */
+  const until = (box, boxes, axis, sign) => {
+    const [j, k] = [0, 1, 2].filter(a => a !== axis)
+    let best = null
+    for (const o of boxes) {
+      if (o.lo[j] >= box.hi[j] - 1e-3 || o.hi[j] <= box.lo[j] + 1e-3 || o.lo[k] >= box.hi[k] - 1e-3 || o.hi[k] <= box.lo[k] + 1e-3) continue
+      const d = sign > 0 ? o.lo[axis] - box.hi[axis] : box.lo[axis] - o.hi[axis]
+      if (d > 1e-3 && (!best || d < best.d)) best = { d, id: o.id }
+    }
+    return best && { by: sign * best.d, id: best.id }
+  }
+  /**
+   * How far an object has to go up or down to stand on what is below its middle: the ground, or the
+   * highest box whose top isn't above the middle of the object. Null if neither is known.
+   */
+  const settle = (box, boxes, ground) => {
+    const [x, y, z] = mul(add(box.lo, box.hi), 0.5)
+    let top = ground, on = null
+    for (const o of boxes)
+      if (o.lo[0] < x && x < o.hi[0] && o.lo[2] < z && z < o.hi[2] && o.hi[1] <= y && (top === null || o.hi[1] > top + 1e-4)) { top = o.hi[1]; on = o.id }
+    return top === null ? null : { by: top - box.lo[1], on }
+  }
   const snap = (v, step) => step > 0 ? Math.round(v / step) * step : v
 
-  return { AXES, add, sub, mul, dot, cross, norm, qmul, qinv, qnorm, qaxis, qrot, qbetween, toEuler, fromEuler, wrap, linear, apply,
-    scene, rowsOf, change, operations, naming, sentence, plain, tidy, project, edge, pixels, ray, along, across, snap }
+  return { AXES, within, others, meet, until, settle, add, sub, mul, dot, cross, norm, qmul, qinv, qnorm, qaxis, qrot, qbetween, toEuler, fromEuler, wrap, linear, apply,
+    scene, rowsOf, change, operations, prefabBox, naming, nextName, free, title, placed, copied, deleted, overtaken, missing, rehung, sentence, plain, tidy, project, edge, pixels, ray, along, across, snap }
 }

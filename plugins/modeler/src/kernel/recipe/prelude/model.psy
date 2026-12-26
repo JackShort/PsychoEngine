@@ -11,7 +11,7 @@ const color = kind(COLOR, (v, at) => {
 })
 const GAZE = "\"front\", \"out\" or a point [x, y, z] to look at"
 const gaze = kind(GAZE, (v, at) => typeof v === "string" ? choice(["front", "out"]).read(v, at) : Array.isArray(v) && v.length === 3 ? v.map((n, i) => number().read(n, inner(at, i))) : refuse(v, GAZE, at))
-const SETTINGS = { color, iris: color, pupil: number({ least: 0.05, most: 0.95 }), gaze, roughness: unit, metallic: unit, wear: unit, dirt: unit, opacity: unit, shadow: bool, glow: color, strength: least, scale: above, seed: number({ whole: true, least: 0 }), relief: choice(["cast", "sand", "hammered"]) }
+const SETTINGS = { color, mortar: color, iris: color, pupil: number({ least: 0.05, most: 0.95 }), gaze, roughness: unit, metallic: unit, wear: unit, dirt: unit, opacity: unit, shadow: bool, glow: color, strength: least, scale: above, seed: number({ whole: true, least: 0 }), relief: choice(["cast", "sand", "hammered"]) }
 // The engine's own surfaces. Names, ranges and meaning are those of `shading`
 // in docs/materials.md, and only what a recipe gives is written.
 const fields = (want, keys, need = []) => kind(want, (v, at) => {
@@ -176,17 +176,35 @@ const limits = (unitName) => kind(`[least, most] in ${unitName}`, (v, at) => {
   if (unitName === "degrees" && pairOf[1] - pairOf[0] > 360) fail("out_of_range", `${spot(at)} runs from ${pairOf[0]} to ${pairOf[1]}, which is ${pairOf[1] - pairOf[0]}°. A hinge covers at most 360° in all. Use spin({ axis }) for something that turns freely.`, { fix: "limits: [-180, 180]" })
   return pairOf
 })
+// What a joint moves with instead of on its own.
+const FOLLOWS_EG = "follows: { joint: \"lever\", times: -1 }"
+const PAIRS_EG = "[[0, 0], [90, 45]]"
+const FOLLOWS = fields("a part with a joint, or an object such as { joint: \"lever\", times: -1 }", {
+  joint: kind("a part or its name", (v, at) => partName(v, at)), times: any, keeps: kind("the part with `reach` that must not get longer, or its name", (v, at) => partName(v, at)),
+  values: kind(`pairs of its value and this one's such as ${PAIRS_EG}`, (v, at) => {
+    const want = `pairs of its value and this one's such as ${PAIRS_EG}`
+    if (!Array.isArray(v) || v.length < 2) refuse(v, want, at)
+    return v.map((x, i) => flat(any, want).read(x, inner(at, i)))
+  }),
+}, ["joint"])
+const followsOf = kind(FOLLOWS.want, (v, at) => {
+  if (!plain(v) || kindOf(v) === "part") return { joint: partName(v, at) }
+  const o = FOLLOWS.read(v, { ...at, eg: FOLLOWS_EG })
+  const ways = ["times", "values", "keeps"].filter((k) => o[k] !== undefined)
+  if (ways.length > 1) fail("extra_argument", `${spot(at)} has both ${ways[0]} and ${ways[1]}. One of them says how it follows.`, { fix: `Leave out ${ways[1]}` })
+  return o
+})
 const jointFn = (name, extra, need, eg, build) => {
   const f = form(name, ["axis", "at"], { axis: direction, at: ownSpot, ...extra, physics: settingsMap }, need, eg)
   return (...args) => {
     enter(name)
     const { at, ...o } = read(f, args)
-    return Object.freeze({ [TAG]: "joint", data: { kind: name, axis: o.axis ?? [0, 1, 0], limits: o.limits, physics: o.physics, ...build?.(o) }, at: at ?? spotOf({ own: true, at: "center" }) })
+    return Object.freeze({ [TAG]: "joint", data: { kind: name, axis: o.axis ?? [0, 1, 0], limits: o.limits, follows: o.follows, physics: o.physics, ...build?.(o) }, at: at ?? spotOf({ own: true, at: "center" }) })
   }
 }
-const hinge = jointFn("hinge", { limits: limits("degrees") }, ["axis", "at"], "hinge({ axis: \"y\", at: base.at(\"top\"), limits: [-90, 90] })")
-const slider = jointFn("slider", { limits: limits("metres") }, ["axis"], "slider({ axis: \"z\", limits: [-0.3, 0] })")
-const spin = jointFn("spin", {}, ["axis"], "spin({ axis: \"x\" })")
+const hinge = jointFn("hinge", { limits: limits("degrees"), follows: followsOf }, ["axis", "at"], "hinge({ axis: \"y\", at: base.at(\"top\"), limits: [-90, 90] })")
+const slider = jointFn("slider", { limits: limits("metres"), follows: followsOf }, ["axis"], "slider({ axis: \"z\", limits: [-0.3, 0] })")
+const spin = jointFn("spin", { follows: followsOf }, ["axis"], "spin({ axis: \"x\" })")
 const screw = jointFn("screw", { pitch: any, limits: limits("degrees of turn") }, ["axis", "pitch", "limits"], "screw({ axis: \"y\", at: neck.at(\"top\"), pitch: 0.004, limits: [0, 1800] })", (o) => {
   if (!o.pitch) fail("out_of_range", "screw() pitch is 0, so it would not move along its axis.", { fix: "spin({ axis: \"y\" })" })
   return { pitch: o.pitch }
@@ -317,7 +335,11 @@ const define = (o, home) => {
   const inside = {}
   const name = (k) => k === "base" ? o.name : `${o.name}_${k}`
   for (const p of moving?.pieces ?? []) {
-    inside[p.name] = define({ ...p, name: name(p.name), parent: name(p.parent ?? "base"), touches: p.touches?.map(name) }, own)
+    const its = p.joint?.data.follows
+    const names = moving.pieces.map((x) => x.name)
+    const called = (n) => n !== undefined && names.includes(n) ? name(n) : n
+    const joint = its ? { ...p.joint, data: { ...p.joint.data, follows: { ...its, joint: called(its.joint), keeps: called(its.keeps) } } } : p.joint
+    inside[p.name] = define({ ...p, joint, name: name(p.name), parent: name(p.parent ?? "base"), touches: p.touches?.map(name) }, own)
   }
   // What a recipe holds on to, for spots and for parents.
   const whole = placed === o.shape.node ? o.shape : emit({ op: "follow", of: o.shape.node, to: home }, null, moving)

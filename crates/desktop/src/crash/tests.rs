@@ -389,14 +389,17 @@ fn a_native_fault_leaves_a_report_and_a_dump() {
 #[cfg(windows)]
 #[test]
 fn a_fault_with_the_heap_locked_still_leaves_the_text() {
-    let begun = std::time::Instant::now();
-    let (text, _, exit, said) = fail("heap");
-    assert!(begun.elapsed() < PATIENCE * 4, "{:?}", begun.elapsed());
-    // The thread that has the lock tells the player.
-    assert!(said.contains("The game stopped because of an error: access violation") && said.contains(SAVED), "{said}");
-    complete(&text);
-    assert!(text.contains("access violation") && text.matches("+0x").count() > 5, "{text}");
-    assert_eq!(exit.map(|c| c as u32), Some(0xc000_0005));
+    // Without the player's manifest the program has the older heap, which locks in another way.
+    for how in ["heap", "old heap"] {
+        let begun = std::time::Instant::now();
+        let (text, _, exit, said) = fail(how);
+        assert!(begun.elapsed() < PATIENCE * 4, "{how} took {:?}", begun.elapsed());
+        // The thread that has the lock tells the player.
+        assert!(said.contains("The game stopped because of an error: access violation") && said.contains(SAVED), "{how}: {said}");
+        complete(&text);
+        assert!(text.contains("access violation") && text.matches("+0x").count() > 5, "{how}: {text}");
+        assert_eq!(exit.map(|c| c as u32), Some(0xc000_0005), "{how}");
+    }
 }
 /// Windows ends the program past the filter for faults in all of these.
 #[cfg(windows)]

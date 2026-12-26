@@ -71,13 +71,26 @@ A frame starts with the redraw callback that draws it and ends where the callbac
 
 `gpu` belongs to the listed frame, matched by ID. GPU times arrive up to about a hundred frames late, so `status` says what a `null` means: `pending` can still arrive, `missing` was skipped by the renderer although a newer frame was measured, or belonged to a replaced device, and `unavailable` has no timestamp support. `outsidePassesMs` is the part of `spanMs` that the ten named passes cannot cover. They can overlap, so it is a minimum.
 
+A measured `gpu` also has `partsMs`, which splits the same span by pass. It names every pass that has a timer: the ten core ones and, among others, `transparent`, `lampShadows`, `occlusionFilter`, `sunCasters`, `reflectionRays`, `screenPrograms` and `interface`. A pass that did not run is not listed. One that begins while another still runs is charged from the end of that one, so the parts and `unnamedMs` come to `spanMs`. `unnamedMs` is what no timer covers, such as the work of plugins. `frameTime.gpu` adds the same up over all kept frames whose GPU times have arrived, and its `frames` says how many those are.
+
 These are wall-clock times. A part also grows when the system runs other programs instead of the player, and nothing here names the program responsible. On macOS, a player that crawls while its GPU spans stay normal may be napping. `log show` lists each change under the `runningboardd` process as `Set AppNap state`. GPU and CPU clocks are not aligned, so a GPU span cannot be placed inside a part.
 
 ## Reading a result
 
-A first response contains the metrics, checks and `evidence` ID. Use `artifact.read` with `offset` and `bytes` to retrieve full records in chunks. `scripts/artifact.py` is a command-line reader. For the frame, CPU and GPU sample arrays see the matching `columns` array. Rows have distinct IDs. A GPU timestamp belongs to the matching submitted frame, even if received later. Missing measurements are unavailable. GPU timers can overlap, so summing individual pass times does not measure the frame. Worker encoding, simulation, callback intervals, GPU execution and display scanout are distinct. The browser does not establish physical display scanout. Memory totals are engine estimates.
+A first response contains the metrics, checks and `evidence` ID. Use `artifact.read` with `offset` and `bytes` to retrieve full records in chunks. `scripts/artifact.py` is a command-line reader. For the frame, CPU and GPU sample arrays see the matching `columns` array. Rows have distinct IDs. A GPU timestamp belongs to the matching submitted frame, even if received later. Missing measurements are unavailable. GPU timers can overlap, so summing individual pass times does not measure the frame. The temporal upscaler has four programs, with and without a finer picture to make and with and without something held before the eye. A frame runs one of them, always under the name `temporal`. Worker encoding, simulation, callback intervals, GPU execution and display scanout are distinct. The browser does not establish physical display scanout. Memory totals are engine estimates.
 
 `profile.compare` takes `left` and `right` `evidence` IDs. It checks the browser, platform, adapter, profile, viewport, harness and workload before subtracting measured scalar metrics. `changes` reports build, module, manifest and revision differences. These are useful when comparing a change on the same workload. The caller interprets the difference, sample variance and significance. For an in-progress instance use `runtime.window` and `runtime.trace` with a profiling subscription. That separate instrumented path includes detailed custom spans, counters and GPU lanes.
+
+## Compare two versions of a pass
+
+The times of single passes mislead when a change moves work around. What counts is the time between two pictures.
+
+- Let the frame rate run free: on the desktop, turn [VSync](portable-ui.md) off and set the frame limit above what the game reaches. With VSync a picture of 13 ms and one of 16 ms look the same.
+- Compare the same moment of the game, late enough that everything is there. A battle of 20 to 40 seconds has far more smoke, wrecks and lights than one of 5.
+- Take several runs in turn, one of each version. Another program that uses the card changes everything.
+- Leave the pass out altogether to see what it can save at most. Often that is far less than its own time says.
+
+On Apple's cards three things explain most surprises. The vertex stages of a picture run ahead of its pixels, but only about four passes that have yet to draw. So a pass that needs little can hold up the start of the next picture, and it pays to have few of them after the upscaler. Compute passes go to three queues in turn, and one that waits holds up all behind it in its queue. Passes that draw pixels never overlap each other, while compute can run beside them.
 
 ## Automated perf triage & spike root-cause analysis (`profile.triage`)
 

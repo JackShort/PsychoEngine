@@ -12,9 +12,9 @@ use super::{
     stored, tool, views, wait_for,
 };
 use crate::{
-    doc::{Doc, Shape},
+    doc::{Doc, Look, Shape},
     fault::Fault,
-    order::{Camera, Channel, Shot},
+    order::{Camera, Channel, RINGS, Shot},
 };
 use anyhow::{Result, bail, ensure};
 use art::material;
@@ -117,25 +117,26 @@ pub fn job(db: &Db, s: &Session, a: &Value, watch: tool::Watch) -> Result<Value>
     let place = tool::place(db, &doc)?;
     let run = tool::run(db, &place, &doc, watch)?;
     let Some(plan) = lens::plan(&doc, &run, wish.azimuth, wish.elevation, wish.frames, wish.ease) else { return empty() };
-    let shown = if wish.hide { json!([plan, wish.azimuth, wish.elevation, "hide", wish.right]) } else { json!([plan, wish.azimuth, wish.elevation]) };
     // Kept beside the run, so that another size or name simulates nothing.
-    let key = blake3::hash(&serde_json::to_vec(&shown)?).to_hex()[..16].to_owned();
+    let key = key(&doc, &plan, &wish)?;
     let kept = place.beside(&format!("{key}.film"), || {
-        let wide = draw(db, &place, &doc, &plan, &wish, watch)?;
+        let (wide, ground) = draw(db, &place, &doc, &plan, &wish, watch)?;
         ensure!(wide.iter().all(Plane::sound), "a drawn picture holds something that is not a number");
         let Some((film, planes)) = trim(&plan, &wide) else { return empty() };
-        let mut out = serde_json::to_vec(&film)?;
+        let mut out = serde_json::to_vec(&(film, ground))?;
         out.push(b'\n');
         planes.iter().for_each(|p| out.extend(p.bytes()));
         Ok(out)
     })?;
+    // Fitting the flames, the motion and the size of the file takes a while too.
+    watch(&json!({"say":"packing"}))?;
     let head = kept.iter().position(|b| *b == b'\n').ok_or_else(|| anyhow::anyhow!("a kept film cannot be read"))?;
-    let film: Film = serde_json::from_slice(&kept[..head])?;
+    let (film, ground): (Film, Ground) = serde_json::from_slice(&kept[..head])?;
     let (w, h) = (EDGES[0] / film.columns, EDGES[0] / film.rows);
     let planes: Vec<Plane> = kept[head + 1..].chunks_exact((w * h * 12) as usize).map(|b| Plane::read(w, h, b)).collect();
     ensure!(planes.len() == film.frames.len(), "a kept film cannot be read");
     let mut baked = Baked::new(&film, &planes, &wish, doc.look.smoke)?;
-    baked.up = above(&doc, film.lens.at, baked.shine.1);
+    baked.up = above(&doc, film.lens.at, ground.height(film.lens.at[1], baked.shine.1));
     let mut told = notices(&doc, &run, &film, &wish);
     if baked.edge < wish.edge {
         told.push(format!("The sheet is {} pixels wide, as a larger one takes more than maxBytes: {}.", baked.edge, wish.bytes));
@@ -155,7 +156,7 @@ pub fn job(db: &Db, s: &Session, a: &Value, watch: tool::Watch) -> Result<Value>
     out["id"] = json!(id);
     out["asset"] = json!(wish.asset);
     out["emitter"] = emitter.clone();
-    let light = lamp(&film, &baked);
+    let light = lamp(&film, &baked, &ground);
     if let Some(light) = &light {
         out["light"] = light.clone();
     }
@@ -194,11 +195,20 @@ pub fn job(db: &Db, s: &Session, a: &Value, watch: tool::Watch) -> Result<Value>
     bail!("the branch changes too fast to add the film. Send the same request again")
 }
 
+/// The name of a film beside its run. It depends on everything that the pictures of a
+/// film do and the simulation does not. Neither stage nor exposure is in them.
+fn key(doc: &Doc, plan: &Plan, wish: &Wish) -> Result<String> {
+    let look = Look { stage: None, exposure: 1., ..doc.look.clone() };
+    let shown = json!([KEPT, plan, wish.azimuth, wish.elevation, wish.hide, wish.hide && wish.right, look, doc.detail]);
+    Ok(blake3::hash(&serde_json::to_vec(&shown)?).to_hex()[..16].to_owned())
+}
+/// Goes up when a film keeps something else beside its run than before.
+const KEPT: u32 = 3;
 /// Pixels along the picture of a plan for one of the finished film. The lens
 /// is wider, and a pixel should be the mean of more than one.
 const FINER: f32 = 2.;
 /// Every moment of the plan, with room around it.
-fn draw(db: &Db, place: &tool::Place, doc: &Doc, plan: &Plan, wish: &Wish, watch: tool::Watch) -> Result<Vec<Plane>> {
+fn draw(db: &Db, place: &tool::Place, doc: &Doc, plan: &Plan, wish: &Wish, watch: tool::Watch) -> Result<(Vec<Plane>, Ground)> {
     let lens = &plan.lens;
     let count = plan.frames.len();
     // As many pixels as a square sheet has for each, in the shape of the lens.
@@ -214,11 +224,18 @@ fn draw(db: &Db, place: &tool::Place, doc: &Doc, plan: &Plan, wish: &Wish, watch
         let camera = Camera { azimuth: wish.azimuth, elevation: wish.elevation, zoom: 1., at: Some(middle.to_array()), span: Some([wide, tall]), hide: wish.hide, right: wish.right, width: w, height: h };
         shots.push(Shot { frame: *frame, channel: Channel::Light, camera: camera.clone() });
         if burns {
-            shots.push(Shot { frame: *frame, channel: Channel::Glow, camera });
+            shots.push(Shot { frame: *frame, channel: Channel::Glow, camera: camera.clone() });
+            shots.push(Shot { frame: *frame, channel: Channel::Ground, camera: Camera { at: Some(lens.at), span: Some([lens.radius; 2]), width: RINGS.len() as u32 + 1, height: 1, ..camera } });
         }
     }
     let pictures = tool::film(db, place, doc, shots, watch)?;
-    Ok(pictures.chunks(1 + usize::from(burns)).map(|p| Plane::new(w, h, &p[0], p.get(1).map(Vec::as_slice))).collect())
+    let mut ground = Ground { rings: RINGS.map(|r| r * lens.radius), floor: doc.ground.unwrap_or(lens.at[1]), moments: vec![] };
+    let planes = pictures.chunks(if burns { 3 } else { 1 }).map(|p| {
+        let rows: Vec<[f32; 4]> = p.get(2).into_iter().flat_map(|b| b.as_chunks::<8>().0).map(|b| std::array::from_fn(|k| half::f16::from_le_bytes([b[2 * k], b[2 * k + 1]]).to_f32())).collect();
+        ground.moments.push(rows);
+        Plane::new(w, h, &p[0], p.get(1).map(Vec::as_slice))
+    });
+    Ok((planes.collect(), ground))
 }
 /// The film with a lens that fits what was drawn, and its pictures.
 fn trim(plan: &Plan, wide: &[Plane]) -> Option<(Film, Vec<Plane>)> {
@@ -237,6 +254,51 @@ fn trim(plan: &Plan, wide: &[Plane]) -> Option<(Film, Vec<Plane>)> {
     Some((film, planes))
 }
 
+/// The light of the fire on the ground around it at each moment.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Ground {
+    /// Distances from the film's place, and the height of the ground, in metres.
+    rings: [f32; RINGS.len()],
+    floor: f32,
+    /// See [`Channel::Ground`]. Empty where nothing burns.
+    moments: Vec<Vec<[f32; 4]>>,
+}
+impl Ground {
+    /// How high over the film's place a lamp must stand for its light to grow weaker with
+    /// the distance as that of the fire does. Soot and logs hide the lower flames from the
+    /// ground, so that is above the `middle` of what one sees.
+    fn height(&self, at: f32, middle: f32) -> f32 {
+        let lum = |c: &[f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        let rings: Vec<(f32, f32)> = self.rings.iter().enumerate().filter_map(|(i, far)| {
+            let open = self.moments.iter().filter_map(|m| m.get(i)).filter(|r| r[3] > 0.);
+            Some((*far, open.map(lum).sum::<f32>())).filter(|r| r.1 > 0.)
+        }).collect();
+        if rings.len() < self.rings.len() {
+            return middle;
+        }
+        // How much the strengths differ that each ring asks for.
+        let off = |up: f32| {
+            let high = at + up - self.floor;
+            let asks: Vec<f32> = rings.iter().map(|(far, light)| (light * high.hypot(*far).powi(3) / high).ln()).collect();
+            let mean = asks.iter().sum::<f32>() / asks.len() as f32;
+            asks.iter().map(|a| (a - mean).powi(2)).sum::<f32>()
+        };
+        let tries = (0..=100).map(|n| middle * 0.5 * 8f32.powf(n as f32 / 100.)).filter(|up| at + up > self.floor);
+        tries.min_by(|a, b| off(*a).total_cmp(&off(*b))).unwrap_or(middle)
+    }
+    /// The part of the light one sees at a moment that a lamp at the height `up`
+    /// needs, to give the ground what the fire gives it. Soot, smoke and logs take the rest.
+    /// A lamp above its fire lights the ground less from the side, and more from above.
+    fn share(&self, moment: usize, up: f32) -> f32 {
+        let lum = |c: &[f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        let Some((sent, rings)) = self.moments.get(moment).and_then(|m| m.split_last()).filter(|(sent, _)| lum(sent) > 0.) else { return 1. };
+        let high = (up - self.floor).max(0.02);
+        // Rings that lie behind walls all around say nothing.
+        let seen = rings.iter().any(|r| r[3] > 0.);
+        let shares: Vec<f32> = rings.iter().zip(self.rings).filter(|(r, _)| !seen || r[3] > 0.).map(|(r, far)| lum(r) / (high / high.hypot(far).powi(3)) / lum(sent)).collect();
+        shares.iter().sum::<f32>() / shares.len().max(1) as f32
+    }
+}
 /// The finished sheet.
 struct Baked {
     edge: u32,
@@ -433,13 +495,14 @@ const LIGHT: &str = "film-light";
 const LIGHT_SCRIPT: &str = include_str!("film-light.psy");
 /// A lamp with the fire's own light: the mean of a fire that stays, or the
 /// course of one that burns once.
-fn lamp(film: &Film, baked: &Baked) -> Option<Value> {
+fn lamp(film: &Film, baked: &Baked, ground: &Ground) -> Option<Value> {
     // The engine's lamps light a surface at 1 m with 0.0159 for each lumen.
     let of = |light: [f32; 3]| {
         let most = light[0].max(light[1]).max(light[2]);
         (f64::from(most) / 0.0159, film::hex(film::color(light.map(|x| x / most.max(1e-9)))))
     };
-    let lights = &baked.shine.0;
+    let up = film.lens.at[1] + baked.up;
+    let lights: Vec<[f32; 3]> = baked.shine.0.iter().enumerate().map(|(i, l)| { let share = ground.share(i, up); l.map(|x| x * share) }).collect();
     let mean: [f32; 3] = std::array::from_fn(|k| lights.iter().map(|l| l[k]).sum::<f32>() / lights.len() as f32);
     let course: Vec<(f32, f64, String)> = lights.iter().enumerate().map(|(i, l)| { let (lumens, color) = of(*l); (film.time(i), lumens, color) }).collect();
     let peak = course.iter().map(|c| c.1).fold(0., f64::max);
@@ -447,7 +510,9 @@ fn lamp(film: &Film, baked: &Baked) -> Option<Value> {
         return None;
     }
     let (lumens, color) = if film.looped { of(mean) } else { course.iter().find(|c| c.1 >= peak).map(|c| (c.1, c.2.clone()))? };
-    let reach = (lumens * 0.0159 * 40.).sqrt().clamp(2., 200.);
+    // A lamp fades out toward its reach, by an eighth already at a quarter of it. So the
+    // reach is where a surface would get 1/600 of white, which nobody sees.
+    let reach = (lumens * 0.0159 * 600.).sqrt().clamp(2., 200.);
     let at = film.lens.at;
     let place = [at[0], at[1] + baked.up, at[2]].map(|x| round(f64::from(x)));
     let mut out = json!({"Light":{"color":color,"lumens":round(lumens),"radius":round(reach)},"place":place});
@@ -715,6 +780,44 @@ pub fn export(db: &Db, s: &Session, a: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_film_is_drawn_again_when_it_would_look_different() {
+        let wish = Wish { asset: "film".into(), azimuth: 0., elevation: 0., frames: None, ease: 1., edge: 512, bytes: 0, entity: None, position: None, light: true, hide: false, right: false };
+        let lens = lens::Lens { at: [0.; 3], radius: 1., aspect: 1., foot: 0., zoom: [1.; 2] };
+        let plan = Plan { frames: vec![0, 1], seconds: 1., ease: 1., looped: false, lens };
+        let of = |look: &str| {
+            let source = format!("fluid({{ cell: 0.05 }})\nsource(\"fire\", sphere(0.2), {{ fuel: 1, heat: 1300 }})\n{look}");
+            key(&crate::recipe::run(&source, &Default::default()).unwrap().doc, &plan, &wish).unwrap()
+        };
+        let plain = of("");
+        for look in ["look({ glow: 2 })", "look({ density: 6 })", "look({ warmer: 100 })", "look({ smoke: \"#404040\" })", "detail({ size: 0.2 })"] {
+            assert_ne!(of(look), plain, "{look}");
+        }
+        assert_ne!(of("detail({ size: 0.2 })"), of("detail({ size: 0.3 })"));
+        assert_eq!(of("look({ stage: \"night\", exposure: 3 })"), plain);
+    }
+    #[test]
+    fn a_lamp_gives_the_ground_what_the_fire_gives_it() {
+        let rings = [0.7, 1., 1.5, 2.5];
+        let gets = |up: f32, far: f32| up / up.hypot(far).powi(3);
+        // Half of what one sees of a fire at 0.3 m gets to the ground.
+        let ground = |behind: usize| Ground { rings, floor: 1., moments: vec![rings.iter().enumerate().map(|(i, far)| [3. * gets(0.3, *far), 0., 0., if i < behind { 1. } else { 0. }]).chain([[6., 0., 0., 0.]]).collect()] };
+        for (up, off) in [(0.3, 0.001), (0.4, 0.2), (0.5, 0.25)] {
+            let share = ground(4).share(0, 1. + up);
+            for far in rings {
+                let by = share * 2. * gets(up, far) / gets(0.3, far);
+                assert!((by - 1.).abs() < off, "{by} at {far} m from a lamp at {up} m");
+            }
+        }
+        // Rings behind a wall do not count, unless all are.
+        for behind in [4, 2, 0] {
+            assert!((ground(behind).share(0, 1.3) - 0.5).abs() < 1e-3);
+        }
+        let none = Ground { rings, floor: 0., moments: vec![vec![]] };
+        assert_eq!((none.share(0, 0.3), none.height(0., 0.3)), (1., 0.3));
+        // Its flames are thickest at 0.2 m, and their light comes from 0.3 m.
+        assert!((ground(4).height(1., 0.2) - 0.3).abs() < 0.01);
+    }
     #[test]
     fn a_lamp_stands_clear_of_what_burns_but_stays_in_its_room() {
         let up = |collider: &str, high: f32| {

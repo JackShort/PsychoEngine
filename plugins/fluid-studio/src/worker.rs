@@ -7,7 +7,7 @@ use crate::{
         solver::{Stop, Take},
     },
     mesh,
-    order::{self, Limited, Moment, ORDER, Order, RUN, Range, Run, Seam, Shot, Word},
+    order::{self, Channel, Limited, Moment, ORDER, Order, RUN, Range, Run, Seam, Shot, Word},
     volume::Volume,
 };
 use half::f16;
@@ -76,6 +76,10 @@ fn ready(run: &Run, order: &Order, frames: &[u32]) -> bool {
     frames.iter().filter(|f| **f < end(run)).all(|f| run.kept.contains(f) && order.run.join(order::volume(*f)).is_file())
 }
 
+fn half_floats(numbers: &[[f32; 4]]) -> Vec<u8> {
+    bytemuck::pod_collect_to_vec(&numbers.iter().map(|p| p.map(f16::from_f32)).collect::<Vec<_>>())
+}
+
 struct Easel<'a> {
     gpu: &'a Gpu,
     painter: Painter<'a>,
@@ -91,6 +95,12 @@ impl Easel<'_> {
         let mut lit: Vec<(Lamps, Scene)> = vec![];
         for (i, Shot { camera, channel, .. }) in self.order.shots.iter().enumerate().filter(|(_, s)| s.frame == frame) {
             say(&Word::Drawing { done: self.done, of: self.order.shots.len() })?;
+            if *channel == Channel::Ground {
+                let numbers = self.painter.ground(&self.order.doc, volume, camera)?;
+                fs::write(self.folder.join(Order::picture(i)), half_floats(&numbers)).map_err(text)?;
+                self.done += 1;
+                continue;
+            }
             let lamps = Lamps::of(*channel, camera);
             if !lit.iter().any(|l| l.0 == lamps) {
                 lit.push((lamps, self.gpu.whole(|| self.painter.scene(&self.order.doc, volume, self.range, lamps))?));
@@ -98,7 +108,7 @@ impl Easel<'_> {
             let Some((_, scene)) = lit.iter().find(|l| l.0 == lamps) else { continue };
             let pixels = if channel.film() {
                 let numbers = self.gpu.whole(|| self.painter.numbers(scene, camera, *channel))?;
-                bytemuck::pod_collect_to_vec(&numbers.iter().map(|p| p.map(f16::from_f32)).collect::<Vec<_>>())
+                half_floats(&numbers)
             } else {
                 let picture = self.gpu.whole(|| self.painter.draw(scene, camera, *channel))?;
                 self.tops[i] = picture.most;

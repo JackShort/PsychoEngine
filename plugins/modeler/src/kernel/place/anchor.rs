@@ -85,17 +85,19 @@ fn named(shape: &Shape, at: &str, uv: Option<[f64; 2]>) -> Result<Frame> {
     surface(shape, &bounds, at, uv)
 }
 
-fn side(b: &Bounds, at: &str, uv: Option<[f64; 2]>) -> Option<Frame> {
-    let normal = match at {
+fn side_way(side: &str) -> Option<DVec3> {
+    Some(match side {
         "top" => DVec3::Y,
         "bottom" => -DVec3::Y,
         "front" => -DVec3::Z,
         "back" => DVec3::Z,
         "left" => -DVec3::X,
         "right" => DVec3::X,
-        "center" => DVec3::ZERO,
         _ => return None,
-    };
+    })
+}
+fn side(b: &Bounds, at: &str, uv: Option<[f64; 2]>) -> Option<Frame> {
+    let normal = if at == "center" { DVec3::ZERO } else { side_way(at)? };
     let half = b.size() * 0.5;
     let mut f = Frame::new(b.center() + normal * half, if normal == DVec3::ZERO { DVec3::Y } else { normal });
     if let Some([u, v]) = uv {
@@ -164,6 +166,34 @@ fn choices(solid: &Solid, name: &str, copies: &[Vec<u32>]) -> String {
 pub(in crate::kernel) fn names(solid: &Solid) -> String {
     let all: BTreeSet<&str> = solid.surfaces.iter().map(|s| s.name.as_str()).collect();
     listed(all)
+}
+/// The side of the world that all of a surface looks to, if there is one.
+fn facing(solid: &Solid, name: &str) -> Option<&'static str> {
+    let crosses = (0..solid.triangles.len()).filter(|&t| solid.surfaces[solid.owner[t] as usize].name == name).map(|t| {
+        let [a, b, c] = solid.triangles[t].map(|i| solid.points[i as usize]);
+        (b - a).cross(c - a)
+    });
+    let (sum, area) = crosses.fold((DVec3::ZERO, 0.), |(sum, area), c| (sum + c, area + c.length()));
+    let way = sum / area.max(1e-300);
+    SIDES[..6].iter().copied().find(|side| side_way(side).is_some_and(|n| way.dot(n) > 0.97))
+}
+/// The surface names, each with the side it looks to where the name says
+/// another one: what is extruded along z has its `bottom` in front.
+pub(in crate::kernel) fn names_facing(solid: &Solid) -> String {
+    let all: BTreeSet<&str> = solid.surfaces.iter().map(|s| s.name.as_str()).collect();
+    let more = all.len().saturating_sub(16);
+    let one = |n: &str| match facing(solid, n) {
+        Some(side) if !n.split('.').any(|w| w == side) => format!("`{n}` (faces {side})"),
+        _ => format!("`{n}`"),
+    };
+    let list = all.into_iter().take(16).map(one).collect::<Vec<_>>().join(", ");
+    if more > 0 { format!("{list} and {more} more") } else { list }
+}
+/// The one surface that looks to a side which no surface is named after.
+pub(in crate::kernel) fn towards(solid: &Solid, side: &str) -> Option<String> {
+    let all: BTreeSet<&str> = solid.surfaces.iter().map(|s| s.name.as_str()).collect();
+    let mut found = all.into_iter().filter(|n| facing(solid, n) == Some(side));
+    found.next().filter(|_| found.next().is_none()).map(str::to_owned)
 }
 fn listed<'a>(all: impl IntoIterator<Item = &'a str>) -> String {
     let all: Vec<&str> = all.into_iter().collect();

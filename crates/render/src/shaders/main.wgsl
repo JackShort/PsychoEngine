@@ -396,17 +396,18 @@ fn coating(bits:u32)->Coating{
     let ior=1.+1.5*f32(bits>>25u)/127.;
     return Coating((bits>>8u)&7u,f32((bits>>11u)&127u)/127.,f32((bits>>18u)&127u)/127.,sq((ior-1.)/(ior+1.)));
 }
-// Rough glass shows light from wider around than the blur of the view reaches.
-// How much of an even veil stands in for that.
-fn pane_veil(rough:f32)->f32{return min(1.,12.*sq(rough));}
+// Light that meets a rough face from within, too flat to leave, comes back out
+// in front as matte light. This is the share per face, fitted to rays through
+// panes with two rough faces, and the same light is missing from the view.
+fn pane_haze(rough:f32,nov:f32)->f32{let x=sq(sq(rough)/max(nov,.2));return .22*x/(x+.28);}
 fn pane_share(layer:Coating,nov:f32,lost:f32)->f32{
     let fresnel=layer.reflectance+(1.-layer.reflectance)*pow(1.-sat(nov),5.);
-    return 1.-layer.weight*(1.-fresnel)*(1.-lost-.19*layer.rough);
+    return 1.-layer.weight*(1.-fresnel)*(1.-lost);
 }
-// How opaque one face is. Polished glass takes only what it reflects.
-fn pane_alpha(layer:Coating,nov:f32)->f32{return pane_share(layer,nov,.055*pane_veil(layer.rough));}
+// How opaque one face is: what it reflects, and the haze of rough glass.
+fn pane_alpha(layer:Coating,nov:f32)->f32{return pane_share(layer,nov,pane_haze(layer.rough,nov));}
 // The share of its own glow that a face shows, for lit bulbs and signs.
-fn pane_glow(layer:Coating,nov:f32)->f32{return pane_share(layer,nov,.055);}
+fn pane_glow(layer:Coating,nov:f32)->f32{return pane_share(layer,nov,.055+.19*layer.rough);}
 // Root to tip direction of a fibre: an angle around the stored normal, from
 // a reference that depends on the normal alone. Zero holds no direction.
 // The cooker's art::visual::flow writes the byte with the same frame.
@@ -846,7 +847,7 @@ fn fibre_side(facing:f32)->f32{return smoothstep(-.2,.3,facing);}
 // number is the share of this in the light. The ordinary shadow holds the rest,
 // where the texels are too wide to measure a lock.
 const HAIR_STOP:f32=150.; // black hair lets 1/e of the light through 1/150 of a metre
-const HAIR_SPREAD:f32=.02; // metres to each side that a point's light comes from
+fn hair_takes(dye:vec3f)->vec3f{return HAIR_STOP*(vec3f(1.)-.75*sqrt(clamp(dye,vec3f(0.),vec3f(1.))));}
 fn hair_sun(p:vec3f,n:vec3f,plane:vec3f,dye:vec3f,px:vec2f)->vec4f{
     // The finest cascade that holds the point, like umbra().
     var i=SUN_DETAIL;var edge=1.;var next=f.cascade_pitch[0];
@@ -882,7 +883,7 @@ fn hair_sun(p:vec3f,n:vec3f,plane:vec3f,dye:vec3f,px:vec2f)->vec4f{
     if abs(det)>1e-9{slope=vec2f(dot(az,cx),dot(az,cy))/det*vec2f(2.,-2.);}
     let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
     let spin=TAU*fract(52.9829189*fract(dot(px,vec2f(.06711056,.00583715)))+phase);
-    let stop=HAIR_STOP*(vec3f(1.)-.75*sqrt(clamp(dye,vec3f(0.),vec3f(1.))));
+    let stop=hair_takes(dye);
     var through=vec3f(0.);
     var turn=vec2f(cos(spin),sin(spin));
     let per=1./f32(count);
@@ -1011,6 +1012,8 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
    let list=lamp_list(p);
    let flesh=family==3u;
    let hair=family==4u;
+   // Compact and mobile compare once for each lamp, as for other surfaces.
+   if hair&&f.settings.x==0u{hair_stop=hair_takes(pigment);}
    let mode=select(select(0u,1u,hair),2u,flesh);
    // Stochastic 2-reservoir RIS for crowded proxy-shadowed cells (>2 active
    // proxy lights) on interactive Standard non-diagnostic surfaces. Evaluates
@@ -1071,8 +1074,10 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
          let tdn=dot(td,s.back);
          if tdn>0.&&tdn*tdn>=.09*dot(td,td){continue;}
       }
-      let sample=lamp_sample_at(lamp,origin,n,select(gn,-gn,behind),select(mode,32u,picked),select(run_floor,0.,picked));
+      if hair{hair_tint=vec3f(1.);}
+      var sample=lamp_sample_at(lamp,origin,n,select(gn,-gn,behind),select(mode,32u,picked),select(run_floor,0.,picked));
       if all(sample.radiance<=vec3f(0.)){continue;}
+      if hair{sample.radiance*=hair_tint;}
       if behind{
          lit.surface.diffuse+=sample.radiance*flesh_through(s,sample.wi);
          continue;
@@ -1095,6 +1100,7 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
          lit.body+=sample.radiance*strand.body*sat((facing+.35)/1.35);
       }
    }
+   hair_stop=vec3f(0.);
    return lit;
 }
 fn encode_id(i:u32)->vec3f{
@@ -1191,7 +1197,10 @@ fn local_environment(p:vec3f,reflected:vec3f,r:f32)->vec4f{
 }
 // Set in custom_mat.z of a piece no decal may paint. Match visual.rs.
 const NO_DECALS=16777216u;
-const STRAIGHT_GLASS=67108864u;
+const STRAIGHT_GLASS=268435456u;
+// Set in custom_mat.z of glass that draws its far or its near faces only.
+const FAR_FACES=33554432u;
+const NEAR_FACES=67108864u;
 // Projected decals. Rows and their grid follow the light clusters in the
 // same buffer. See decals.rs for the layout.
 fn decal_word(i:u32)->f32{return bitcast<f32>(clusters[i]);}
@@ -1570,9 +1579,9 @@ fn wrinkled(slot:u32,uv:vec2f,ds:vec2f,dt:vec2f,bump:vec2f,packed:vec2f)->vec2f{
 // classes 0..63, while visual() supplies a 64-based material index.
 // Only visual instances carry coating bits. Both paths use the same light
 // field and retain the fabric response of procedural cloth.
-// `living` says whether the surface may be skin or hair. Each entry point
-// passes a constant, and a compiler drops their lighting from the program of
-// one that passes false. That program then shades every other surface as
+// `skin` and `hair` (`strands` further in) say whether the surface may be
+// one. Each entry point passes constants, and a compiler drops their lighting
+// from the program of one that passes false. That program then shades every other surface as
 // fast as it did before skin and hair grew. `deep` likewise holds relief
 // maps, anisotropy and eyes: surface_detail() and what it changes.
 struct SurfaceState{
@@ -1587,7 +1596,7 @@ struct SurfaceState{
    cavity:f32, relief:f32, skin_reach:f32,
    custom_alpha:f32, custom_coat:vec2f, custom_sheen:vec2f,
 }
-fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,ldx:vec3f,ldy:vec3f)->SurfaceState{
+fn eval_surface_material(v:Varying,model_slot:bool,skin:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,ldx:vec3f,ldy:vec3f)->SurfaceState{
    let dir=v.p-f.eye.xyz;let dist=length(dir);let V=-dir/max(.001,dist);
    let kind=v.props.z;
    // The engine's own surfaces have kinds under 64 and models have none of
@@ -1826,7 +1835,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
            veil=sample.alpha;
            base*=sample.base;
            var bump=sample.detail;
-           if living&&layer.family==3u&&(f.shading.x&SHADE_WRINKLES)!=0u{bump=wrinkled(slot,uv,ds,dt,bump,v.flow.yz);}
+           if skin&&layer.family==3u&&(f.shading.x&SHADE_WRINKLES)!=0u{bump=wrinkled(slot,uv,ds,dt,bump,v.flow.yz);}
            rough=select(rough*sample.roughness,rough_base,rough_ov);
            metal=select(metal*sample.metal,metal_base,metal_ov);
            if detail.blend>0.{
@@ -1964,7 +1973,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
    // exact for material diagnostics.
    // Skin keeps the mapped normal for diffuse light. Pores bend only the
    // highlights, and widen them once they are too small to draw.
-   let flesh=living&&layer.family==3u;
+   let flesh=skin&&layer.family==3u;
    let macro_n=n;
    var cavity=1.;
    var relief=0.;
@@ -2101,8 +2110,8 @@ fn unlit_light(p:vec3f,V:vec3f,dist:f32,pos_w:f32,n:vec3f,base:vec3f,emission:ve
    }
    return c;
 }
-fn shade_lit_surface(s:LitInput,of_model:bool,of_living:bool,of_deep:bool)->Pixel{
-   let model_slot=of_model||TOLD;let living=of_living&&!TOLD;let deep=of_deep&&!TOLD;
+fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool)->Pixel{
+   let model_slot=of_model||TOLD;let strands=of_strands&&!TOLD;let deep=of_deep&&!TOLD;
    let lightmapped=s.lightmapped&&!TOLD;
    let p=s.p;let V=s.V;let dist=s.dist;let kind=s.kind;
    let built=select(kind,0u,model_slot);
@@ -2147,7 +2156,7 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_living:bool,of_deep:bool)->Pixe
            bounce=pair.n;
            toward=pair.r;
        }
-       let hair=living&&layer.family==4u;
+       let hair=strands&&layer.family==4u;
        let ndl=dot(n,f.sun.xyz);
        let sun=scene_sun(p);
        let shadow_n=select(macro_n,n*clamp(ndl*5.,-1.,1.),canopy||hair);
@@ -2282,7 +2291,8 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_living:bool,of_deep:bool)->Pixe
            env_ref=mix(toward,distant,sky_visibility);
            split=environment_brdf(nv,spec_rough,f0);
        }
-       // A traced hit replaces the box-projected probes. A miss keeps them.
+       // A traced hit replaces the box-projected probes. A miss keeps them, and
+       // sees the sky or the ground where there are none.
        // An iris drops this reflection for its cornea's, so it traces no ray.
        var trace_rough=spec_rough;
        if deep&&lobe_axis.w>0.{trace_rough=sqrt(mix(max(.034,spec_rough*spec_rough),1.,lobe_axis.w*lobe_axis.w));}
@@ -2298,9 +2308,10 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_living:bool,of_deep:bool)->Pixe
            let top=slab==1u;
            let toward_env=select(reflected,coat_mirror,top);
            let share=select(max(split.x,max(split.y,split.z))*(1.-s.detail_iris),select(coat_f*coat_w,1.,s.coat_is_cornea),top);
+           let boxes=local_environment(p,toward_env,select(spec_rough,coat_r,top));
            var hit=vec4f(0.);
-           if glossy_note==0u{hit=traced_environment(p,gn,toward_env,select(trace_rough,coat_r,top),s.pos_xy,share);}
-           let got=hit+local_environment(p,toward_env,select(spec_rough,coat_r,top))*(1.-hit.a);
+           if glossy_note==0u{hit=traced_environment(p,gn,toward_env,select(trace_rough,coat_r,top),s.pos_xy,share,toward,boxes);}
+           let got=hit+boxes*(1.-hit.a);
            if top{coat_env=got;}else{local_env=got;}
        }
        let far_env=env_ref;
@@ -2324,21 +2335,19 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_living:bool,of_deep:bool)->Pixe
        if model_slot&&layer.family==2u&&!TOLD{
            // The transparent pipeline uses straight alpha. Preserve the
            // reflected lobe as the destination shows through at grazing angles.
-           let pane=pane_alpha(layer,abs(dot(gn,V)));
-           // That alpha also stands for what the faces reflect. Polished glass
-           // scatters light only where it is not clear. The veil of rough
-           // glass goes up to all that the alpha adds, and fits the mean of a
-           // pane in a path-traced room.
-           let aside=pane_veil(layer.rough);
-           glow*=pane_glow(layer,abs(dot(gn,V)))/max(.035,pane);
+           let across=abs(dot(gn,V));
+           let pane=pane_alpha(layer,across);
+           // That alpha also stands for what the faces reflect. Glass scatters
+           // light where it is not clear, and as much as its haze holds back.
+           glow*=pane_glow(layer,across)/max(.035,pane);
            let held=(1.-layer.weight)/max(.035,pane);
-           let matte=mix(held,1.,aside);
-           direct*=1.-.86*layer.weight;
-           gi*=1.-.76*layer.weight;
-           pane_body=(direct+gi)*held;
-           direct*=matte;
-           gi*=matte;
-           diffuse_tint*=matte*(1.-.76*layer.weight);
+           let haze=layer.weight*pane_haze(layer.rough,across)/max(.035,pane);
+           let sunk=(1.-.86*layer.weight)*held;
+           let dim=(1.-.76*layer.weight)*held;
+           pane_body=direct*sunk+gi*dim;
+           direct*=sunk+haze;
+           gi*=dim+haze;
+           diffuse_tint*=dim+haze;
            spec/=max(.035,pane);
            ambient_spec/=max(.035,pane);
            spec_weight/=max(.035,pane);
@@ -2541,7 +2550,7 @@ fn model_glow(v:Varying,model_slot:bool,repaint:vec3f,ds:vec2f,dt:vec2f)->ModelG
    }
    return ModelGlow(glow,baked_indirect,picture_change,lightmapped,direct.x<.5);
 }
-fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,spec_var:f32)->Pixel{
+fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,strands:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,spec_var:f32)->Pixel{
    let built=select(s.kind,0u,model_slot);
    let own=model_glow(v,model_slot,s.repaint,ds,dt);
    let glow_slot=varying_glow_slot(v.props);
@@ -2629,7 +2638,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
        v.dye.rgb, v.data.zw,
        dx, dy, ds, dt, bend_x, bend_y,
    );
-   return without_shadow(shade_lit_surface(lit,model_slot,living,deep),model_slot&&v.data.y<0.);
+   return without_shadow(shade_lit_surface(lit,model_slot,strands,deep),model_slot&&v.data.y<0.);
 }
 // The sign of the reflection's strength says that a model casts no shadow, for
 // the short sun shadow that is found in the depth of the picture.
@@ -2638,26 +2647,27 @@ fn without_shadow(shaded:Pixel,yes:bool)->Pixel{
    if yes{o.motion.w=-1.-o.motion.w;}
    return o;
 }
-fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
+fn shade_surface(v:Varying,model_slot:bool,skin:bool,hair:bool,deep:bool)->Pixel{
    let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
    let ldx=dpdx(v.local_p);let ldy=dpdy(v.local_p);
    let bend_x=dpdx(normalize(v.n+vec3f(1e-15)));
    let bend_y=dpdy(normalize(v.n+vec3f(1e-15)));
-   let state=eval_surface_material(v,model_slot,living,deep,dx,dy,ds,dt,bend_x,bend_y,ldx,ldy);
+   let state=eval_surface_material(v,model_slot,skin,deep,dx,dy,ds,dt,bend_x,bend_y,ldx,ldy);
    let dndu=dpdx(state.n);
    let dndv=dpdy(state.n);
    let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
-   return finish_surface_lighting(v,state,model_slot,living,deep,dx,dy,ds,dt,bend_x,bend_y,spec_var);
+   return finish_surface_lighting(v,state,model_slot,hair,deep,dx,dy,ds,dt,bend_x,bend_y,spec_var);
 }
 fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
    let zero=vec3f(0.);
    let state=eval_surface_material(v,true,false,false,dx,dy,ds,dt,zero,zero,dx,dy);
    return finish_surface_lighting(v,state,true,false,false,dx,dy,ds,dt,zero,zero,0.);
 }
-@fragment fn surface(v:Varying)->Pixel{return shade_surface(v,false,false,false);}
-@fragment fn model_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false);}
-@fragment fn deep_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,true);}
-@fragment fn living_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,true,false);}
+@fragment fn surface(v:Varying)->Pixel{return shade_surface(v,false,false,false,false);}
+@fragment fn model_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false,false);}
+@fragment fn deep_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false,true);}
+@fragment fn living_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,true,false,false);}
+@fragment fn hair_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,true,false);}
 
 // Visibility buffer G-buffer textures unpacked by `vis_raster.wgsl::vis_unpack`.
 // Resolved inside `Pass::Forward` with Reverse-Z `Greater` depth test and
@@ -2916,6 +2926,40 @@ struct Through{
    // all channels alike, so blended surfaces farther back stay in place and
    // panes behind each other darken without a channel falling below zero.
    share:f32,
+   // How far the glass blurs what is behind it, from 0 to 1, and how many times
+   // as far away as the glass that is.
+   soft:f32,
+   away:f32,
+}
+// The opaque scene around `uv` under a bell of `sigma` pixels, times `share`,
+// from a ring of `n` reads that touch each other. Its alpha is the part of the
+// share that found the scene behind the glass at depth `front`.
+fn scene_bell(uv:vec2f,sigma:f32,share:f32,n:u32,turn:f32,front:f32)->vec4f{
+    let size=vec2f(textureDimensions(scene_color));
+    // How wide their ring is in texels, and how wide that makes a texel. Many
+    // reads of a finer level are rounder than one of a coarse level, which
+    // shows its square texels around anything bright. `own` is how far a level
+    // is already spread, squared, in its own texels.
+    let ring=select(min(1.35,.25+.17*f32(n)),0.,n==1u);
+    let own=clamp(.62*log2(max(sigma,1.))-.68,.1,.98);
+    let texel=sigma*inverseSqrt(.3+own+.5*ring*ring);
+    let level=clamp(log2(max(texel,1.)),0.,f32(textureNumLevels(scene_color)-1u));
+    var sum=vec4f(0.);
+    for(var k=0u;k<n;k++){
+        let a=TAU*f32(k)/f32(n)+turn;
+        let tap=clamp(uv+ring*texel*vec2f(cos(a),sin(a))/size,vec2f(0.),vec2f(1.));
+        if scene_z(tap)<=front{sum+=vec4f(textureSampleLevel(scene_color,scene_filter,tap,level).rgb,1.);}
+    }
+    return sum*(share/f32(n));
+}
+// How far the scene lies behind the depth `front`, as a share of its distance
+// from the eye: the mean within about `reach` pixels of `uv`.
+fn scene_beyond(uv:vec2f,reach:f32,front:f32)->f32{
+    let level=min(max(1.,log2(max(1.5*reach,1.))),f32(textureNumLevels(scene_color)-1u));
+    let z=textureSampleLevel(scene_color,scene_filter,uv,level).a;
+    // One over the distance goes straight with the depth.
+    let n=camera_near();let span=camera_far()-n;
+    return sat(1.-(n+z*span)/(n+front*span));
 }
 // `extent` is how deep the glass is in metres. Behind a flat face it is a
 // sheet that deep, which shifts the image sideways. Behind a curved face it
@@ -2943,15 +2987,19 @@ fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->Through
    let share=min(kept.r,min(kept.g,kept.b));
    // Rough glass spreads the ray, and the spread covers more of the frame
    // the farther the scene lies behind the surface.
-   let behind=point(here,textureLoad(scene_depth,at,0));
-   let gap=distance(behind,v.p);
-   let spread=.35*sq(layer.rough)*gap/max(.001,distance(f.eye.xyz,v.p)+gap)*f.lens.x;
-   let radius=min(spread,f.refraction.z*size.y);
-   let taps=select(1u,u32(f.refraction.x),radius>.75);
-   // Each tap reads the level whose texels match its share of the disk.
-   // A single tap covers the disk alone.
-   let level=clamp(log2(max(radius,1.))-select(1.,0.,taps==1u),0.,f32(textureNumLevels(scene_color)-1u));
-   if taps==1u{
+   // Half of the rays leave two rough faces within a slope. `middle` is where
+   // that is, in pixels, first for a scene without end. How far the scene is
+   // comes from as wide around as the blur reaches. The depth of the pixel
+   // alone would leave outlines of what the glass blurs.
+   let grain=sq(layer.rough);
+   let widest=.835*grain/(1.+.85*grain*grain)*f.lens.x;
+   var middle=widest;
+   var beyond=0.;
+   if widest>.4{
+       for(var k=0;k<3;k++){beyond=scene_beyond(uv,middle,v.pos.z);middle=widest*beyond;}
+       middle=min(middle,f.refraction.z*size.y);
+   }
+   if middle<=.4{
        // A single tap parts colours slightly: red bends least and blue
        // most. Where a channel lands on a surface in front of the glass,
        // that channel keeps the straight view.
@@ -2959,24 +3007,19 @@ fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->Through
        let red=bent_uv(v,refract(-eye,n,1./max(1.01,ior-split)),eye,thickness,here);
        let blue=bent_uv(v,refract(-eye,n,1./max(1.01,ior+split)),eye,thickness,here);
        let near=vec3f(scene_z(red),scene_z(uv),scene_z(blue))>vec3f(v.pos.z);
-       let found=vec3f(textureSampleLevel(scene_color,scene_filter,red,level).r,
-           textureSampleLevel(scene_color,scene_filter,uv,level).g,
-           textureSampleLevel(scene_color,scene_filter,blue,level).b);
-       return Through(select(found,straight,near)*kept-straight*share,share);
+       let found=vec3f(textureSampleLevel(scene_color,scene_filter,red,0.).r,
+           textureSampleLevel(scene_color,scene_filter,uv,0.).g,
+           textureSampleLevel(scene_color,scene_filter,blue,0.).b);
+       return Through(select(found,straight,near)*kept-straight*share,share,0.,1.);
    }
-   let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
-   let spin=TAU*fract(52.9829189*fract(dot(v.pos.xy,vec2f(.06711056,.00583715)))+phase);
-   var sum=vec3f(0.);
-   for(var k=0u;k<taps;k++){
-       let a=f32(k)*2.39996323+spin;
-       let o=sqrt((f32(k)+.5)/f32(taps))*vec2f(cos(a),sin(a))*radius/size;
-       let tap=clamp(uv+o,vec2f(0.),vec2f(1.));
-       // A surface in front of the glass is not behind it. Keep the
-       // straight view where the bent ray would pull one in.
-       let found=textureSampleLevel(scene_color,scene_filter,tap,level).rgb;
-       sum+=select(found,straight,scene_z(tap)>v.pos.z);
-   }
-   return Through(sum/f32(taps)*kept-straight*share,share);
+   // Two bells come within 1.2 percent of how the rays spread. Their reads
+   // stand still: glass keeps next to no history, so a pattern that turned from
+   // pixel to pixel would stay as grain. Reads that land on a surface in front
+   // of the glass don't count.
+   let reads=u32(f.refraction.x);
+   let wide=clamp((5u*reads+7u)/8u,4u,8u);
+   let sum=scene_bell(uv,.65*middle,.65,max(1u,reads-wide),.4,v.pos.z)+scene_bell(uv,1.8*middle,.35,wide,3.54,v.pos.z);
+   return Through(select(straight,sum.rgb/max(sum.a,.01),sum.a>.01)*kept-straight*share,share,smoothstep(.4,3.,middle),1./max(.002,1.-beyond));
 }
 // The opaque scene reflected in smooth glass: a march along the
 // reflected ray through the scene depth, refined by bisection at the
@@ -3120,6 +3163,10 @@ fn see_through(v:Varying)->Veiled{
    let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
    let lpx=dpdx(v.local_p);let lpy=dpdy(v.local_p);
    let curved=smoothstep(.05,.4,sqrt((dot(nx,nx)+dot(ny,ny))/max(dot(px,px)+dot(py,py),1e-12)));
+   // A closed piece of glass comes twice, first with the faces that look away
+   // from the eye and then with those over them.
+   let faces=v.custom_mat.z&(FAR_FACES|NEAR_FACES);
+   if faces!=0u&&(dot(facing,f.eye.xyz-v.p)>0.)!=(faces==NEAR_FACES){discard;}
    // Both broad sides of a thin pane get the same light, since the normal of
    // the far one is turned to the eye. Where the view passes through both, the
    // near one draws both. Where it passes the rim, each side draws itself.
@@ -3182,21 +3229,25 @@ fn see_through(v:Varying)->Veiled{
    // surface alone.
    let toward=f.eye.xyz-v.p;
    var blend=alpha;
+   var soft=0.;
+   var away=1.;
    // How deep the glass is in metres.
    let extent=glass_extent(v.data.y);
    let refracts=layer.family==2u&&f.refraction.x>0.&&f.settings.z==0u&&(v.custom_mat.z&STRAIGHT_GLASS)==0u;
    let near=thin||dot(facing,toward)>0.;
    // The light of the far side, and how much of the scene it hides.
    let back=other_light*other_alpha;
-   var hides=select(alpha,other_alpha,thin);
-   if refracts{hides*=mix(1.,.01,smoothstep(.01,.05,extent));}
+   let closed=extent>0.;
+   let hides=select(alpha,other_alpha,closed);
    if refracts&&!near{
-       // The near side of a solid takes the scene straight behind it away in
-       // full. What the far side has hidden of it by then would be missing, a
-       // dark ghost of anything bright. So the far side adds its light and
-       // hides next to nothing.
-       blend=hides;
-       out.color=vec4f(out.color.rgb*(alpha/blend),out.color.a);
+       // The near side of a closed piece takes the scene straight behind it
+       // away in full. What the far side has hidden of it by then would be
+       // missing, a dark ghost of anything bright. So the far side adds its
+       // light and hides next to nothing. The near side then also takes the
+       // share off this light that it takes off the scene for this side.
+       blend=hides*select(1.,.01,closed);
+       let ahead=select(1.,1./max(.2,1.-hides),closed);
+       out.color=vec4f(out.color.rgb*(alpha/blend*ahead),out.color.a);
    }
    if refracts&&near{
        // Smooth glass reflects the opaque scene where a march along the
@@ -3225,15 +3276,19 @@ fn see_through(v:Varying)->Veiled{
        var tint=v.albedo.rgb;
        if v.props.z>=64u&&v.props.z<MODEL_LAYER_END&&loaded(v.props.z-64u){tint*=baked(v.props.z-64u,v.uv,span).base;}
        let through=refraction(v,layer,extent,curved,tint);
+       soft=through.soft;
+       away=through.away;
        // The blend multiplies by its alpha and adds the rest of what is
        // behind, so divide by it first.
        blend=1.-(1.-alpha)*through.share;
-       var light=out.color.rgb*alpha+through.light*(1.-alpha);
-       if thin{
-           // The far side draws first, and the near one lets this much through.
-           light+=(1.-blend)*back;
-           blend=1.-(1.-blend)*(1.-hides);
-       }
+       // What the far side holds back is the bent and blurred scene, so this
+       // side takes it away. Out of the straight one it would leave a sharp
+       // outline.
+       let beyond=select(0.,hides,closed);
+       var light=out.color.rgb*alpha+through.light*(1.-alpha)*(1.-beyond);
+       // The far side draws first, and the near one lets this much through.
+       if thin{light+=(1.-blend)*back;}
+       blend=1.-(1.-blend)*(1.-beyond);
        light/=max(blend,.02);
        out.color=vec4f(clamp(light,vec3f(-65504.),vec3f(65504.)),out.color.a);
    }
@@ -3255,7 +3310,13 @@ fn see_through(v:Varying)->Veiled{
            out.color=vec4f((out.color.rgb*alpha+(1.-alpha)*back)/max(cover,1e-6),out.color.a);
        }
    }
-   return Veiled(vec4f(out.color.rgb,blend),vec4f(out.motion.xy,.93,cover),vec4f(length(toward),1.,0.,cover));
+   // `compose` adds the finest shade, bounced light and mirror images of the
+   // surface behind. Glass that blurs that surface hides them, or they would
+   // show its outline. Beyond the glass the air reaches to the blurred scene.
+   if soft>0.&&scene_z(v.pos.xy/vec2f(textureDimensions(scene_depth)))<=0.{soft=0.;}
+   let hidden=mix(cover,1.,soft);
+   let mean=length(toward)*mix(1.,away,soft*(1.-cover)/max(hidden,1e-6));
+   return Veiled(vec4f(out.color.rgb,blend),vec4f(out.motion.xy,.93,cover),vec4f(mean,1.,0.,hidden));
 }
 fn scene_sun(p:vec3f)->vec3f{return sunlight()*cloud_shadow(p);}
 fn painted_sky(d:vec3f)->vec3f{

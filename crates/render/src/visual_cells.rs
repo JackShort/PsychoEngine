@@ -295,6 +295,7 @@ impl Planner {
         };
         let shift = Mat4::from_translation(offset(self.cells.origin, live.origin));
         let moved = self.cells.key.is_some() && self.cells.origin != live.origin;
+        self.names.forget();
         let mut old: HashMap<String, Root> = self.roots.drain(self.cells.shared..).map(|r| (r.id.clone(), r)).collect();
         let gone: Vec<String> = old.keys().filter(|id| !seen.contains(*id)).cloned().collect();
         for id in gone {

@@ -1436,22 +1436,38 @@ fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
             sample(34, &cmp),
         ],
     );
+    // One texel of the farthest depth: nothing hides the air.
+    let behind = d.create_texture(&w::TextureDescriptor {
+        label: Some("nothing in front of the air"),
+        size: w::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: TextureFormat::R32Float,
+        usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let hides = d.create_bind_group(&w::BindGroupDescriptor {
+        label: Some("what hides the air"),
+        layout: &inject.get_bind_group_layout(1),
+        entries: &[tex(0, &behind.create_view(&Default::default()))],
+    });
+    let run = |label: &str| {
+        let mut cmd = d.create_command_encoder(&Default::default());
+        let mut pass = cmd.begin_compute_pass(&w::ComputePassDescriptor { label: Some(label), timestamp_writes: None });
+        pass.set_pipeline(&inject);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.set_bind_group(1, &hides, &[]);
+        pass.dispatch_workgroups(grid_size[0] / 4, grid_size[1] / 4, grid_size[2] / 4);
+        drop(pass);
+        q.submit([cmd.finish()]);
+    };
 
     // Run 1: cloud shadows OFF (`cloud_ctrl[1] = 0`)
     f.cloud_ctrl[1] = 0;
     q.write_buffer(&u, 0, bytemuck::bytes_of(&f));
-    let mut cmd = d.create_command_encoder(&Default::default());
-    dispatch_3d(
-        &mut cmd,
-        "inject clear",
-        &inject,
-        &bg,
-        grid_size[0] / 4,
-        grid_size[1] / 4,
-        grid_size[2] / 4,
-        None,
-    );
-    q.submit([cmd.finish()]);
+    run("inject clear");
     let froxels_unshadowed = read_tex_3d_hdr(&d, &q, &scatter_out, grid_size);
 
     // Run 2: cloud shadows ON (`cloud_ctrl[1] = 1`), shifting focus so shadowed band crosses view frustum.
@@ -1485,19 +1501,33 @@ fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
     f.view = dark_target.extend(0.0);
     f.cloud_ctrl[1] = 1;
     q.write_buffer(&u, 0, bytemuck::bytes_of(&f));
-    let mut cmd = d.create_command_encoder(&Default::default());
-    dispatch_3d(
-        &mut cmd,
-        "inject cloud shadow",
-        &inject,
-        &bg,
-        grid_size[0] / 4,
-        grid_size[1] / 4,
-        grid_size[2] / 4,
-        None,
-    );
-    q.submit([cmd.finish()]);
+    run("inject cloud shadow");
     let froxels_shadowed = read_tex_3d_hdr(&d, &q, &scatter_out, grid_size);
+
+    // Run 3: a wall 30 m ahead fills the picture. The air before it stays as it was, and
+    // the air behind it is left out.
+    let wall = f.clip * (dark_eye + vec3(0., 0., -30.)).extend(1.);
+    q.write_texture(
+        behind.as_image_copy(),
+        bytemuck::bytes_of(&(wall.z / wall.w)),
+        w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: None },
+        behind.size(),
+    );
+    run("inject before a wall");
+    let froxels_walled = read_tex_3d_hdr(&d, &q, &scatter_out, grid_size);
+    let (across, deep) = (grid_size[0] as usize * grid_size[1] as usize, grid_size[2] as usize);
+    let at = |slice: usize| (1. + f.air_counts[2] as f32).powf(slice as f32 / (deep - 1) as f32) - 1.;
+    let mut left_out = 0;
+    for (i, (walled, free)) in froxels_walled.iter().zip(&froxels_shadowed).enumerate() {
+        let slice = i / across;
+        if at(slice.saturating_sub(1)) < 30. {
+            assert_eq!(walled, free, "a cell {} m away has other air", at(slice));
+        }
+        left_out += usize::from(walled[3] < 0.);
+    }
+    // Three cells behind it stay, and towards the corners the wall is farther away.
+    let behind_wall = (3..deep).filter(|&k| at(k - 3) > 38.).count() * across;
+    assert!(behind_wall > 0 && left_out == behind_wall, "{left_out} cells left out and {behind_wall} behind the wall");
 
     let luma_sum = |v: &[[f32; 4]]| {
         v.iter()
@@ -1913,7 +1943,7 @@ fn temporal_probe() -> Option<impl Fn(f32, bool, &dyn Fn(i32, i32) -> TemporalPi
         &shader_source::image_formation(),
         false,
     );
-    let pipe = screen(&d, &module, "temporal", HDR);
+    let programs = render::temporal::Temporal::new(&d, &module);
     let sampler = d.create_sampler(&w::SamplerDescriptor {
         mag_filter: w::FilterMode::Linear,
         min_filter: w::FilterMode::Linear,
@@ -1973,7 +2003,7 @@ fn temporal_probe() -> Option<impl Fn(f32, bool, &dyn Fn(i32, i32) -> TemporalPi
             let exposure = empty(&d, "temporal exposure", w::BufferUsages::STORAGE, 272);
             let bind = group(
                 &d,
-                &pipe,
+                &programs,
                 &[
                     buf(0, &params),
                     tex(1, &source.view),
@@ -1984,7 +2014,7 @@ fn temporal_probe() -> Option<impl Fn(f32, bool, &dyn Fn(i32, i32) -> TemporalPi
                 ],
             );
             let mut cmd = d.create_command_encoder(&Default::default());
-            quad(&mut cmd, "silhouette", &pipe, &bind, &result.view, None);
+            quad(&mut cmd, "silhouette", programs.of(1., false), &bind, &result.view, None);
             q.submit([cmd.finish()]);
             let pixels = read_tex_2d_hdr(&d, &q, &result.texture, W, H);
             pixels[(W * (H / 2) + X) as usize][0]

@@ -223,19 +223,25 @@ export function installStudio() {
       return `${Math.floor(deltaSec / 3600)}h ago`
     }
 
+    const CHANGES = ['patch', 'bakePose', 'undo', 'redo', 'revertRevision', 'showNewest']
+    let running = 0
     const callBroker = async (payload, { silentError = false } = {}) => {
       if (typeof globalThis.__peStudioAction !== 'function') {
         if (!silentError) notify('Live broker edits unavailable in read-only mode', true)
         return null
       }
+      const changes = CHANGES.includes(payload?.op)
+      if (changes) running++
       try {
         const res = await globalThis.__peStudioAction(payload)
         if (res?.error) {
           if (!silentError) notify(res.error, true)
+          // Somebody else has changed the project. The picture follows.
+          if (res.outdated) callBroker({ op: 'showNewest' })
           return res
         }
         if (res?.ok && (res.revision || res.build)) edit.setMeta(res)
-        if (res?.ok && ['patch', 'bakePose', 'undo', 'redo'].includes(payload?.op)) {
+        if (res?.ok && CHANGES.includes(payload?.op) && payload.op !== 'revertRevision') {
           diffCache.clear()
           if (edit.state().historyOpen) refreshFeed()
         }
@@ -244,7 +250,7 @@ export function installStudio() {
         const msg = String(e?.message || e)
         if (!silentError) notify(msg, true)
         return { error: msg }
-      }
+      } finally { if (changes) running-- }
     }
 
     const refreshFeed = async () => {
@@ -337,12 +343,14 @@ export function installStudio() {
     }
 
     globalThis.__studioUndo = async () => {
+      notify('Undo …')
       const res = await callBroker({ op: 'undo' })
-      if (res?.ok) notify('Undo → ' + (res.revision || 'reverted'))
+      if (res?.ok) notify(res.did?.split(/: (?=\S+,)/)[0] ?? 'Undo → ' + (res.revision || 'reverted'))
     }
     globalThis.__studioRedo = async () => {
+      notify('Redo …')
       const res = await callBroker({ op: 'redo' })
-      if (res?.ok) notify('Redo → ' + (res.revision || 'reapplied'))
+      if (res?.ok) notify(res.did?.split(/: (?=\S+,)/)[0] ?? 'Redo → ' + (res.revision || 'reapplied'))
     }
     globalThis.__studioHistoryApi = {
       refreshFeed,
@@ -770,7 +778,7 @@ export function installStudio() {
     }).observe({type: 'mark', buffered: true})
 
     // The handles, their numbers and their keys live in handles.mjs.
-    const hands = globalThis.__studioHands?.({ shadow, svg: gizmoSvg, edit, callBroker, notify, mkBtn })
+    const hands = globalThis.__studioHands?.({ shadow, svg: gizmoSvg, edit, callBroker, notify, mkBtn, running: () => running > 0 })
     globalThis.__studioHandState = hands?.state
     inspectorBox.append(...(hands ? [hands.panel] : []), inspector)
 
@@ -789,7 +797,8 @@ export function installStudio() {
         return
       }
       inspectorBox.classList.remove('hidden')
-      const sig = JSON.stringify(st.selection.map(s => [s.entity, s.tag, s.materialSlot, s.components?.Prop?.tint, s.components?.Prop?.roughness, s.components?.Prop?.metallic, s.components?.Light?.lumens]))
+      const sig = JSON.stringify(st.selection.map(s => [s.entity, s.tag, s.materialSlot, s.components?.Prop?.tint, s.components?.Prop?.roughness, s.components?.Prop?.metallic,
+        s.components?.Visual?.color, s.components?.Visual?.roughness, s.components?.Visual?.metallic, s.components?.Light?.lumens]))
       if (sig === lastSelectionSig) return
       lastSelectionSig = sig
       inspector.replaceChildren()
@@ -800,65 +809,66 @@ export function installStudio() {
       selHdr.textContent = `Selection (${st.selection.length})`
       selSec.appendChild(selHdr)
       const chips = document.createElement('div'); chips.className = 'chips'
-      for (const s of st.selection) {
+      const CHIPS = 12
+      for (const s of st.selection.slice(0, CHIPS)) {
         const c = document.createElement('span'); c.className = 'chip'
         c.textContent = (s.entity || ('#' + s.tag)) + (s.materialSlot != null ? ` · m${s.materialSlot}` : '')
         const x = document.createElement('button'); x.textContent = '×'
+        x.setAttribute('aria-label', `Leave out ${s.entity || '#' + s.tag}`)
         x.onclick = () => edit.selectItem(s, true)
         c.appendChild(x)
         chips.appendChild(c)
+      }
+      if (st.selection.length > CHIPS) {
+        const more = document.createElement('span'); more.className = 'chip'
+        more.textContent = `and ${st.selection.length - CHIPS} more`
+        chips.appendChild(more)
       }
       selSec.appendChild(chips)
       inspector.appendChild(selSec)
 
       const primary = st.selection[0]
-      const entityIds = st.selection.map(s => s.entity).filter(Boolean)
 
-      // Color / Material controls across all selected Prop entities
-      if (entityIds.length) {
-        const prop = primary.components?.Prop
+      // Color / Material controls across all selected objects that have a surface.
+      const surface = s => s.components?.Prop ? 'Prop' : s.components?.Visual && s.components.Visual.kind !== 'group' ? 'Visual' : null
+      const painted = st.selection.filter(s => s.entity && surface(s))
+      const seen = items => ({ seen: st.revision, was: Object.fromEntries(items.map(s => [s.entity, { name: hands?.name(s.entity) }])) })
+      const paint = async (key, value, what, shown) => {
+        const ops = painted.map(s => ({
+          op: 'set', entity: s.entity, component: surface(s), field: key === 'tint' && surface(s) === 'Visual' ? 'color' : key, value,
+        }))
+        const res = await callBroker({ op: 'patch', ops, message: hands?.say(what, painted.map(s => s.entity), shown), ...seen(painted) })
+        if (res?.ok) notify(`${what[0].toUpperCase() + what.slice(1)} ${shown} → ${res.revision}`)
+      }
+      if (painted.length) {
+        const look = painted[0].components[surface(painted[0])]
         const matSec = document.createElement('div'); matSec.className = 'sec'
         const matHdr = document.createElement('div'); matHdr.className = 'hdr'
-        matHdr.textContent = entityIds.length > 1 ? `Material (${entityIds.length} items)` : 'Material / Tint'
+        matHdr.textContent = painted.length > 1 ? `Material (${painted.length} items)` : 'Material / Tint'
         matSec.appendChild(matHdr)
 
         const colorRow = document.createElement('div')
         colorRow.style.cssText = 'display:flex;gap:6px;align-items:center;margin-bottom:6px'
         const colorInp = document.createElement('input')
         colorInp.type = 'color'
-        colorInp.value = /^#[0-9a-f]{6}$/i.test(prop?.tint || '') ? prop.tint : '#cccccc'
+        colorInp.setAttribute('aria-label', 'Colour')
+        const color = look.tint ?? look.color
+        colorInp.value = /^#[0-9a-f]{6}$/i.test(color || '') ? color : '#cccccc'
         const hexInp = document.createElement('input')
         hexInp.type = 'text'; hexInp.value = colorInp.value
-        const applyTint = async hex => {
-          if (!/^#[0-9a-f]{6}$/i.test(hex)) return
-          const ops = st.selection.filter(s => s.entity).map(s => ({
-            op: 'set',
-            entity: s.entity,
-            component: 'Prop',
-            field: 'tint',
-            value: hex,
-          }))
-          const res = await callBroker({ op: 'patch', ops })
-          if (res?.ok) notify(`Tint ${hex} → ${res.revision}`)
-        }
-        colorInp.onchange = () => { hexInp.value = colorInp.value; applyTint(colorInp.value) }
-        hexInp.onchange = () => { if (/^#[0-9a-f]{6}$/i.test(hexInp.value)) { colorInp.value = hexInp.value; applyTint(hexInp.value) } }
+        hexInp.setAttribute('aria-label', 'Colour as #RRGGBB')
+        colorInp.onchange = () => { hexInp.value = colorInp.value; paint('tint', colorInp.value, 'colour', colorInp.value) }
+        hexInp.onchange = () => { if (/^#[0-9a-f]{6}$/i.test(hexInp.value)) { colorInp.value = hexInp.value; paint('tint', hexInp.value, 'colour', hexInp.value) } }
         colorRow.append(colorInp, hexInp)
         matSec.appendChild(colorRow)
 
-        for (const [label, key, defVal] of [['Roughness', 'roughness', prop?.roughness ?? 0.72], ['Metallic', 'metallic', prop?.metallic ?? 0]]) {
+        for (const [label, key, defVal] of [['Roughness', 'roughness', look.roughness ?? 0.72], ['Metallic', 'metallic', look.metallic ?? 0]]) {
           const f = document.createElement('div'); f.className = 'field'
           const l = document.createElement('label'); l.textContent = `${label}: ${Number(defVal).toFixed(2)}`
           const r = document.createElement('input'); r.type = 'range'; r.min = '0'; r.max = '1'; r.step = '0.02'; r.value = String(defVal)
+          r.setAttribute('aria-label', label)
           r.oninput = () => { l.textContent = `${label}: ${Number(r.value).toFixed(2)}` }
-          r.onchange = async () => {
-            const val = Number(r.value)
-            const ops = st.selection.filter(s => s.entity).map(s => ({
-              op: 'set', entity: s.entity, component: 'Prop', field: key, value: val,
-            }))
-            const res = await callBroker({ op: 'patch', ops })
-            if (res?.ok) notify(`${label} ${val.toFixed(2)} → ${res.revision}`)
-          }
+          r.onchange = () => paint(key, Number(r.value), label.toLowerCase(), Number(r.value).toFixed(2))
           f.append(l, r); matSec.appendChild(f)
         }
         inspector.appendChild(matSec)
@@ -875,7 +885,8 @@ export function installStudio() {
         const lumR = document.createElement('input'); lumR.type = 'range'; lumR.min = '0'; lumR.max = '20000'; lumR.step = '50'; lumR.value = String(light.lumens || 800)
         lumR.oninput = () => { lumL.textContent = `Lumens: ${Math.round(Number(lumR.value))}` }
         lumR.onchange = async () => {
-          const res = await callBroker({ op: 'patch', ops: [{ op: 'set', entity: primary.entity, component: 'Light', field: 'lumens', value: Number(lumR.value) }] })
+          const res = await callBroker({ op: 'patch', ops: [{ op: 'set', entity: primary.entity, component: 'Light', field: 'lumens', value: Number(lumR.value) }],
+            message: hands?.say('light', [primary.entity], Math.round(Number(lumR.value)) + ' lumens'), ...seen([primary]) })
           if (res?.ok) notify('Light updated → ' + res.revision)
         }
         lumF.append(lumL, lumR); lSec.appendChild(lumF)

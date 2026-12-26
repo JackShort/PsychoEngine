@@ -2,8 +2,8 @@
 //!
 //! The allocator of the standard library joins every freed block with its free neighbours and
 //! sorts what comes of it, and cuts it up again for the next request. A game asks for thousands
-//! of small blocks in every frame, and gives most of them back in the same one. In a battle of
-//! Meridian that took a seventh of the frame. So blocks of the same size wait here for the next
+//! of small blocks in every frame, and gives most of them back in the same one. In a large
+//! battle that took a seventh of the frame. So blocks of the same size wait here for the next
 //! request of that size, up to `MOST` bytes in all.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::UnsafeCell;

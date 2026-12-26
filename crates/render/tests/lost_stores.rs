@@ -16,6 +16,11 @@
 //! In the shaders with a file of their own it also finds operators that a
 //! browser wants parentheses around. The desktop takes `a/3u|b`, and a browser
 //! refuses the whole shader.
+//!
+//! And it finds names that hide a built-in function which their own scope then
+//! calls, as in `fn f(all:f32)` with `if all(a==b)` inside. The desktop finds
+//! the function all the same, and a browser refuses to call a number. The name
+//! alone does no harm: `let step=2.;` is fine where nobody calls `step()`.
 use std::path::{Path, PathBuf};
 
 fn word(c: char) -> bool {
@@ -215,6 +220,71 @@ fn unclear(text: &str) -> Vec<usize> {
     lines
 }
 
+/// The functions that WGSL brings along.
+#[rustfmt::skip]
+const BUILT_IN: [&str; 118] = [
+    "abs", "acos", "acosh", "all", "any", "arrayLength", "asin", "asinh", "atan", "atan2", "atanh", "atomicAdd", "atomicAnd",
+    "atomicCompareExchangeWeak", "atomicExchange", "atomicLoad", "atomicMax", "atomicMin", "atomicOr", "atomicStore", "atomicSub",
+    "atomicXor", "bitcast", "ceil", "clamp", "cos", "cosh", "countLeadingZeros", "countOneBits", "countTrailingZeros", "cross",
+    "degrees", "determinant", "distance", "dot", "dot4I8Packed", "dot4U8Packed", "dpdx", "dpdxCoarse", "dpdxFine", "dpdy",
+    "dpdyCoarse", "dpdyFine", "exp", "exp2", "extractBits", "faceForward", "firstLeadingBit", "firstTrailingBit", "floor", "fma",
+    "fract", "frexp", "fwidth", "fwidthCoarse", "fwidthFine", "insertBits", "inverseSqrt", "ldexp", "length", "log", "log2", "max",
+    "min", "mix", "modf", "normalize", "pack2x16float", "pack2x16snorm", "pack2x16unorm", "pack4x8snorm", "pack4x8unorm",
+    "pack4xI8", "pack4xI8Clamp", "pack4xU8", "pack4xU8Clamp", "pow", "quantizeToF16", "radians", "reflect", "refract",
+    "reverseBits", "round", "saturate", "select", "sign", "sin", "sinh", "smoothstep", "sqrt", "step", "storageBarrier",
+    "tan", "tanh", "textureBarrier", "textureDimensions", "textureGather", "textureGatherCompare", "textureLoad",
+    "textureNumLayers", "textureNumLevels", "textureNumSamples", "textureSample", "textureSampleBias", "textureSampleCompare",
+    "textureSampleCompareLevel", "textureSampleGrad", "textureSampleLevel", "textureStore", "transpose", "trunc",
+    "unpack2x16float", "unpack2x16snorm", "unpack2x16unorm", "unpack4x8snorm", "unpack4x8unorm", "workgroupBarrier",
+    "workgroupUniformLoad",
+];
+
+/// The words of `code` and where each starts.
+fn words(code: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        at += code[at..].find(word)?;
+        let from = at;
+        at += code[at..].find(|c| !word(c)).unwrap_or(code.len() - at);
+        Some((from, &code[from..at]))
+    })
+}
+
+/// The lines of `text`, from 1, that give a variable, a constant or a parameter the name
+/// of a built-in function which is called where that name counts.
+fn hidden(text: &str) -> Vec<usize> {
+    let code: String = text.split('\n').map(|l| l.split("//").next().unwrap()).collect::<Vec<_>>().join("\n");
+    let level = |part: &str, open: char, close: char| part.chars().fold(0, |n, c| n + i32::from(c == open) - i32::from(c == close));
+    let mut lines = vec![];
+    for (at, name) in words(&code).filter(|(_, w)| BUILT_IN.contains(w)) {
+        let before = code[..at].trim_end();
+        // `var<storage,read> name` as well.
+        let plain = before.strip_suffix('>').and_then(|b| b.rfind("var<").filter(|&v| !b[v..].contains([';', '{', '(']))).map_or(before, |v| &before[..v + 3]);
+        let keyword = ["let", "const", "override", "var"].into_iter().find_map(|k| plain.strip_suffix(k).filter(|r| !r.ends_with(word)));
+        let header = code[..at].rfind("fn ").map_or("", |f| &code[f..at]);
+        let parameter = code[at + name.len()..].trim_start().starts_with(':') && !header.contains('{') && level(header, '(', ')') > 0;
+        let (from, block) = match keyword {
+            // The whole file, also what comes before.
+            Some(_) if level(before, '{', '}') == 0 => (0, false),
+            // The value of a `let` does not know its name yet.
+            Some(rest) => (at + code[at..].find(';').unwrap_or(0), rest.trim_end().ends_with('(')),
+            None if parameter => (at, true),
+            None => continue,
+        };
+        // Up to the end of the block it stands in, or of the one that follows a header.
+        let mut deep = 0;
+        let end = code[from..].char_indices().find(|&(_, c)| {
+            deep += i32::from(c == '{') - i32::from(c == '}');
+            c == '}' && deep < i32::from(block)
+        });
+        let scope = if from == 0 { &code[..] } else { &code[from..end.map_or(code.len(), |(e, _)| from + e)] };
+        if words(scope).any(|(i, w)| w == name && !scope[..i].ends_with('.') && scope[i + w.len()..].trim_start().starts_with('(')) {
+            lines.push(code[..at].matches('\n').count() + 1);
+        }
+    }
+    lines
+}
+
 fn files(folder: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(folder).unwrap() {
         let path = entry.unwrap().path();
@@ -279,6 +349,34 @@ fn operators_have_the_parentheses_that_a_browser_wants() {
         "fn f(a:ptr<function,u32>)->vec2<u32>{return vec2<u32>(1u)&b;} // a/b|c",
     ] {
         assert!(unclear(taken).is_empty(), "{taken}");
+    }
+}
+
+#[test]
+fn no_name_hides_a_built_in_function_that_its_scope_calls() {
+    let found = search(hidden, false);
+    assert!(found.is_empty(), "a browser refuses to call these functions, since a name of the shader's own hides them:\n{}", found.join("\n"));
+    for refused in [
+        "fn f(all:f32)->f32{if all(a==b){return 1.;}return all;}",
+        "fn f(a:u32,\n @builtin(x) step : vec3f){let b=1.;{c=step (a,b);}}",
+        "fn f(){let round=2.;let a=round(b);}",
+        "fn f(){var min:u32;while a{if b{min=min(a,b);}}}",
+        "fn f(){for(var step=0u;step<3u;step++){a+=step(b,c);}}",
+        "fn f(){a=mix(b,c,d);}\n@group(0) @binding(3) var<storage,read> mix:array<u32>;",
+        "const floor=1.;fn f(){a=floor(b);}",
+    ] {
+        assert_eq!(hidden(refused).len(), 1, "{refused}");
+    }
+    for taken in [
+        "fn f(all:f32)->f32{return all*2.;}fn g(){if all(a==b){}}",
+        "struct S{step:f32,floor:u32}fn f(s:S){a=step(s.step,floor(b));}",
+        "fn f(){let length=length(a);b=length*2.;}",
+        "fn f(){a=round(b);let round=a;}",
+        "fn f(){if a{let max=1.;}b=max(b,c);}",
+        "fn f(){for(var step=0u;step<3u;step++){a[step]=b;}c=step(d,e);}",
+        "fn f(all:u32){} // all(a)\nfn step_by(a:u32){step(a,b);}",
+    ] {
+        assert!(hidden(taken).is_empty(), "{taken}");
     }
 }
 

@@ -34,6 +34,7 @@ pub struct Old {
     pub made: Vec<Made>,
     pub joints: Vec<Value>,
     pub car: Vec<(&'static str, Value)>,
+    pub clearing: Option<Value>,
     /// Whether it had clips to play, and bones.
     pub clips: bool,
     pub bones: bool,
@@ -60,6 +61,7 @@ impl Old {
             made: d.made.iter().map(spell).collect::<Result<_>>()?,
             joints: d.joints.iter().map(joint).collect::<Result<_>>()?,
             car: d.car.iter().flat_map(|c| c.parts.clone()).collect(),
+            clearing: d.clearing.clone(),
             clips: !model.clips.is_empty(),
             bones: capsule(model).is_some(),
         })

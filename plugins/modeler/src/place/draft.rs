@@ -17,6 +17,7 @@ use glam::{DAffine3, DVec3};
 use crate::kernel::{
     Solid,
     doc::{ColliderKind, JointKind, MASS},
+    follow::{self, Way as Led},
     model::Model,
     reach::Reach,
     weight::{density, told},
@@ -75,6 +76,12 @@ pub struct Draft {
     pub screws: Vec<Value>,
     /// What the script that moves parts between their ends has to know.
     pub links: Vec<Value>,
+    /// Joints that lead others, and those that follow, for the script that
+    /// moves them.
+    pub heads: Vec<Value>,
+    pub follows: Vec<Value>,
+    /// Where the floor keeps plants of the ground out.
+    pub clearing: Option<Value>,
     pub wheels: Vec<Wheel>,
     pub helm: Option<Value>,
     pub car: Option<Car>,
@@ -88,6 +95,84 @@ pub struct Draft {
 
 /// The most parts that one behavior may move in a tick, with some to spare.
 const MOVES: usize = 240;
+
+/// How many times its weight a joint that follows can move.
+const DRIVEN: f64 = 50.;
+
+/// What the script needs to move the joints that follow others: those that
+/// lead, and a row for each of the rest, after the one that it follows.
+fn linkage(model: &Model, leads: &[usize], name: &dyn Fn(usize) -> String, rides: &dyn Fn(usize) -> bool, scale: DVec3, joints: &[Value], notices: &mut Vec<String>) -> (Vec<Value>, Vec<Value>) {
+    let parts = &model.parts;
+    let group = |i: usize| leads.iter().position(|&l| l == i);
+    // Metres in the scene for one of the model.
+    let long = |i: usize| parts[i].joint.as_ref().filter(|j| j.kind == JointKind::Slider).map_or(1., |j| (scale * j.axis.normalize()).length());
+    let common = |i: usize| -> Option<Value> {
+        let (j, key) = (parts[i].joint.as_ref()?, name(group(i)?));
+        let screw = j.kind == JointKind::Screw;
+        let mut out = json!({"joint":if screw { screw::slide(&key) } else { key }});
+        if screw || j.kind == JointKind::Slider {
+            out["travel"] = json!(true);
+        }
+        if screw {
+            out["climb"] = json!(tidy(j.climb(1.) * (scale * j.axis.normalize()).length()));
+        }
+        // Which turn an angle is read on, unless there are several.
+        if let (false, Some([lo, hi])) = (out["travel"] == true, j.limits.filter(|l| l[1] - l[0] < 6.3)) {
+            out["middle"] = json!(tidy((lo + hi) * 0.5));
+        }
+        joints.iter().any(|j| j["id"] == out["joint"]).then_some(out)
+    };
+    let (mut heads, mut rows): (Vec<(usize, Value)>, Vec<(usize, Value)>) = (vec![], vec![]);
+    let mut open: Vec<usize> = (0..parts.len()).filter(|&i| follow::of(&parts[i]).is_some()).collect();
+    // Those that wait for another one get their turn after it.
+    for _ in 0..open.len() {
+        let waiting = std::mem::take(&mut open);
+        for i in waiting {
+            let Some(f) = follow::of(&parts[i]) else { continue };
+            if follow::of(&parts[f.leader]).is_some() && !rows.iter().any(|r| r.0 == f.leader) {
+                open.push(i);
+                continue;
+            }
+            // The script of a car turns what it carries.
+            if group(i).is_some_and(rides) {
+                continue;
+            }
+            let Some(mut row) = common(i) else { continue };
+            if let Some(k) = rows.iter().position(|r| r.0 == f.leader) {
+                row["after"] = json!(k);
+            } else {
+                let known = heads.iter().position(|h| h.0 == f.leader);
+                let Some(k) = known.or_else(|| {
+                    let mut head = common(f.leader)?;
+                    if let Some(l) = parts[f.leader].joint.as_ref().and_then(|j| j.limits) {
+                        head["stops"] = json!(l.map(|x| tidy(x * long(f.leader))));
+                    }
+                    heads.push((f.leader, head));
+                    Some(heads.len() - 1)
+                }) else {
+                    notices.push(format!("`{}` follows `{}`, which has no joint here, so it stays where it is.", parts[i].name, parts[f.leader].name));
+                    continue;
+                };
+                row["head"] = json!(k);
+            }
+            let (x, y) = (long(f.leader), long(i));
+            let fine = |x: f64| (x * 1e9).round() / 1e9;
+            match &f.way {
+                Led::Times(k) => row["times"] = json!(k * y / x),
+                Led::Values(p) => row["points"] = p.iter().map(|q| json!([fine(q[0] * x), fine(q[1] * y)])).collect(),
+                Led::Curve(p) => row["points"] = p.iter().map(|q| json!([fine(q[0] * x), fine(q[1] * y), fine(q[2] * y / x)])).collect(),
+            }
+            if f.round && !matches!(f.way, Led::Times(_)) {
+                row["round"] = json!(true);
+            }
+            if parts[i].joint.as_ref().is_some_and(|j| j.limits.is_none() && j.kind != JointKind::Slider) {
+                row["free"] = json!(true);
+            }
+            rows.push((i, row));
+        }
+    }
+    (heads.into_iter().map(|h| h.1).collect(), rows.into_iter().map(|r| r.1).collect())
+}
 
 /// Which cooked pieces each body draws.
 fn masks(source: &Source, list: &[Group], of: &[usize]) -> Result<Vec<u32>> {
@@ -418,6 +503,23 @@ pub fn draft(source: &Source, called: &str, way: &Way, masses: &BTreeMap<String,
             };
             kind[field] = json!(tidy((most * drive::LATCH).max(kind[field].as_f64().unwrap_or(0.))));
         }
+        if j.follows.is_some() {
+            // Strong enough that it goes where the other joint takes it.
+            let load = carried(&list, model, &of, &weights, g);
+            let (field, most) = if j.kind == JointKind::Slider {
+                ("maxForce", load.iter().map(|l| l.0).sum::<f64>())
+            } else {
+                ("maxTorque", load.iter().map(|(m, at)| m * (*at - pivot).reject_from(j.axis).length().max(0.05)).sum())
+            };
+            kind[field] = json!(tidy(most * GRAVITY * DRIVEN));
+            // The stops are for the joint that leads. This one only comes near.
+            if let Some(l) = kind["limits"].as_array().and_then(|l| Some([l.first()?.as_f64()?, l.get(1)?.as_f64()?])) {
+                let spare = (l[1] - l[0]) * 0.02 + 0.002;
+                let most = if j.kind == JointKind::Hinge { std::f64::consts::TAU - 1e-3 } else { f64::INFINITY };
+                let spare = spare.min(((most - (l[1] - l[0])) * 0.5).max(0.));
+                kind["limits"] = json!([tidy(l[0] - spare), tidy(l[1] + spare)]);
+            }
+        }
         // Whatever the recipe says about the joint wins.
         for (k, v) in &j.physics {
             kind[k] = v.clone();
@@ -442,6 +544,8 @@ pub fn draft(source: &Source, called: &str, way: &Way, masses: &BTreeMap<String,
             joints.push(entry);
         }
     }
+    let (heads, follows) = linkage(model, &leads, &name, &|g| rides(g), scale, &joints, &mut notices);
+    ensure!(follows.len() <= MOVES, "{} joints follow another one. A script moves at most {MOVES} in one tick", follows.len());
     for row in &mut table {
         let part = row["id"].as_str().and_then(|k| names.iter().position(|n| n == k)).map(|g| &model.parts[leads[g]].name);
         if let Some(j) = part.and_then(|n| record.find(n)).filter(|r| r.joint.is_some()) {
@@ -458,5 +562,6 @@ pub fn draft(source: &Source, called: &str, way: &Way, masses: &BTreeMap<String,
         "the parts that reach have more than {MOVES} pieces together, which a script cannot move in one tick. Model longer pieces of the ones that stretch"
     );
     let helm = helm.map(|g| drive::turned(model, leads[g], &name(g), &world));
-    Ok(Draft { made, joints, screws, links, wheels, helm, car, table, notices, leads, names })
+    let clearing = if way.fixed { super::clearing::draft(model, scale) } else { None };
+    Ok(Draft { made, joints, screws, links, heads, follows, clearing, wheels, helm, car, table, notices, leads, names })
 }

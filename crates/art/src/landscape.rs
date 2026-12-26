@@ -59,7 +59,8 @@ fn tile(t:&world::Terrain,water:&dyn world::plugin::services::WaterField,g:&mut 
     }
     g.add(&m,id,0,kind|FIXED|if kind==BACKDROP{0}else{CAST},0);
 }
-fn vegetation(t:&world::Terrain,water:&dyn world::plugin::services::WaterField,g:&mut Geometry,x:f32,z:f32,w:f32,density:f32,d:&mut Dice,id:u32){
+#[allow(clippy::too_many_arguments)]
+fn vegetation(t:&world::Terrain,water:&dyn world::plugin::services::WaterField,g:&mut Geometry,x:f32,z:f32,w:f32,density:f32,d:&mut Dice,id:u32,clearings:&crate::clearing::Clearings){
     let mut m=Mesh::default();m.tag=id;
     let mut accents=Mesh::default();accents.tag=id;
     for _ in 0..(w*w*density) as usize{
@@ -97,6 +98,7 @@ fn vegetation(t:&world::Terrain,water:&dyn world::plugin::services::WaterField,g
           accents.stone(p,vec3(1.38,0.81,1.1)*factor,mat(d.choose(&[0x8a805c,0x82785d,0x928764]),ROCK),d,4)
        }
     }
+    clearings.mow(&mut m);clearings.mow(&mut accents);
     g.add(&m,id,0,GRASS_ONLY|FIXED,0);
     g.add(&accents,id,0,GRASS_ONLY|FIXED,0)
 }
@@ -294,15 +296,16 @@ pub fn valley_instanced(project:&world::Project,compact:bool,models:&mut [crate:
     let water=world::plugin::services::static_water_field(project,None);
     if let Some(patch)=&t.cell_patch{return cells::ground(t,patch,&*water)}
     let mut d=Dice::new(if t.legacy(){env.terrain_seed}else{t.seed});
+    let clearings=crate::clearing::Clearings::of(project);
     for j in -4i32..4{for i in -4i32..4{
         let x=i as f32*16.;let z=j as f32*16.;
         tile(t,&*water,&mut g,x,z,16.,if compact{24}else{32},0,&mut d,1000);
         if i>= -3&&i<3&&j>= -3&&j<3{
             if let Some(looks)=&t.surfaces{
-               crate::cover::populate(t,env,&*water,compact,&mut g,i,j,looks)
+               crate::cover::populate(t,env,&*water,compact,&mut g,i,j,looks,&clearings)
             }else if project.assets.contains_key("grass-tuft"){
-               grasses(t,&*water,&mut g,x,z,16.,env.vegetation*if compact{1.74}else{3.26},&mut d,1002)
-            }else{vegetation(t,&*water,&mut g,x,z,16.,env.vegetation*if compact{1.9}else{3.2},&mut d,1002)}
+               grasses(t,&*water,&mut g,x,z,16.,env.vegetation*if compact{1.74}else{3.26},&mut d,1002,&clearings)
+            }else{vegetation(t,&*water,&mut g,x,z,16.,env.vegetation*if compact{1.9}else{3.2},&mut d,1002,&clearings)}
         }
     }}
     for z in -4i32..4{for x in -4i32..4{
@@ -425,7 +428,8 @@ pub(crate) fn spray(m:&mut Mesh,base:Vec3,tip:Vec3,side:Vec3,normal:Vec3,uv:[f32
     }
     m.face(i,i+1,i+2,i+3)
 }
-fn grasses(t:&world::Terrain,water:&dyn world::plugin::services::WaterField,g:&mut Geometry,x:f32,z:f32,w:f32,density:f32,d:&mut Dice,id:u32){
+#[allow(clippy::too_many_arguments)]
+fn grasses(t:&world::Terrain,water:&dyn world::plugin::services::WaterField,g:&mut Geometry,x:f32,z:f32,w:f32,density:f32,d:&mut Dice,id:u32,clearings:&crate::clearing::Clearings){
     let mut m=Mesh::default();m.tag=id;
     let mut low=Mesh::default();low.tag=id;
     let shapes:[[f32;4];8]=[
@@ -482,6 +486,7 @@ fn grasses(t:&world::Terrain,water:&dyn world::plugin::services::WaterField,g:&m
             low.stone(p,vec3(1.24,0.56,1.)*r,mat(d.choose(&[0x92866b,0x726a57,0xafa99a,0x92887d]),ROCK),d,5);
         }
     }
+    clearings.mow(&mut m);clearings.mow(&mut low);
     g.add(&m,id,0,GRASS_ONLY|FIXED,0);
     g.add(&low,id,0,GRASS_ONLY|FIXED,0);
 }

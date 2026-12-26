@@ -100,6 +100,18 @@ impl Default for JointReading {
     }
 }
 
+impl Joint {
+    fn rouse(&self, bodies: &mut BTreeMap<String, Entry>) {
+        for id in [&self.a, &self.b] {
+            if let Some(entry) = bodies.get_mut(id) {
+                entry.quiet = 0;
+                entry.lift = None;
+                entry.pose.sleeping = false;
+            }
+        }
+    }
+}
+
 impl Physics {
     pub fn joint_index(&self, id: &str) -> Option<usize> {
         self.0.config.joints.iter().position(|j| j.id.as_deref() == Some(id))
@@ -154,14 +166,7 @@ impl Physics {
     }
     fn rouse(&mut self, joint: usize) {
         let Snapshot { config, bodies, .. } = self.0.touch_joint(joint);
-        let Joint { a, b, .. } = &config.joints[joint];
-        for id in [a, b] {
-            if let Some(entry) = bodies.get_mut(id) {
-                entry.quiet = 0;
-                entry.lift = None;
-                entry.pose.sleeping = false;
-            }
-        }
+        config.joints[joint].rouse(bodies);
     }
     /// Connect two existing bodies. The joint takes effect at the next step.
     pub fn add_joint(&mut self, joint: Joint) -> Result<usize> {
@@ -178,11 +183,13 @@ impl Physics {
             ..Default::default()
         };
         checkpoint::config(&mut config);
-        self.0.config.joints.extend(config.joints);
-        if !self.0.joint_impulses.is_empty() {
-            self.0.joint_impulses.push([0.; 6]);
+        let state = self.0.aside();
+        state.config.joints.extend(config.joints);
+        if !state.joint_impulses.is_empty() {
+            state.joint_impulses.push([0.; 6]);
         }
-        let index = self.0.config.joints.len() - 1;
+        let index = state.config.joints.len() - 1;
+        self.0.link(index);
         self.rouse(index);
         Ok(index)
     }
@@ -199,17 +206,8 @@ impl Physics {
                 "joint {index}: immutable cell collision owned by {owner}"
             ));
         }
-        let removed = self.0.config.joints.remove(index);
-        if index < self.0.joint_impulses.len() {
-            self.0.joint_impulses.remove(index);
-        }
-        for id in [&removed.a, &removed.b] {
-            if let Some(entry) = self.0.bodies.get_mut(id) {
-                entry.quiet = 0;
-                entry.lift = None;
-                entry.pose.sleeping = false;
-            }
-        }
+        let (removed, state) = self.0.unlink(index);
+        removed.rouse(&mut state.bodies);
         Ok(removed)
     }
     /// Remove a named joint by ID.
@@ -236,8 +234,9 @@ impl Physics {
             return Ok(());
         }
         // Enabling/disabling changes group connectivity and contact exclusions.
-        self.0.config.joints[index].enabled = enabled;
-        if let Some(stored) = self.0.joint_impulses.get_mut(index) {
+        let state = self.0.link(index);
+        state.config.joints[index].enabled = enabled;
+        if let Some(stored) = state.joint_impulses.get_mut(index) {
             *stored = [0.; 6];
         }
         self.rouse(index);
@@ -471,17 +470,10 @@ impl Physics {
             || old.anchor_a != next.anchor_a
             || old.anchor_b != next.anchor_b
             || old.enabled != next.enabled;
-        if connectivity_changed {
-            self.0.config.joints[index] = next;
-            if reset_impulse && let Some(stored) = self.0.joint_impulses.get_mut(index) {
-                *stored = [0.; 6];
-            }
-        } else {
-            let state = self.0.touch_joint(index);
-            state.config.joints[index] = next;
-            if reset_impulse && let Some(stored) = state.joint_impulses.get_mut(index) {
-                *stored = [0.; 6];
-            }
+        let state = if connectivity_changed { self.0.link(index) } else { self.0.touch_joint(index) };
+        state.config.joints[index] = next;
+        if reset_impulse && let Some(stored) = state.joint_impulses.get_mut(index) {
+            *stored = [0.; 6];
         }
         self.rouse(index);
         Ok(())

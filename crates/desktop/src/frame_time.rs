@@ -3,7 +3,10 @@
 //! ID. Recording is a few clock reads a frame. Nothing here feeds the pacing
 //! policies. The report is built only when somebody inspects.
 use crate::input::round3;
-use render::Handoff;
+use render::{
+    Handoff,
+    gpu_parts::{NAMES, Row},
+};
 use serde_json::{Map, Value, json};
 use std::{collections::VecDeque, time::Instant};
 
@@ -44,6 +47,12 @@ struct Gpu {
     span: f64,
     passes: f64,
 }
+/// The time of one frame on the graphics card, by named pass.
+#[derive(Clone, Copy)]
+struct Shares {
+    unnamed: f32,
+    parts: [Option<f32>; NAMES.len()],
+}
 #[derive(Clone)]
 struct Frame {
     begin: Instant,
@@ -59,6 +68,7 @@ struct Frame {
     longest_wait: f64,
     offscreen: bool,
     gpu: Option<Gpu>,
+    shares: Option<Shares>,
 }
 impl Frame {
     fn add(&mut self, part: Part, ms: f64) {
@@ -70,6 +80,11 @@ impl Frame {
     fn long(&self) -> bool {
         self.ms > self.target * LONG
     }
+}
+
+/// The passes that ran, by name.
+fn passes(parts: &[Option<f64>; NAMES.len()]) -> Value {
+    NAMES.iter().zip(parts).filter_map(|(name, ms)| Some((name.to_string(), json!(round3((*ms)?))))).collect::<Map<_, _>>().into()
 }
 
 #[derive(Default)]
@@ -139,6 +154,7 @@ impl FrameTimes {
             longest_wait: 0.,
             offscreen: false,
             gpu: None,
+            shares: None,
         });
     }
     /// The draw ran from `start` to `end`. `id` is the submitted frame, if any.
@@ -194,6 +210,32 @@ impl FrameTimes {
             }
         }
     }
+    /// The named parts of the frames that [`Self::gpu`] got.
+    pub fn gpu_parts(&mut self, rows: &[Row]) {
+        for row in rows {
+            let renderer = self.renderer;
+            let frame = self.open.iter_mut().chain(self.done.iter_mut().rev()).find(|f| f.id == Some(row.frame) && f.renderer == renderer);
+            if let Some(frame) = frame {
+                frame.shares = Some(Shares { unnamed: row.unnamed, parts: row.parts });
+            }
+        }
+    }
+    /// What the graphics card did in all kept frames whose times are here.
+    fn gpu_total(&self) -> Value {
+        let (mut frames, mut span, mut unnamed, mut parts) = (0, 0., 0., [None; NAMES.len()]);
+        for (gpu, shares) in self.done.iter().filter_map(|f| f.gpu.zip(f.shares)) {
+            frames += 1;
+            span += gpu.span;
+            unnamed += shares.unnamed as f64;
+            for (sum, part) in parts.iter_mut().zip(shares.parts) {
+                *sum = part.map(|ms| sum.unwrap_or(0.) + ms as f64).or(*sum);
+            }
+        }
+        if frames == 0 {
+            return Value::Null;
+        }
+        json!({"frames":frames,"spanMs":round3(span),"partsMs":passes(&parts),"unnamedMs":round3(unnamed)})
+    }
     /// The window was hidden or shown. The gap is not a frame.
     pub fn restart(&mut self) {
         self.open = None;
@@ -207,7 +249,12 @@ impl FrameTimes {
         let status = match frame.gpu {
             // The ten passes can overlap, so this is the least that none covers.
             Some(gpu) => {
-                return json!({"status":"measured","spanMs":round3(gpu.span),"passSumMs":round3(gpu.passes),"outsidePassesMs":round3((gpu.span - gpu.passes).max(0.))});
+                let mut out = json!({"status":"measured","spanMs":round3(gpu.span),"passSumMs":round3(gpu.passes),"outsidePassesMs":round3((gpu.span - gpu.passes).max(0.))});
+                if let Some(shares) = &frame.shares {
+                    out["partsMs"] = passes(&shares.parts.map(|ms| ms.map(f64::from)));
+                    out["unnamedMs"] = json!(round3(shares.unnamed as f64));
+                }
+                return out;
             }
             None if self.untimed => "unavailable",
             None if frame.renderer != self.renderer || id <= self.resolved => "missing",
@@ -237,7 +284,7 @@ impl FrameTimes {
             })
             .collect();
         json!({"frames":self.done.len(),"ms":round3(self.done.iter().map(|f| f.ms).sum()),"partsMs":named(&total),
-            "unexplainedMs":round3(self.done.iter().map(Frame::unexplained).sum()),"longCount":count,"long":long})
+            "unexplainedMs":round3(self.done.iter().map(Frame::unexplained).sum()),"gpu":self.gpu_total(),"longCount":count,"long":long})
     }
 }
 
@@ -330,6 +377,14 @@ mod tests {
         assert_eq!(gpu[&4]["status"], "missing");
         assert_eq!(gpu[&5]["spanMs"], 0.0);
         assert_eq!(gpu[&6]["status"], "pending");
+        // The named parts come beside them, only of passes that ran, and add up over the frames.
+        assert!(times.report()["gpu"].is_null());
+        let mut parts = [None; NAMES.len()];
+        (parts[0], parts[4]) = (Some(0.25), Some(59.5));
+        times.gpu_parts(&[Row { frame: 3, span: 1560., unnamed: 1500.25, parts }, Row { frame: 5, span: 0., unnamed: 0., parts: [None; NAMES.len()] }, Row { frame: 999, span: 9., unnamed: 9., parts }]);
+        let named = json!({"culling":0.25,"forward":59.5});
+        assert_eq!((&status(&times)[&3]["partsMs"], &status(&times)[&3]["unnamedMs"]), (&named, &json!(1500.25)));
+        assert_eq!(times.report()["gpu"], json!({"frames":2,"spanMs":1560.0,"partsMs":named,"unnamedMs":1500.25}));
         // A replacement renderer reuses the IDs. Old frames keep their own.
         for id in 1..=8 {
             frame(&mut times, &mut at, id, 90., 0.);

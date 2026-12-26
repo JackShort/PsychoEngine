@@ -4,6 +4,23 @@ const message = e => String(e?.message || e)
 const text = bytes => new TextDecoder().decode(bytes)
 const empty = new Uint8Array()
 
+// The files of a foundation. Each large model has one of its own, so a change to it leaves the others.
+export const foundationFiles=(files,prefix='')=>[prefix+'scenery/foundation.mesh',
+  ...Object.keys(files).filter(key=>key.startsWith(prefix+'scenery/foundation-')).sort()]
+// One after the other, as the renderer takes them. They are asked for side by side, and each is read
+// straight to its place, so that the page doesn't hold them twice.
+export async function readFoundation(files,prefix,read){
+  const keys=foundationFiles(files,prefix)
+  if(keys.length===1)return read(keys[0])
+  const out=new Uint8Array(keys.reduce((sum,key)=>sum+files[key].bytes,0))
+  let end=0
+  await Promise.all(keys.map(async key=>{
+    const place=out.subarray(end,end+=files[key].bytes),bytes=await read(key,place)
+    if(bytes!==place)place.set(bytes)
+  }))
+  return out
+}
+
 // A level waits at most this long, in ms, for the pipelines that it opens with.
 const PIPELINES=60000
 
@@ -59,7 +76,7 @@ export class LevelStream {
     }
     try{
       const [meta,base,materials,sky]=await Promise.all([
-        get('scenery.json'),get('scenery/foundation.mesh'),get('materials/coarse.mat',true),get('world.sky',true)
+        get('scenery.json'),readFoundation(this.files,prefix,(key,into)=>this.asset(key,false,controller.signal,null,undefined,into)),get('materials/coarse.mat',true),get('world.sky',true)
       ])
       if(controller.signal.aborted)throw Error('Level request timed out')
       const received=this.now()
@@ -108,8 +125,8 @@ export class LevelStream {
     const folder=this.index.scenes[to]
     // Price the precise set that fetch() will request. An absent or stale
     // estimate disables speculation and leaves activation checks intact.
-    const required=['scenery.json','scenery/foundation.mesh','materials/coarse.mat','world.sky']
-      .map(name=>folder+name).filter((name,i)=>i<2||this.files[name])
+    const required=[folder+'scenery.json',...foundationFiles(this.files,folder),
+      ...['materials/coarse.mat','world.sky'].map(name=>folder+name).filter(name=>this.files[name])]
     const lengths=required.map(key=>this.files[key]?.bytes)
     const measured=lengths.every(n=>Number.isSafeInteger(n)&&n>0)
     hint.bytes=measured?lengths.reduce((sum,n)=>sum+n,0):0

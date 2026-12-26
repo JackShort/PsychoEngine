@@ -119,7 +119,7 @@ simulation: {sceneLight: true, ribbon: {segments: 1}, subEmitter: {color: "#5a0a
 
 Stateful particles follow the game, not the picture. A new render size, a window resize, another anti-aliasing mode or a camera cut resets the picture's history (`f.settings.y`) and leaves live particles alone. After a loaded save, a seek, or a quality change, which opens a new renderer, every particle still alive returns at its own age and flies its path again in one frame, against the scene as it is now. Two things do not return: `subEmitter` droplets already in the air, and the part of a ribbon drawn so far. Films, stills and clips [simulate their way to each picture](cinema.md#cloth-hair-ribbons-and-droplets) and have both. An emitter with more births in flight than `capacity` may keep a different selection of them.
 
-All stateful simulation clamps `dt` to `[0, 0.1]` (below 10 frames per second its particles slow down), draws from a PRNG seeded per birth, and stays within WebGPU portable limits (`<= 7` storage buffers, `1` depth texture, zero extra forward bindings).
+All stateful simulation clamps `dt` to `[0, 0.1]` (below 10 frames per second its particles slow down), draws from a PRNG seeded per birth, and stays within WebGPU portable limits (at most 8 storage buffers, `1` depth texture, zero extra forward bindings).
 
 ### Births, spaces and hidden actors
 
@@ -240,7 +240,7 @@ Full lists for 30 walking capes of 512 triangles cost 0.5 ms a frame on the proc
 
 #### `settings.liveGroom`
 
-[Hair strands](materials.md) move by default, so this object only changes how. `gravity`, `wind`, `drag`, `friction`, `thickness` and `colliders` work as for cloth, with the defaults 0.4 for `drag`, 0.3 for `friction` and 0.005 for `thickness`. Without `colliders`, a skull is fitted to the roots. The rest is for hair:
+[Hair strands](materials.md) move by default. `false` keeps them as they were made, and an object changes how they move. `gravity`, `wind`, `drag`, `friction`, `thickness` and `colliders` work as for cloth, with the defaults 0.4 for `drag`, 0.3 for `friction` and 0.005 for `thickness`. Without `colliders`, a skull is fitted to the roots. The rest is for hair:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -249,3 +249,9 @@ Full lists for 30 walking capes of 512 triangles cost 0.5 ms a frame on the proc
 | `inertia` | 0.85 | How far the hair stays behind when the head moves, 0–1. At 0 it is carried along. |
 | `maxHeadStep` | 1.5 | Metres the head may move in one frame before the hair starts again from rest, 0.05–20. |
 | `substeps` | 3 | 1–12, for 1/60 s as for cloth. |
+
+#### Hair strands and their guides
+
+Up to 4,096 strands of a piece are simulated. Every vertex of the others follows the four of these guides that are nearest to it at rest (`hair_ties.rs`). The guides are found when the detailed level of the hair arrives, and all placements of the model share them. Until then the hair draws its cards alone.
+
+No frame waits for this search. A computer does it on other threads, a browser in parts of 1,024 vertices a frame. A head of 9,000 strands, which is 190,000 vertices, takes 30 to 45 ms on a computer and about three seconds in a browser that draws 60 frames a second. A film or a still waits for it.

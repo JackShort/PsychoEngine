@@ -581,7 +581,7 @@ pub fn cook_handle(method: &str, args: &Value) -> ResultOf<Value> {
                 "ages": "0..1"
             },
             "source": {
-                "species": "Resolved recipe for vegetation.generate in examples/lib/plants.psy",
+                "species": "Resolved recipe for vegetation.compile, and for the function vegetation.generate of the library examples/lib/plants.psy",
                 "population": "Configuration for vegetation.compile, with named biomes from presets/biomes.json"
             },
             "examples": {
@@ -1094,8 +1094,8 @@ mod species {
             "maps": maps,
             "recommendedGuild": guild(r),
             "budget": r["budget"],
-            "readyFor": "vegetation.generate",
-            "scope": "Recipe validity only. examples/lib/plants.psy builds the model of a recipe and checks its mesh budget."
+            "readyFor": "vegetation.compile",
+            "scope": "Recipe validity only. vegetation.compile makes the plugin's profile for living plots, vegetation.sample the size by age. A recipe has no model yet: the library examples/lib/plants.psy of this plugin builds one and checks its mesh budget. Its vegetation.generate is a function to call in a script.run program and no command. Any other model of a tree works too."
         });
         if method == "compile" {
             let command = traits(r, args)?;

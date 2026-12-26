@@ -2,12 +2,12 @@
 // Injected in memory by tools/live/host.mjs next to the studio, which calls it once.
 // All it changes goes through `callBroker`, so it becomes a revision like any other.
 export function installHandles() {
-  globalThis.__studioHands = ({ shadow, svg, edit, callBroker, notify, mkBtn }) => {
+  globalThis.__studioHands = ({ shadow, svg, edit, callBroker, notify, mkBtn, running }) => {
     const H = globalThis.__handMath?.()
     if (!H) return null
     const NAMES = ['X', 'Y', 'Z'], COLORS = ['#ff7a87', '#63e685', '#6db3ff'], AXES = [H.AXES.x, H.AXES.y, H.AXES.z]
     const MODES = [['translate', 'Move (G)'], ['rotate', 'Rotate (R)'], ['scale', 'Scale (T)']]
-    const REACH = 92, STEPS = { move: 0.1, turn: 15, size: 0.1 }
+    const MOST = 256, MANY = 24, REACH = 92, STEPS = { move: 0.1, turn: 15, size: 0.1 }
 
     const style = document.createElement('style')
     style.textContent = `
@@ -15,6 +15,9 @@ export function installHandles() {
       .hand-row{display:grid;grid-template-columns:54px 1fr 1fr 1fr;gap:4px;align-items:center;margin-bottom:4px;font-size:11px;color:#cfe2f7}
       .hand-row input{min-width:0}
       .hand-axis{display:flex;align-items:center;gap:3px}
+      .hand-frame{position:fixed;border:1.5px dashed #fff;outline:1.5px solid #05080f;background:rgba(74,226,255,.12);pointer-events:none}
+      .tools form{margin:0}
+      .tools input{width:96px}
       .hand-note{font-size:10px;color:#a9bfd6}
       .pill:focus-visible,input:focus-visible,select:focus-visible,button:focus-visible{outline:2px solid #fff;outline-offset:1px}
       svg.gizmo text{font:700 12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;paint-order:stroke;stroke:#05080f;stroke-width:4px;stroke-linejoin:round}
@@ -25,7 +28,11 @@ export function installHandles() {
     let at = null, readFor = null, reading = null
     let own = false
     let drag = null, waiting = null, stepping = null
-    let drawn = '', handles = []
+    // Objects whose new place isn't in the picture yet. They can be changed further meanwhile.
+    let late = [], commits = 0
+    // What a move holds on to: the edges of other objects, and a grid of so many metres (0 is none).
+    let edgy = false, grid = 0, lastGrid = 0.5, meeting = []
+    let drawn = '', handles = [], choosing = 0
 
     const chosen = () => at ? at.topmost(edit.selected().filter(id => at.rows.has(id))) : []
     const kindOf = () => ({ translate: 'move', rotate: 'turn', scale: 'size' })[edit.state().gizmoMode]
@@ -41,7 +48,14 @@ export function installHandles() {
         // Without an answer the numbers of the last revision stay. The next one is asked for again.
         readFor = revision
         if (!res?.entities) { notify('The objects of this revision could not be read', true); return at }
+        const before = at
         at = H.scene(res)
+        const held = drag?.ids ?? stepping?.ids ?? [], lost = held.filter(id => !at.rows.has(id))
+        if (lost.length) {
+          clearTimeout(stepping?.timer)
+          drag = stepping = null
+          notify(H.missing(lost.map(id => before.rows.get(id))), true)
+        }
         if (res.selection) edit.refreshSelection(res.selection, asked)
         await findGround()
         render()
@@ -84,45 +98,59 @@ export function installHandles() {
     }
     const path = points => points.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join('')
 
+    const stroke = (d, color, width) => [node('path', { d, fill: 'none', stroke: '#05080f', 'stroke-width': width + 2, 'stroke-opacity': 0.6 }),
+      node('path', { d, fill: 'none', stroke: color, 'stroke-width': width })]
+    /** The grid around a place, at its height. */
+    function lines(p, c) {
+      const n = 6, mid = [0, 2].map(i => Math.round(p[i] / grid) * grid)
+      let d = ''
+      for (let k = -n; k <= n; k++) for (const [a, b] of [[[k, -n], [k, n]], [[-n, k], [n, k]]]) {
+        const e = H.edge(...[a, b].map(q => [mid[0] + q[0] * grid, p[1], mid[1] + q[1] * grid]), c.m, c.w, c.h)
+        if (e) d += path(e.map(q => [q[0] + c.x, q[1] + c.y]))
+      }
+      return stroke(d, '#cfe2f7', 0.8)
+    }
     /** The edges of the boxes around objects and what hangs on them. */
     function outline(scene, ids, c) {
       const all = ids.flatMap(id => scene.tree(id))
-      const boxes = all.length <= 300 ? all.map(scene.corners) : ids.length <= 300 ? ids.map(id => cube(scene.around([id]))) : [cube(scene.around(ids))]
+      const boxes = all.length <= MANY ? all.map(scene.corners) : ids.length <= MANY ? ids.map(id => cube(scene.around([id]))) : [cube(scene.around(ids))]
       let d = ''
-      for (const k of boxes) {
-        if (k.length !== 8) continue
-        for (let i = 0; i < 8; i++) for (const bit of [1, 2, 4]) {
-          if (i & bit) continue
-          const e = H.edge(k[i], k[i | bit], c.m, c.w, c.h)
-          if (e) d += path(e.map(p => [p[0] + c.x, p[1] + c.y]))
-        }
-      }
+      for (const k of boxes) if (k.length === 8) d += edges(k, c)
       return d
     }
+    const TWELVE = [0, 1, 2, 3, 4, 5, 6, 7].flatMap(i => [1, 2, 4].filter(bit => !(i & bit)).map(bit => [i, i | bit]))
+    const edges = (k, c, pairs = TWELVE) => pairs.map(([a, b]) => H.edge(k[a], k[b], c.m, c.w, c.h)).filter(Boolean)
+      .map(e => path(e.map(p => [p[0] + c.x, p[1] + c.y]))).join('')
     const cube = b => b ? [0, 1, 2, 3, 4, 5, 6, 7].map(i => [i & 1 ? b.hi[0] : b.lo[0], i & 2 ? b.hi[1] : b.lo[1], i & 4 ? b.hi[2] : b.lo[2]]) : []
 
     function draw() {
       const st = edit.view(), c = camera(), ids = chosen()
       const changing = drag?.changes ?? stepping?.changes ?? null
-      if (!st.paused || !c || !ids.length) {
+      if (!st.paused || !c || !(ids.length || late.length || waiting)) {
         if (drawn) { svg.replaceChildren(); drawn = ''; handles = [] }
         return
       }
-      const sig = JSON.stringify([c, ids, st.gizmoMode, own, readFor, waiting?.n, drag?.sig, stepping?.sig, drag?.handle.name])
+      const sig = JSON.stringify([c, ids, st.gizmoMode, own, grid, readFor, waiting?.n, late.length && commits, drag?.sig, stepping?.sig, drag?.handle.name])
       if (sig === drawn) return
       drawn = sig
       handles = []
       const scene = changing ? at.preview(changing) : at
       const out = []
-      if (changing || waiting) {
-        const d = outline(scene, ids, c)
-        out.push(node('path', { d, fill: 'none', stroke: '#05080f', 'stroke-width': 4, 'stroke-opacity': 0.75, 'stroke-linecap': 'round' }),
-          node('path', { d, fill: 'none', stroke: '#ffd84d', 'stroke-width': 1.8, 'stroke-linecap': 'round', ...(waiting && !changing ? { 'stroke-dasharray': '5 4' } : {}) }))
-      }
+      const boxes = (d, dash) => out.push(node('path', { d, fill: 'none', stroke: '#05080f', 'stroke-width': 4, 'stroke-opacity': 0.75, 'stroke-linecap': 'round' }),
+        node('path', { d, fill: 'none', stroke: '#ffd84d', 'stroke-width': 1.8, 'stroke-linecap': 'round', ...(dash ? { 'stroke-dasharray': '5 4' } : {}) }))
+      const unseen = [...new Set(late.flat())].filter(id => at.rows.has(id) && !(changing && ids.includes(id)))
+      if (unseen.length) boxes(outline(at, unseen, c), true)
+      if (waiting) boxes(waiting.show ? outline(at.preview(waiting.show.changes), waiting.show.ids, c) : outline(at, ids, c), true)
+      if (changing) boxes(outline(scene, ids, c), false)
       const kind = kindOf()
       // While objects turn or grow, the handles stay about the point they do it from.
       const origin = drag && kind !== 'move' ? drag.pivot : scene.middle(ids)
       const o = origin && pixel(origin, c)
+      if (kind === 'move' && grid && changing && o) out.push(...lines(scene.world(ids[0]).p, c))
+      for (const m of drag ? meeting : []) {
+        const e = H.edge(m.from, m.to, c.m, c.w, c.h)
+        if (e) out.push(...stroke(path(e.map(p => [p[0] + c.x, p[1] + c.y])), '#4ae2ff', 2.5))
+      }
       if (o) {
         const size = REACH / H.pixels(origin, c.m, c.h), dirs = directions(ids, kind)
         const active = drag?.handle.name
@@ -179,6 +207,7 @@ export function installHandles() {
     }
 
     globalThis.__studioHitGizmo = e => {
+      if (placing?.takes(e)) { placing.click(e); return true }
       if (e.button !== 0 || waiting || !at) return false
       const handle = handleAt(e.clientX, e.clientY), c = camera()
       if (!handle || !c) return false
@@ -252,12 +281,75 @@ export function installHandles() {
       const q = dirs.reduce((s, d, i) => H.qmul(H.qaxis(d, by[i] * Math.PI / 180), s), [0, 0, 0, 1])
       return H.change(at, ids, { kind, by: q, pivot })
     }
+    /** The pull `by` along axes of the world, held on to the grid and to edges. */
+    function hold(ids, by, axes, boxes, c) {
+      const p = at.world(ids[0]).p, out = [...by]
+      meeting = []
+      if (grid) for (const i of axes) {
+        // Up and down counts from the ground, as the numbers do.
+        const from = i === 1 ? at.height(p[0], p[2]) ?? 0 : 0
+        out[i] = H.snap(p[i] + by[i] - from, grid) + from - p[i]
+      }
+      if (edgy) {
+        const box = at.around(ids)
+        if (box) {
+          const moved = { lo: H.add(box.lo, by), hi: H.add(box.hi, by) }
+          const m = H.meet(moved, boxes, axes, 10 / H.pixels(H.mul(H.add(moved.lo, moved.hi), 0.5), c.m, c.h))
+          meeting = m.edges
+          for (const e of m.edges) out[e.axis] = by[e.axis] + m.by[e.axis]
+        }
+      }
+      return out
+    }
+    /** The axes of the world that a handle moves along, or none if its own axis is askew. */
+    const worldly = d => d.handle.axis < 0 ? [0, 2] : d.dirs[d.handle.axis] === AXES[d.handle.axis] ? [d.handle.axis] : []
+    /** Set each object down on what is below it. */
+    function toGround() {
+      finishSteps()
+      const ids = chosen()
+      if (!ids.length || waiting) return
+      const boxes = H.others(at, ids), changes = new Map(), on = new Set()
+      let unknown = 0
+      for (const id of ids) {
+        const box = at.around([id]) ?? { lo: at.world(id).p, hi: at.world(id).p }, mid = H.mul(H.add(box.lo, box.hi), 0.5)
+        const s = H.settle(box, boxes, at.height(mid[0], mid[2]))
+        if (!s) { unknown++; continue }
+        for (const [k, v] of H.change(at, [id], { kind: 'move', by: [0, s.by, 0] })) changes.set(k, v)
+        on.add(s.on ?? 'the ground')
+      }
+      if (unknown) notify(`How high the ground is below ${unknown === 1 ? 'one object' : unknown + ' objects'} is not known`, true)
+      const moved = ids.filter(id => changes.has(id) && H.operations(at, new Map([[id, changes.get(id)]])).length)
+      if (!moved.length) { if (!unknown) notify('Everything stands already'); return }
+      commit(new Map(moved.map(id => [id, changes.get(id)])), H.sentence('put', { on: on.size === 1 ? [...on][0] : 'what is below' }, rowsOf(moved)))
+    }
+    /** Move along an axis until the next object is touched. */
+    function toNext(axis, sign) {
+      finishSteps()
+      const ids = chosen(), box = ids.length && at.around(ids)
+      if (!box || waiting) return
+      let u = H.until(box, H.others(at, ids), axis, sign)
+      if (axis === 1 && sign < 0) {
+        const y = at.height((box.lo[0] + box.hi[0]) / 2, (box.lo[2] + box.hi[2]) / 2), d = y === null ? null : box.lo[1] - y
+        if (d > 1e-3 && (!u || d < -u.by)) u = { by: -d, id: 'the ground' }
+      }
+      if (!u) return notify('Nothing stands in this direction')
+      const by = [0, 0, 0]
+      by[axis] = u.by
+      commit(H.change(at, ids, { kind: 'move', by, follow: axis === 1 }), H.sentence('move', by, rowsOf(ids)).replace(/(?=: |$)/, ' up to ' + u.id))
+    }
     const told = (kind, by, ids) => H.sentence(kind, by, rowsOf(ids), ids.length === 1 && own && kind !== 'size')
 
     globalThis.__studioDragGizmo = e => {
-      if (!drag) return false
-      const by = pulled(drag, e.clientX, e.clientY, e.ctrlKey || e.metaKey)
+      if (!drag) return placing?.move(e) ?? false
+      const steps = e.ctrlKey || e.metaKey
+      let by = pulled(drag, e.clientX, e.clientY, steps)
       if (!by) return true
+      meeting = []
+      if (drag.kind === 'move' && !steps && (grid || edgy)) {
+        const axes = worldly(drag)
+        if (axes.length) by = hold(drag.ids, by, axes, edgy ? drag.boxes ??= H.others(at, drag.ids) : [], drag.c)
+        else if (grid) by = by.map(v => H.snap(v, grid))
+      }
       drag.by = by
       drag.sig++
       drag.changes = meaning(drag.ids, drag.kind, by, drag.dirs, drag.pivot)
@@ -265,11 +357,14 @@ export function installHandles() {
       notify(told(drag.kind, by, drag.ids).split(': ')[0])
       return true
     }
-    globalThis.__studioEndGizmo = () => {
+    globalThis.__studioEndGizmo = e => {
       if (!drag) return false
       const d = drag
       drag = null
-      if (d.changes) commit(d.changes, told(d.kind, d.by, d.ids))
+      meeting = []
+      // With Alt the objects stay and copies of them go where they were pulled.
+      if (d.changes && d.kind === 'move' && e?.altKey) copy(d.ids, d.dirs.reduce((s, a, i) => H.add(s, H.mul(a, d.by[i])), [0, 0, 0]))
+      else if (d.changes) commit(d.changes, told(d.kind, d.by, d.ids))
       draw()
       return true
     }
@@ -277,6 +372,7 @@ export function installHandles() {
     function cancel() {
       if (!drag && !stepping) return false
       drag = null
+      meeting = []
       clearTimeout(stepping?.timer)
       stepping = null
       render()
@@ -284,37 +380,91 @@ export function installHandles() {
       return true
     }
 
-    let commits = 0
+    /** How the hand sees the objects that a change names, so that the host can tell what others did since. */
+    const sight = ops => ({ seen: readFor, was: Object.fromEntries(ops.filter(op => at.rows.has(op.entity)).map(op => [op.entity, { name: at.rows.get(op.entity).name, ...at.stands(op.entity) }])) })
     /** Write changes into the project. The page shows them at once and reads the scene again afterwards. */
     async function commit(changes, message) {
       const ops = H.operations(at, changes)
       if (!ops.length) { render(); return null }
-      return send(ops, message, () => at.place(changes))
-    }
-    async function send(ops, message, meanwhile) {
-      meanwhile?.()
-      waiting = { n: ++commits }
+      const seen = sight(ops)
+      at.place(changes)
+      const mine = [...changes.keys()]
+      late.push(mine)
+      commits++
       notify(message.split(': ')[0] + ' …')
       render()
-      const res = await callBroker({ op: 'patch', ops, message })
-      waiting = null
-      await read()
+      const res = await callBroker({ op: 'patch', ops, message, ...seen })
+      late = late.filter(ids => ids !== mine)
+      commits++
+      await written(res, ops, message)
+      return res
+    }
+    /** After an answer. While others are out, the page knows more than the picture, so it reads after the last. */
+    async function written(res, ops, message) {
+      if (!late.length && !waiting) await read()
       render()
-      if (res?.ok) {
-        const held = chosen().map(id => at.rows.get(id)).filter(e => e.body && e.live && ops.some(op => op.entity === e.id))
-        notify(held.length ? `${message.split(': ')[0]}. Physics holds ${held.length === 1 ? held[0].id : held.length + ' of them'} where it is until the game starts again.`
-          : message.split(': ')[0] + ' → ' + res.revision.slice(0, 12))
+      setTimeout(() => placing?.flush())
+      if (!res?.ok || late.length) return
+      message = res.did ?? message
+      const held = chosen().map(id => at.rows.get(id)).filter(e => e.body && e.live && ops.some(op => op.entity === e.id))
+      notify(held.length ? `${message.split(': ')[0]}. Physics holds ${held.length === 1 ? held[0].id : held.length + ' of them'} where it is until the game starts again.`
+        : message.split(': ')[0] + ' → ' + res.revision.slice(0, 12))
+    }
+    async function copy(ids, by) {
+      const used = new Set(at.rows.keys()), names = new Set([...at.rows.values()].map(e => e.name))
+      const places = H.change(at, ids, { kind: 'move', by }), ops = [], fresh = []
+      for (const e of rowsOf(ids)) {
+        const id = H.nextName(e.id, used), to = places.get(e.id)
+        fresh.push(id)
+        ops.push({ op: 'duplicate', entity: e.id, id, name: H.nextName(e.name || e.id, names, ' '), at: to.translation, recursive: true })
+        if (to.rotation) ops.push({ op: 'set', entity: id, component: 'Transform', field: 'rotation', value: to.rotation })
       }
+      // It is done when the copies are chosen.
+      choosing++
+      try {
+        const res = await send(ops, H.copied(rowsOf(ids), fresh, by), { ids, changes: places })
+        if (res?.ok) await choose(fresh, { quiet: true })
+      } finally { choosing-- }
+    }
+    /** Copies stand beside the objects, to the right as seen on the screen. */
+    function duplicate() {
+      finishSteps()
+      const ids = chosen()
+      if (!ids.length || waiting) return
+      const box = at.around(ids), [axis, sign] = onScreen(AXES, false), by = [0, 0, 0]
+      by[axis] = sign * (Math.ceil((box.hi[axis] - box.lo[axis]) * 100) / 100 || 0.5)
+      copy(ids, by)
+    }
+    function remove() {
+      stepping = null
+      const ids = chosen()
+      if (!ids.length || waiting) return
+      const below = ids.reduce((n, id) => n + at.tree(id).length - 1, 0)
+      send(ids.map(entity => ({ op: 'remove', entity, recursive: true })), H.deleted(rowsOf(ids), below))
+    }
+    /** `show` are changes to outline until the game has them. */
+    async function send(ops, message, show = null) {
+      waiting = { n: ++commits, show }
+      notify(message.split(': ')[0] + ' …')
+      render()
+      const res = await callBroker({ op: 'patch', ops, message, ...sight(ops) })
+      waiting = null
+      await written(res, ops, message)
       return res
     }
 
     // Arrow keys. Presses that follow each other become one change.
-    function step(axis, amount) {
+    function step(axis, amount, aligned = false) {
       const ids = chosen(), kind = kindOf()
       if (!ids.length || waiting || drag) return
       const s = stepping?.kind === kind ? stepping : { kind, ids, pivot: at.middle(ids), dirs: directions(ids, kind), by: kind === 'size' ? [1, 1, 1] : [0, 0, 0], sig: 0 }
       clearTimeout(s.timer)
       for (let i = 0; i < 3; i++) if (axis < 0 || axis === i) s.by[i] = kind === 'size' ? Math.max(0.01, Number((s.by[i] + amount).toFixed(4))) : Number((s.by[i] + amount).toFixed(4))
+      // On a grid each press goes to its next line, also from a place between two of them.
+      if (aligned && s.dirs[axis] === AXES[axis]) {
+        const p = at.world(ids[0]).p, from = axis === 1 ? at.height(p[0], p[2]) ?? 0 : 0, line = (p[axis] - from + s.by[axis]) / grid
+        s.by[axis] = Number(((amount > 0 ? Math.floor(line + 1e-4) : Math.ceil(line - 1e-4)) * grid + from - p[axis]).toFixed(4))
+      }
       s.sig++
       s.changes = meaning(ids, kind, s.by, s.dirs, s.pivot)
       s.timer = setTimeout(finishSteps, 700)
@@ -353,40 +503,90 @@ export function installHandles() {
         }
         to ??= list[0]
       }
-      if (to) choose([to.id], `Chose ${H.naming([to])}`)
+      if (to) choose([to.id])
     }
     const diagonal = id => { const b = at.around([id]); return [b.lo, b.hi] }
-    async function choose(ids, message) {
-      const res = await edit.requestScene(ids)
+    async function choose(ids, { append = false, quiet = false } = {}) {
+      finishSteps()
+      choosing++
+      const res = await edit.requestScene(ids.slice(0, MOST), false).finally(() => choosing--)
       if (!res?.selection) return
-      edit.setSelection(res.selection)
-      if (message) notify(message)
+      edit.setSelection(res.selection, { append })
+      if (quiet) return
+      const rows = rowsOf(edit.selected().filter(id => at.rows.has(id)))
+      notify(!rows.length ? 'Nothing chosen' : ids.length > MOST ? `Chose ${MOST} of ${ids.length} objects. More are not possible at once.`
+        : `Chose ${H.naming(rows).split(': ')[0]}`)
+    }
+
+    // A frame pulled over the picture.
+    const frame = document.createElement('div')
+    frame.className = 'hand-frame hidden'
+    shadow.appendChild(frame)
+    const sides = (a, b) => [Math.min(a.x, b.x), Math.min(a.y, b.y), Math.max(a.x, b.x), Math.max(a.y, b.y)]
+    globalThis.__studioFrame = {
+      show(a, b) {
+        const [x0, y0, x1, y1] = sides(a, b)
+        frame.classList.remove('hidden')
+        frame.style.cssText = `left:${x0}px;top:${y0}px;width:${x1 - x0}px;height:${y1 - y0}px`
+      },
+      hide() { frame.classList.add('hidden') },
+      take(a, b, append) {
+        this.hide()
+        const c = camera(), [x0, y0, x1, y1] = sides(a, b)
+        if (at && c) choose(H.within(at, [x0 - c.x, y0 - c.y, x1 - c.x, y1 - c.y], c.m, c.w, c.h), { append })
+      },
+    }
+    /** The box around what is chosen, for looking at it. */
+    globalThis.__studioAround = () => { const ids = chosen(); return ids.length ? at.around(ids) : null }
+    function find(text) {
+      const words = text.toLowerCase().split(/\s+/).filter(Boolean)
+      if (!at || !words.length) return
+      choose(at.topmost([...at.rows.values()].filter(e => words.every(w => (e.id + ' ' + e.name).toLowerCase().includes(w))).map(e => e.id)))
     }
 
     /** Takes a key while the game is paused. True if it meant something here. */
     globalThis.__studioHandKey = e => {
+      if (!e.ctrlKey && !e.metaKey && placing?.key(e)) return true
+      if (e.ctrlKey || e.metaKey) {
+        const c = camera(), arrow = { ArrowRight: 1, ArrowLeft: -1, ArrowUp: 1, ArrowDown: -1, PageUp: 1, PageDown: -1 }[e.code]
+        if (arrow && chosen().length) {
+          const [axis, sign] = e.code.startsWith('Page') ? [1, 1] : onScreen(AXES, e.code === 'ArrowUp' || e.code === 'ArrowDown')
+          toNext(axis, sign * arrow)
+          return true
+        }
+        if (e.code === 'KeyD') { duplicate(); return true }
+        if (e.code !== 'KeyA' || !c) return false
+        globalThis.__studioFrame.take({ x: c.x, y: c.y }, { x: c.x + c.w, y: c.y + c.h }, false)
+        return true
+      }
+      if (e.code === 'Slash') { search.focus(); search.select?.(); return true }
       if (e.code === 'Escape') return cancel()
       if (e.code === 'KeyG' || e.code === 'KeyR' || e.code === 'KeyT') {
         finishSteps()
         edit.setGizmoMode({ KeyG: 'translate', KeyR: 'rotate', KeyT: 'scale' }[e.code])
         return true
       }
+      if (e.code === 'KeyV') { setEdges(!edgy); return true }
+      if (e.code === 'KeyB') { setGrid(grid ? 0 : lastGrid); return true }
       if (e.code === 'KeyL') { setOwn(!own); return true }
       if (e.code === 'KeyN') { finishSteps(); next(e.shiftKey); return true }
       if (e.code === 'Enter' && stepping) { finishSteps(); return true }
       if (!chosen().length) return false
+      if (e.code === 'End') { toGround(); return true }
+      if (e.code === 'Delete' || e.code === 'Backspace') { remove(); return true }
       const kind = kindOf(), dirs = directions(chosen(), kind)
-      const amount = { move: e.altKey ? 0.01 : e.shiftKey ? 1 : 0.1, turn: e.altKey ? 1 : e.shiftKey ? 45 : 15, size: e.altKey ? 0.01 : e.shiftKey ? 0.5 : 0.1 }[kind]
+      const aligned = kind === 'move' && grid > 0 && !e.altKey && !e.shiftKey
+      const amount = aligned ? grid : { move: e.altKey ? 0.01 : e.shiftKey ? 1 : 0.1, turn: e.altKey ? 1 : e.shiftKey ? 45 : 15, size: e.altKey ? 0.01 : e.shiftKey ? 0.5 : 0.1 }[kind]
       const level = { ArrowRight: 1, ArrowLeft: -1 }[e.code], deep = { ArrowUp: 1, ArrowDown: -1 }[e.code], high = { PageUp: 1, PageDown: -1 }[e.code]
       if (level || deep) {
         const [axis, sign] = onScreen(dirs, Boolean(deep)), way = level || deep
         // Left and right turn about the upright axis, up and down tip about the one that runs across the picture.
         if (kind === 'turn') deep ? step(onScreen(dirs, false)[0], -deep * onScreen(dirs, false)[1] * amount) : step(1, way * amount)
-        else step(axis, (kind === 'move' ? sign : 1) * way * amount)
+        else step(axis, (kind === 'move' ? sign : 1) * way * amount, aligned)
         return true
       }
       if (high) {
-        if (kind === 'turn') { const [axis, sign] = onScreen(dirs, true); step(axis, high * sign * amount) } else step(1, high * amount)
+        if (kind === 'turn') { const [axis, sign] = onScreen(dirs, true); step(axis, high * sign * amount) } else step(1, high * amount, aligned)
         return true
       }
       if (kind === 'size' && ['Equal', 'NumpadAdd', 'Minus', 'NumpadSubtract'].includes(e.code)) {
@@ -410,7 +610,37 @@ export function installHandles() {
     ownBtn.dataset.hand = 'own'
     ownBtn.title = 'Move and turn one object along its own axes instead of those of the world.'
     const setOwn = v => { own = v; render() }
-    tools.append(...modeBtns.map(b => b[1]), ownBtn)
+    const groundBtn = mkBtn('To the ground (End)', toGround)
+    groundBtn.dataset.hand = 'ground'
+    groundBtn.title = 'Set each object down on what is below its middle.'
+    const edgeBtn = mkBtn('Edges (V)', () => setEdges(!edgy))
+    edgeBtn.dataset.hand = 'edges'
+    edgeBtn.title = 'While you pull, sides and middles line up with those of other objects.'
+    const setEdges = v => { edgy = v; render(); notify(v ? 'Objects line up with the edges of others' : 'Edges are off') }
+    const gridBox = document.createElement('select')
+    gridBox.dataset.hand = 'grid'
+    gridBox.setAttribute('aria-label', 'Grid (B)')
+    for (const g of [0, 0.1, 0.25, 0.5, 1, 2]) {
+      const o = document.createElement('option')
+      o.value = String(g); o.textContent = g ? `Grid ${g} m (B)` : 'No grid (B)'
+      gridBox.appendChild(o)
+    }
+    const setGrid = v => { grid = v; if (v) lastGrid = v; gridBox.value = String(v); render(); notify(v ? `Objects move on a grid of ${v} m` : 'The grid is off') }
+    gridBox.onchange = () => setGrid(Number(gridBox.value))
+    const finder = document.createElement('form')
+    const search = document.createElement('input')
+    search.type = 'text'
+    search.placeholder = 'Find (/)'
+    search.setAttribute('aria-label', 'Choose objects by their name')
+    search.dataset.hand = 'find'
+    finder.appendChild(search)
+    finder.onsubmit = e => { e.preventDefault(); find(search.value); search.blur() }
+    const copyBtn = mkBtn('Copy (Ctrl+D)', duplicate), removeBtn = mkBtn('Delete (Del)', remove, 'pill danger')
+    copyBtn.dataset.hand = 'copy'; removeBtn.dataset.hand = 'delete'
+    copyBtn.title = 'Copies stand beside the objects. Or hold Alt while you pull a handle of Move.'
+    const placing = globalThis.__studioPlacing?.({ H, scene: () => at, shadow, svg, edit, callBroker, notify, mkBtn, camera, rayAt, edges, held: () => ({ grid, edgy }),
+      send, choose, above: () => tools.getBoundingClientRect().top, busy: () => Boolean(waiting || !at), settle: finishSteps })
+    tools.append(...modeBtns.map(b => b[1]), ownBtn, ...(placing ? [placing.button] : []), copyBtn, removeBtn, groundBtn, edgeBtn, gridBox, finder)
     shadow.appendChild(tools)
 
     // The numbers of what is chosen. They stay in place while the rest of the panel is made anew.
@@ -445,7 +675,14 @@ export function installHandles() {
     panel.appendChild(note)
 
     // Escape gives a number back unchanged. Without its old value the browser would report a change.
-    globalThis.__studioLeaveField = input => {
+    globalThis.__studioFieldKey = (e, input) => {
+      if (placing?.field(e, input)) return true
+      if (e.code !== 'Escape') return false
+      leave(input)
+      return true
+    }
+    const leave = input => {
+      if (input === search) return search.blur()
       if (!input?.dataset?.hand) return
       input.onchange = null
       input.blur()
@@ -496,6 +733,9 @@ export function installHandles() {
       ownBtn.classList.toggle('on', own)
       ownBtn.setAttribute('aria-pressed', String(own))
       panel.classList.toggle('hidden', !ids.length)
+      copyBtn.disabled = removeBtn.disabled = groundBtn.disabled = !ids.length
+      edgeBtn.classList.toggle('on', edgy)
+      edgeBtn.setAttribute('aria-pressed', String(edgy))
       if (ids.length) {
         title.textContent = ids.length === 1 ? 'Transform' : `Transform of ${ids.length} objects`
         const e = at.rows.get(ids[0])
@@ -510,7 +750,7 @@ export function installHandles() {
     /** Called with each change of the editor's state. */
     function update(st) {
       if (!st.paused) {
-        if (wasPaused) { drag = null; clearTimeout(stepping?.timer); stepping = null }
+        if (wasPaused) { globalThis.__studioFrame.hide(); placing?.end(); drag = null; clearTimeout(stepping?.timer); stepping = null }
         wasPaused = false
         return render()
       }
@@ -521,18 +761,24 @@ export function installHandles() {
         wasChosen = now
         if (at) findGround().then(render)
       }
-      if (!wasPaused || (st.revision !== readFor && !waiting)) read()
+      if (!wasPaused || (st.revision !== readFor && !waiting && !late.length)) read()
       wasPaused = true
       render()
     }
     // The camera's matrix comes with the frames, after the state that asked for it.
-    const follow = () => { requestAnimationFrame(follow); if (edit.view().paused) draw() }
+    const follow = () => { requestAnimationFrame(follow); if (edit.view().paused) { draw(); placing?.draw() } }
     requestAnimationFrame(follow)
 
     /** For an agent that looks on: what is chosen and where on the page the handles are. */
     const state = () => ({ tool: { move: 'move', turn: 'rotate', size: 'scale' }[kindOf()], ownAxes: own, objects: chosen(),
-      busy: Boolean(waiting || reading || stepping || drag),
+      busy: Boolean(waiting || late.length || reading || stepping || drag || choosing || running() || placing?.waits()),
+      placing: placing?.state() ?? null, notice: globalThis.__studioHistoryApi?.state().lastToast ?? null, grid, edges: edgy, meets: drag ? meeting.map(m => m.id) : [],
       handles: handles.map(h => ({ name: h.name, at: (h.tip ?? h.ring[8]).slice(0, 2).map(Math.round) })), numbers: chosen().length ? shown : null })
-    return { panel, update, state }
+    /** A line for the history about another change of the same objects. */
+    const say = (what, ids, to) => {
+      const rows = at ? rowsOf(ids.filter(id => at.rows.has(id))) : []
+      return rows.length ? H.sentence('set', { field: what, to }, rows) : undefined
+    }
+    return { panel, update, state, say, name: id => at?.rows.get(id)?.name }
   }
 }

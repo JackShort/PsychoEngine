@@ -25,7 +25,7 @@ For a project on disk, export in one step:
 
 Give the program the game's own icon, version and company in [`game.release`](#icon-version-and-company). `--icon assets/other.png` takes another icon for one export, and `--app` on macOS wraps the program in an [application bundle](#application-bundle).
 
-In an agent session, build as for the web and call `export.native` with the build ID and an unused path beneath `dist/`, and optionally `target`, `icon` and `app`. It returns the folder, the executable, the platform and a digest of the content manifest. A repeated call with the same request key returns the first receipt.
+In an agent session, build as for the web and call `export.native` with an unused path beneath `dist/`, and optionally the build ID, `target`, `icon` and `app`. Without a build ID it takes the newest build of the revision. A build made with another version of the engine doesn't play: with its ID the export is refused, and without one the export makes a new build first. It returns the folder, the executable, the platform and a digest of the content manifest. A repeated call with the same request key returns the first receipt.
 
 | Field | Meaning |
 | --- | --- |
@@ -37,6 +37,7 @@ In an agent session, build as for the web and call `export.native` with the buil
 | `version` | The game's own version, when `game.release` has one. |
 | `icon` | `game` when the export carries the game's icon, `default` for the PsychoEngine seal. |
 | `app` | The application bundle, with `app`. The executable is then inside it. |
+| `rebuilt` | Which build the export replaced and with which, when the newest one was made with another version of the engine. |
 | `shaderCompiler` | On Windows, the [shader compiler](#direct3d-12-and-its-shader-compiler) files in the export, by name, with their SHA-256. |
 | `warnings` | Things to know before shipping: a player older than its source, a shader compiler that is missing or may not be given to others, or a small icon. |
 
@@ -82,6 +83,8 @@ The export refuses a player, and gives the command that builds a good one, unles
 - Its receipt, `psychoengine-player.json`, names the target and this engine's version.
 - The player and its notices have the SHA-256 in the receipt.
 - On Windows, it is a windowed program, so no console opens beside the game.
+
+The export refuses a player that can't run the scripts this engine compiles, because the game wouldn't start. That happens when only one of the two was rebuilt after the script engine changed. `build.create` refuses such a web player too.
 
 In a checkout, `warnings` also says when the player's source has changed since it was built. The export still works. Build the player again before you ship, or the game may run older engine code than the build was tested with.
 

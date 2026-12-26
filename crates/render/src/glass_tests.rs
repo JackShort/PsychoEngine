@@ -22,7 +22,7 @@ pub(crate) struct Room {
     /// A light at a place in the scene.
     pub(crate) lamp: Option<Value>,
     /// Metres that both models move in a tick.
-    speed: f32,
+    pub(crate) speed: f32,
     compact: bool,
 }
 impl Room {
@@ -123,7 +123,8 @@ impl Room {
         let rules = if self.speed == 0. {
             "return {step(f){return {state:{t:f.tick}}}}".into()
         } else {
-            format!("return {{step(f){{const at={{translation:[(f.tick-60)*{},0,0]}};return {{state:{{t:f.tick}},actors:{{room:at,panes:at}}}}}}}}", self.speed)
+            let panes = if self.panes.is_some() { ",panes:at" } else { "" };
+            format!("return {{step(f){{const at={{translation:[(f.tick-60)*{},0,0]}};return {{state:{{t:f.tick}},actors:{{room:at{panes}}}}}}}}}", self.speed)
         };
         project.scripts.insert(project.game.rules.clone(), rules.clone());
         let game = Game::new(&serde_json::to_string(&project).unwrap(), &world::cook_rules(&rules).unwrap()).unwrap();
@@ -350,6 +351,47 @@ fn a_solid_block_still_bends_the_view() {
     // It leaves no dark ghost where it would be without the block.
     let (ghost, wall) = (with[straight], with[straight + 24]);
     assert!(ghost > wall * 0.5, "{ghost} where the line was, {wall} beside it");
+}
+
+/// The far faces of a solid used to cover the near ones where the mesh lists
+/// them last, and so did the panes of a lantern that is one piece.
+#[test]
+fn the_order_of_a_mesh_does_not_show_in_glass() {
+    let mut milky = glass(AMBER, 0.15);
+    milky.shading.as_mut().unwrap().weight = 0.65;
+    let shown = |shot: &Shot, bare: &Shot| (0..shot.light.len()).filter(|&i| i % 4 < 3 && (shot.light[i] - bare.light[i]).abs() > 0.02 * bare.light[i].max(0.01)).collect::<Vec<_>>();
+    let off = |a: &Shot, b: &Shot, at: &[usize]| at.iter().map(|&i| (a.light[i] - b.light[i]).abs()).sum::<f32>() / at.iter().map(|&i| b.light[i]).sum::<f32>();
+
+    for (name, finish) in [("frosted", glass([0.9, 0.8, 0.6], 0.5)), ("milky", milky.clone())] {
+        let picture = |far_first: bool, solid: bool| {
+            let boxes = [(vec3(0., 2., 0.), vec3(0.5, 0.4, 0.3))];
+            shoot(pane_room(finish.clone(), if solid { &boxes } else { &[] }, far_first), [1.4, 2.7, 1.8], [0., 2., 0.], json!({}), &format!("solid-{name}-{far_first}-{solid}"))
+        };
+        let [bare, one, other] = [(true, false), (true, true), (false, true)].map(|(far_first, solid)| picture(far_first, solid));
+        let at = shown(&one, &bare);
+        assert!(at.len() > 3000, "{name}: the glass changes {} values", at.len());
+        // In the order of the mesh they were up to 1.3 percent apart.
+        assert!(off(&one, &other, &at) < 1e-3, "{name}: {}", off(&one, &other, &at));
+    }
+
+    let (y, wide, deep) = (1.12, vec3(0.083, 0.115, 0.0015), vec3(0.0015, 0.115, 0.083));
+    let panes = [(vec3(0., y, 0.09), wide), (vec3(0., y, -0.09), wide), (vec3(0.09, y, 0.), deep), (vec3(-0.09, y, 0.), deep)];
+    let [bare, single, one, turned] = [0, 1, 2, 3].map(|kind| {
+        let mut room = lantern(None);
+        room.boxes(paint([0.5, 0.45, 0.4], [0.3; 3]), &[(vec3(0., 1.5, -1.5), vec3(3., 1., 0.05)), (vec3(-1.5, 1.5, 0.), vec3(0.05, 1., 3.))]);
+        match kind {
+            0 => (),
+            1 => panes.iter().for_each(|&p| room.boxes(milky.clone(), &[p])),
+            2 => room.boxes(milky.clone(), &panes),
+            _ => room.boxes(milky.clone(), &[panes[3], panes[2], panes[1], panes[0]]),
+        }
+        shoot(room, EYE, FLAME, json!({}), &format!("lantern-of-{kind}"))
+    });
+    let at = shown(&single, &bare);
+    let apart = [&one, &turned].map(|s| off(s, &single, &at));
+    println!("a lantern of one piece is off by {:.2} % and {:.2} %", apart[0] * 100., apart[1] * 100.);
+    // It was 8 and 5 percent.
+    assert!(at.len() > 3000 && apart.iter().all(|&a| a < 0.003), "{} values, {apart:?}", at.len());
 }
 
 /// A pane between a room with a bright post and lamps on both sides.

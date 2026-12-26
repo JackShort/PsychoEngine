@@ -378,7 +378,7 @@ impl Run{
     pub fn reload_program(&mut self,next_project:&Project,next_code:&[u8],from:&str,to:&str)->Result<Epoch>{
         if self.transitions.len()>=4096{return Err("at most 4096 live epochs per run".into())}
         next_project.validate()?;
-        let next_sim=fingerprint(&(next_project.simulation_id(),digest(next_code),"world-6"));
+        let next_sim=Self::identity(next_project,next_code);
         let next_nav=self.nav.clone();
         let next=Edition{
             template:Arc::new(next_project.clone()),
@@ -408,7 +408,7 @@ impl Run{
     pub fn swap_scene(&mut self,next_project:&Project,from:&str,to:&str,pose_mode:PoseMode)->Result<(Epoch,Vec<Value>)>{
         if self.transitions.len()>=4096{return Err("at most 4096 live epochs per run".into())}
         let (effective,next_nav,fresh_initial,candidate,baked_ops)=self.apply_scene_edition(next_project,pose_mode)?;
-        let next_sim=fingerprint(&(effective.simulation_id(),digest(&self.code),"world-6"));
+        let next_sim=Self::identity(&effective,&self.code);
         let rules=Rules::new(&self.code)?;
         let next=Edition{
             template:effective,

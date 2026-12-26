@@ -63,6 +63,7 @@ pub use validate::{Issue, Severity, validate};
 
 use crate::kernel::{
     fault::{Fault, Result},
+    doc::JointKind,
     levels::Level,
     model::{Clip, Model, Target},
     weight,
@@ -308,7 +309,7 @@ fn write_all(model: &Model, dressing: &Dressing, info: Option<Value>, instead: O
                 if loose(i) { roots.push(at) } else { children.push(at) }
                 extra.push(socket);
             }
-            if let Some(joint) = joint(part) {
+            if let Some(joint) = joint(model, part) {
                 node["extras"] = json!({"joint": joint});
             }
             if mesh.is_some() {
@@ -541,7 +542,7 @@ pub fn metadata_with(model: &Model, fits: &mut Fits) -> Value {
     out
 }
 
-fn joint(p: &crate::kernel::model::Part) -> Option<Value> {
+fn joint(model: &Model, p: &crate::kernel::model::Part) -> Option<Value> {
     let j = p.joint.as_ref()?;
     let mut out = json!({"kind": j.kind, "axis": numbers(j.axis.to_array())});
     if let Some(l) = j.limits {
@@ -549,6 +550,17 @@ fn joint(p: &crate::kernel::model::Part) -> Option<Value> {
     }
     if j.pitch != 0. {
         out["pitch"] = json!(j.pitch);
+    }
+    if let Some(f) = &j.follows {
+        let lead = &model.parts[f.leader];
+        out["follows"] = json!(f.way);
+        out["follows"]["joint"] = json!(lead.name);
+        if lead.joint.as_ref().is_some_and(|j| j.kind == JointKind::Slider) {
+            out["follows"]["slides"] = json!(true);
+        }
+        if let Some(k) = f.keeps {
+            out["follows"]["keeps"] = json!(model.parts[k].name);
+        }
     }
     if !j.physics.is_empty() {
         out["physics"] = json!(j.physics);
@@ -571,7 +583,7 @@ pub fn outline(model: &Model) -> Value {
             }
             out.insert("digest".into(), json!(p.digest));
             out.insert("origin".into(), numbers(world[i].translation.to_array()));
-            if let Some(joint) = joint(p) {
+            if let Some(joint) = joint(model, p) {
                 out.insert("joint".into(), joint);
             }
             if !p.sockets.is_empty() {

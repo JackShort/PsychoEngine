@@ -322,14 +322,18 @@ function transferFor(world) {
       !(glue?.brotli && timing && [glue.bytes,glue.transfer].includes(timing.encodedBodySize))) return
   return loadTransfer()
 }
-async function packedBytes(name, response, size, nearingEnd) {
+// `into` has the room for it already. Otherwise it gets room of its own.
+async function bodyBytes(name, response, size, nearingEnd, into) {
   if (!Number.isSafeInteger(size) || size<=0 || size>512*1024*1024 || !response.body) throw Error('Invalid transfer • '+name)
-  const bytes = new Uint8Array(size)
-  const reader = response.body.getReader()
-  let written = 0
+  const bytes = into || new Uint8Array(size)
+  // Where the browser can, one small room is filled again and again. Otherwise every step
+  // leaves its bytes behind until the browser clears them away.
+  let reader, room, written = 0
+  try { reader = response.body.getReader({mode:'byob'}); room = new ArrayBuffer(262144) }
+  catch { reader = response.body.getReader() }
   try {
     for (;;) {
-      const {value,done} = await reader.read()
+      const {value,done} = room ? await reader.read(new Uint8Array(room)) : await reader.read()
       if (done) break
       if (value.byteLength > size-written) {
         await reader.cancel().catch(()=>{})
@@ -337,13 +341,15 @@ async function packedBytes(name, response, size, nearingEnd) {
       }
       bytes.set(value,written)
       written += value.byteLength
+      if (room) room = value.buffer
       if (size-written <= 65536) nearingEnd?.()
     }
   } finally { reader.releaseLock() }
   if (written !== size) throw Error('Incomplete file • '+name)
-  return bytes.buffer
+  return bytes
 }
-async function asset(name, module = false, signal, pending, nearingEnd) {
+// The bytes are in `into`, if it is given and they came unpacked.
+async function asset(name, module = false, signal, pending, nearingEnd, into) {
   const file = manifest.files[name]
   if (!file) throw Error('Missing file in this build • '+name)
   const url = new URL(name, import.meta.url)
@@ -367,7 +373,8 @@ async function asset(name, module = false, signal, pending, nearingEnd) {
       const packed = direct && res.headers.get('Content-Encoding') !== 'br'
       if (!packed) nearingEnd?.()
       const compiled = module && !packed && WebAssembly.compileStreaming ? WebAssembly.compileStreaming(res.clone()).catch(()=>null) : null
-      let bytes = packed ? await packedBytes(name,res,file.brotli.bytes,nearingEnd) : await res.arrayBuffer()
+      let bytes = packed ? await bodyBytes(name,res,file.brotli.bytes,nearingEnd) :
+        into && res.body ? await bodyBytes(name,res,file.bytes,undefined,into) : await res.arrayBuffer()
       if (packed) {
         await checked(name+'.br',bytes,file.brotli)
         // A validly pinned but unsupported stream can still be read through
@@ -375,12 +382,12 @@ async function asset(name, module = false, signal, pending, nearingEnd) {
         try {
           const unpack = await decoder
           if (!unpack) throw Error('Missing Brotli decoder • '+name)
-          bytes = unpack(new Uint8Array(bytes),file.bytes).buffer
+          bytes = unpack(bytes,file.bytes)
         } catch(e) { if (!compressedOnly) direct = false; throw e }
       }
       await checked(name,bytes,file)
       if (module) return (await compiled) || WebAssembly.compile(bytes)
-      return new Uint8Array(bytes)
+      return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
     } catch(e) { nearingEnd?.(); if(signal?.aborted)throw e; error = e }
   }
   throw error
@@ -701,7 +708,7 @@ async function start(data) {
   // Verify its bytes against this build just like every other asset.
   const pending = fetch(new URL('./world.json',import.meta.url))
     .then(response=>({response}),error=>({error}))
-  const [res, bindings, {LevelStream,CellFeed}, pipelines] = await Promise.all([
+  const [res, bindings, {LevelStream,CellFeed,readFoundation}, pipelines] = await Promise.all([
     fetch(new URL('./manifest.json',import.meta.url)), import('./player.js'), import('./levels.mjs'), import('./pipelines.mjs')
   ])
   const {initSync,Game}=bindings
@@ -726,7 +733,7 @@ async function start(data) {
   const tail = overlap ? new Promise(resolve=>{nearingEnd=resolve}) : null
   const [module, world, code, meta, foundation, materials, skyData, uiData, levelIndex, walkTiles] = await Promise.all([
     asset('player_bg.wasm',true,undefined,null,nearingEnd), asset('world.json',false,undefined,pending),asset('orders.psbc'),
-    planar?null:asset('scenery.json'),planar?null:asset('scenery/foundation.mesh'),
+    planar?null:asset('scenery.json'),planar?null:readFoundation(manifest.files,'',(key,into)=>asset(key,false,undefined,null,undefined,into)),
     !coarse ? null : tail ? tail.then(()=>asset('materials/coarse.mat')) : asset('materials/coarse.mat'),
     !planar&&manifest.files['world.sky']?asset('world.sky'):null,
     manifest.files['interface.pui']?asset('interface.pui'):null,

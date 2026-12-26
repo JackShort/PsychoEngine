@@ -30,6 +30,10 @@ pub fn search_words(phrase: &str, words: &[&str]) -> &'static [&'static str] {
     if has(&baked) || phrase.contains("normal map") || phrase.contains("high poly") || phrase.contains("ambient occlusion map") {
         return &["model.bake", "model.levels", "model baking"];
     }
+    let faults = ["lint", "clipping", "clips", "interpenetrate", "interpenetration", "penetration", "z-fighting", "zfighting", "flicker", "flickers", "floating"];
+    if has(&faults) && (has(&["scene", "model", "models", "props", "prop", "level", "mesh", "meshes"]) || phrase.contains("each other")) {
+        return &["scene.lint", "scene.audit", "model.inspect", "model lint"];
+    }
     // An export of the game is another thing.
     if has(&["meshopt"]) || has(&["export", "exporting"]) && has(&["model", "models", "mesh", "glb", "gltf"]) {
         return &["model.export", "model.levels", "model export"];
@@ -87,6 +91,8 @@ fn topics() -> &'static BTreeMap<String, String> {
             ("model coats", own("coats")),
             ("model checks", own("checks")),
             ("model reach", own("reach")),
+            ("model lint", own("lint")),
+            ("model linkage", own("linkage")),
             ("model levels", own("levels")),
             ("model baking", own("baking")),
             ("model export", own("export")),
@@ -104,7 +110,7 @@ fn topics() -> &'static BTreeMap<String, String> {
             (
                 "model joints",
                 format!(
-                    "{}\n\nLimits are measured from the pose you model in, and turn right-handed about the axis: about `y`, a positive angle turns the front (-Z) toward the left (-X). Draw both ends with `poses`. A ball's number leans it about x, from `-lean` to `lean`. To lean another way give a clip `rotate: [x, 0, z]`.\n\n`screw({{ axis: \"y\", at: neck.at(\"top\"), pitch: 0.004, limits: [0, 1800] }})` turns five times and climbs 20 mm. Its value is degrees, which may pass 360. Physics has no screw, so a placed one is a hinge and a slider with a small body between them, and the `script` that `model.build` returns links them every tick. Turn it with `turnScrews(f, state, {{ \"door_1.cap\": 3 }})`, in radians a second. That costs a body, a joint and a tick of delay, and pushing it along does not turn it.\n\nIn a clip, a part without a joint turns about the pivot of the nearest jointed part above it, or about [0, 0, 0], not about its own middle: x first, then y, then z, each about the model's axes. Give it a joint to turn it in place. A placed model with joints plays no clip, so a part that only a clip moves, such as a chain on a cap, stays where it is. Give it a joint or make it a child of what it goes with. The checks move every joint through its range and report what it hits.\n\n`model.build {{…, place: {{as: \"door_1\", at: [0, 0, 2]}}}}` adds it to the scene. Parts that cannot move against each other become one body. The base is static unless `fixed: false`. Joints are named `door_1.<part>`: read `f.joint(\"door_1.leaf\").angle` in radians, or `.travel` in metres (`f.joints[\"door_1.leaf\"]` in a project without `play.sdk`). Move a joint with its own motor or spring, returned from `step`: `joints: {{\"door_1.leaf\": {{motorSpeed: 1.5, maxTorque: 20}}}}` turns it, `{{motorSpeed: 0, maxTorque: 20}}` holds it still and `{{spring: {{stiffness: 12, damping: 1.6, rest: 1.2}}}}` brings it to an angle and keeps it there (add `maxTorque: 0` when the joint `holds`). A slider takes `maxForce` in place of `maxTorque`, and its `rest` is in metres. Pushing the body with `actors: {{\"door_1.leaf\": {{torque: [0, 5, 0]}}}}` is for blows and wind. For a motor or a spring that is there from the start, add `physics: {{motorSpeed: 1, maxTorque: 20}}` or `physics: {{spring: {{stiffness: 6, damping: 1.2}}}}` to the joint, in radians and newton metres. A joint that would sag under gravity, and a slider that nothing holds, rubs enough to stay put unless `physics` says otherwise, so a script must push harder than `holds`. A body weighs its volume times what its material does: the preset tells, or else a word in the material's name. `weighs` in the answer says which. Parts count as solid, so for sheet metal or something hollow say what the real thing weighs: `part(\"door\", shape, {{ mass: 32 }})`, in kilograms at the size you model it. A `Body.mass` set in the scene goes before both.\n\nPlace it again, with only `as`, after a rebuild that changes shapes or joints. What you set in the scene since stays, and a notice says where the recipe disagrees.",
+                    "{}\n\nLimits are measured from the pose you model in, and turn right-handed about the axis: about `y`, a positive angle turns the front (-Z) toward the left (-X). Draw both ends with `poses`. A ball's number leans it about x, from `-lean` to `lean`. To lean another way give a clip `rotate: [x, 0, z]`.\n\n`screw({{ axis: \"y\", at: neck.at(\"top\"), pitch: 0.004, limits: [0, 1800] }})` turns five times and climbs 20 mm. Its value is degrees, which may pass 360. Physics has no screw, so a placed one is a hinge and a slider with a small body between them, and the `script` that `model.build` returns links them every tick. Turn it with `turnScrews(f, state, {{ \"door_1.cap\": 3 }})`, in radians a second. That costs a body, a joint and a tick of delay, and pushing it along does not turn it.\n\nIn a clip, a part without a joint turns about the pivot of the nearest jointed part above it, or about [0, 0, 0], not about its own middle: x first, then y, then z, each about the model's axes. Give it a joint to turn it in place. Joints that move together, such as two leaves, gears, a lever and what it lifts, say so with `follows`: `guide \"model linkage\"`. A placed model with joints plays no clip, so a part that only a clip moves, such as a chain on a cap, stays where it is. Give it a joint or make it a child of what it goes with. The checks move every joint through its range and report what it hits.\n\n`model.build {{…, place: {{as: \"door_1\", at: [0, 0, 2]}}}}` adds it to the scene. Parts that cannot move against each other become one body. The base is static unless `fixed: false`. Joints are named `door_1.<part>`: read `f.joint(\"door_1.leaf\").angle` in radians, or `.travel` in metres (`f.joints[\"door_1.leaf\"]` in a project without `play.sdk`). Move a joint with its own motor or spring, returned from `step`: `joints: {{\"door_1.leaf\": {{motorSpeed: 1.5, maxTorque: 20}}}}` turns it, `{{motorSpeed: 0, maxTorque: 20}}` holds it still and `{{spring: {{stiffness: 12, damping: 1.6, rest: 1.2}}}}` brings it to an angle and keeps it there (add `maxTorque: 0` when the joint `holds`). A slider takes `maxForce` in place of `maxTorque`, and its `rest` is in metres. Pushing the body with `actors: {{\"door_1.leaf\": {{torque: [0, 5, 0]}}}}` is for blows and wind. For a motor or a spring that is there from the start, add `physics: {{motorSpeed: 1, maxTorque: 20}}` or `physics: {{spring: {{stiffness: 6, damping: 1.2}}}}` to the joint, in radians and newton metres. A joint that would sag under gravity, and a slider that nothing holds, rubs enough to stay put unless `physics` says otherwise, so a script must push harder than `holds`. A body weighs its volume times what its material does: the preset tells, or else a word in the material's name. `weighs` in the answer says which. Parts count as solid, so for sheet metal or something hollow say what the real thing weighs: `part(\"door\", shape, {{ mass: 32 }})`, in kilograms at the size you model it. A `Body.mass` set in the scene goes before both.\n\nPlace it again, with only `as`, after a rebuild that changes shapes or joints. What you set in the scene since stays, and a notice says where the recipe disagrees.",
                     lines("model", &["part(name", "Joints:", "`reach:", "`at` is", "sockets", "`collider`", "clip("])
                 ),
             ),
@@ -174,6 +180,18 @@ pub fn schema(op: &str, root: &mut Value) {
         say("tangents", "true writes them for every surface with texture coordinates, false for none. Without it those with a map of normals get them.");
         say("level", "Write one level alone. 0 is the model itself. An imported model always goes out with one.");
         say("levels", "false leaves the cheaper versions out of the file.");
+    } else if op == "scene.lint" {
+        p["kinds"]["items"] = json!({"enum":crate::lint::Kind::ALL.map(crate::lint::Kind::name)});
+        let mut say = |key: &str, text: &str| p[key]["description"] = json!(text);
+        say("run", "A run to look at instead of the scene at rest. It needs its own steps first: run.start, run.step.");
+        say("ticks", "[from, to] or [from, to, step] of the run. Without it 60 moments spread over all of it.");
+        say("kinds", "Only these. built lists fixed things that stand in each other, which is otherwise only counted. collider and coarse look only when named.");
+        say("allow", "Pairs that are meant to be in each other: [[\"nozzle\", \"hearth\"], [\"rope*\", \"*\"]], by entity, placement or asset.");
+        say("near", "Also tell where something that moves passes something else with a smaller gap than this, in millimetres.");
+        say("limit", "Findings in the answer, 20 without it.");
+        say("save", "Keep the findings under this name.");
+        say("against", "Tell only what is new or worse than under this name, and count what is solved.");
+        say("pictures", "true, or how many: a sheet with the worst pairs, the place marked.");
     } else if op == "model.levels" {
         say("levels", "From fine to coarse, up to 8: a number of triangles, or {triangles, error, maps, shell}, where error is in metres and whichever is met first ends the level, and maps: true bakes the finest level into textures of its own for this one. shell: true wraps the model in one closed surface for it, false keeps its parts, and without it the nearer of the two is taken. The last one is always in memory, so make it small.");
         say("hull", "Also fit simple collision shapes: \"convex\", \"compound\", or the settings of geometry.fit.");
@@ -323,6 +341,18 @@ mod tests {
         let report = crate::kernel::check::check(&model, &doc);
         // Nothing holds the post, which a yard would.
         assert!(report.findings.iter().all(|f| f.code == "tips_over"), "{:#?}", report.findings);
+    }
+    #[test]
+    fn the_door_of_the_guide_opens_both_its_leaves() {
+        let source = section(OWN, "linkage").unwrap().split("```js\n").nth(1).unwrap().split("```").next().unwrap();
+        let doc = crate::kernel::recipe::run(source, &Default::default()).unwrap();
+        let (model, _) = crate::kernel::eval::evaluate(&doc, &mut Default::default()).unwrap();
+        let open = model.world(&[("left".to_owned(), 1.5)].into());
+        let middle = |name: &str| { let i = model.find(name).unwrap(); let b = model.parts[i].solid.bounds().unwrap(); open[i].transform_point3((b.min + b.max) * 0.5) };
+        // Both swing to the front, as far as each other.
+        assert!(middle("left").z < -0.4 && (middle("left") * glam::DVec3::new(-1., 1., 1.)).distance(middle("right")) < 1e-9);
+        let report = crate::kernel::check::check(&model, &doc);
+        assert!(report.findings.is_empty(), "{:#?}", report.findings);
     }
     #[test]
     fn every_example_can_be_listed_and_read() {

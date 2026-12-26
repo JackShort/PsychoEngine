@@ -59,6 +59,8 @@ const FOUNDATION: [&str; 4] = [
     "materials/coarse.mat",
     "world.sky",
 ];
+/// What the other files of a foundation begin with, one for each large model.
+const PART: &str = "scenery/foundation-";
 
 fn prefetch_budget_allows(cap: Option<u64>, total: u64) -> bool {
     cap.is_some_and(|c| (1024..=MAX_PREFETCH_BYTES).contains(&c) && total <= c)
@@ -105,12 +107,12 @@ impl Store {
             }
         };
         let meta = get(FOUNDATION[0], false)?.unwrap_or_default();
-        let base = get(FOUNDATION[1], false)?.unwrap_or_default();
-        let materials = get(FOUNDATION[2], true)?;
-        let sky = get(FOUNDATION[3], true)?;
         let raw = String::from_utf8(meta).map_err(|_| "Invalid level scenery".to_string())?;
         let scenery: Value =
             serde_json::from_str(&raw).map_err(|e| format!("Invalid level scenery: {e}"))?;
+        let base = crate::bundle::foundation(&scenery, "", |name| Ok(get(name, false)?.unwrap_or_default()))?;
+        let materials = get(FOUNDATION[2], true)?;
+        let sky = get(FOUNDATION[3], true)?;
         Ok(LevelBundle {
             id: id.into(),
             prefix: prefix.into(),
@@ -180,6 +182,8 @@ impl Levels {
                     pins.insert(key, pin.clone());
                 }
             }
+            let part = format!("{prefix}{PART}");
+            pins.extend(bundle.files().iter().filter(|f| f.0.starts_with(&part)).map(|(key, pin)| (key.clone(), pin.clone())));
         }
         let (tx, rx) = channel();
         let stream = !index["stream"].is_null();
@@ -310,6 +314,7 @@ impl Levels {
             .map(|(i, name)| (i, format!("{prefix}{name}")))
             .filter(|(i, name)| *i < 2 || self.store.pins.contains_key(name))
             .map(|(_, name)| name)
+            .chain(self.store.pins.keys().filter(|key| key.strip_prefix(prefix).is_some_and(|name| name.starts_with(PART))).cloned())
             .collect();
         let lengths: Vec<Option<u64>> = required
             .iter()

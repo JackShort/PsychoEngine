@@ -176,33 +176,43 @@ fn track(parts: &[Part], c: &Clip, i: usize) -> Option<Track> {
         Key { time, translation: local.translation, rotation: DQuat::from_mat3(&local.matrix3).normalize(), scale: DVec3::ONE }
     };
     let tip = r.way.normalize_or_zero() * reach::extent(&parts[i])[1];
-    let apart = |a: &Key, b: &Key| {
-        let end = |k: &Key| k.translation + k.rotation * tip;
-        a.translation.distance(b.translation).max(end(a).distance(end(b)))
+    // Close enough that no step of a pattern is missed.
+    let steps = |from: f64, to: f64| match r.run {
+        Some(run) => {
+            let far: Vec<f64> = (0..=16).map(|k| reach::distance(parts, i, &reach::during(parts, c, from + (to - from) * f64::from(k) / 16.))).collect();
+            let way: f64 = far.windows(2).map(|d| (d[1] - d[0]).abs()).sum();
+            let step = if run.pitch > 0. { run.pitch.min(run.length) } else { run.length };
+            (way / step * 4.).ceil().clamp(4., 4000.)
+        }
+        None => 4.,
     };
+    let keys = sampled(&times, steps, pose, tip, STRAY * 0.5);
+    let rest = Key { time: 0., translation: parts[i].origin, rotation: DQuat::IDENTITY, scale: DVec3::ONE };
+    keys.iter().any(|k| apart(tip, k, &rest) > 1e-7).then_some(Track { target: Target::Part(i), keys })
+}
+
+fn apart(tip: DVec3, a: &Key, b: &Key) -> f64 {
+    let end = |k: &Key| k.translation + k.rotation * tip;
+    a.translation.distance(b.translation).max(end(a).distance(end(b)))
+}
+/// Keys that follow `pose` as closely as `stray` metres at `tip`, a place that
+/// moves with it. `times` in order, and the least steps between two of them.
+pub(super) fn sampled(times: &[f64], steps: impl Fn(f64, f64) -> f64, pose: impl Fn(f64) -> Key, tip: DVec3, stray: f64) -> Vec<Key> {
+    let apart = |a: &Key, b: &Key| apart(tip, a, b);
     let mix = |a: &Key, b: &Key, time: f64| {
         let x = ((time - a.time) / (b.time - a.time)).clamp(0., 1.);
         Key { time, translation: a.translation.lerp(b.translation, x), rotation: slerp(a.rotation, b.rotation, x), scale: DVec3::ONE }
     };
     let mut all = vec![pose(times[0])];
     for w in times.windows(2) {
-        // Close enough that no step of a pattern is missed.
-        let steps = match r.run {
-            Some(run) => {
-                let far: Vec<f64> = (0..=16).map(|k| reach::distance(parts, i, &reach::during(parts, c, w[0] + (w[1] - w[0]) * f64::from(k) / 16.))).collect();
-                let way: f64 = far.windows(2).map(|d| (d[1] - d[0]).abs()).sum();
-                let step = if run.pitch > 0. { run.pitch.min(run.length) } else { run.length };
-                (way / step * 4.).ceil().clamp(4., 4000.)
-            }
-            None => 4.,
-        };
+        let steps = steps(w[0], w[1]);
         let steps = steps.min(((w[1] - w[0]) / JUMP).ceil().max(1.)) as usize;
         for k in 1..=steps {
             let to = pose(if k == steps { w[1] } else { w[0] + (w[1] - w[0]) * k as f64 / steps as f64 });
             let mut open = vec![to];
             while let (Some(b), Some(a)) = (open.last().copied(), all.last().copied()) {
                 let middle = pose((a.time + b.time) * 0.5);
-                if b.time - a.time > JUMP * 1.5 && all.len() + open.len() < SAMPLES && apart(&middle, &mix(&a, &b, middle.time)) > STRAY * 0.5 {
+                if b.time - a.time > JUMP * 1.5 && all.len() + open.len() < SAMPLES && apart(&middle, &mix(&a, &b, middle.time)) > stray {
                     open.push(middle);
                 } else {
                     all.push(b);
@@ -218,7 +228,7 @@ fn track(parts: &[Part], c: &Clip, i: usize) -> Option<Track> {
         let mut to = from + 1;
         let mut reach = 1;
         // Longer and longer, then back to the last that fits.
-        let fits = |to: usize| (from + 1..to).all(|k| apart(&all[k], &mix(&all[from], &all[to], all[k].time)) <= STRAY * 0.5);
+        let fits = |to: usize| (from + 1..to).all(|k| apart(&all[k], &mix(&all[from], &all[to], all[k].time)) <= stray);
         while to + 1 < all.len() {
             let next = (to + reach).min(all.len() - 1);
             if fits(next) {
@@ -239,6 +249,5 @@ fn track(parts: &[Part], c: &Clip, i: usize) -> Option<Track> {
             keys[k].rotation = -keys[k].rotation;
         }
     }
-    let rest = Key { time: 0., translation: parts[i].origin, rotation: DQuat::IDENTITY, scale: DVec3::ONE };
-    keys.iter().any(|k| apart(k, &rest) > 1e-7).then_some(Track { target: Target::Part(i), keys })
+    keys
 }

@@ -254,6 +254,10 @@ pub fn failures() -> Value {
 
 /// How wgpu compiles for Direct3D 12: with DXC through the cache in
 /// dxil_cache.rs. `WGPU_DX12_COMPILER` chooses for itself.
+/// DXC gets no level, so it compiles with its default. A lower one does not pay:
+/// with `-O1` a first start took the same 72 s of processor time and 32 lamps cost
+/// 9 % more in the forward pass, with `-O0` 80 s and 6 % (one round). The driver is
+/// probably left with more to do.
 pub fn options() -> w::BackendOptions {
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut options = w::BackendOptions::from_env_or_default();

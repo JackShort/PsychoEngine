@@ -14,6 +14,7 @@ use crate::kernel::{
     check::Finding,
     doc::JointKind,
     fault::{Fault, Result},
+    follow,
     model::Model,
 };
 use glam::{DQuat, DVec2};
@@ -69,6 +70,9 @@ pub fn strip(model: &Model, part: &str, steps: usize, shot: &Shot, tile: [u32; 2
         return Err(Fault::new("no_joint", format!("`{part}` has no joint. Parts with a joint: {list}."))
             .fix("Name a part with a joint."));
     };
+    // One that follows another moves when that one does.
+    let head = &model.parts[follow::head(&model.parts, model.find(part).unwrap_or(0))];
+    let (part, joint) = (head.name.as_str(), head.joint.as_ref().unwrap_or(joint));
     let steps = steps.clamp(2, 16);
     let (range, whole) = match (joint.limits, joint.kind) {
         (Some(l), _) => (l, false),

@@ -3,7 +3,7 @@
 use super::*;
 use crate::service::{GRANTS, Service};
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A variant with this name panics inside its worker.
 pub(super) const PANIC: &str = "__panic__";
@@ -1027,5 +1027,99 @@ fn a_long_run_goes_on_without_a_replay() -> Result<()> {
     let plain = lab.put("run.step", json!({"run":base,"expectedTick":500,"ticks":20}))?;
     assert_ne!(trial["digest"], plain["digest"]);
     assert_eq!(look(&base)?.0[0]["digest"], plain["digest"]);
+    Ok(())
+}
+/// The identity of a run covers its compiled scripts, and each version of the engine compiles them
+/// in its own form. A run goes on all the same, if the game does.
+#[test]
+fn a_run_goes_on_in_another_version_of_the_engine() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = Db::open(&lab.root.join("game"), "ada")?;
+    // As another version of the engine would have left it.
+    let hand_over = |run: &str, digest: Option<&str>| -> Result<world::Recording> {
+        let data: Vec<u8> = db.sql.query_row("select data from runs where id=?", [run], |r| r.get(0))?;
+        let mut saved: Saved = serde_json::from_slice(&data)?;
+        let r = &mut saved.recording;
+        r.simulation = "0".repeat(64);
+        if let Some(digest) = digest {
+            (r.digest, r.seen) = (digest.into(), digest.into());
+        }
+        r.integrity.clear();
+        r.integrity = world::fingerprint(r);
+        let r = r.clone();
+        db.sql.execute("update runs set data=? where id=?", params![serde_json::to_vec(&saved)?, run])?;
+        Ok(r)
+    };
+    let (whole, run) = (lab.base(90)?, lab.base(60)?);
+    let trial = lab.put("run.fork", json!({"run":run,"expectedTick":60,"tick":30,"experiment":true}))?.text("run")?.to_string();
+    lab.put("run.intervene", json!({"run":trial,"expectedTick":30,"changes":{"gravity":[0,4,0]}}))?;
+    let ahead = lab.put("run.step", json!({"run":trial,"expectedTick":30,"ticks":20}))?;
+
+    hand_over(&trial, None)?;
+    assert_eq!(lab.call("run.inspect", json!({"run":trial}))?["digest"], ahead["digest"]);
+    let recording = hand_over(&run, None)?;
+    assert_eq!(lab.tick(&run)?, 60);
+    let measured = lab.call("run.measure", json!({"run":run,"probes":probes(),"raw":true}))?;
+    assert_eq!(measured["rows"].as_array().map(Vec::len), Some(61));
+    let end = lab.put("run.step", json!({"run":run,"expectedTick":60,"ticks":30}))?;
+    assert_eq!(end["digest"], lab.call("run.inspect", json!({"run":whole}))?["digest"]);
+    // From here on it is a run of this version, and a recording is taken in the same way.
+    assert_eq!(lab.tick(&run)?, 90);
+    let played = lab.put("run.start", json!({"recording":recording,"seat":0}))?;
+    assert_eq!((&played["tick"], &played["digest"]), (&json!(60), &json!(recording.digest)));
+
+    // A player takes only recordings of the build that it plays.
+    let (world, build) = seal(&lab)?;
+    let dir = world.parent().and_then(Path::parent).context("no build")?;
+    assert!(dir.ends_with(&build));
+    let head = db.session("ada", &lab.session)?.head;
+    let fits = fitting(&db, &head, dir, &recording)?.context("it was taken as it is")?;
+    assert_eq!((&fits.digest, &fits.inputs), (&recording.digest, &recording.inputs));
+    assert!(fitting(&db, &head, dir, &fits)?.is_none());
+
+    // Where the same inputs lead elsewhere, it says what to do.
+    let other = hand_over(&run, Some(&"1".repeat(64)))?;
+    for told in [lab.put("run.step", json!({"run":run,"expectedTick":90})), lab.put("run.start", json!({"recording":other,"seat":0}))] {
+        let told = format!("{:#}", told.unwrap_err());
+        assert!(told.contains("another version of the engine") && told.contains("Start a new run"), "{told}");
+    }
+    assert!(fitting(&db, &head, dir, &other).is_err());
+    Ok(())
+}
+#[test]
+fn a_build_of_another_version_of_the_engine_is_refused_in_plain_words() -> Result<()> {
+    let lab = Lab::new()?;
+    lab.alone.set(true);
+    let (world, build) = seal(&lab)?;
+    let run = lab.put("run.start", json!({"build":build}))?.text("run")?.to_string();
+    let db = Db::open(&lab.root.join("game"), "ada")?;
+    crate::jobs::plays_here(&db, &build)?;
+    let head = db.session("ada", &lab.session)?.head;
+    assert_eq!(crate::jobs::newest(&db, &head, || anyhow::bail!("it plays"))?, (build.clone(), None));
+    let orders = world.with_file_name("orders.psbc");
+    let theirs = crate::jobs::by_another_engine(&std::fs::read(&orders)?);
+    std::fs::write(&orders, &theirs)?;
+    let place = world.parent().and_then(Path::parent).context("no build")?.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&place)?)?;
+    manifest["files"]["orders.psbc"]["sha256"] = json!(crate::pack::sha(&theirs));
+    let manifest = serde_json::to_vec(&manifest)?;
+    std::fs::write(&place, &manifest)?;
+    db.sql.execute("update build_seals set manifest_sha256=? where id=?", params![crate::pack::sha(&manifest), build])?;
+    for told in [
+        lab.put("run.start", json!({"build":build})),
+        lab.call("run.inspect", json!({"run":run})),
+        lab.put("qa.playtest", json!({"build":build,"seeds":[1],"ticks":10})),
+        lab.put("export.native", json!({"build":build,"path":"dist/old"})),
+        crate::jobs::plays_here(&db, &build).map(|()| Value::Null),
+    ] {
+        let told = format!("{:#}", told.unwrap_err());
+        assert!(told.contains("another version of the engine") && told.contains("build.create"), "{told}");
+    }
+    // An export that names no build gets a new one, and says so.
+    let (made, told) = crate::jobs::newest(&db, &head, || Ok("made_anew".into()))?;
+    let told = told.context("it says nothing")?;
+    assert!(made == "made_anew" && told.contains(&made) && told.contains(&build), "{told}");
+    // The revision that it was made of plays.
+    lab.put("run.start", json!({}))?;
     Ok(())
 }

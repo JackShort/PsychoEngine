@@ -617,7 +617,7 @@ interface BendPatch {
   /** Seconds. Defaults 0.2 and 0.5. */
   easeIn?:number, easeOut?:number, active?:boolean
 }
-/** `set` adds or changes volumes by ID; an authored BendVolume has its entity's ID. At most 8 at once. */
+/** `set` adds or changes volumes by ID; an authored BendVolume has its entity's ID. At most 4096 at once, 64 of them drawn. */
 interface BendChanges { clear?:boolean, remove?:string[], set?:Record<string,BendPatch> }
 interface GameChanges {
   state?:Data, actors?:Record<string,ActorChange>, actorBatches?:ActorBatch[], joints?:Record<string,JointChange|null>, ui?:Data, debug?:DebugDraw|null, progress?:{sections:ProgressSections},

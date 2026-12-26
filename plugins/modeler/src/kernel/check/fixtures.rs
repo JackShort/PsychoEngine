@@ -108,7 +108,7 @@ pub fn jointed(name: &str, mut solid: Solid, kind: JointKind, axis: DVec3, pivot
     Part {
         parent: Some(0),
         origin: pivot,
-        joint: Some(Joint { kind, axis, limits: Some(limits.map(turn)), pitch: 0., physics: Default::default() }),
+        joint: Some(Joint { kind, axis, limits: Some(limits.map(turn)), pitch: 0., follows: None, physics: Default::default() }),
         ..part(name, solid)
     }
 }

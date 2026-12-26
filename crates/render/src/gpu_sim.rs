@@ -147,12 +147,14 @@ pub trait PresentationSimHandle: w::WasmNotSendSync {
         &mut self,
         model_slot: usize,
         catalog: &art::visual::Catalog,
-        detail_stream: &art::visual::Stream,
+        detail_stream: &mut art::visual::Stream,
         detail_base: u32,
         device: &Device,
         deltas: &Buffer,
     ) -> usize;
     fn is_fitting(&self, model: usize) -> bool;
+    /// True while the strands of the model cannot be drawn yet.
+    fn is_tying(&self, model: usize) -> bool;
     fn fit_fine(&mut self, device: &Device, deltas: &Buffer, offline: bool) -> usize;
     fn has_piece(&self, key: SimPieceKey) -> bool;
     fn piece_dominant_bone(&self, key: SimPieceKey) -> Option<(usize, usize)>;
@@ -337,7 +339,7 @@ impl PresentationSim {
         &mut self,
         model_slot: usize,
         catalog: &art::visual::Catalog,
-        detail_stream: &art::visual::Stream,
+        detail_stream: &mut art::visual::Stream,
         detail_base: u32,
         device: &Device,
         deltas: &Buffer,
@@ -349,6 +351,10 @@ impl PresentationSim {
 
     pub fn is_fitting(&self, model: usize) -> bool {
         self.inner.as_ref().is_some_and(|s| s.is_fitting(model))
+    }
+
+    pub fn is_tying(&self, model: usize) -> bool {
+        self.inner.as_ref().is_some_and(|s| s.is_tying(model))
     }
 
     pub fn fit_fine(&mut self, device: &Device, deltas: &Buffer, offline: bool) -> usize {

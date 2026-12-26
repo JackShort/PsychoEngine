@@ -43,7 +43,9 @@ async function prepare({args,recording,recordingText,shots,folder,resources}) {
     if(!/^levels\/[0-9a-f]{20}\/$/.test(prefix)&&prefix!=='')throw Error('Unknown active scene')
     const optional=k=>resources.includes(prefix+k)?get(prefix+k):new Uint8Array()
     const raw=decode(await get(prefix+'scenery.json'))
-    const staged=await r.prepareLevel(g,destination,raw,await get(prefix+'scenery/foundation.mesh'),
+    const base=await Promise.all(['foundation',...(JSON.parse(raw).pages[0]?.parts??[]).map(part=>part.name)]
+      .map(name=>get(prefix+'scenery/'+name+'.mesh'))).then(async files=>new Uint8Array(await new Blob(files).arrayBuffer()))
+    const staged=await r.prepareLevel(g,destination,raw,base,
       await optional('materials/coarse.mat'),await optional('world.sky'))
     r.commitLevel(g,staged)
     current=destination

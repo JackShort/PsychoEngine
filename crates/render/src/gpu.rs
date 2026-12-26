@@ -230,7 +230,7 @@ fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F
  let gathers=fs==Some("custom_layer_model");
  // Soft shadows add up what each layer takes and at what depth.
  let haze=fs==Some("custom_haze_model");
- let prepass=depth_only||matches!(fs,Some("coverage"|"solid_coverage"));let shaded=matches!(fs,Some("surface"|"model_surface"|"deep_surface"|"living_surface"));let transparent=fs==Some("transparent");
+ let prepass=depth_only||matches!(fs,Some("coverage"|"solid_coverage"));let shaded=matches!(fs,Some("surface"|"model_surface"|"deep_surface"|"living_surface"|"hair_surface"));let transparent=fs==Some("transparent");
  let model=[Some(w::VertexBufferLayout{array_stride:4,step_mode:w::VertexStepMode::Instance,attributes:&MODEL_INSTANCE_ID})];
  let vertex=[Some(w::VertexBufferLayout{array_stride:art::VERTEX_BYTES as u64,step_mode:w::VertexStepMode::Vertex,attributes:&VERTS}),Some(w::VertexBufferLayout{array_stride:80,step_mode:w::VertexStepMode::Instance,attributes:&OBJECT})];
  let targets:Vec<_>=formats.iter().enumerate().map(|(slot,&format)|{

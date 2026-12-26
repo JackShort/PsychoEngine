@@ -25,8 +25,8 @@ pub(super) fn lit_ground(project:&world::Project,run:&world::Run)->bool{
 /// What this game could draw with after its first frame. A game with levels
 /// brings models this world does not have.
 pub(super) fn possible(project:&world::Project,switching:bool)->Kinds{
-    // Few levels have cloth, so its pipelines wait for one: see `expect`.
-    if switching{return Kinds::ALL.without(Kinds::one(Kind::Cloth))}
+    // Few levels have cloth or hair, so their pipelines wait for one: see `expect`.
+    if switching{return Kinds::ALL.without(Kinds::one(Kind::Cloth).union(Kinds::one(Kind::Hair)))}
     let mut kinds=Kinds::default();
     // Any model can fade.
     kinds.add(Kind::Blend,true);
@@ -370,6 +370,7 @@ impl Renderer{
         self.ahead=Needs::of(manifest,project,self.compact);
         kinds.add(Kind::Cloth,self.ahead.sim);
         self.possible.add(Kind::Cloth,self.ahead.sim);
+        self.possible.add(Kind::Hair,kinds.has(Kind::Hair));
         self.first=kinds.shared(self.missing());
         #[cfg(not(target_arch="wasm32"))]
         if let Some(later)=&self.later{later.first.store(self.first.bits(),std::sync::atomic::Ordering::Relaxed);}
@@ -386,11 +387,13 @@ impl Renderer{
     pub fn compiling(&self,what:u32)->bool{
         if !self.live(){return false}
         if what>>GROUP&1!=0&&self.ahead.without(self.known()).firm().any(){return true}
-        if self.missing().shared(Kinds::from_bits(what as u16)).is_empty(){return false}
+        let waits=self.missing().shared(Kinds::from_bits(what as u16));
+        if waits.is_empty(){return false}
         // One that failed is left to the frame that needs it. A thread for
-        // another module is followed by one for this.
+        // another module is followed by one for this, and so is one that was
+        // not asked for all of them.
         #[cfg(not(target_arch="wasm32"))]
-        return self.behind.is_some()||self.later.as_ref().is_none_or(|l|!l.done()||l.module!=self.program.lighting);
+        return self.behind.is_some()||self.later.as_ref().is_none_or(|l|!l.done()||l.module!=self.program.lighting||!waits.without(l.asked).is_empty());
         #[cfg(target_arch="wasm32")]
         true
     }

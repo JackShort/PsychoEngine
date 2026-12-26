@@ -14,9 +14,13 @@ const BRASS:Surface=mat(0xe6b459,METAL);
 const AMBER:Surface=mat(0xffad48,GLOW);
 const MOSS:Surface=mat(0x758432,LEAF);
 pub struct Package{pub index:Manifest,pub pages:Vec<Vec<u8>>,
+ /// The other files of the foundation, as its page lists them.
+ pub parts:Vec<Vec<u8>>,
  /// What a level with baked light keeps where, for `Package::fill`.
  pub room:crate::visual::room::Room}
 impl Package{
+ /// The foundation as a player has it, all its files one after the other.
+ pub fn foundation(&self)->Vec<u8>{std::iter::once(&self.pages[0]).chain(&self.parts).flatten().copied().collect()}
  /// Add the page of baked light, last. It counts one vertex, as pages of
  /// models must, so that no room is kept for more. Without texels a level has the room
  /// and no light yet.
@@ -294,10 +298,21 @@ pub fn cook_lit(project:&Project,meshes:&BTreeMap<String,Mesh>,models:BTreeMap<S
  let clustered=index.visuals.hierarchy.iter().flat_map(|g|g.spans()).map(|s|s[0]).collect::<std::collections::BTreeSet<_>>();
  let packing=std::iter::once((None,&mut base.visuals)).chain(model_pages.iter_mut().map(|(id,page)|(Some(id),page))).collect::<Vec<_>>();
  crate::work::each(packing.into_iter(),|(id,page)|if id.is_some_and(|id|clustered.contains(id)){page.pack_page()}else{page.pack()});
- let mut pages=vec![];
+ let (mut pages,mut parts)=(vec![],vec![]);
  let names=["foundation","arcade","village","copse-north","copse-south","camp","imports","canopy","outcrops"];
  for (id,g) in [(0,base)].into_iter().chain(details){
-    let (page,bytes)=g.encode(id,names[id as usize],id);
+    let (page,bytes)=if id>0{g.encode(id,names[id as usize],id)}else{
+        let visuals=&index.visuals;
+        // The triangles for rays were made last, in the order of the models.
+        let shares=visuals.shares.iter().scan(0,|end,share|{
+            let runs=index.traced.coarse.iter().filter(|c|c.slot==share.slot).flat_map(|c|&c.pieces).filter(|p|p[1]>0);
+            let (from,to)=runs.fold((u32::MAX,*end),|r,p|(r.0.min(p[0]),r.1.max(p[0]+p[1])));
+            let mut share=*share;(share.from[5],share.to[5])=(from.min(to),to);*end=to;
+            Some(share)
+        }).collect::<Vec<_>>();
+        let (page,bytes,files)=g.encode_foundation(&shares,|slot|visuals.models[slot as usize].source.clone());
+        parts=files;(page,bytes)
+    };
     index.pages.push(page);pages.push(bytes);
  }
  let model_pages=model_pages.into_iter().map(|(id,visuals)|(id,Geometry{visuals,..Default::default()})).collect::<Vec<_>>();
@@ -305,7 +320,7 @@ pub fn cook_lit(project:&Project,meshes:&BTreeMap<String,Mesh>,models:BTreeMap<S
     index.pages.push(page);pages.push(bytes);
  }
  crate::work::let_go(model_pages);
- Ok(Package{index,pages,room})
+ Ok(Package{index,pages,parts,room})
 }
 fn proxies(out:&mut Vec<BoxProxy>,m:Mat4,p:&Prop,id:u32,mesh:&Mesh){
  let mut put=|x:f32,y:f32,z:f32,w:f32,h:f32,d:f32,c:u32|{

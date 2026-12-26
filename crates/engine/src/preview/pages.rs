@@ -38,11 +38,11 @@ impl Pages {
     pub fn beside(folder: &Path) -> Self {
         Self(folder.with_file_name(FOLDER))
     }
-    /// The file name of a page that belongs here. The foundation of a scene and the few other
-    /// pages with a fixed name stay with their cook.
+    /// The file name of a page that belongs here. `foundation.mesh` and the few other pages with a
+    /// fixed name stay with their cook.
     pub fn name(file: &str) -> Option<&str> {
         let name = file.rsplit('/').next()?;
-        let digest = name.strip_suffix(".mesh")?;
+        let digest = contents(name.strip_suffix(".mesh")?);
         (digest.len() == 32 && digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(name)
     }
     pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
@@ -83,7 +83,7 @@ impl Pages {
             found.is_some()
         });
         listed && pack::each(&doubtful, |name| {
-            anyhow::ensure!(name.starts_with(&world::digest(&self.read(name)?)[..32]), "changed page {name}");
+            anyhow::ensure!(contents(name).starts_with(&world::digest(&self.read(name)?)[..32]), "changed page {name}");
             Ok(renew(&self.0.join(name))?)
         }).is_ok()
     }
@@ -102,6 +102,10 @@ impl Pages {
             }
         }
     }
+}
+/// What the name of a page says of its contents.
+fn contents(name: &str) -> &str {
+    name.strip_prefix(art::scene::foundation::PREFIX).unwrap_or(name)
 }
 /// Zero for a time that is still to come, so such a page stays.
 fn age(time: SystemTime) -> Duration {
@@ -188,7 +192,9 @@ mod tests {
     fn only_pages_named_by_their_contents_belong_here() {
         let name = "0123456789abcdef0123456789abcdef.mesh";
         assert_eq!(Pages::name(&format!("levels/ab/scenery/{name}")), Some(name));
-        for other in ["scenery/foundation.mesh", "scenery/models-32.mesh", &name[1..], "0123456789ABCDEF0123456789abcdef.mesh", "0123456789abcdef0123456789abcdef.mat"] {
+        let part = format!("foundation-{name}");
+        assert_eq!(Pages::name(&format!("scenery/{part}")), Some(&part[..]));
+        for other in ["scenery/foundation.mesh", "scenery/foundation-.mesh", "scenery/models-32.mesh", &name[1..], "0123456789ABCDEF0123456789abcdef.mesh", "0123456789abcdef0123456789abcdef.mat"] {
             assert_eq!(Pages::name(other), None, "{other}");
         }
     }

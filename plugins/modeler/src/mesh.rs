@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use art::visual::{Imported, ModelVertex, Pose, Stream, tangent};
 use glam::{DAffine3, DMat4, Mat4, Vec2, Vec3, Vec4};
 use pe_importers::model::pipeline::prep::levels::{self, Low};
-use crate::kernel::mesh::{Joint, Mesh, Piece, Set, UvSet};
+use crate::kernel::{mesh::{Joint, Mesh, Piece, Set, UvSet}, solid::Solid};
 use std::collections::{BTreeMap, HashMap};
 
 /// How many levels an asset has. Number 0 is the finest.
@@ -34,6 +34,12 @@ fn pieces(model: &Imported, level: usize) -> (&Stream, Vec<(Vec<u32>, Vec<[u32; 
         })
         .collect();
     (stream, list)
+}
+
+/// A model at rest as it is drawn, welded. The material of a surface is the
+/// number of its piece.
+pub fn solids(model: &Imported) -> Result<Vec<Solid>> {
+    Ok(read(model, 0)?.set.model().parts.iter().map(|p| (*p.solid).clone()).collect())
 }
 
 /// A level of an asset as meshes. All that hangs on one node and one skin is

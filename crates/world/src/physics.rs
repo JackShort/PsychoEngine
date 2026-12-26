@@ -72,6 +72,13 @@ const SLEEP_TICKS: u16 = 36;
 const MAX_SPEED: f32 = 10000.;
 const MAX_SPIN: f32 = 1000.;
 const MAX_POSITION: f32 = 100000.;
+/// A body that falls or flies this far stops there. That leaves room for a
+/// child or a camera beside it before their own limit at `MAX_POSITION`.
+const EDGE: f32 = MAX_POSITION - 1000.;
+/// Whether a body has come so far that it goes no farther.
+pub(crate) fn at_edge(translation: &[f32; 3]) -> bool {
+    translation.iter().any(|x| x.abs() >= EDGE)
+}
 const MAX_FORCE: f32 = 1.0e8;
 const IDENTITY: [f32; 4] = [0., 0., 0., 1.];
 pub(crate) const DEFAULT_CONTACT_HERTZ: f32 = 50.0;
@@ -141,6 +148,19 @@ pub enum Shape {
     },
 }
 
+/// A shape whose error says what to do about a middle it cannot have.
+fn shape<'de, D: serde::Deserializer<'de>>(source: D) -> std::result::Result<Shape, D::Error> {
+    Shape::deserialize(source).map_err(|e| {
+        let text = e.to_string();
+        if !text.starts_with("unknown field `center`") {
+            return e;
+        }
+        serde::de::Error::custom(format!(
+            "{text}. A box, sphere or capsule has its middle at its entity. To hold one elsewhere, put the Body on a child entity with a translation, or write the box as a convex shape. A cylinder and a cone have a `center`"
+        ))
+    })
+}
+
 impl Default for Shape {
     fn default() -> Self {
         Self::Sphere { radius: 0.5 }
@@ -195,6 +215,7 @@ impl Shape {
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Body {
     pub kind: BodyKind,
+    #[serde(deserialize_with = "shape")]
     pub shape: Shape,
     pub enabled: bool,
     pub sensor: bool,
@@ -1570,6 +1591,7 @@ impl Physics {
             solver::step(state, None, Some(watch), terrain, water_y, tick, &moves, &wheels, water)?
         {
             *groups = found;
+            self.0.part_broken();
         }
         Ok(())
     }
@@ -1598,11 +1620,10 @@ impl Physics {
             groups.refresh();
             let done = solver::step(state, Some(groups), Some(watch), terrain, water_y, tick, &moves, &wheels, water)?;
             if let solver::Done::Tick(found) = done {
-                if !self.0.broken_joints.is_empty() {
-                    self.0.forget();
-                } else if let Some(found) = found {
+                if let Some(found) = found {
                     *self.0.parts().1 = Some(found);
                 }
+                self.0.part_broken();
                 return Ok(());
             }
         }

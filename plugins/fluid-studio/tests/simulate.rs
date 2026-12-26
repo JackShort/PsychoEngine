@@ -635,3 +635,50 @@ fn a_film_is_lit_from_the_side_where_its_sun_stands() {
     println!("beside its mirror image {:.2} %, beside itself {:.1} %", mirrored * 100., same * 100.);
     assert!(mirrored < 0.03 && same > 0.2);
 }
+
+/// The floor of a picture is as bright as the fire on it, however thick its gas is
+/// and whatever `detail` does to its edges. A lamp in a game is as strong as the
+/// drawn fire too, so both light their ground alike.
+#[test]
+fn the_floor_gets_the_light_of_the_fire_that_one_sees() {
+    let Some((gpu, _turn)) = card() else { return };
+    let painter = Painter::new(gpu).unwrap();
+    for (smoke, soot, detail) in [(0., 0.002, ""), (0., 1., ""), (0., 1., "\ndetail({ size: 0.3, depth: 0.1 })"), (0.3, 0.1, "")] {
+        let doc = doc(&format!("fluid({{ cell: 0.05 }})\nground()\nsource(\"fire\", sphere(0.2), {{ fuel: 1, heat: 1500 }})\nlook({{ density: 40, stage: \"night\", exposure: 4 }}){detail}"));
+        let block = |hot: f32| {
+            let mut v = Volume { cell: 0.05, turns: [1., 0.], ..Volume::default() };
+            v.places = (0..8).map(|n| [n % 2 - 1, n / 2 % 2, n / 4 - 1]).collect();
+            v.gas = vec![[smoke, hot, 0., soot].map(f16::from_f32); 8 * 512];
+            v.motion = vec![[f16::ZERO; 4]; v.gas.len()];
+            v.drift = vec![[[f16::ZERO; 4]; 2]; v.gas.len() / 8];
+            v.bound();
+            v
+        };
+        let look = |v: &Volume, channel, at, span: f32, elevation| {
+            let camera = Camera { azimuth: 0., elevation, zoom: 1., at: Some(at), span: Some([span; 2]), hide: false, right: false, width: 128, height: 128 };
+            let scene = painter.scene(&doc, v, ([-3., 0., -3.], [3., 3., 3.]), Lamps::of(channel, &camera)).unwrap();
+            let all = painter.numbers(&scene, &camera, channel).unwrap();
+            all.iter().map(|p| f64::from(p[0])).sum::<f64>() / all.len() as f64
+        };
+        // The film's curve backwards, for a small part of the floor beside a line.
+        let floor = |hot| {
+            let y = look(&block(hot), Channel::Beauty, [4.1, 0., 0.3], 0.1, 89.8);
+            let y = if y <= 0.04045 { y / 12.92 } else { ((y + 0.055) / 1.055).powf(2.4) };
+            let (a, b, c) = (2.51 - 2.43 * y, 0.03 - 0.59 * y, -0.14 * y);
+            ((b * b - 4. * a * c).sqrt() - b) / (2. * a) / 4.
+        };
+        let got = floor(1500.) - floor(0.);
+        // Fire is 3 times as bright on this stage as in a film's picture.
+        let sent = 3. * 9. * look(&block(1500.), Channel::Glow, [0., 0.4, 0.], 3., 0.);
+        // Thin fire sends it from everywhere, on average from the middle. Of a thick one
+        // only the side shines, and that is nearer.
+        let spots = (0..64).map(|n| (0.05 + 0.1 * f64::from(n / 8), 0.05 + 0.1 * f64::from(n % 8) - 0.4));
+        let gets = |high: f64, side: f64, ahead: f64| high * ahead / (ahead * ahead + high * high + (side - 0.3f64).powi(2)).powi(2);
+        let thick = spots.map(|(high, side)| gets(high, side, 3.7) / 64.).sum::<f64>();
+        let far = 4.1f64.hypot(0.3);
+        let geometry = if soot + smoke > 0.05 { thick } else { 0.4 / (far * far + 0.16).powf(1.5) };
+        let right = 0.32 / std::f64::consts::PI * sent * geometry;
+        println!("smoke {smoke}, soot {soot}{}: the floor gets {got:.5}, {:+.1} % from {right:.5}", if detail.is_empty() { "" } else { " with detail" }, (got / right - 1.) * 100.);
+        assert!((got / right - 1.).abs() < 0.2);
+    }
+}

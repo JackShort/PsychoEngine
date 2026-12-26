@@ -136,7 +136,7 @@ The relief map takes one more slot (see [what uses them](delivery.md#check-the-a
 
 **Parallax.** The standard profile marches the view through the height field: 8 steps seen head on, up to 32 at a grazing angle, and never more steps than the relief spans pixels. It then traces 8 steps toward the sun and darkens the point by the relief that rises over that ray, softly, so a low sun leaves the shadow of each brick in the joint beside it. The compact profile moves the texture once, by the height under the pixel, and casts no shadow. Neither runs where the whole relief spans less than half a pixel on screen. A view more grazing than 78° moves the texture no further than at 78°. Colour, normal, roughness and metalness are all read at the moved point.
 
-`renderer.report().shading` reports `occlusionMaps` and `parallax` with its `method` (`occlusion`, `offset` or `off`), `steps`, `shadowSteps` and `minimumPx`. A draw switches each off with `shading: {occlusionMaps: false}` or `{parallax: false}`. `graphics.forwardPrograms` in the report, and `metrics.graphics.forwardPrograms` on the presented player, counts opaque pieces by program, `plain`, `deep` and `living`, and lists in `clusters` the programs that draw clustered placements. Each program draws only its own placements from the shared cut.
+`renderer.report().shading` reports `occlusionMaps` and `parallax` with its `method` (`occlusion`, `offset` or `off`), `steps`, `shadowSteps` and `minimumPx`. A draw switches each off with `shading: {occlusionMaps: false}` or `{parallax: false}`. `graphics.forwardPrograms` in the report, and `metrics.graphics.forwardPrograms` on the presented player, counts opaque pieces by program, `plain`, `deep`, `living` and `hair`, and lists in `clusters` the programs that draw clustered placements. Each program draws only its own placements from the shared cut.
 
 ### Limits
 
@@ -298,7 +298,7 @@ The texture must be centred on the iris and laid out so that U and V turn the no
 
 Relief maps, anisotropy, eyes, the two-layer blend, skin's own maps, wrinkle maps and vertex tangents are on in every profile. The standard profile marches parallax and traces its shadow; the compact profile takes the single offset and no shadow. The Mobile profile renders with the compact settings at a lower resolution. Each can be switched off for one draw, as above.
 
-A piece draws with one of three forward programs: `plain`, `deep` for a piece whose colour map has a relief map and for eyes, and `living` for skin and hair. Only `deep` runs the relief, anisotropy, eye and second-layer code; `living` reads skin's relief map and wrinkle maps in its skin branch. Every program keeps one more branch in each lamp's highlight and in each decal a pixel tests, for anisotropy and decal textures. No texture binding was added: a relief map is a slot in the existing material banks, and each forward program still samples the same number of textures, which `cargo test --locked -p render --test material_detail` checks.
+A piece draws with one of four forward programs: `plain`, `deep` for a piece whose colour map has a relief map and for eyes, `living` for skin and `hair` for hair. Only `deep` runs the relief, anisotropy, eye and second-layer code; `living` reads skin's relief map and wrinkle maps. Every program keeps one more branch in each lamp's highlight and in each decal a pixel tests, for anisotropy and decal textures. No texture binding was added: a relief map is a slot in the existing material banks, and each forward program still samples the same number of textures, which `cargo test --locked -p render --test material_detail` checks.
 
 Forward pass time in milliseconds, Apple M3 Max, Chrome 147 on Metal, 1280 by 720, mean of the frames in each run, three runs of each build in alternating order. Both builds draw the shading fixture's two stages as they were before this work, so the frames are the same:
 
@@ -441,7 +441,7 @@ The import report lists `fibreFlow` with `authored`, `fromUv`, `perPixel`, `coll
 
 **Light.** Three paths after Marschner and others (2003): a narrow white highlight shifted towards the root, light passed through the fibre and a broader pigment-tinted glint shifted towards the tip. The sun and every lamp in the cluster each get their own highlight, shadow and falloff. Thin wisps and rims pass more light than a dense card facing the camera. The environment contributes one wide lobe.
 
-Hair shades itself by its thickness in the sun. The shadow map tells how far behind the first surface a point lies, and the light fades over that distance, as a mean over two centimetres to each side. Black hair holds two thirds of the light within 7 mm, pale hair within one to two centimetres, and each colour channel fades on its own, so light that comes through pale hair turns warmer. Another object in the way shades hair like anything else. The fade needs a shadow map with texels under 12 mm. It gives way to the ordinary shadow between 12 and 30 mm, so hair far from the camera looks as before. Lamps still light hair by their ordinary shadows.
+Hair shades itself by its thickness, in the sun and, on the standard profile and in films, under lamps with `shadow: "map"`. The shadow map tells how far behind the first surface a point lies, and the light fades over that distance, as a mean over two centimetres to each side. Black hair holds two thirds of the light within 7 mm, pale hair within one to two centimetres, and each colour channel fades on its own, so light that comes through pale hair turns warmer. Another object in the way shades hair like anything else. The fade needs a shadow map with texels under 12 mm. It gives way to the ordinary shadow between 12 and 30 mm, so hair far from the camera looks as before. Under a lamp with a source the disk is as wide as the lamp's soft shadow where that is wider. Lamps with `shadow: "proxy"` or `"none"` have no map to measure in.
 
 **Coverage.** Hair cards are cutouts and follow [the rules above](#tiling-and-cutouts).
 
@@ -474,7 +474,7 @@ Strands take their colour from the card's texture and stop where its paint does.
 
 The import report lists `groom` with `strands`, `cards` that grew some, `bare` strands dropped for lack of paint, `vertices`, `triangles`, `meanLengthMm`, `widthMm` after `cover` and `pixels`. Strands live in the detailed level and are not in the reduced one. At about a kilobyte a strand they are the larger part of a character's detailed level, so grow them on characters seen in close-up.
 
-The cards always draw and always cast the hair's shadow. Once the hair is `pixels` wide and its detailed level has loaded, strands fade in over the cards across eight frames. They go again below 0.82 of that width. Each strand is a ribbon turned to face the camera, never drawn thinner than a pixel. It is lit as part of its lock: its card's normal says which side the light is on, from any view. A thinner strand covers that share of its pixels by a pattern that changes every frame and settles in the temporal resolve. Nothing of hair changes at play distance.
+The cards always draw and always cast the hair's shadow. Once the hair is `pixels` wide and its detailed level has loaded, strands fade in over the cards across eight frames. Strands first have to find the [guides that carry them](cloth.md#hair-strands-and-their-guides), and the cards draw alone until then. They go again below 0.82 of that width. Each strand is a ribbon turned to face the camera, never drawn thinner than a pixel. It is lit as part of its lock: its card's normal says which side the light is on, from any view. A thinner strand covers that share of its pixels by a pattern that changes every frame and settles in the temporal resolve. Nothing of hair changes at play distance.
 
 `shading.strands:false` on a draw leaves strands out. The compact profile never draws them. `shading.strands` in the renderer's report gives `enabled`, `drawn`, `parts`, `triangles` and `widestPx`.
 
@@ -541,6 +541,16 @@ A material can carry its own settings, so a character keeps its skin and hair wh
 `shading`, `groom`, `wind`, `wetness`, `loadEarly`, `relief` and `heightMm` take the forms that `settings.materials.<name>` takes. Each is used unless the import names the same key for that material, so `"groom":false` in the import settings leaves a carried groom out and keeps the carried shading. Carried settings come before a `shading` set for the whole model. A file of another version, or one with a key this version does not know, is refused by name, so nothing is read by half. The import report lists `carried` with the `version` and the `materials` that supplied something.
 
 [Scattering and cavity maps](#skin) and the regions of [wrinkle maps](#wrinkle-maps) have a place in skin's relief map, the wrinkle maps have slots of their own, and a file carries them all as it carries the rest. The cavity map takes the place of a pore map's occlusion; the fine relief of pores still comes from the tiling noise. A mask over skin for a second layer such as makeup has none: the [two-layer blend](#two-layer-blend) puts its mask in the relief map's green, which skin's wrinkle regions now hold, and the program for skin does not draw a second layer. Paint freckles, lips, scars and cosmetics into the base colour and roughness.
+
+## Clearings
+
+The ground of a scene grows its own grass and flowers. A `Clearing` keeps them out of rectangles that stand and turn with an entity, such as the floor of a house:
+
+```json
+{"op":"component.set","entity":"house","component":"Clearing","value":{"areas":[{"size":[6.4,6]},{"center":[0,4],"size":[2,2]}]}}
+```
+
+`center` and `size` are metres along the entity's own X and Z, and the transform's scale is not applied. The ground keeps its colour there, unlike under `terrain.paths`. Plants placed with `geometry.scatter` or `geometry.pcg` are entities of their own and stay.
 
 ## Bend volumes
 

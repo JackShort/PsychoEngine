@@ -60,6 +60,7 @@ author = ["dep:engine", "dep:anyhow", "dep:sha2"]  # CLI/MCP authoring commands,
 #### Rendering (`render::plugin`)
 
 - **`RenderPlugin` / `RenderPluginInstance`**: Declares which `RenderStage` hook points (`PreCompute`, `VertexDeform`, `PreShadow`, `Opaque`, `SkyAndAtmosphere`, `Water`, `Translucent`, `PostLinear`, `Overlay`) the plugin participates in. Each frame, active instances upload uniforms/buffers from typed simulation state in `prepare(&mut self, gpu: &GpuCtx, sim: Option<&dyn PluginState>, frame: &FrameView)` and record compute/render passes into the shared `wgpu::CommandEncoder` in `encode(&mut self, stage, encoder, ctx: &RenderPassCtx)` using direct zero-copy borrows of core HDR color, depth, motion, shadow, and light cluster resources.
+  - Two optional methods save the card time. `draws_overlay` says whether the plugin draws anything in `Overlay` this frame. If no plugin does, the last pass lays the particles over the picture itself instead of a pass of its own. `stops_particles` says whether particles bounce off what the plugin draws in `Opaque`. If one does, they move only after that stage, and what comes next waits for them.
 
 #### Authoring (`engine::plugin`)
 

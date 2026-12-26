@@ -2,6 +2,8 @@
 
 `runtime.open` starts a development browser on a sealed build. The host connects a private, local inspector to that game’s page and its actual worker. It verifies the original scripts and appends inspection hooks in memory for that browser only. The simulation and renderer use the same Wasm module as the static export. `runtime.list` discovers still-running instances in the project owned by the current actor. Use `runtime.attach` to join one. Opening another instance or playing a route starts a different world.
 
+`runtime.open` also reads every file of the build and compares it with its digest, while the browser starts. It fails if one is damaged. After that, `runtime.preflight` and `runtime.apply` read only the files whose digest differs from the build that runs. Of the others they check that they are there in full length, and the page compares each one that it loads. For a build that no open game was started or changed with, they read everything.
+
 The development observer binds to the worker’s own `player.js` module, even when the renderer starts through a dynamic import. It uses the same game and renderer instances for the full attachment lifetime. The loader regression test checks static and dynamic imports with both renderers. The standalone check independently launches the export and checks that the development controls are absent.
 
 The default attachment is read-only. A host created with `controls:true` also accepts a separate `access:"control"` attachment if the caller has the execute grant. Reads, control requests and direct interventions are distinct. `runtime.input` logs actions with receipts. Only use ordinary key or pointer actions to show what a player can do. A direct node activation, viewport override or injected screen is an experiment. `runtime.detach` releases that attachment and its watches. The game continues. `runtime.close` ends the instance and all its attachments. A hidden idle host expires after 30 minutes by default. Set `idleMs` from 60,000 to 86,400,000 on open.
@@ -105,18 +107,29 @@ Open the game with `editable: true` and `controls: true` and press **F1**. Click
 | **Rotate (R)** | Pull a ring | Left and right about the upright axis, up and down tip it, <kbd>PgUp</kbd> and <kbd>PgDn</kbd> roll it, 15° each |
 | **Scale (T)** | Pull an axis, or the yellow middle for all three | One axis, <kbd>+</kbd> and <kbd>-</kbd> all three, a tenth each |
 
+- **Several objects.** Hold <kbd>Shift</kbd> and click to add or leave out one. Or pull a frame over the picture: it takes the objects that lie wholly inside. <kbd>Shift</kbd> adds them to those already chosen. Up to 256 objects move, turn and scale together around their common middle, and what hangs on one of them follows it. **Frame (F)** brings them all into view.
+- **By name.** <kbd>/</kbd> goes to the **Find** box. <kbd>Enter</kbd> chooses every object whose name or ID has these words. <kbd>Ctrl</kbd>+<kbd>A</kbd> takes all that lie wholly in the picture.
+- **Copy and delete.** <kbd>Ctrl</kbd>+<kbd>D</kbd> puts copies beside the objects and chooses them. Or hold <kbd>Alt</kbd> while you let go of a handle of Move: the objects stay and copies go where you pulled. <kbd>Del</kbd> removes them. What hangs on an object is copied or removed with it.
+- **Undo and redo.** <kbd>Ctrl</kbd>+<kbd>Z</kbd> takes back the last change made in this editor, <kbd>Ctrl</kbd>+<kbd>Y</kbd> or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> does it again. Each change is one step, however many objects it has. Later work of an agent stays. If both changed the same thing, the change is kept and a notice says why. With none of its own changes left, undo goes back through the history of the branch.
+- **Together with an agent.** If somebody else has changed another part of an object meanwhile, both changes stay. If they moved it too, your place counts and the line of the history ends with `after somebody else had moved it`. Undo then brings back their place. If they removed it, nothing is written, a notice names it, and the picture shows the newest state.
+- **Place from a list.** <kbd>P</kbd> lists the models and prefabs of the project. Choose one, and an outline of its size follows the mouse over the ground and over other objects. Its white edge is the side of +Z. Click to put it there, or hold <kbd>Shift</kbd> to put down several. <kbd>R</kbd> turns it by 15°. **Along the slope (O)** makes it lean with the surface. With the keyboard, <kbd>Down</kbd> goes from the search to the list and <kbd>Enter</kbd> puts the model in the middle of the picture.
 - **Steps.** Hold <kbd>Ctrl</kbd> (or <kbd>⌘</kbd>) while you pull to move and scale by tenths and to turn by 15°. With the arrow keys, <kbd>Shift</kbd> makes a step larger and <kbd>Alt</kbd> smaller.
+- **Grid (B).** Choose its size next to the tools. Moved and placed objects then stand on its lines with their own point, for several objects that of the first one. An arrow key goes to the next line.
+- **Edges (V).** While you pull or place an object, its sides and its middle line up with those of an object up to 3 m away, and a blue line shows where. <kbd>Ctrl</kbd> with an arrow key moves up to the next object.
+- **To the ground (End).** Sets each object down on what is below its middle: the ground, or the top of the box around another object. A room counts as such a box, so its floor isn't found.
 - **Numbers.** Type into the panel. They are the ones the project stores: without a parent, Y counts from the ground, and with one, everything counts from the parent.
 - **Axes.** Move and rotate use the axes of the world. **Own axes (L)** uses those of the object. Scaling always does.
 - **Without a mouse.** <kbd>N</kbd> chooses the next object and <kbd>Shift</kbd>+<kbd>N</kbd> the one before. Presses in a row become one change, after a short pause or with <kbd>Enter</kbd>. <kbd>Tab</kbd> reaches every button and number. <kbd>Escape</kbd> gives up a pull, arrow steps or a typed number.
 
 While you pull, a yellow outline shows where the object will stand. When you let go, the change goes through `scene.patch` like an agent's. It is a revision with a line that says what was done, such as `Moved Desk 1 (desk-1) by 2 m along X`, so `revision.list` tells an agent what a hand has changed. If the running game can't take the change, the project gives it back.
 
+In a large scene it takes seconds until a change is in the picture. The outline stays dashed for so long, and the objects can be moved on meanwhile. The project gets every change at once, and the game then shows the newest state.
+
 If physics or a script has moved an object, its handles stand where the picture shows it, and a change stores that place too. A body that physics drives keeps its place in the running game until the game starts again.
 
-`runtime.selection` tells an agent about the hand as well. `hand.objects` are the ones chosen, `hand.handles` says where on the page each handle is, and `hand.busy` stays true until the last change is in the picture.
+`runtime.selection` tells an agent about the hand as well. `hand.objects` are the ones chosen, `hand.handles` says where on the page each handle is, `hand.busy` stays true until the last change is in the picture, and `hand.notice` is the last line the editor has shown, with `error` if something went wrong.
 
-The arithmetic is in `tools/live/hand.mjs`, the handles and keys are in `tools/live/handles.mjs`. Verified by [the arithmetic](../tests/unit/hand.test.mjs), [the broker](../tests/unit/studio-broker.test.mjs) and [a mouse and a keyboard in a live game](../tests/e2e/hand-editing.test.mjs).
+The arithmetic is in `tools/live/hand.mjs`, the handles and keys are in `tools/live/handles.mjs`, and the list is in `tools/live/place.mjs`. Verified by [the arithmetic](../tests/unit/hand.test.mjs), [the broker](../tests/unit/studio-broker.test.mjs) and [a mouse and a keyboard in a live game](../tests/e2e/hand-editing.test.mjs).
 
 ## Studio Activity Feed, Diff & One-Click Revert
 

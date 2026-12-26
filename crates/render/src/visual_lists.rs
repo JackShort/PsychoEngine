@@ -54,6 +54,8 @@ pub(super) struct Env<'a> {
     /// whether its simulated meshes are being fitted. Empty if there is nothing.
     pub simulated: &'a [bool],
     pub fitting: &'a [bool],
+    /// By model, whether its strands are still being tied to its cards.
+    pub tying: &'a [bool],
 }
 /// The actor that a part belongs to.
 pub(super) struct Who<'a> {
@@ -768,7 +770,7 @@ impl Lists {
                 }
             }
             let limit = model.strand_pixels * if part.tress > 0. { 0.82 } else { 1. };
-            let wanted = env.strands && part.high && wide >= limit;
+            let wanted = env.strands && part.high && wide >= limit && !env.tying.get(part.slot).is_some_and(|&t| t);
             part.tress = strand_fade(part.tress, wanted, reset);
             self.stats.strand_px = self.stats.strand_px.max(wide);
         } else {
@@ -891,6 +893,7 @@ impl Lists {
         custom: Option<&CustomMaterials>,
         part: &mut Part,
         model: &Model,
+        gpu: &SourceModel,
         i: usize,
         sent: rest::Sent,
     ) {
@@ -996,6 +999,7 @@ impl Lists {
                     reach: if made.clear { reach.center().extend(reach.radius()) } else { Vec4::ZERO },
                     half: Vec3::ZERO,
                     boxed: 0,
+                    faces: solid_glass(&object) && gpu.volume[i].bodies.len() == 1,
                 };
                 self.stats.families[made.family] += 1;
                 if made.strand {
@@ -1009,9 +1013,50 @@ impl Lists {
                     self.stats.flesh = self.stats.flesh.max(crate::skin::reach(made.weight, now.view.px, nearest.max(0.05)));
                 }
                 let mut used_cluster = false;
+                // Glass of several bodies draws them by themselves while
+                // they are large enough to be told apart.
+                let bodies = &gpu.volume[i].bodies;
+                let wide = || 2. * b.radius() * now.view.px / (bc.distance(now.view.eye) - b.radius()).max(0.05);
+                let apart = now.sight.filter(|_| {
+                    made.clear
+                        && made.family == 2
+                        && bodies.len() > 1
+                        && !part.high
+                        && object.custom_mat[0] == 0
+                        && piece.skin.is_none()
+                        && morph == 0
+                        && !has_pres_sim
+                        && !both_sides()
+                        && wide() > BODY_PX * (bodies.len() as f32).sqrt()
+                });
+                if made.clear {
+                    let list = if part.viewmodel {
+                        &mut self.viewmodel_transparent
+                    } else if object.custom_mat[0] != 0 && object.custom_mat[2] & crate::materials::custom::ON_SURFACE != 0 {
+                        self.stats.surface_layers += 1;
+                        &mut self.surface_layers
+                    } else {
+                        &mut self.transparent
+                    };
+                    if let Some(sight) = apart {
+                        for body in bodies {
+                            let (object, middle) = body_of(&object, body, made.flat, sight);
+                            list.push(Pending {
+                                start: gpu.base.unwrap_or(0) + body.first,
+                                count: body.count,
+                                distance: sorted_at(middle.distance_squared(now.view.eye), part.sort_offset + who.sort_offset),
+                                object: self.objects.len() as u32,
+                                faces: solid_glass(&object),
+                                ..item
+                            });
+                            self.objects.push(object);
+                        }
+                    } else {
+                        list.push(item);
+                    }
+                }
                 if part.viewmodel {
                     if made.clear {
-                        self.viewmodel_transparent.push(item);
                         self.stats.viewmodel_transparent += 1;
                         self.stats.transparent += 1;
                         self.stats.transparent_triangles += count as usize / 3;
@@ -1024,12 +1069,6 @@ impl Lists {
                         self.viewmodel_opaque.push(item);
                     }
                 } else if made.clear {
-                    if object.custom_mat[0] != 0 && object.custom_mat[2] & crate::materials::custom::ON_SURFACE != 0 {
-                        self.surface_layers.push(item);
-                        self.stats.surface_layers += 1;
-                    } else {
-                        self.transparent.push(item);
-                    }
                     self.stats.transparent += 1;
                     self.stats.transparent_triangles += count as usize / 3;
                     self.stats.refractive += usize::from(glass);
@@ -1157,6 +1196,7 @@ impl Lists {
                         reach: reach.center().extend(radius),
                         half: reach.half(),
                         boxed: 0,
+                        faces: false,
                     });
                 }
                 if env.sun.is_none() {
@@ -1276,6 +1316,7 @@ impl Lists {
                         reach: reach.center().extend(radius),
                         half: reach.half(),
                         boxed: 0,
+                        faces: false,
                     };
                     if piece_dynamic {
                         if piece_non_wind_dynamic {
@@ -1543,7 +1584,7 @@ impl Group {
                     }
                     let Some(made) = row.made else { continue };
                     match now.sent(env, made, row.bounds, row.reach, *world) {
-                        Some(sent) => self.lists.piece(env, &who, now, custom, part, model, i, sent),
+                        Some(sent) => self.lists.piece(env, &who, now, custom, part, model, &models[part.slot], i, sent),
                         None => self.lists.stats.culled += 1,
                     }
                 }

@@ -272,6 +272,33 @@ fn duplicate_models_keep_one_geometry_and_stable_preorder_slots() {
     page.indices.pop();
     assert!(paged.models[slot].validate_page(page, false).is_err());
 
+    // Glass on such a page has the triangles of each of its bodies in one run.
+    let mut windows = Stream::default();
+    for k in 0..15 {
+        let v = shape::build(&visual(json!({"kind":"box"}))).unwrap().stream;
+        let first = windows.vertices.len() as u32;
+        windows.vertices.extend(v.vertices.iter().map(|p| ModelVertex { pos: [p.pos[0] + 3. * k as f32, p.pos[1], p.pos[2]], ..*p }));
+        windows.indices.extend(v.indices.iter().map(|i| first + i));
+    }
+    let count = windows.indices.len() / 15;
+    let (all, triangles) = (windows.indices.clone(), count / 3);
+    windows.indices = (0..triangles).flat_map(|t| (0..15).map(move |k| k * triangles + t)).flat_map(|t| all[t * 3..][..3].to_vec()).collect();
+    let mut piece = Piece::measure(&windows, 0).unwrap();
+    piece.material.shading = Some(serde_json::from_value(json!({"family":"glass"})).unwrap());
+    let model = Model { source: "windows".into(), pieces: vec![piece], ..Default::default() };
+    let windows = Imported { model, stream: windows, ..Default::default() };
+    assert_eq!(bodies::split(&windows.stream.vertices, &windows.stream.indices).unwrap().1.len(), all.len());
+    let mut q = p.clone();
+    let asset = json!({"format":"model","digest":"abc","source":"windows.glb","license":"fixture"});
+    q.assets.insert("windows".into(), serde_json::from_value(asset).unwrap());
+    let house = json!({"id":"house","name":"H","components":{"Visual":{"kind":"model","asset":"windows"}}});
+    q.scene.entities.push(serde_json::from_value(house).unwrap());
+    let models = BTreeMap::from([("windows".to_string(), windows)]);
+    let (pages, _) = compile_lit(&q, &BTreeMap::new(), models, &mut Catalog::default(), &mut Stream::default(), p.scene.entities.len(), &crate::work::Bare, None).unwrap();
+    let page = &pages[&FIRST_DETAIL];
+    let (found, order) = bodies::split(&page.vertices, &page.indices).unwrap();
+    assert!(order.is_empty() && found.iter().map(|b| (b.first as usize, b.count as usize)).eq((0..15).map(|k| (k * count, count))), "{found:?}");
+
     // Trailing slots become models that streamed cells share. Copies count
     // against the same limits, and posed ones give way until they fit.
     let mut streamed = Catalog { slots: catalog.slots.clone(), ..Default::default() };

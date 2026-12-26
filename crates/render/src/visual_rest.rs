@@ -36,7 +36,7 @@ pub(super) struct Look {
 impl Look {
     /// `None` for an actor with an animation.
     pub fn new(root: &Root, state: &world::Presentation, parent: Mat4, driven: bool) -> Option<Self> {
-        state.animation.is_none().then(|| Self {
+        (state.animation.is_none() && state.staged.is_none()).then(|| Self {
             parent,
             tag: root.tag,
             tint: state.tint,
@@ -112,6 +112,8 @@ pub(super) struct Made {
     pub clear: bool,
     /// Gathers in the map of soft shadows.
     pub haze: bool,
+    /// Glass whose thin panes may draw one side for both.
+    pub flat: bool,
     pub foliage: bool,
     pub strand: bool,
     pub slab: bool,

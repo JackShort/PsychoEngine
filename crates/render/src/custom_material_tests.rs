@@ -3879,7 +3879,8 @@ fn gpu_geometry_that_draws_once_looks_the_same() {
         let level = crate::Level { base: base.clone(), coarse: None };
         let mut r = crate::Renderer::open_headless(&game, &manifest, false, SIZE, SIZE, 1.0, false, None, None, None, level).unwrap();
         for _ in 0..4 {
-            assert!(r.draw(&game, r#"{"eye":[2.2,1.4,3.0],"target":[-0.1,-0.1,0.3],"fov":46,"jitter":false}"#).unwrap());
+            // A mirrored ray meets the next bump or misses it, and the least change of a slope decides.
+            assert!(r.draw(&game, r#"{"eye":[2.2,1.4,3.0],"target":[-0.1,-0.1,0.3],"fov":46,"jitter":false,"shading":{"meshTracing":false}}"#).unwrap());
             let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
         }
         assert_eq!(r.test_noting(), once);
@@ -3943,57 +3944,62 @@ fn gpu_leaving_out_hidden_pieces_changes_no_pixel() {
         project.scene.entities.push(serde_json::from_value(entity).unwrap());
     }
     let manifest_text = serde_json::to_string(&manifest).unwrap();
-    let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
-    let mut shots = vec![];
-    for hide in [false, true] {
-        let level = crate::Level { base: base.clone(), coarse: None };
-        let mut r = crate::Renderer::open_headless(&game, &manifest_text, false, 96, 96, 1.0, false, None, None, None, level).expect("open_headless");
-        let (mut frames, mut least, mut late) = (vec![], u64::MAX, 0);
-        for n in 0..120 {
-            let (eye, target) = match n {
-                // Around the side, where the wall hides nothing, and back again.
-                60..70 => ([9., 1., 2.], [0., 0., -2.]),
-                // Once around in 14 frames.
-                80..94 => {
-                    let turn = (n - 80) as f32 / 14. * TAU;
-                    ([0., 0.5, 5.], [5. * turn.sin(), 0.5, 5. - 5. * turn.cos()])
+    // Air behind the wall is left out too and starts anew where it comes into sight.
+    for fog in [0., 0.6] {
+        project.game.environment.fog = fog;
+        let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let mut shots = vec![];
+        for hide in [false, true] {
+            let level = crate::Level { base: base.clone(), coarse: None };
+            let mut r = crate::Renderer::open_headless(&game, &manifest_text, false, 96, 96, 1.0, false, None, None, None, level).expect("open_headless");
+            let (mut frames, mut least, mut late) = (vec![], u64::MAX, 0);
+            for n in 0..120 {
+                let (eye, target) = match n {
+                    // Around the side, where the wall hides nothing, and back again.
+                    60..70 => ([9., 1., 2.], [0., 0., -2.]),
+                    // Once around in 14 frames.
+                    80..94 => {
+                        let turn = (n - 80) as f32 / 14. * TAU;
+                        ([0., 0.5, 5.], [5. * turn.sin(), 0.5, 5. - 5. * turn.cos()])
+                    }
+                    // Close past the wall in long steps, so that whole balls come into sight at once.
+                    100..120 => {
+                        let x = (n - 110) as f32 * 1.1;
+                        ([x, 0., 2.], [x, 0., -20.])
+                    }
+                    _ => ([0., 0.5, 5.], [0., 0., 0.]),
+                };
+                if n == 96 {
+                    r.resize(144, 80, 1., None, None);
                 }
-                // Close past the wall in long steps, so that whole balls come into sight at once.
-                100..120 => {
-                    let x = (n - 110) as f32 * 1.1;
-                    ([x, 0., 2.], [x, 0., -20.])
+                let view = json!({"eye": eye, "target": target, "fov": 70, "sun": [0.3, 0.5, 0.8], "strength": 3, "jitter": false, "clusterDepth": hide});
+                assert!(r.draw(&game, &view.to_string()).expect("draw"));
+                let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
+                let report: Value = serde_json::from_str(&r.report()).unwrap();
+                let behind = report.pointer("/geometry/visuals/behind").unwrap_or_else(|| panic!("no report of hidden pieces: {:?}", report.as_object().unwrap().keys())).clone();
+                assert!(hide || behind["active"] == false, "{behind}");
+                if n > 100 {
+                    late += behind["late"].as_u64().unwrap();
                 }
-                _ => ([0., 0.5, 5.], [0., 0., 0.]),
-            };
-            if n == 96 {
-                r.resize(144, 80, 1., None, None);
+                if (40..60).contains(&n) {
+                    least = least.min(behind["triangles"].as_u64().unwrap());
+                }
+                let [width, height] = if n < 96 { [96, 96] } else { [144, 80] };
+                frames.push(crate::render::native::wait(Some(&r.device), r.resolved_pixels(0, 0, width, height)).unwrap());
             }
-            let view = json!({"eye": eye, "target": target, "fov": 70, "sun": [0.3, 0.5, 0.8], "strength": 3, "jitter": false, "clusterDepth": hide});
-            assert!(r.draw(&game, &view.to_string()).expect("draw"));
-            let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
-            let report: Value = serde_json::from_str(&r.report()).unwrap();
-            let behind = report.pointer("/geometry/visuals/behind").unwrap_or_else(|| panic!("no report of hidden pieces: {:?}", report.as_object().unwrap().keys())).clone();
-            assert!(hide || behind["active"] == false, "{behind}");
-            if n > 100 {
-                late += behind["late"].as_u64().unwrap();
+            if hide {
+                assert!(least > 1_000_000, "{least} triangles were left out at rest");
+                assert!(late > 0, "nothing came into sight");
             }
-            if (40..60).contains(&n) {
-                least = least.min(behind["triangles"].as_u64().unwrap());
-            }
-            let [width, height] = if n < 96 { [96, 96] } else { [144, 80] };
-            frames.push(crate::render::native::wait(Some(&r.device), r.resolved_pixels(0, 0, width, height)).unwrap());
+            shots.push(frames);
         }
-        if hide {
-            assert!(least > 1_000_000, "{least} triangles were left out at rest");
-            assert!(late > 0, "nothing came into sight");
+        let [all, some] = &shots[..] else { unreachable!() };
+        for (n, (a, b)) in all.iter().zip(some).enumerate() {
+            let most = a.iter().zip(b).map(|(a, b)| (a - b).abs() / (a + 0.01)).fold(0., f32::max);
+            let wrong = a.chunks(3).zip(b.chunks(3)).filter(|(a, b)| a != b).count();
+            assert!(if fog == 0. { wrong == 0 } else { most < 0.02 }, "{wrong} pixels differ in frame {n} by up to {most} with {fog} of fog");
+            assert!(a.iter().any(|v| *v > 0.01), "frame {n} is black");
         }
-        shots.push(frames);
-    }
-    let [all, some] = &shots[..] else { unreachable!() };
-    for (n, (a, b)) in all.iter().zip(some).enumerate() {
-        let wrong = a.chunks(3).zip(b.chunks(3)).filter(|(a, b)| a != b).count();
-        assert_eq!(wrong, 0, "{wrong} pixels differ in frame {n}");
-        assert!(a.iter().any(|v| *v > 0.01), "frame {n} is black");
     }
 }
 
@@ -4698,7 +4704,7 @@ fn a_piece_with_a_program_is_kept_until_its_parameters_change() {
         // From the 24th frame on both actors move.
         let moves = frame >= 24;
         shown.translation[0] = if moves { frame as f32 * 0.001 } else { 0. };
-        // Rows of its own are given out anew in every frame.
+        // Rows of its own are given out once and stay.
         if frame == 48 {
             shown.materials = BTreeMap::from([("*".into(), world::MaterialOverride {
                 params: BTreeMap::from([("tint".into(), color_spec("#00ffff").default)]),
@@ -4731,7 +4737,7 @@ fn a_piece_with_a_program_is_kept_until_its_parameters_change() {
         let ready = |p: &Planner| p.roots.iter().flat_map(|r| &r.parts).flat_map(|p| p.rest.iter().flat_map(|k| &k.rows)).filter(|r| r.ready).count();
         assert_eq!((ready(&kept), ready(&anew)), (if [0, 4].contains(&frame) || moves { 0 } else { 2 }, 0), "frame {frame}");
         let painted = |p: &Planner| p.roots.iter().flat_map(|r| &r.parts).map(|p| p.paints.known()).sum::<usize>();
-        assert_eq!((painted(&kept), painted(&anew)), (if moves && frame != 28 && frame < 48 { 2 } else { 0 }, 0), "frame {frame}");
+        assert_eq!((painted(&kept), painted(&anew)), (if moves && frame != 28 && frame != 48 { 2 } else { 0 }, 0), "frame {frame}");
         slots.push(custom.resolve_slot("second", None, |_| 0).unwrap()[1]);
     }
     assert!(slots[8] == slots[0] && slots[16] != slots[8], "{slots:?}");

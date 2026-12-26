@@ -488,6 +488,8 @@ impl ParticleHost for VfxParticleHost {
 }
 
 #[cfg(test)]
+mod laid_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use naga::valid::{Capabilities, ValidationFlags, Validator};

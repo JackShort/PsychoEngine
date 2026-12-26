@@ -249,7 +249,7 @@ return await call("film.resume", { plan, requestKey: ctx.task + "/resume" })
 
 Use `job.status` or `job.wait` with the job ID. After interruption or a space failure, retain the plan directory and call `film.resume` with the plan ID and a fresh request key. The engine replays and verifies the take, validates checksums and sample schedules, skips intact outputs and repairs the missing passes. A committed PCM mix with matching input identity and checksums is reused. This avoids tiny platform-dependent rounding changes from an unnecessary second Web Audio evaluation. If the build or renderer changed, restore the pinned runtime or make another plan.
 
-During a job, `progress` includes `phase`, frame number, pass name, zero-based pass index, sample count and completed frame and pass counts. A failed film job preserves its latest status under `error.lastProgress` when available. Use `job.cancel` to stop work. An in-flight draw may finish before the worker observes cancellation.
+During a job, `progress` includes `phase`, frame number, pass name, zero-based pass index, sample count and completed frame and pass counts. A failed film job preserves its latest status under `error.lastProgress` when available. Use `job.cancel` to stop work. An in-flight draw may finish before the worker observes cancellation. The engine writes one pass while the next is drawn, so `frame` can be ahead of the completed count, and a film that stops still commits the frame it has drawn.
 
 After each complete pass the worker atomically writes a private checkpoint at `pending/NNNNNN.json`. Its digest binds the plan, frame, previous frame receipt for that number, saved sample and pass set. Resume rejects a stale checkpoint, rechecks every candidate image hash and regenerates any pass whose sample schedule changed. A new frame appears in `frames/` after all its passes succeed. The result's `recoveredPasses` count is the subset of `reusedPasses` salvaged from interrupted frames. `reusedPasses + renderedPasses` equals `passesProcessed`. Checkpoint metadata is disposable after commit.
 
@@ -323,6 +323,8 @@ The delivery receipt records decoder delay handling. With audio it also contains
 * On macOS, MP4 defaults to AVFoundation with H.264 and AAC when no alternative FFmpeg path is configured. This adapter requires the Swift command-line tool and access to the system codecs.
 * `adapter: "ffmpeg"` uses an optional local FFmpeg and ffprobe installation, and MP4 defaults to it on Windows and Linux. The engine finds both programs on `PATH`, or in `ENGINE_FFMPEG` and `ENGINE_FFPROBE` when the host operator sets them. An engine that was running before FFmpeg was installed keeps its old `PATH` until it restarts. The adapter checks encoders before use. No project script supplies shell flags.
 * `tests/e2e/film_delivery.py` delivers a short film with sound as MP4 and WebM through FFmpeg.
+* `tests/e2e/whole_film.py` films a flash and a click of the same tick and measures how far apart they are in the movies. It also compares colors, the interface and the seams of a film made in pieces, and cancels films halfway.
+* On Windows, a program that shows a movie can keep it from being replaced. `film.encode` then says so before it encodes.
 * Encoder absence leaves the frame and audio sequences available for inspection and delivery. A movie is an additional file. It is never the replay source.
 
 ## Local review page

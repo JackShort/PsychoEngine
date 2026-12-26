@@ -45,14 +45,16 @@ impl Catalog {
         if self.models.iter().all(|m| m.mesh_id.is_empty()) {
             return Ok(());
         }
-        let mut next = 0;
+        let mut next = 0u32;
         let mut vertices = 0usize;
         let own: Vec<_> = self.models.iter().filter(|m| m.page.is_none()).collect();
         for (i, m) in own.iter().enumerate() {
-            if m.mesh_id.is_empty() || m.vertex_base != next {
+            // A large model has whole groups of vertices, which its last one fills up.
+            let border = next.next_multiple_of(pack::GROUP as u32);
+            if m.mesh_id.is_empty() || m.vertex_base != next && m.vertex_base != border {
                 return Err("missing or overlapping visual vertex range".into());
             }
-            next += m.vertex_count;
+            next = m.vertex_base + m.vertex_count;
             vertices = vertices.saturating_add(m.detail_vertex_count as usize);
             let start = m.pieces[0].first as usize;
             let end = own
@@ -65,7 +67,7 @@ impl Catalog {
                 return Err("visual vertex index escapes its model".into());
             }
         }
-        if next as usize != stream.vertices.len()
+        if ![next as usize, (next as usize).next_multiple_of(pack::GROUP)].contains(&stream.vertices.len())
             || vertices.saturating_add(next as usize) > ADDRESS_LIMIT
         {
             return Err("incomplete or excessive visual vertex ranges".into());

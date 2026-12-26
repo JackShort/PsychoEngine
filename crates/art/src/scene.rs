@@ -4,6 +4,10 @@ use bytemuck::{Pod,Zeroable};
 use std::collections::BTreeMap;
 use world::Project;
 
+pub mod foundation;
+/// The first word of a page.
+const MAGIC:u32=0x41525431;
+
 /// Boxes a level may give to bounce light.
 pub const MAX_PROXIES:usize=262_144;
 
@@ -191,7 +195,18 @@ impl Manifest{
     /// The names of all pages, each once. Two pages with the same contents have one name.
     pub fn page_names(&self)->Vec<&str>{
         let mut seen=std::collections::BTreeSet::new();
-        self.pages.iter().map(|page|page.name.as_str()).filter(|name|seen.insert(*name)).collect()
+        self.pages.iter().flat_map(|page|std::iter::once(&page.name).chain(page.parts.iter().map(|part|&part.name)))
+            .map(|name|name.as_str()).filter(|name|seen.insert(*name)).collect()
+    }
+    /// The names of the files that `Geometry::decode_for` takes for the first page, in their order.
+    pub fn foundation(&self)->impl Iterator<Item=&str>{
+        self.pages.first().into_iter().flat_map(|page|std::iter::once(page.name.as_str()).chain(page.parts.iter().map(|part|part.name.as_str())))
+    }
+    /// The other files of the foundation that a `scenery.json` lists.
+    pub fn parts(scenery:&[u8])->Option<Vec<foundation::Part>>{
+        #[derive(Deserialize,Default)]struct Row{#[serde(default)]parts:Vec<foundation::Part>}
+        #[derive(Deserialize)]struct Rows{#[serde(default)]pages:Vec<Row>}
+        Some(serde_json::from_slice::<Rows>(scenery).ok()?.pages.into_iter().next().unwrap_or_default().parts)
     }
     /// Number and digest of every page that a `scenery.json` lists.
     pub fn listed(scenery:&[u8])->Option<Vec<(u32,String)>>{
@@ -209,12 +224,23 @@ pub struct Page{
  /// Blocks of packed vertices, see `visual::pack`. Zero in a build that was made before they were packed.
  #[serde(default,skip_serializing_if="zero")]pub visual_blocks:u32,
  pub cluster_count:u32,pub bytes:usize,pub sphere:[f32;4],pub priority:u32,
+ /// The other files of the foundation, in the order of their names. What is said of its models
+ /// counts them, while the digest and the bytes are those of `foundation.mesh`.
+ #[serde(default,skip_serializing_if="Vec::is_empty")]pub parts:Vec<foundation::Part>,
 }
 
 impl Page{
     /// A page whose name says what is in it. Two pages with the same contents
     /// share one file, and `scenery.json` tells which numbers stand for it.
     pub fn by_contents(mut self)->Self{self.name=self.digest[..32].into();self}
+    /// Bytes of all its files.
+    pub fn size(&self)->usize{self.bytes+self.parts.iter().map(|part|part.bytes).sum::<usize>()}
+    /// What `Geometry::decode_for` takes. `file` reads one by its name, without folder and ending.
+    pub fn read<E>(&self,mut file:impl FnMut(&str)->Result<Vec<u8>,E>)->Result<Vec<u8>,E>{
+        let mut out=file(&self.name)?;
+        for part in &self.parts{out.append(&mut file(&part.name)?)}
+        Ok(out)
+    }
     /// Blocks of vertices and words of indices that its models need on the
     /// graphics card. `clustered` for a page of the hierarchy.
     pub fn room(&self,clustered:bool)->[u32;2]{
@@ -256,19 +282,20 @@ impl Geometry{
  /// The number of the page is only in the list. In the file it would change with
  /// every page more or less in the models before it, and the file with it.
  pub fn encode(&self,id:u32,name:&str,priority:u32)->(Page,Vec<u8>){
-    let header=[0x41525431,0,self.mesh.verts.len()as u32,self.mesh.indices.len()as u32,self.clusters.len()as u32];
+    let header=[MAGIC,0,self.mesh.verts.len()as u32,self.mesh.indices.len()as u32,self.clusters.len()as u32];
     let mut buf=Vec::with_capacity(20+self.size());
     buf.extend_from_slice(bytemuck::cast_slice(&header));
     buf.extend_from_slice(bytemuck::cast_slice(&self.mesh.verts));
     buf.extend_from_slice(bytemuck::cast_slice(&self.mesh.indices));
     buf.extend_from_slice(bytemuck::cast_slice(&self.clusters));
     self.visuals.write(&mut buf);
-    let page=Page{id,name:name.into(),visual_vertices:self.visuals.vertices.len()as u32,visual_indices:self.visuals.indices.len()as u32,visual_blocks:self.visuals.blocks()as u32,digest:world::digest(&buf),vertex_count:header[2],index_count:header[3],cluster_count:header[4],sphere:self.mesh.bounds(),bytes:buf.len(),priority};
+    let page=Page{id,name:name.into(),visual_vertices:self.visuals.vertices.len()as u32,visual_indices:self.visuals.indices.len()as u32,visual_blocks:self.visuals.blocks()as u32,digest:world::digest(&buf),vertex_count:header[2],index_count:header[3],cluster_count:header[4],sphere:self.mesh.bounds(),bytes:buf.len(),priority,parts:vec![]};
     (page,buf)
  }
  pub fn decode(page:&Page,bytes:&[u8])->Result<Self,String>{
     Self::decode_for(page,bytes,false)
  }
+ /// `bytes` is the file of the page. For the foundation the files of its parts come after it.
  pub fn decode_for(page:&Page,bytes:&[u8],native:bool)->Result<Self,String>{
     fn list<T:Pod>(input:&mut &[u8],count:u32)->Result<Vec<T>,String>{
         let bytes=(count as usize).checked_mul(std::mem::size_of::<T>()).ok_or("range")?;
@@ -276,15 +303,17 @@ impl Geometry{
         let mut v=vec![T::zeroed();count as usize];
         bytemuck::cast_slice_mut::<T,u8>(&mut v).copy_from_slice(data);*input=rest;Ok(v)
     }
-    if bytes.len()!=page.bytes||world::digest(bytes)!=page.digest{return Err(format!("invalid geometry page {}",page.id))}
+    let files=bytes.len().checked_sub(page.parts.iter().map(|p|p.bytes).sum());
+    let (bytes,parts)=bytes.split_at_checked(page.bytes).filter(|_|files==Some(page.bytes)).ok_or_else(||format!("invalid geometry page {}",page.id))?;
+    if world::digest(bytes)!=page.digest{return Err(format!("invalid geometry page {}",page.id))}
     let mut cursor=bytes;
     let header=list::<u32>(&mut cursor,5)?;
     // The digest says that this is the page of the list. Older builds have its number here too.
-    if header[1]!=0&&header[1]!=page.id||[header[0],header[2],header[3],header[4]]!=[0x41525431,page.vertex_count,page.index_count,page.cluster_count]{return Err("invalid art header".into())}
+    if header[1]!=0&&header[1]!=page.id||[header[0],header[2],header[3],header[4]]!=[MAGIC,page.vertex_count,page.index_count,page.cluster_count]{return Err("invalid art header".into())}
     let verts=list::<Vertex>(&mut cursor,header[2])?;
     let indices=list::<u32>(&mut cursor,header[3])?;
     let clusters=list::<Cluster>(&mut cursor,header[4])?;
-    let visuals=crate::visual::Stream::read_for(cursor,native)?;
+    let visuals=if page.parts.is_empty(){crate::visual::Stream::read_for(cursor,native)?}else{foundation::whole(page,cursor,parts,native)?};
     if visuals.blocks()!=page.visual_blocks as usize||visuals.vertices.len()!=page.visual_vertices as usize||visuals.indices.len()!=page.visual_indices as usize||indices.iter().any(|i|*i>=header[2])||clusters.iter().any(|c|
         !c.valid_range(page.id,header[3])||c.sphere.iter().any(|v|!v.is_finite()))||
         // A page with optional suffixes is packed in draw order. Check

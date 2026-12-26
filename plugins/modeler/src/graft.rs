@@ -57,6 +57,12 @@ pub fn roots(p: &mut doc::Part) -> Vec<&mut u32> {
     out.extend(p.colliders.iter_mut().filter_map(|c| c.node.as_mut()));
     out
 }
+/// A joint moves on its own when what it follows is not there.
+pub fn only(p: &mut doc::Part, there: impl Fn(&str) -> bool) {
+    if let Some(j) = &mut p.joint {
+        j.follows = j.follows.take().filter(|f| there(&f.joint) && f.keeps.as_ref().is_none_or(|k| there(k)));
+    }
+}
 /// Whether everything the document refers to is there, and before its user. A
 /// recipe's own result is. One that was stored may have been edited by hand.
 pub fn whole(doc: &Doc) -> Result<()> {
@@ -129,6 +135,7 @@ pub fn extract(source: &Doc, parts: &[String]) -> Result<Doc> {
         p.parent = p.parent.filter(|n| parts.contains(n));
         // Without both of its ends it stays where it stands.
         p.reach = p.reach.filter(|r| p.parent.is_some() && parts.contains(&r.on));
+        only(&mut p, |n| parts.iter().any(|p| p == n));
         open.extend(roots(&mut p).into_iter().map(|i| *i));
         p.touches.retain(|n| parts.contains(n));
         picked.push(p);
@@ -216,10 +223,14 @@ pub fn graft(into: &mut Doc, piece: &Doc) -> Result<()> {
         part.parent = slot.parent.clone();
         part.touches = slot.touches.clone();
         part.reach = slot.reach.clone();
+        if let (Some(j), Some(s)) = (&mut part.joint, &slot.joint) {
+            j.follows = s.follows.clone();
+        }
         *slot = part;
     } else {
         part.parent = part.parent.filter(|p| known.contains(p));
         part.reach = part.reach.filter(|r| part.parent.is_some() && known.contains(&r.on));
+        only(&mut part, |n| known.iter().any(|p| p == n));
         into.parts.push(part);
     }
     Ok(())

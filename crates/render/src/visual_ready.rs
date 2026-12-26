@@ -36,17 +36,21 @@ pub(super) struct Names {
     entity: u32,
     part: u32,
     asset: u32,
+    /// Whether it is the actor's own model, which a running sequence can pose.
+    primary: bool,
 }
 impl Names {
     /// Without joint layers in the game nobody asks for the names.
-    pub fn new(joints: Option<(&History, f32)>, root: &str, part: u32, model: &Model) -> Self {
+    pub fn new(joints: Option<(&History, f32)>, root: &str, part: &Part, model: &Model) -> Self {
         use world::plugin::entity_key as key;
-        joints.map_or_else(Self::default, |_| Self { entity: key(root), part, asset: key(&model.source) })
+        let names = joints.map_or_else(Self::default, |_| Self { entity: key(root), part: part.part_key, asset: key(&model.source), ..Default::default() });
+        Self { primary: part.primary, ..names }
     }
-    pub fn blend(self, joints: Option<(&History, f32)>) -> Blend<'_> {
-        joints
+    pub fn blend<'a>(self, joints: Option<(&'a History, f32)>, state: &'a Presentation) -> Blend<'a> {
+        let blend = joints
             .map(|(history, alpha)| history.blend(self.entity, self.part, self.asset, alpha))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if self.primary { blend.staged(state) } else { blend }
     }
 }
 
@@ -204,7 +208,7 @@ impl Ready {
                     if root.parts[i].keeps(&root.beat) {
                         continue;
                     }
-                    let names = Names::new(joints, &root.id, root.parts[i].part_key, model);
+                    let names = Names::new(joints, &root.id, &root.parts[i], model);
                     let part = &mut root.parts[i];
                     let (clip, animation, looping, _) = placement::select(
                         &model.rig, &stand.state, direct, stand.driven, part.primary, part.clip, part.looping,
@@ -228,7 +232,7 @@ impl Ready {
                         pose: Pose::default(),
                         made: Made { stats: PoseStats::default(), clock: None, reused: false },
                     };
-                    work.source = models[part.slot].samples.clips.plan(&model.rig, &work.playback(&stand.state), names.blend(joints));
+                    work.source = models[part.slot].samples.clips.plan(&model.rig, &work.playback(&stand.state), names.blend(joints, &stand.state));
                     if work.source.evaluates() {
                         self.weight += weight(&model.rig, animation);
                     }
@@ -244,7 +248,7 @@ impl Ready {
             if work.source.evaluates() {
                 let state = &actors[work.actor].stand.as_ref().expect("nobody has read it yet").state;
                 work.made.stats = catalog.models[work.slot].rig.controlled_staged(
-                    keys, work.playback(state), &mut work.pose, work.names.blend(joints),
+                    keys, work.playback(state), &mut work.pose, work.names.blend(joints, state),
                 );
             }
         };
@@ -381,7 +385,14 @@ mod tests {
         })).unwrap();
         history.direct("actor1", &turned);
 
-        let mut run = |threads: usize, least: usize, directed: bool| {
+        // Who turns the joint of an actor in every other frame.
+        #[derive(Clone, Copy, PartialEq)]
+        enum By {
+            Nobody,
+            Film,
+            Cutscene,
+        }
+        let mut run = |threads: usize, least: usize, by: By| {
             g.keys.clone_from(&keys);
             let mut plan = Planner::new(&p, &m, &mut g).unwrap();
             plan.shadow_keys = Some(vec![]);
@@ -389,11 +400,15 @@ mod tests {
             let mut frames = vec![];
             for frame in 0..24 {
                 let view = View { px: 700., ..camera() };
-                let joints = (directed && frame % 2 == 0).then_some((&history, 0.5));
+                let joints = (by == By::Film && frame % 2 == 0).then_some((&history, 0.5));
                 let mut asked = vec![];
                 with_threads(threads, || plan.extract(&m.visuals, &view, frame as f32 / 60., frame == 0 || frame == 17, true, 40, joints, |id| {
                     asked.push(id.to_owned());
-                    Some(state(id[5..].parse().unwrap(), frame))
+                    let mut state = state(id[5..].parse().unwrap(), frame);
+                    if by == By::Cutscene && frame % 2 == 0 && id == "actor1" {
+                        state.staged = Some(Box::new(turned.clone()));
+                    }
+                    Some(state)
                 }));
                 let s = &plan.stats;
                 let counts = [s.sampled, s.reused, s.shared_palettes, s.logical_joints, s.fades, s.layers, s.look, s.ik, s.missing_clips, s.unresolved, s.skinned];
@@ -409,17 +424,21 @@ mod tests {
             }
             frames
         };
-        let alone = run(1, 0, true);
+        let alone = run(1, 0, By::Film);
         let total = |k: usize| alone.iter().map(|f| f.2[k]).sum::<usize>();
         assert!((0..11).all(|k| total(k) > 0), "{:?}", (0..11).map(total).collect::<Vec<_>>());
         for threads in [2, 3, 8, 24] {
-            for (frame, (a, b)) in alone.iter().zip(run(threads, 0, true)).enumerate() {
+            for (frame, (a, b)) in alone.iter().zip(run(threads, 0, By::Film)).enumerate() {
                 assert!(*a == b, "frame {frame} differs on {threads} threads");
             }
         }
         // With little to pose the loop does it all, as in a browser.
-        assert!(alone == run(8, usize::MAX, true));
-        assert!(alone[0] != run(1, 0, false)[0], "the turned joint shows");
+        assert!(alone == run(8, usize::MAX, By::Film));
+        assert!(alone[0] != run(1, 0, By::Nobody)[0], "the turned joint shows");
+        // A running game poses as a film does.
+        for (threads, least) in [(1, 0), (8, 0), (1, usize::MAX)] {
+            assert!(alone == run(threads, least, By::Cutscene));
+        }
 
         // Steps between two pictures leave no trace in the second one.
         let mut pictures = |threads: usize, steps: bool| {

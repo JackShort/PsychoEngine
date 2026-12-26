@@ -34,9 +34,10 @@ pub(crate) const SW_MAX_TRIS: u32 = 512;
 pub(crate) const FOLIAGE_DENSE_TRI_PX: f32 = 6.0;
 /// Lighting timer pair index for the VisBuffer compute rasterizer + unpack passes.
 pub(crate) const VIS_TIMING_PAIR: usize = 11;
-/// Bounded workgroup stride for portable direct compute dispatch (matches
-/// `VIS_RASTER_WORKGROUPS` in `vis_raster.wgsl`, avoiding `dispatchWorkgroupsIndirect`
-/// which hits Dawn's `ImmediateAddressSpace` validation error on Chrome 147).
+/// Workgroups of the two rasterizer passes, which take the clusters of the
+/// queue in strides of this (matches `VIS_RASTER_WORKGROUPS` in
+/// `vis_raster.wgsl`). The unpack pass dispatches from `resolve_args`, so that
+/// it is left out where the queue is empty.
 pub(crate) const VIS_RASTER_WORKGROUPS: u32 = 512;
 
 pub(crate) struct VisPrograms {

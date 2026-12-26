@@ -20,7 +20,7 @@ part("knob", sphere(0.015).at([0.25, 0.4, -0.236]), { parent: door, material: ma
 pe --session "$SID" model.build --base "$REV" --id cupboard --path recipes/cupboard.js --key cupboard-1
 ```
 
-Read `pe guide model` for the way to work and `pe guide "model api"` for every function. Smaller topics are `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading`, `model coats`, `model checks`, `model levels`, `model baking` and `model workflow`. `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` and `model creatures` give sizes and methods for one type of thing. `model examples` lists the finished recipes in [`plugins/modeler/recipes`](../plugins/modeler/recipes), and `model example rifle` reads one. The function list has one source, [`plugins/modeler/recipes/API.md`](../plugins/modeler/recipes/API.md), which also belongs to the recipe language.
+Read `pe guide model` for the way to work and `pe guide "model api"` for every function. Smaller topics are `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading`, `model coats`, `model checks`, `model lint`, `model levels`, `model baking` and `model workflow`. `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` and `model creatures` give sizes and methods for one type of thing. `model examples` lists the finished recipes in [`plugins/modeler/recipes`](../plugins/modeler/recipes), and `model example rifle` reads one. The function list has one source, [`plugins/modeler/recipes/API.md`](../plugins/modeler/recipes/API.md), which also belongs to the recipe language.
 
 ## Build
 
@@ -149,6 +149,28 @@ The ordinary pictures come from a quick renderer inside the modeler. `look: "gam
 
 `reference: {"path":"assets/photo.png","camera":{…}}` then draws the model through that camera at the photograph's frame, beside the photograph, half and half with it, and as two outlines. With `look: "game"` on `model.inspect` the game's renderer draws it. `overlap`, `outline` and `worst` count only what lies inside the frame, so a photograph of a part of the thing works. They need an even background. Without one the pictures come alone.
 
+## Faults of a whole scene
+
+The checks of a build look at one model. `scene.lint` looks at everything in a scene together, imported models and primitives too, and measures the surfaces that the game draws. `scene.audit` ([scene queries](scene-queries.md)) measures the colliders, so a scene wants both.
+
+| Kind | What it says |
+| --- | --- |
+| `moving` | Something goes into another thing during a run: how deep, where, from which tick to which |
+| `inside` | A body that is not fixed stands in something at rest |
+| `floats`, `buried` | A thing hangs just above what is under it and touches nothing, or most of it is under the ground |
+| `flicker` | Two surfaces lie in one plane, look the same way and can be seen from the floor |
+| `hidden` | A thing lies in another as a whole |
+| `dark` | A lamp stands inside something, its light ends within 5 cm, or nothing is near enough to be lit |
+| `texture` | A picture without coordinates, or pulled to more than eight times its length over a fifth of the surface |
+| `near` | Something passes another thing with a smaller gap than `near` allows |
+| `built` | Fixed things that stand in each other. They are counted, and listed when you ask with `kinds`. |
+| `collider` | How far a collider stands out of what is drawn, or falls short of it. Only when asked for in `kinds`. |
+| `coarse` | A model with less than an eighth of the texels per metre of the solid things beside it. Only when asked for in `kinds`. |
+
+Without a `run` it looks at the scene at rest. With one it looks at `ticks: [from, to, step]` of it. `allow` names pairs that are meant, `pictures: true` draws the worst pairs from outside and cut open, and `limit` says how many findings come back. `save: "monday"` keeps the findings in the project's `.engine` folder, and `against: "monday"` then tells only new and worse ones and counts those that are solved.
+
+`scene.lint` never says that a scene is free of faults. It does not know whether two fixed things are meant to cross, so it only counts them. It measures a character with bones in the pose it was modeled in, leaves out what changes its size during a run, and does not read cutscenes. Three million triangles in distinct shapes and two million pairs of triangles for each two things are the most it looks at. The answer names what was over that, in `left` and `givenUp`.
+
 ## Joints and physics
 
 `place` puts a model in the scene:
@@ -178,6 +200,32 @@ A placed model stands on the ground of its own level. Every body is put at the h
 A joint that gravity would move out of the modelled pose holds itself with friction, like the arm of a desk lamp or the barrel of a gun. The answer lists it as `holds`, with the torque or force it takes to move it. A level slider rubs with 0.3 of its weight, so that it stays where it is left. A door on upright hinges, a sign that hangs and a lid that rests on its stop stay free. Any `motorSpeed`, `maxTorque`, `maxForce` or `spring` in `physics` replaces this, and `physics:{maxTorque:0}` leaves the joint loose. A heavy part far out on a chain of joints can still creep, because the solver only approximates such a load. Give that joint a `spring` with a `rest`, or raise `game.play.physics.iterations`.
 
 A standing body collides as it looks: with its own mesh up to 4,000 triangles, and above that with a simpler one that stays within 2 cm. Parts with a `collider` use those shapes instead. They may overlap, and openings between them stay open. A moving body uses boxes, cylinders and hulls for each part, or what `collider` asks for. A part whose hull would fill a cab or a room is split into several. Bodies of one placement share a `group`, so they never push each other: the joints hold them, and limits stop them. Physics wants the pieces of one moving body apart and at most 16 of them, so what two pieces share is cut from one, and above 16 the pieces that fill the least space between them become one hull. When that closes open space, or a collider fills the inside of its part, `notices` names the parts, the size and what to change. Weight is volume times a density, taking parts as solid. The density comes from the project's own material if the part wears one, then from the preset, then from a word in the material's name: `material("hull", "steel")` weighs 7800 kg/m³, and so does `darkSteel`. Several materials on one part count by the area they cover. `paint` is only a coat, so the name decides, and what nothing tells about weighs 700 like wood. The answer has the `kilograms` of each body and in `weighs` what they come from, heaviest first. A recipe draws sheet metal as a thick solid, so for something hollow state the weight of the real thing: `part("door", shape, { mass: 32 })`. That is in kilograms at the size it was modelled, it goes before the density, and a scaled placement scales it by volume too. `weighs` then says `stated`. When 300 kg or more of thick metal in a loose body was taken as solid, `notices` asks once whether that is meant. A `Body.mass` set in the scene goes before both and stays when the model is placed again. Joints, springs and brakes are chosen for the weight. The check `tips_over`, which finds a model whose centre of mass is outside its base, weighs the parts the same way, before anything is placed.
+
+The ground of a scene grows its own grass, which would stand in the rooms of a house. A fixed model with a floor of 1 m² or more, no higher than 35 cm above the ground, gets a [`Clearing`](materials.md#clearings) of up to 32 rectangles in the shape of that floor. It moves with the entity, and placing again keeps one that you wrote or took away.
+
+### Joints that move together
+
+A lever and the board it lifts, two leaves of a door, gears, a scissor lift, steering rods and folding legs have one value between them. The joint that others go by is an ordinary one. Each of the others says which it `follows`, and by how much:
+
+```js
+const frame = part("frame", box(2.2, 0.1, 0.1).at([0, 2.25, 0]))
+const leaf = box(0.99, 2.15, 0.04)
+const left = part("left", leaf.at([-0.5, 1.125, 0]), { parent: frame, joint: hinge({ axis: "y", at: [-0.98, 1.1, -0.02], limits: [0, 100] }) })
+part("right", leaf.at([0.5, 1.125, 0]), { parent: frame, joint: hinge({ axis: "y", at: [0.98, 1.1, -0.02], follows: { joint: left, times: -1 } }) })
+```
+
+| `follows` | Where the joint is |
+| --- | --- |
+| `left` or `{joint:left}` | at the same value |
+| `{joint:left, times:-1}` | that many of its own degrees or metres for each of the other's |
+| `{joint:cam, values:[[0,0],[180,0.04],[360,0]]}` | on straight lines through pairs of the other's value and its own |
+| `{joint:lever, keeps:"link"}` | where the part `link` with a `reach` keeps the length it has at rest |
+
+The last is a linkage in the sense of mechanics: with a hinge on both sides a four-bar linkage, with a slider a crank and piston. While the recipe is built, the loop is solved in steps of half a degree or a 400th of the way, from rest outward, so it stays on the branch in which it was modelled. The result is stored as a smooth curve of up to 96 points, which the length of the link tests to 0.05 mm. A leader that goes further than the link allows is an error with the value where it ends (`follow_reach`), and so is a loop that is in line at rest and could go either way (`follow_either`).
+
+The limits of a joint that follows come from the one that leads. The checks move the whole linkage as one, and so do the pictures, `pose`, clips and exports. An exported file has no such links: the motion is sampled into the clips, and `extras.joint.follows` of the node says how the joints belong together.
+
+In a scene each part keeps its body and its joint, and the script `linkage` on the model's root drives the motors of the joints that follow. It aims for where they should be at the end of the tick, and corrects what is left. It runs only while one of those bodies moves. The motors are strong enough for 50 times the weight they carry. **It works one way**: what follows never pushes back. A blow against the right leaf does not move the left one, and a load on a deck does not weigh on the arm that leads.
 
 ### Parts that reach between two others
 

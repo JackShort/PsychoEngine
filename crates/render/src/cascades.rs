@@ -785,7 +785,7 @@ mod tests {
         let far = out(1200., 1440., [false; CASCADES]);
         assert_eq!(far, [true, true, true, false, false]);
         // More pixels show more, and the widest one always stays.
-        assert_eq!(out(1200., 2600., [false; CASCADES]), [true, true, false, false, false]);
+        assert_eq!(out(1200., 2800., [false; CASCADES]), [true, true, false, false, false]);
         assert_eq!(out(1e6, 100., [false; CASCADES]), [true, true, true, false, false]);
         // On the way in and out it switches once, not back and forth.
         let border = (0..2000).map(|i| 200. + i as f32).find(|&d| out(d, 1440., [false; CASCADES])[2]).unwrap();

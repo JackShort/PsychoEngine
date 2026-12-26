@@ -297,6 +297,13 @@ fn emit_by(dir:&Path,name:&str,data:&[u8],startup:bool,options:ExportOptions,wri
 pub fn export(p:&Project,dest:&Path)->Result<Value>{
    export_for(p,&std::env::current_dir()?,dest)
 }
+/// Refuse a web player that can't run the scripts that this engine compiles.
+fn runs(player:&[u8])->Result<()>{
+   match crate::desktop::misfit(player){
+      None=>Ok(()),
+      Some(why)=>bail!("the web player in target/client {why}. Build both with ./scripts/build.sh"),
+   }
+}
 pub fn frontend()->Result<BTreeMap<String,Vec<u8>>>{
    let home=root();let web=home.join("web");let client=home.join("target/client");
    ensure!(client.join("player_bg.wasm").is_file(),"missing WebAssembly player, run scripts/wasm.sh web");
@@ -305,6 +312,7 @@ pub fn frontend()->Result<BTreeMap<String,Vec<u8>>>{
    for file in ["player.js","player_bg.wasm"]{
       files.insert(file.to_string(),fs::read(client.join(file))?);
    }
+   runs(&files["player_bg.wasm"])?;
    for entry in fs::read_dir(&web)?{
       let e=entry?;let name=e.file_name().to_string_lossy().to_string();
       if name=="network.mjs"||name=="network-render.mjs"{continue}
@@ -391,6 +399,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    let index:art::scene::Manifest=super::project::cooked(temp,"scenery.json")?;
    let conventional=crate::importers::clusters_warning(p,&files)?;
    let unlit=crate::baked_light::warning(p,project_dir)?;
+   let layers=crate::browser_layers::warning(p,project_dir,files.iter().filter(|f|crate::browser_layers::wants(f.0)).map(|(name,data)|(name.as_str(),data)))?;
    if !index.materials.is_empty(){
       files.insert("materials/coarse.mat".into(),fs::read(temp.join("materials/coarse.mat"))?);
       for layer in &index.materials{for name in layer.streamed_files(){
@@ -436,7 +445,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
        if entry.is_file(){ensure!(sha(&fs::read(&entry)?)==old["entry"]["sha256"],"index.html changed outside the build, export to a fresh path")}
    }
    let mut catalog=BTreeMap::new();let mut initial_bytes=0;let mut deferred_bytes=0;let mut savings=0;let mut direct_savings=0;let mut compressed_only_files=0u64;
-   let startup=|name:&str|name!=NOTICES&&name!="background.sky"&&!(planar&&(name=="scenery.json"||name=="world.sky"||name.starts_with("scenery/")||name.starts_with("materials/")))&&(!name.starts_with("scenery/")||name=="scenery/foundation.mesh")&&(!name.starts_with("materials/")||name=="materials/coarse.mat")&&!name.starts_with("audio/")&&!name.starts_with("levels/")&&!name.starts_with("stream/");
+   let startup=|name:&str|name!=NOTICES&&name!="background.sky"&&!(planar&&(name=="scenery.json"||name=="world.sky"||name.starts_with("scenery/")||name.starts_with("materials/")))&&(!name.starts_with("scenery/")||name.starts_with("scenery/foundation"))&&(!name.starts_with("materials/")||name=="materials/coarse.mat")&&!name.starts_with("audio/")&&!name.starts_with("levels/")&&!name.starts_with("stream/");
    let adopted=reuse.adopt(dest,&folder,&list,startup)?;
    // What the earlier build has and could not lend is tried once more, one by one.
    // The rest is made on all threads and reaches the drive together.
@@ -497,7 +506,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
        out["compressedOnlyFiles"]=json!(compressed_only_files);
        if let Some(limit)=options.max_file_bytes{out["maxFileBytes"]=json!(limit);}
    }
-   let warnings=crowded.map(|report|report.warning()).into_iter().chain(conventional).chain(unlit).collect::<Vec<_>>();
+   let warnings=crowded.map(|report|report.warning()).into_iter().chain(layers).chain(conventional).chain(unlit).collect::<Vec<_>>();
    if !warnings.is_empty(){out["warnings"]=json!(warnings);}
    Ok(out)
 }
@@ -555,12 +564,18 @@ pub fn copy_export_with_options(src:&Path,dest:&Path,options:ExportOptions)->Res
    Ok((verify(dest)?,compressed_only_files))
 }
 pub fn verify(dest:&Path)->Result<Value>{
-    verify_layout(dest,None,true)
+    verify_layout(dest,None,true,None)
 }
 /// The same without the gzip and Brotli copies, for a reader of the originals alone. Unpacking
 /// the copies again takes most of the time of `verify`.
 pub fn verify_originals(dest:&Path)->Result<Value>{
-    verify_layout(dest,None,false)
+    verify_layout(dest,None,false,None)
+}
+/// `verify` for a build that takes the place of one whose files were all checked. It reads what
+/// differs from `checked`, the manifest of that one. A file with the same digest only has to be
+/// there in its full length, so whoever loads such a file checks it as well.
+pub fn verify_beside(dest:&Path,checked:&Value)->Result<Value>{
+    verify_layout(dest,None,true,Some(checked))
 }
 /// The explicit export opt-in for the presentation-only debug draw pass.
 pub fn debug_draw_requested(args:&Value)->Result<bool>{
@@ -587,7 +602,7 @@ pub fn mark_debug_draw(dest:&Path,max_file_bytes:Option<u64>)->Result<Value>{
 /// and Brotli file remains mandatory. Never use this for sealing or serving.
 pub fn verify_hosted(dest: &Path, options: ExportOptions) -> Result<Value> {
     options.validate()?;
-    verify_layout(dest, Some(options), true)
+    verify_layout(dest, Some(options), true, None)
 }
 
 #[derive(Default)]
@@ -624,7 +639,7 @@ impl Distribution {
         Ok(Some(size))
     }
 }
-fn verify_layout(dest:&Path, hosted:Option<ExportOptions>, copies:bool)->Result<Value>{
+fn verify_layout(dest:&Path, hosted:Option<ExportOptions>, copies:bool, checked:Option<&Value>)->Result<Value>{
    let mut layout=Distribution{limit:hosted.and_then(|o|o.max_file_bytes),..Default::default()};
    let manifest:Value=super::project::json_file(local(dest,"manifest.json")?)?;
    ensure!(manifest["kind"]=="local-webgpu","unrecognized export");
@@ -645,6 +660,11 @@ fn verify_layout(dest:&Path, hosted:Option<ExportOptions>, copies:bool)->Result<
    }
    for required in ["main.mjs","runtime.mjs","player.js","player_bg.wasm","world.json","orders.psbc","scenery.json","scenery/foundation.mesh"]{
       ensure!(entries.contains_key(required),"build is missing {required}")
+   }
+   let scenery=read_logical(&local(dest,&folder)?,"scenery.json",entries.get("scenery.json"))?;
+   for part in art::scene::Manifest::parts(&scenery).unwrap_or_default(){
+      let file=format!("scenery/{}.mesh",part.name);
+      ensure!(entries.contains_key(&file),"build is missing {file} with the geometry of {}",part.models.join(", "));
    }
    if entries.values().any(|item|item["brotli"]["only"]==1){
       ensure!(entries.contains_key("transfer.mjs"),"compressed-only export requires transfer.mjs");
@@ -676,6 +696,13 @@ fn verify_layout(dest:&Path, hosted:Option<ExportOptions>, copies:bool)->Result<
            return Ok(layout);
        }
        ensure!(item["brotli"].get("only").is_none(),"invalid compressed-only flag: {name}");
+       let same=checked.zip(name.strip_prefix(&folder).and_then(|n|n.strip_prefix('/')))
+           .map(|(old,short)|&old["files"][short]).is_some_and(|old|old["sha256"].is_string()&&old["sha256"]==item["sha256"]&&old["bytes"]==item["bytes"]);
+       if same{
+           let found=fs::symlink_metadata(dest.join(name)).with_context(||format!("cannot read build file {name}"))?;
+           ensure!(found.is_file()&&item["bytes"]==found.len(),"digest mismatch: {name}");
+           return Ok(layout);
+       }
        let path=local(dest,name)?;
        let original=fs::read(&path).with_context(||format!("cannot read build file {name}"))?;
        layout.record(name,original.len())?;
@@ -1013,6 +1040,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_web_player_of_another_version_is_not_packed() {
+        let mark = world::SCRIPT_MARK.as_bytes();
+        let player = |mark: &[u8]| [b"\0asm data ".as_slice(), mark, b" more"].concat();
+        super::runs(&player(mark)).unwrap();
+        let none = "before players named the scripts";
+        for (other, says) in [(b"pe-script-modules:0123456789abcdef".as_slice(), "different versions"), (b"".as_slice(), none)] {
+            let told = super::runs(&player(other)).unwrap_err().to_string();
+            assert!(told.contains(says) && told.contains("scripts/build.sh"), "{told}");
+        }
+    }
+    #[test]
     fn work_on_many_files_keeps_their_order_and_reports_the_first_failure() {
         let items: Vec<usize> = (0..1000).collect();
         assert_eq!(each(&items, |&i| Ok(i * 2)).unwrap(), items.iter().map(|i| i * 2).collect::<Vec<_>>());
@@ -1228,8 +1266,9 @@ mod tests {
             ("player_bg.wasm", &wasm_bytes, true),
             ("world.json", br#"{"game":{},"scene":{"entities":[]}}"#, true),
             ("orders.psbc", b"psbc", true),
-            ("scenery.json", br#"{"pages":[],"materials":[],"actors":[]}"#, true),
+            ("scenery.json", br#"{"pages":[{"parts":[{"name":"foundation-aa","bytes":100000,"models":["tower"],"at":[]}]}],"materials":[],"actors":[]}"#, true),
             ("scenery/foundation.mesh", &small_mesh, true),
+            ("scenery/foundation-aa.mesh", &big_mesh[..100_000], true),
             ("scenery/bunker.mesh", &big_mesh, false),
             (NOTICES, b"Third-party notices\n", false),
         ];
@@ -1296,6 +1335,10 @@ mod tests {
         fs::create_dir_all(&app)?;
         export_native(&desktop, &app, &player, &NativeOptions::default())?;
         assert_eq!(fs::read(app.join("content/scenery/bunker.mesh"))?, big_mesh);
+        let mut without = native.clone();
+        without["files"].as_object_mut().unwrap().remove("scenery/foundation-aa.mesh");
+        let error = seal(&without).unwrap_err().to_string();
+        assert!(error.contains("scenery/foundation-aa.mesh") && error.contains("tower"), "{error}");
         // A build for browsers can't leave them out, and a changed file is found.
         native["target"] = json!("any");
         assert!(seal(&native).unwrap_err().to_string().contains("gzip digest"));
@@ -1307,14 +1350,15 @@ mod tests {
         fs::create_dir_all(&broken)?;
         assert!(export_native(&desktop, &broken, &player, &NativeOptions::default()).unwrap_err().to_string().contains("differs from the build"));
 
-        // 1. Threshold mode: only the deferred 120 KiB bunker mesh exceeds 60 KiB.
+        // 1. Threshold mode: only the deferred 120 KiB bunker mesh and the 100 KiB of the tower exceed 60 KiB.
         fs::create_dir_all(&capped)?;
         let (capped_proof, converted) = copy_export_with_options(
             &full,
             &capped,
             ExportOptions { compressed_only: false, max_file_bytes: Some(60_000), ..Default::default() },
         )?;
-        assert_eq!(converted, 1);
+        assert_eq!(converted, 2);
+        assert!(capped.join(format!("{folder}/scenery/foundation-aa.mesh.br")).is_file());
         assert_eq!(capped_proof["build"], build);
         let capped_manifest: Value = crate::project::json_file(capped.join("manifest.json"))?;
         let bunker = &capped_manifest["files"]["scenery/bunker.mesh"];
@@ -1344,8 +1388,8 @@ mod tests {
             &all_compressed,
             ExportOptions { compressed_only: true, max_file_bytes: None, ..Default::default() },
         )?;
-        assert_eq!(all_converted, 3);
-        for key in ["player_bg.wasm", "scenery/foundation.mesh", "scenery/bunker.mesh"] {
+        assert_eq!(all_converted, 4);
+        for key in ["player_bg.wasm", "scenery/foundation.mesh", "scenery/foundation-aa.mesh", "scenery/bunker.mesh"] {
             assert!(!all_compressed.join(format!("{folder}/{key}")).exists());
             assert!(all_compressed.join(format!("{folder}/{key}.br")).is_file());
         }
@@ -1364,7 +1408,7 @@ mod tests {
         assert_eq!(verify_originals(&all_compressed)?["manifestSha256"], sha(&fs::read(all_compressed.join("manifest.json"))?));
         let report = hosted()?;
         assert_eq!(report["hosted"]["omittedGzip"], omitted);
-        assert_eq!(report["hosted"]["compressedOnlyFiles"], 3);
+        assert_eq!(report["hosted"]["compressedOnlyFiles"], 4);
         assert_eq!(report["hosted"]["verifiedFiles"], copies.len());
         assert!(verify_hosted(&all_compressed,ExportOptions{compressed_only:false,max_file_bytes:Some(1024),..Default::default()}).is_err());
         let sidecar=all_compressed.join("index.html.gz");
@@ -1382,6 +1426,28 @@ mod tests {
             fs::write(&path,bytes)?;
         }
         hosted()?;
+
+        // Beside a build that was checked, only what differs is read.
+        let checked:Value=crate::project::json_file(full.join("manifest.json"))?;
+        let path=full.join(&folder).join("main.mjs");
+        let bytes=fs::read(&path)?;
+        let beside=|known:&Value|verify_beside(&full,known);
+        assert_eq!(beside(&checked)?,verify(&full)?);
+        fs::write(&path,vec![b' ';bytes.len()])?;
+        assert!(verify(&full).is_err());
+        beside(&checked)?;
+        for (key,other) in [("sha256",json!("0".repeat(64))),("bytes",json!(1))]{
+            let mut older=checked.clone();
+            older["files"]["main.mjs"][key]=other;
+            assert!(format!("{:#}",beside(&older).unwrap_err()).contains("digest mismatch"));
+        }
+        assert!(beside(&json!({})).is_err());
+        fs::write(&path,&bytes[1..])?;
+        assert!(beside(&checked).is_err());
+        fs::remove_file(&path)?;
+        assert!(beside(&checked).is_err());
+        fs::write(&path,bytes)?;
+        verify(&full)?;
 
         // Debug draw is an explicit opt-in recorded only in the two manifest copies.
         assert!(!debug_draw_requested(&json!({}))?);

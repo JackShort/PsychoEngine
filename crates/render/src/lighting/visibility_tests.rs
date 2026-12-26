@@ -476,11 +476,8 @@ fn oe_occluder_count()->u32{return 1u;}
 fn mesh_enabled(k:u32)->bool{return false;}
 fn mesh_trace(o:vec3f,d:vec3f,near:f32,far:f32,visits:u32,any:bool)->Meeting{return Meeting(far,true,d,d,0.);}
 fn hash2(p:vec2f)->f32{return .5;}
-fn floor_at(p:vec2f)->f32{return 0.;}
-fn floor_open(p:vec2f)->bool{return true;}
-fn floor_streamed()->bool{return false;}
-fn plain_ground(p:vec3f)->vec3f{return p;}
-fn ground_reflectance(p:vec2f)->vec3f{return p.xyx;}
+struct GroundHit{t:f32,n:vec3f,albedo:vec3f}
+fn ground_hit(o:vec3f,d:vec3f,range:f32)->GroundHit{return GroundHit(range,d,d);}
 @group(0) @binding(0) var<storage,read_write> out:array<f32>;
 ",
         part(local, "struct OEInterval", "// The broad test skips"),

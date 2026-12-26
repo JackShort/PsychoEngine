@@ -233,7 +233,7 @@ fn transform_normal(m:mat4x4f,n:vec3f)->vec3f{
 struct Coating { family:u32, weight:f32, rough:f32, reflectance:f32 }
 // Set in custom_mat.z of a skinned piece when one joint alone carries each of
 // its triangles, as with the parts of a building that breaks. Match visual.rs.
-const ONE_JOINT=33554432u;
+const ONE_JOINT=134217728u;
 // Nothing streams or morphs it, neither joints, wind nor its material bend its
 // triangles, it has no slab and no strands, and its surface is the ordinary one.
 fn plain_model(instance:ModelInstance)->bool{

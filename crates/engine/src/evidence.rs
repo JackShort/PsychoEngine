@@ -4,7 +4,7 @@ use anyhow::{Result,Context,ensure,bail};
 use base64::{Engine,engine::general_purpose::STANDARD};
 use rusqlite::{params,Connection,OptionalExtension};
 use serde_json::{Value,json};
-use std::{fs,io::Write,path::PathBuf,process::Stdio,thread,time::{Instant,Duration}};
+use std::{fs,io::Write,path::{Path,PathBuf},process::Stdio,thread,time::{Instant,Duration}};
 const CAP:usize=512*1024*1024;
 #[path="diagnostics/mod.rs"]mod diagnostics;
 pub(crate) use diagnostics::guide as diagnostic_guide;
@@ -282,6 +282,17 @@ fn finalize_report(
     Ok(())
 }
 
+/// Let the player take a recording that another version of the engine made.
+fn fit(db: &Db, revision: &str, dir: &Path, input: &mut Value) -> Result<()> {
+    if input["recording"].is_object()
+        && let Some(r) = runner::fitting(db, revision, dir, &serde_json::from_value(input["recording"].clone())?)?
+    {
+        input["args"]["recordingDigest"] = json!(r.integrity);
+        input["recordingText"] = json!(serde_json::to_string(&r)?);
+        input["recording"] = json!(r);
+    }
+    Ok(())
+}
 fn native_diagnose(
     db: &Db,
     s: &Session,
@@ -303,6 +314,7 @@ fn native_diagnose(
         height,
     )?;
     input["args"]["build"] = json!(target.build);
+    fit(db, revision, &target.dir, input)?;
     let path = project::local(&db.root, &format!(".engine/work/{}", store::token(&db.sql, "probe")?))?;
     store::private_dir(&path)?;
     let outcome = (|| -> Result<Value> {
@@ -356,6 +368,24 @@ fn native_diagnose(
     outcome
 }
 
+/// What went wrong, out of the messages of a script that stopped.
+fn harness_fault(log:&str)->String{
+    let lines:Vec<&str>=log.lines().map(str::trim).filter(|l|!l.is_empty()).collect();
+    // The runtime prints the place first, then the error, then the stack.
+    let error=lines.iter().position(|l|l.split_once(':').is_some_and(|(kind,_)|kind.split(' ').next().is_some_and(|k|k.ends_with("Error"))));
+    let text=match error{
+        Some(i)=>lines[i..].iter().take_while(|l|!l.starts_with("at ")).take(4).copied().collect::<Vec<_>>().join(" "),
+        None=>lines.last().map_or_else(||"it gave no message".into(),|l|(*l).to_owned())
+    };
+    text.chars().take(600).collect()
+}
+/// Another way to measure, for a machine without the browser.
+fn instead(input:&Value)->&'static str{
+    match input.opt("operation"){
+        Some("profile.measure"|"profile.forward"|"gi.cost")=>" view.diagnose with backend native has the GPU time of each pass of a frame in forwardStats.timing, and needs no browser.",
+        _=>""
+    }
+}
 fn browser(db:&Db,build:&str,input:&Value,blobs:&mut Vec<Blob>)->Result<Value>{
     let dir=jobs::locate(db,build)?;
     let seal=pack::verify(&dir)?;
@@ -363,16 +393,25 @@ fn browser(db:&Db,build:&str,input:&Value,blobs:&mut Vec<Blob>)->Result<Value>{
     fs::create_dir_all(&path)?;
     let outcome=(||->Result<Value>{
         let root=crate::project::canonical(pack::root())?;
-        let mut child=crate::browser::command()?.current_dir(&root)
-            .arg(root.join("tests/runtime/measure.mjs")).arg(&dir).arg(&path)
-            .stdout(Stdio::null()).stderr(Stdio::null()).stdin(Stdio::piped()).spawn()
+        let script=root.join("tests/runtime/measure.mjs");
+        ensure!(script.is_file(),"{} is missing, so nothing can be measured in the browser. It comes with a released engine and with a full checkout.{}",script.display(),instead(input));
+        // A file and not a pipe, so that a long message cannot block it.
+        let log=path.join("harness.log");
+        let mut child=crate::browser::command().with_context(||format!("No browser to measure with.{}",instead(input)))?.current_dir(&root)
+            .arg(&script).arg(&dir).arg(&path)
+            .stdout(Stdio::null()).stderr(fs::File::create(&log)?).stdin(Stdio::piped()).spawn()
             .context("browser diagnostics require Node.js and Playwright")?;
         let mut stdin=child.stdin.take().unwrap();
-        stdin.write_all(&serde_json::to_vec(input)?)?;drop(stdin);
+        // One that stopped at once says why in its log.
+        let sent=stdin.write_all(&serde_json::to_vec(input)?);drop(stdin);
         let deadline=Instant::now()+Duration::from_secs(180+u64::from(input["args"].int("seconds",0)?));
         loop{
             if let Some(status)=child.try_wait()?{
-                ensure!(status.success()||path.join("report.json").is_file(),"browser harness failed. Check Node and Playwright installation");
+                if !path.join("report.json").is_file()&&!status.success(){
+                    let log=fs::read(&log).unwrap_or_default();
+                    bail!("The browser harness stopped with {status}: {}{}",harness_fault(&String::from_utf8_lossy(&log)),instead(input))
+                }
+                sent?;
                 break
             }
             if Instant::now()>=deadline{let _=child.kill();let _=child.wait();bail!("browser diagnostic timed out")}
@@ -442,6 +481,7 @@ pub fn validate_workload(a:&Value)->Result<()>{
 /// Play a route in the desktop player's own process, on the sealed build.
 fn desktop(db:&Db,build:&str,route:&Value)->Result<Value>{
     let dir=jobs::locate(db,build)?;
+    jobs::plays_here(db,build)?;
     let seal=pack::verify_originals(&dir)?;
     let path=project::local(&db.root,&format!(".engine/work/{}",store::token(&db.sql,"probe")?))?;
     fs::create_dir_all(&path)?;
@@ -498,6 +538,10 @@ fn run(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         match a.opt("runner").unwrap_or("native"){
             "native"=>{native["routeInput"]=route;native}
             other@("browser"|"desktop")=>{
+                if !route["recording"].is_null()
+                    &&let Some(r)=runner::fitting(db,&revision,&jobs::locate(db,a.text("build")?)?,&serde_json::from_value(route["recording"].clone())?)?{
+                    route["recording"]=json!(r);
+                }
                 input["route"]=route.clone();
                 if !route["recording"].is_null(){
                     let r:world::Recording=serde_json::from_value(route["recording"].clone())?;
@@ -541,6 +585,7 @@ fn run(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
                     crate::preview::build(db,s,a,&revision)?
                 };
                 input["args"]["build"]=json!(build_id);
+                fit(db,&revision,&jobs::locate(db,&build_id)?,&mut input)?;
                 let mut out=browser(db,&build_id,&input,&mut blobs)?;
                 out["backend"]=json!("browser");
                 if let Some(reason)=resolved.fallback{
@@ -552,6 +597,9 @@ fn run(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     }else{
         browser(db,a.text("build")?,&input,&mut blobs)?
     };
+    let native=result["backend"]=="native"||result["runner"]=="desktop";
+    let backend=if native{crate::preview::Backend::Native}else{crate::preview::Backend::Browser};
+    if let Some(told)=result.opt("reason").and_then(|said|crate::preview::other_scripts(said,backend)){bail!(told)}
     let effective_build=result.get("build").filter(|v|!v.is_null()).cloned().unwrap_or_else(||a["build"].clone());
     result["operation"]=json!(op);result["revision"]=json!(revision);result["build"]=effective_build.clone();
     result["request"]=input["args"].clone();
@@ -686,4 +734,14 @@ fn pictures_of_the_project_can_be_measured_by_their_paths()->Result<()>{
     assert!(told(json!({"left":"../out.png","right":"assets/dim.png"})).contains("neither"));
     fs::remove_dir_all(root)?;
     Ok(())
+}
+#[test]
+fn a_harness_that_stopped_gives_its_own_reason(){
+    let node="file:///e/measure.mjs:11\nif(args.build!==manifest.build)throw Error('Build pin does not match manifest')\n   ^\n\nError: Build pin does not match manifest\n    at file:///e/measure.mjs:11:41\n    at run (node:internal:1:2)\n\nNode.js v22.1.0\n";
+    assert_eq!(harness_fault(node),"Error: Build pin does not match manifest");
+    let missing="node:internal/modules:275\n  throw new ERR_MODULE_NOT_FOUND(\n\nError [ERR_MODULE_NOT_FOUND]: Cannot find module '/x/harness.mjs'\nimported from /x/measure.mjs\n    at finalize";
+    assert_eq!(harness_fault(missing),"Error [ERR_MODULE_NOT_FOUND]: Cannot find module '/x/harness.mjs' imported from /x/measure.mjs");
+    assert_eq!(harness_fault("first\n\nillegal hardware instruction\n"),"illegal hardware instruction");
+    assert_eq!(harness_fault(""),"it gave no message");
+    assert!(harness_fault(&format!("TypeError: {}","x".repeat(5000))).len()<=600);
 }

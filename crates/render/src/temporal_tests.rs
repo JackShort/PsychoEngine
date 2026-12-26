@@ -806,8 +806,8 @@ fn smoke_behind_turning_blades_shows_no_squares() {
                 gpu::tex(2, &motion.view),
                 gpu::sample(4, &bench.sampler),
                 gpu::tex(5, &held[1 - i].view),
-                gpu::tex(6, &layer.view),
-                gpu::tex(18, &hidden.view),
+                gpu::tex(54, &layer.view),
+                gpu::tex(55, &hidden.view),
             ])
         });
         let flip = vec2(0.5, -0.5);

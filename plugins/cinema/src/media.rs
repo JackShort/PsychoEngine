@@ -76,8 +76,14 @@ impl Look {
 fn color(data: &[[f32; 4]], i: usize) -> Vec3 {
     Vec3::from_slice(&data[i][..3])
 }
+/// Call `work` with the number and the elements of each row of an image.
+fn rows<T: Send>(image: &mut [T], width: usize, work: impl Fn(usize, &mut [T]) + Sync) {
+    let mut rows: Vec<_> = image.chunks_mut(width).collect();
+    world::parallel::par_for_each_mut(&mut rows, 16, |y, row| work(y, row));
+}
 /// Bloom is filtered once across readback stripes. The view curve and
-/// color grade match those of the WebGPU player.
+/// color grade match those of the WebGPU player. Threads share the rows. Each
+/// row is a sum of its own in a fixed order, so their number changes no byte.
 pub(super) fn display(
     width: u32,
     height: u32,
@@ -91,16 +97,18 @@ pub(super) fn display(
     let bx = w.div_ceil(4);
     let by = h.div_ceil(4);
     let mut glow = vec![Vec3::ZERO; bx * by];
-    for y in 0..h {
-        for x in 0..w {
-            let rgb = color(data, x + y * w);
-            glow[x / 4 + y / 4 * bx] += rgb * ((luma(rgb) - look.grade.bloom_threshold) * 0.883).clamp(0., 1.) / 16.;
+    rows(&mut glow, bx, |block, row| {
+        for y in block * 4..(block * 4 + 4).min(h) {
+            for x in 0..w {
+                let rgb = color(data, x + y * w);
+                row[x / 4] += rgb * ((luma(rgb) - look.grade.bloom_threshold) * 0.883).clamp(0., 1.) / 16.;
+            }
         }
-    }
+    });
     let mut tmp = glow.clone();
     for axis in [0, 1] {
-        for y in 0..by {
-            for x in 0..bx {
+        rows(&mut tmp, bx, |y, row| {
+            for (x, out) in row.iter_mut().enumerate() {
                 let mut c = Vec3::ZERO;
                 let mut sum = 0.;
                 for k in -5isize..=5 {
@@ -118,18 +126,18 @@ pub(super) fn display(
                     c += glow[i + j * bx] * weight;
                     sum += weight;
                 }
-                tmp[x + y * bx] = c / sum;
+                *out = c / sum;
             }
-        }
+        });
         std::mem::swap(&mut glow, &mut tmp);
     }
-    let mut output = Vec::with_capacity(w * h * 3);
-    for y in 0..h {
+    let mut output = vec![0; w * h * 3];
+    rows(&mut output, w * 3, |y, row| {
         let v = ((y as f32 + 0.5) * 0.25 - 0.5).max(0.);
         let j = v as usize;
         let n = (j + 1).min(by - 1);
         let dy = (y as f32 + 0.5) / h as f32 - 0.5;
-        for x in 0..w {
+        for (x, out) in row.chunks_exact_mut(3).enumerate() {
             let u = ((x as f32 + 0.5) * 0.25 - 0.5).max(0.);
             let i = u as usize;
             let k = (i + 1).min(bx - 1);
@@ -150,13 +158,9 @@ pub(super) fn display(
             let radius = dx * dx + dy * dy;
             let grade=look.apply(hdr,radius);
             let dither=(world::mix(idx as u32) as f32 / 4294967296. - 0.5)*look.grade.grain;
-            output.extend(
-                grade
-                    .to_array()
-                    .map(|v| (srgb(v) * 255. + dither).round() as u8),
-            );
+            out.copy_from_slice(&grade.to_array().map(|v| (srgb(v) * 255. + dither).round() as u8));
         }
-    }
+    });
     if let Some(layer) = interface {
         engine::interface_layer::blend(&mut output, layer)?;
     }

@@ -52,7 +52,8 @@ pub mod plugin;
 pub use plugin::link_shader;
 mod instances;
 mod refinement;
-mod temporal;
+#[doc(hidden)]
+pub mod temporal;
 mod baked;
 mod behind;
 mod bloom;
@@ -90,6 +91,7 @@ mod reel;
 pub mod post;
 #[doc(hidden)]
 pub mod timing;
+pub mod gpu_parts;
 #[doc(hidden)]
 pub mod shared;
 pub use render::diagnostics::{DiagnosticOutput, ReferenceOutput};
@@ -134,6 +136,8 @@ pub mod bends;
 mod skin;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod test_card;
+#[cfg(test)]
+mod finish_tests;
 #[cfg(test)]
 mod glass_tests;
 #[cfg(test)]

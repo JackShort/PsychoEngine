@@ -15,10 +15,12 @@ pub(crate) fn populate(
     i: i32,
     j: i32,
     looks: &world::ground::Surfaces,
+    clearings: &crate::clearing::Clearings,
 ) {
     for species in 0..looks.cover.len() {
         let place = world::mix(((i + 8) * 16 + j + 8) as u32);
-        let mesh = species_tile(t, env, compact, [i, j], looks, species, place, water);
+        let mut mesh = species_tile(t, env, compact, [i, j], looks, species, place, water);
+        clearings.mow(&mut mesh);
         if !mesh.verts.is_empty() {
             g.add(&mesh, 1002, 0, GRASS_ONLY | FIXED, 0);
         }

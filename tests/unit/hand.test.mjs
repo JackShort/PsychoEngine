@@ -119,6 +119,16 @@ test('rows take boxes from models, parts and props, and poses from the game',()=
   near(crate.hi,[.5,1,1.5]);assert.equal(crate.tag,2000)
 })
 
+test('a frame takes what lies wholly inside, the nearest first',()=>{
+  const f=1/Math.tan(.4),aspect=16/9,m=[f/aspect,0,0,0, 0,f,0,0, 0,0,0,-1, 0,-2*f,.05,10]
+  const s=flat([row('far',[1,1,-6]),row('desk',[0,1,0]),row('lamp',[0,1,0],{parent:'desk'}),row('wall',[0,0,-9],{lo:[-40,-1,0],hi:[40,20,1]}),
+    row('light',[-1,2,0],{lo:undefined,hi:undefined,light:true}),row('camera',[0,2,2],{lo:undefined,hi:undefined}),row('behind',[0,1,30])])
+  assert.deepEqual(H.within(s,[0,0,1280,720],m,1280,720),['desk','light','far'])
+  const [x,y]=H.project([0,1,0],m,1280,720)
+  assert.deepEqual(H.within(s,[x-60,y-60,x+60,y+60],m,1280,720),['desk'])
+  assert.deepEqual(H.within(s,[x-40,y-60,x+40,y+60],m,1280,720),[])
+})
+
 test('operations name only what changed',()=>{
   const s=flat([row('desk',[1,1,1]),row('chair',[2,1,1])])
   const ops=H.operations(s,new Map([['desk',{translation:[3,1,1],rotation:[0,0,0,1]}],['chair',{scale:[1,1,1]}]]))
@@ -134,6 +144,68 @@ test('a line of the history says what was done with what',()=>{
   assert.equal(H.sentence('size',[1,.5,1],[desk(1)]),'Scaled Desk 1 (desk-1) by Y 0.5')
   assert.equal(H.sentence('set',{field:'rotation',value:[0,45,0],unit:'°'},[desk(1)]),'Set the rotation of Desk 1 (desk-1) to X 0, Y 45, Z 0°')
   assert.ok(H.sentence('move',[1,0,0],Array.from({length:40},(_,i)=>desk(i))).endsWith('and 32 more'))
+})
+
+test('a line says what somebody else had changed, or why nothing was',()=>{
+  const row=(id,name=id)=>({id,name}),desks=[1,2,3,4,5].map(n=>row('desk-'+n,'Desk '+n))
+  assert.equal(H.overtaken('Moved Desk 1 (desk-1) by 2 m along X',[desks[0]],['translation'],1),'Moved Desk 1 (desk-1) by 2 m along X, after somebody else had moved it')
+  assert.equal(H.overtaken('Turned 5 × Desk by 15° about Y: desk-1, desk-2',[desks[1]],['rotation'],5),'Turned 5 × Desk by 15° about Y, after somebody else had turned Desk 2 (desk-2): desk-1, desk-2')
+  assert.equal(H.overtaken('Moved 5 × Desk: desk-1',desks.slice(1),['translation','scale'],5),'Moved 5 × Desk, after somebody else had changed desk-2, desk-3, desk-4 and 1 more: desk-1')
+  assert.equal(H.missing([desks[0]]),'Nothing was changed: somebody else has removed Desk 1 (desk-1).')
+  assert.equal(H.rehung([row('lamp')]),'Nothing was changed: somebody else has hung lamp on something else.')
+})
+test('copies get the next free name, and the history says from what',()=>{
+  const used=new Set(['desk-1','desk-2','desk-4','lamp','row_09'])
+  assert.deepEqual(['desk-1','desk-1','lamp','lamp','row_09'].map(n=>H.nextName(n,used)),['desk-3','desk-5','lamp-2','lamp-3','row_10'])
+  assert.equal(H.nextName('Desk',new Set(['Desk']),' '),'Desk 2')
+  const two=[{id:'desk-1',name:'Desk 1'},{id:'desk-2',name:'Desk 2'}]
+  assert.equal(H.copied(two,['desk-3','desk-4'],[2,0,0]),'Copied 2 × Desk by 2 m along X: desk-1 → desk-3, desk-2 → desk-4')
+  assert.equal(H.copied(two.slice(0,1),['desk-3'],[0,0,1.5]),'Copied Desk 1 by 1.5 m along Z: desk-1 → desk-3')
+  assert.equal(H.deleted(two,0),'Deleted 2 × Desk: desk-1, desk-2')
+  assert.equal(H.deleted(two.slice(0,1),1),'Deleted Desk 1 (desk-1) with 1 object on it')
+})
+
+test('a prefab has a box around all it brings',()=>{
+  const prefabs={crate:{Transform:{scale:[2,2,2]},Visual:{kind:'box',size:[1,1,1]}},
+    lamp:{Transform:{},Light:{lumens:100}},
+    table:{tree:{components:{Visual:{kind:'model',asset:'top'}},children:{on:{prefab:'crate',at:[0,2,0]},lamp:{prefab:'lamp',at:[9,9,9]}}}}}
+  const models=name=>name==='top'?{lo:[-1,0,-1],hi:[1,.5,1]}:null
+  const crate=H.prefabBox(prefabs,'crate',models)
+  near(crate.box.hi,[.5,.5,.5]);assert.deepEqual(crate.scale,[2,2,2])
+  const table=H.prefabBox(prefabs,'table',models)
+  near(table.box.lo,[-1,0,-1]);near(table.box.hi,[1,3,1])
+  assert.equal(H.prefabBox(prefabs,'lamp',models).box,null)
+})
+
+test('what is placed gets a free name',()=>{
+  const used=new Set(['chair'])
+  assert.equal(H.free('chair',used),'chair-2');assert.equal(H.free('desk',used),'desk')
+  assert.equal(H.title('office-chair_b'),'Office chair b')
+  assert.equal(H.placed([{id:'chair-2',name:'Chair 2'}],[{translation:[1,0,2.456],on:'desk-1'}]),'Placed Chair 2 (chair-2) at X 1, Y 0, Z 2.46 on desk-1')
+  assert.equal(H.placed([{id:'a',name:'Tree'},{id:'b',name:'Tree 2'}],[{},{}]),'Placed 2 × Tree: a, b')
+})
+
+test('sides line up with those of an object nearby',()=>{
+  const boxes=[{id:'desk',lo:[2,0,-1],hi:[4,1,1]},{id:'far',lo:[1.05,0,40],hi:[2,1,41]}]
+  const near1=H.meet({lo:[0,0,-.9],hi:[1.9,1,.5]},boxes,[0,2],.15)
+  near(near1.by,[.1,0,-.1])
+  assert.deepEqual(near1.edges.map(e=>[e.axis,e.id]),[[0,'desk'],[2,'desk']])
+  near(near1.edges[0].from,[2,0,-1]);near(near1.edges[0].to,[2,0,1])
+  assert.deepEqual(H.meet({lo:[0,0,-.7],hi:[1.5,1,.3]},boxes,[0,2],.15).edges,[],'none is near enough')
+  // Its middle lines up too.
+  near(H.meet({lo:[0,0,-.55],hi:[1,1,.45]},boxes,[2],.15).by,[0,0,.05])
+})
+
+test('an object goes up to the next one, and down on what is below its middle',()=>{
+  const boxes=[{id:'desk',lo:[2,0,-1],hi:[4,1,1]},{id:'shelf',lo:[6,0,-1],hi:[7,3,1]}],box={lo:[0,2,-.5],hi:[1,3,.5]}
+  assert.deepEqual(H.until(box,boxes,0,1),{by:5,id:'shelf'},'the desk is lower')
+  assert.equal(H.until(box,boxes,0,-1),null)
+  assert.deepEqual(H.settle(box,boxes,0),{by:-2,on:null})
+  assert.deepEqual(H.settle({lo:[2.5,2,-.5],hi:[3.5,3,.5]},boxes,0),{by:-1,on:'desk'})
+  assert.deepEqual(H.settle({lo:[2.5,.8,-.5],hi:[3.5,1.8,.5]},boxes,0),{by:.19999999999999996,on:'desk'},'one that has sunk in comes up')
+  assert.deepEqual(H.settle({lo:[2.5,.1,-.5],hi:[3.5,1.1,.5]},boxes,0),{by:-.1,on:null},'under a desk it stays below')
+  assert.equal(H.settle(box,[],null),null)
+  assert.equal(H.sentence('put',{on:'desk-1'},[{id:'lamp',name:'Lamp'}]),'Set Lamp (lamp) down on desk-1')
 })
 
 test('a pixel, its ray and the place behind it agree',()=>{

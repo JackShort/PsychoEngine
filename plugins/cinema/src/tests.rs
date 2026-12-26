@@ -97,6 +97,28 @@ fn pcm_and_display_encodings_are_readable() {
     assert_eq!((image.w, image.h), (8, 4));
     assert!(image.pixels.iter().all(|p| p[0] > p[1] && p[1] > p[2]));
 }
+/// A frame with highlights that glow over their neighbors, and a grade that uses the place.
+fn shining(w: u32, h: u32) -> (Vec<[f32; 4]>, media::Look) {
+    let data = (0..w * h).map(|i| {
+        let [r, g, b] = [1, 2, 3].map(|k| world::mix(i * 3 + k) as f32 / 4294967296.);
+        let bright = if i % 97 == 0 { 9. } else { 0.7 };
+        [r * bright, g * bright, b * bright, 1.]
+    }).collect();
+    let grade = json!({"bloom":0.4,"bloomThreshold":0.8,"sharpen":0.5,"grain":2.0,"vignette":0.3});
+    (data, media::Look::from_sample(&json!({"views":[{"weight":1,"camera":{"exposure":1.1,"grade":grade}}]})).unwrap())
+}
+#[test]
+fn a_picture_is_the_same_with_any_number_of_threads() {
+    // One row, less than a block of the glow, and sizes that no block divides.
+    for (w, h) in [(1, 1), (5, 3), (64, 1), (3, 70), (333, 187)] {
+        let (data, look) = shining(w, h);
+        let make = |threads| world::parallel::with_threads(threads, || media::display(w, h, &data, look, None).unwrap());
+        let alone = make(1);
+        for threads in [2, 3, 8, 16] {
+            assert!(make(threads) == alone, "{w}x{h} with {threads} threads");
+        }
+    }
+}
 #[test]
 fn settings_validate_structure_and_allow_high_end_mastering() {
     let seq = sequence();
@@ -405,6 +427,30 @@ fn shot_param_tracks_validate_and_match_realtime_sequence() {
         }
     }
     assert!(moved && wider);
+}
+#[test]
+fn a_recording_of_another_version_of_the_engine_films_if_it_ends_the_same() {
+    let p = project::template("blank").unwrap();
+    let code = world::cook_rules(&engine::kit::program(&p).unwrap()).unwrap();
+    let mut run = world::Run::new(&p, &code, p.game.seed, 0).unwrap();
+    run.advance(120).unwrap();
+    let seq: timeline::Sequence = serde_json::from_value(json!({
+        "version": 1, "title": "Old", "fps": [24, 1], "sensorMm": 36, "aspect": [16, 9],
+        "shots": [{"id": "a", "range": [0, 24], "tracks": {"eye": [0, 3, 8], "target": [0, 1, 0]}}]
+    }))
+    .unwrap();
+    let now = run.recording();
+    let film = |r: &world::Recording| clock::Take::record(&p, &code, &seq, &p, &json!({"recording": r}), None, None);
+    // Its scripts had another form, so its identity and its seal differ.
+    let old = world::Recording { simulation: "0".repeat(64), integrity: "1".repeat(64), ..now.clone() };
+    // The film goes on with a recording of this version.
+    assert_eq!(film(&old).unwrap().recording, now);
+    let other = world::Recording { digest: "2".repeat(64), seen: String::new(), ..old };
+    let told = film(&other).err().unwrap().to_string();
+    assert!(told.contains("another version of the engine") && told.contains("Record it again"), "{told}");
+    // One of this version still has to agree in everything.
+    let changed = world::Recording { integrity: "1".repeat(64), ..now };
+    assert!(film(&changed).err().unwrap().to_string().contains("recording integrity"));
 }
 #[test]
 fn clearance_lifts_a_camera_from_flat_ground_but_not_in_void_3d_rooms() {

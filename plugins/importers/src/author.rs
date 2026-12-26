@@ -478,7 +478,7 @@ mod tests {
         assert!(prepare_schema["oneOf"].is_array());
         let settings_props = &prepare_schema["properties"]["settings"]["properties"];
         assert!(
-            settings_props["liveGroom"]["properties"]["ftlDamping"].is_object(),
+            settings_props["liveGroom"]["oneOf"][1]["properties"]["ftlDamping"].is_object(),
             "models.prepare must expose liveGroom properties"
         );
         assert!(

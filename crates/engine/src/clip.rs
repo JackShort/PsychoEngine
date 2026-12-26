@@ -140,8 +140,11 @@ fn invoke(
 ) -> Result<String> {
     let report = work.join("adapter.log");
     let errors = work.join("adapter.err");
+    // Windows starts no program in a folder of 260 characters or more. Only the
+    // encoder of macOS writes to its current folder.
+    let home = if cfg!(windows) { project::canonical(pack::root())? } else { work.to_owned() };
     let mut child = command
-        .current_dir(work)
+        .current_dir(home)
         .stdout(fs::File::create(&report)?)
         .stderr(fs::File::create(&errors)?)
         .stdin(if settings.is_some() {
@@ -150,13 +153,14 @@ fn invoke(
             Stdio::null()
         })
         .spawn()
-        .with_context(|| {
+        .map_err(|error| {
             let program = command.get_program().to_string_lossy();
             let known = match label {
-                "ffmpeg" | "ffprobe" => ". Install FFmpeg, which has both ffmpeg and ffprobe, so that PATH finds them, or name the programs in ENGINE_FFMPEG and ENGINE_FFPROBE",
+                "ffmpeg" | "ffprobe" if error.kind() == std::io::ErrorKind::NotFound => ". Install FFmpeg, which has both ffmpeg and ffprobe, so that PATH finds them, or name the programs in ENGINE_FFMPEG and ENGINE_FFPROBE",
                 _ => "",
             };
-            format!("{label} is unavailable, because {program} did not start{known}. Master files are intact")
+            let told = format!("{label} is unavailable, because {program} did not start{known}. Master files are intact");
+            anyhow::Error::new(error).context(told)
         })?;
     if let Some(v) = settings {
         child
@@ -288,8 +292,8 @@ fn external(work: &Path, spec: &ClipSpec<'_>, watch: Watch) -> Result<Value> {
     } else {
         cmd.args(["-crf", "19", "-b:v", "0", "-row-mt", "1"]);
     }
-    let name = format!("delivery.{fmt}");
-    cmd.arg(&name);
+    let movie = work.join(format!("delivery.{fmt}"));
+    cmd.arg(&movie);
     invoke(cmd, None, work, "ffmpeg", watch)?;
     let mut probe = Command::new(ffprobe);
     probe.args([
@@ -300,8 +304,8 @@ fn external(work: &Path, spec: &ClipSpec<'_>, watch: Watch) -> Result<Value> {
         "stream=width,height,codec_name,codec_type,nb_read_frames,channels,sample_rate,duration:format=duration",
         "-of",
         "json",
-        &name,
-    ]);
+    ])
+    .arg(&movie);
     let report: Value = serde_json::from_str(&invoke(probe, None, work, "ffprobe", watch)?)?;
     let streams = report["streams"].as_array().context("no encoded streams")?;
     let stream = streams
@@ -325,14 +329,7 @@ fn external(work: &Path, spec: &ClipSpec<'_>, watch: Watch) -> Result<Value> {
             "bad audio layout"
         );
         let mut decode = Command::new(ffmpeg);
-        decode.args([
-            "-nostdin",
-            "-hide_banner",
-            "-v",
-            "error",
-            "-n",
-            "-i",
-            &name,
+        decode.args(["-nostdin", "-hide_banner", "-v", "error", "-n", "-i"]).arg(&movie).args([
             "-map",
             "0:a:0",
             "-vn",
@@ -344,8 +341,8 @@ fn external(work: &Path, spec: &ClipSpec<'_>, watch: Watch) -> Result<Value> {
             "2",
             "-f",
             "s16le",
-            "decoded.raw",
-        ]);
+        ])
+        .arg(work.join("decoded.raw"));
         invoke(decode, None, work, "ffmpeg audio decoder", watch)?;
         samples = Some(fs::metadata(work.join("decoded.raw"))?.len() / 4);
     }
@@ -365,6 +362,30 @@ fn external(work: &Path, spec: &ClipSpec<'_>, watch: Watch) -> Result<Value> {
         "colors": "BT.709 primaries, sRGB transfer, limited YUV",
         "probe": report
     }))
+}
+
+/// Whether an earlier movie can make way for a new one. On Windows a player that
+/// shows it mostly keeps it from that, which nobody should hear only after a long
+/// encoding.
+fn replaceable(dest: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE: u32 = 0x0001_0000;
+        match fs::OpenOptions::new().access_mode(DELETE).open(dest) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| kept(dest)),
+            _ => {}
+        }
+    }
+    let _ = dest;
+    Ok(())
+}
+
+fn kept(dest: &Path) -> String {
+    format!(
+        "{} cannot be replaced. If another program shows it, close it there and encode again. Masters are intact",
+        dest.display()
+    )
 }
 
 /// `watch` is called twice a second while an encoder runs. An error from it
@@ -394,6 +415,7 @@ pub fn encode_clip(
     }
     let [p, q] = spec.fps;
     ensure!(p > 0 && q > 0, "invalid video frame rate");
+    replaceable(dest)?;
     let default = if fmt == "webm" {
         "webcodecs"
     } else if cfg!(target_os = "macos") && std::env::var_os("ENGINE_FFMPEG").is_none() {
@@ -520,8 +542,48 @@ pub fn encode_clip(
         "missing delivery output"
     );
     active()?;
-    fs::rename(src, dest)?;
+    fs::rename(src, dest).with_context(|| kept(dest))?;
     report["fps"] = json!(spec.fps);
     report["verified"] = json!(true);
     Ok(report)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn an_encoder_starts_in_a_project_with_a_long_path() {
+        let top = std::env::temp_dir().join(format!("pe-clip-long-{}", std::process::id()));
+        let work = top.join("a long name of a folder ".repeat(8).trim()).join("and one more ".repeat(8).trim());
+        fs::create_dir_all(&work).unwrap();
+        assert!(work.as_os_str().len() > 260);
+        let mut command = Command::new("cmd");
+        command.args(["/C", "echo made"]);
+        assert_eq!(invoke(command, None, &work, "ffmpeg", &mut |_| Ok(())).unwrap().trim(), "made");
+        let missing = invoke(Command::new("pe-no-such-encoder"), None, &work, "ffmpeg", &mut |_| Ok(())).unwrap_err();
+        assert!(format!("{missing:#}").contains("Install FFmpeg"), "{missing:#}");
+        fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn a_movie_that_another_program_shows_is_named_before_the_work() {
+        let dir = std::env::temp_dir().join(format!("pe-clip-kept-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let movie = dir.join("delivery.mp4");
+        replaceable(&movie).unwrap();
+        fs::write(&movie, "movie").unwrap();
+        replaceable(&movie).unwrap();
+        // Others may read it, or do anything with it.
+        for (share, free) in [(1, false), (7, true)] {
+            let shown = fs::OpenOptions::new().read(true).share_mode(share).open(&movie).unwrap();
+            let answer = replaceable(&movie).map_err(|e| format!("{e:#}"));
+            assert_eq!(answer.is_ok(), free, "{answer:?}");
+            assert!(answer.err().is_none_or(|e| e.contains("delivery.mp4") && e.contains("another program")));
+            drop(shown);
+        }
+        assert_eq!(fs::read(&movie).unwrap(), b"movie");
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

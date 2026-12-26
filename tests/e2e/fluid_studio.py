@@ -243,6 +243,15 @@ def main():
         print(f"steps between pictures {min(steps):.2f} to {max(steps):.2f}, from the last to the first {seam:.2f}")
         assert 0 < seam <= max(steps), "the loop jumps"
 
+        # Another look is another film of the same run, and its lamp follows it.
+        runs = {p.name for p in (folder / ".engine/fluid").iterdir()}
+        whole(c("fluid.build", base=head(), id="glowing", source=ROUND + "\nlook({ glow: 3 })", channels=[], views=[], requestKey="glowing"))
+        glowing = whole(c("fluid.bake", base=head(), requestKey="bake-glowing", background=True, **{**bake, "id": "glowing"}))
+        more = [glowing["light"]["Light"]["lumens"] / film["light"]["Light"]["lumens"], glowing["emitter"]["simulation"]["sheet"]["fire"] / emitter["fire"]]
+        print("three times the glow", more)
+        assert all(abs(m - 3) < 0.1 for m in more), more
+        assert runs == {p.name for p in (folder / ".engine/fluid").iterdir()}, "another look needs no new simulation"
+
         # One that burns once has a lamp that follows it.
         whole(c("fluid.build", base=head(), id="pop", source=POP, channels=[], views=[], requestKey="pop"))
         pop = whole(c("fluid.bake", base=head(), id="pop", entity="pop", size=512, frames=16, requestKey="bake-pop", waitMs=250000))

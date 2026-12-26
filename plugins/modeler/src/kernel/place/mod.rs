@@ -68,7 +68,7 @@ mod curved;
 mod deform;
 
 pub use anchor::{SIDES, frame};
-pub(in crate::kernel) use anchor::{names, suggest};
+pub(in crate::kernel) use anchor::{names_facing, suggest, towards};
 pub use contact::{ground, travel};
 pub use copies::copies;
 pub use deform::{bend, taper, twist};

@@ -22,11 +22,17 @@ function indexOf(bytes){
     throw Error('The level index is invalid.')
   return index.scenes
 }
+// The foundation, whose other files its page lists.
+async function foundation(read,[page]){
+  const names=['foundation',...(page?.parts??[]).map(part=>part.name)]
+  const files=await Promise.all(names.map(name=>read('scenery/'+name+'.mesh')))
+  return files.length===1?files[0]:new Uint8Array(await new Blob(files).arrayBuffer())
+}
 async function bundle(get,folder,compact,sky){
   const read=name=>get(folder+name)
   const graph=decode(await read('scenery.json'))
   const {materials=[],pages=[],backgroundWidth}=JSON.parse(graph)
-  const [base,coarse,dome]=await Promise.all([read('scenery/foundation.mesh'),
+  const [base,coarse,dome]=await Promise.all([foundation(read,pages),
     materials.length?read('materials/coarse.mat'):empty,sky?read('world.sky'):empty])
   const fine=[],chunks=[]
   for(const item of materials)fine.push(await read('materials/'+item.slot+'-'+(compact?256:512)+'.mat'))

@@ -104,6 +104,9 @@ impl View {
     pub fn timings(&self) -> Vec<f32> {
         both!(self, r => r.timings())
     }
+    pub fn gpu_parts(&self) -> Vec<render::gpu_parts::Row> {
+        both!(self, r => r.gpu_parts())
+    }
     pub fn take_handoff(&mut self) -> Option<render::Handoff> {
         both!(self, r => r.take_handoff())
     }
@@ -2073,10 +2076,9 @@ impl Runtime {
         let (scenery_text, base) = if planar {
             (r#"{"materials":[],"pages":[]}"#.to_string(), vec![])
         } else {
-            (
-                bundle.text("scenery.json")?,
-                bundle.read("scenery/foundation.mesh")?,
-            )
+            let text = bundle.text("scenery.json")?;
+            let base = crate::bundle::foundation(&parse(&text), "", |name| bundle.read(name))?;
+            (text, base)
         };
         let coarse = optional("materials/coarse.mat")?;
         let sky = optional("world.sky")?;
@@ -3815,6 +3817,7 @@ impl Runtime {
             };
             let gpu = view.timings();
             self.times.gpu(&gpu, report["device"]["timestampsAvailable"] != false);
+            self.times.gpu_parts(&view.gpu_parts());
             self.events.push(Event::Statistics {
                 gpu,
                 report,
@@ -4079,7 +4082,7 @@ impl Runtime {
         }
         let scenery_text = target.text("scenery.json")?;
         let next_scenery = parse(&scenery_text);
-        let base = target.read("scenery/foundation.mesh")?;
+        let base = crate::bundle::foundation(&next_scenery, "", |name| target.read(name))?;
         let coarse = if target.has("materials/coarse.mat") {
             Some(target.read("materials/coarse.mat")?)
         } else {
@@ -4152,7 +4155,7 @@ impl Runtime {
         let world_text = target.text("world.json")?;
         let scenery_text = target.text("scenery.json")?;
         let next_scenery = parse(&scenery_text);
-        let base = target.read("scenery/foundation.mesh")?;
+        let base = crate::bundle::foundation(&next_scenery, "", |name| target.read(name))?;
         let coarse = if target.has("materials/coarse.mat") {
             Some(target.read("materials/coarse.mat")?)
         } else {

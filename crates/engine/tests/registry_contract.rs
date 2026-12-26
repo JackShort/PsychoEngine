@@ -453,6 +453,24 @@ fn registry_handler_dispatch_parity_without_external_side_effects() {
 }
 
 #[test]
+fn only_a_guide_is_asked_for_as_plain_text() {
+    let parse = |raw: &[&str]| {
+        let mut op = String::new();
+        let raw = raw.iter().map(|s| (*s).to_string()).collect();
+        match registry::parse_cli(raw, &mut op, &mut false) {
+            Ok(CliAction::Run(run)) => (run.text, run.data),
+            _ => panic!("the words of the command were not understood"),
+        }
+    };
+    for raw in [["guide", "ui", "--text"], ["guide", "--text", "ui"]] {
+        assert_eq!(parse(&raw), (true, json!({"topic":"ui"})));
+    }
+    assert_eq!(parse(&["guide", "ui"]), (false, json!({"topic":"ui"})));
+    // Elsewhere it stays an option of the command.
+    assert_eq!(parse(&["search", "--text", "ui"]), (false, json!({"text":"ui"})));
+}
+
+#[test]
 fn cli_parse_equivalence_and_malformed_argv_resilience() {
     let lab = TempLab::new();
     let args_file = lab.root.join("args.json");

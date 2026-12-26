@@ -55,6 +55,8 @@ mod kitchen;
 #[cfg(feature = "author")]
 mod levels;
 #[cfg(feature = "author")]
+mod lint;
+#[cfg(feature = "author")]
 pub mod merge;
 #[cfg(feature = "author")]
 pub mod mesh;
@@ -70,6 +72,8 @@ mod photo;
 mod pictures;
 #[cfg(feature = "author")]
 mod place;
+#[cfg(feature = "author")]
+mod progress;
 #[cfg(feature = "author")]
 mod raw;
 #[cfg(feature = "author")]

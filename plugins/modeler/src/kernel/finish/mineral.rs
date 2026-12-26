@@ -83,9 +83,14 @@ pub fn brick(r: &Recipe, s: &Site, base: Film) -> Film {
     let id = (i as u32).wrapping_mul(7349).wrapping_add((j as u32).wrapping_mul(3571)).wrapping_add(face * 97 + seed);
     let local = Vec2::new((x - x.floor() - 0.5) * pitch.x, (p.y / pitch.y - row - 0.5) * pitch.y);
     let wander = cloud(s.q, 0.02, 4, 0.6, seed + 1, s.texel) * 0.0022;
-    let round = 0.006;
+    // Old bricks lose their corners first, then pieces of their edges, and at
+    // last some of them their whole face. Rain takes the mortar.
+    let old = smooth(0.2, 1., r.wear);
+    let soot = smooth(0.15, 0.8, r.dirt);
+    let bite = cloud(s.q, 0.028, 4, 0.7, seed + 6, s.texel);
+    let round = 0.006 + 0.016 * old * random(id, 5);
     let d = local.abs() - size * 0.5 + round;
-    let out = d.max(Vec2::ZERO).length() + d.x.max(d.y).min(0.) - round + wander;
+    let out = d.max(Vec2::ZERO).length() + d.x.max(d.y).min(0.) - round + wander + 0.02 * old * smooth(0.05, 0.5, bite);
     let soft = s.texel.max(0.0012);
     let on = smooth(soft, -soft, out);
     let sand = cloud(s.q, 0.004, 4, 0.75, seed + 2, s.texel);
@@ -100,10 +105,24 @@ pub fn brick(r: &Recipe, s: &Site, base: Film) -> Film {
         metal: 0.,
         height: sand * 3e-4 - pit_ * 1.2e-3 + (random(id, 4) - 0.5) * 1.2e-3,
     };
+    let raw = Film { color: color * 1.35, rough: 0.97, metal: 0., height: clay.height - 1.6e-3 + sand * 4e-4 };
+    let broken = smooth(-0.04, 0.04, 0.55 * old - random(id, 6) + 0.12 * bite) * smooth(0., 0.15, old);
+    let clay = clay.mix(Film { height: raw.height - 2.4e-3 + sand * 1.2e-3 + bite * 1.5e-3, ..raw }, broken);
+    let clay = clay.mix(raw, smooth(-0.006, 0., out) * old * 0.6);
+    // Smoke settles in broad clouds, and on some bricks more than on others.
+    let smoke = soot * smooth(0.35, 0.75, haze(s.q, 0.5, 4, 0.6, seed + 7, s.texel) + 0.25 * (random(id, 7) - 0.5));
+    let clay = Film { color: clay.color * (1. - 0.6 * smoke), ..clay };
     let lime = haze(s.q, 0.03, 4, 0.65, seed + 5, s.texel);
-    let mortar = Film { color: hex(0xa49d90) * (0.72 + 0.5 * lime + sand * 0.12), rough: 0.96, metal: 0., height: -4.2e-3 + sand * 5e-4 + lime * 8e-4 };
+    let gone = old * smooth(0.45, 0.7, haze(s.q, 0.11, 3, 0.55, seed + 8, s.texel));
+    let shade = (1. - 0.65 * soot * (0.7 + 0.6 * lime).min(1.)) * (1. - 0.45 * gone) * (1. - 0.4 * smoke);
+    let mortar = Film {
+        color: r.mortar.unwrap_or(hex(0xa49d90)) * (0.72 + 0.5 * lime + sand * 0.12) * shade,
+        rough: 0.96,
+        metal: 0.,
+        height: -4.2e-3 + sand * 5e-4 + lime * 8e-4 - gone * 5e-3,
+    };
     let f = mortar.mix(clay, on);
-    let chipped = Film { color: color * 1.35, rough: 0.97, metal: 0., height: f.height - 1.6e-3 + sand * 4e-4 };
+    let chipped = Film { height: f.height - 1.6e-3 + sand * 4e-4, ..raw };
     f.mix(chipped, r.worn(s, 0.15) * on * 0.8)
 }
 

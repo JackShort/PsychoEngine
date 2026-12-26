@@ -84,11 +84,17 @@ pub enum Channel {
     /// For a film: the light of its fire alone, with what the smoke throws
     /// back of it. A black body at 1900 K has the brightness 1.
     Glow,
+    /// For a film, and no picture: a row of [`RINGS`] with the light of the fire on
+    /// the ground around `at`, and the share of the directions it was taken from.
+    /// The last one is the light that the fire sends to the sides.
+    Ground,
 }
+/// Distances at which [`Channel::Ground`] measures, in widths of its `span`.
+pub const RINGS: [f32; 4] = [1., 1.6, 2.5, 4.];
 impl Channel {
     /// Whether its pictures hold numbers instead of colors.
     pub fn film(self) -> bool {
-        matches!(self, Self::Light | Self::Glow)
+        matches!(self, Self::Light | Self::Glow | Self::Ground)
     }
 }
 /// Every channel to look at with its name and the unit at the top of its scale. A new

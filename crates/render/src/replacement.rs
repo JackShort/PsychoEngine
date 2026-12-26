@@ -300,7 +300,7 @@ impl Renderer {
         check_manifest(next, native)?;
         let world = &self.steady.world;
         let geometry = scene::Geometry::decode_for(&next.pages[0], base, native)?;
-        if fixed_signature(next, base, geometry.visuals.byte_len()) != world.fixed_signature {
+        if fixed_signature(next, base) != world.fixed_signature {
             return Err("Static scenery, terrain instances, labels, lights or cast changed".into());
         }
         let current = &world.manifest.visuals;

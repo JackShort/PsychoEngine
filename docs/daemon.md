@@ -32,6 +32,8 @@ A single command such as `pe run.step` ends after its call, and a large world ta
 - A command that is stopped while it waits leaves its run as it was, unless the step was already saved.
 - `ENGINE_RESIDENT=0` keeps every command in its own process. `ENGINE_RESIDENT=1` starts the process after quick commands too. Tests that `cargo test` starts have 0.
 
+The host of a [live game](live.md) sends all its calls to this process, because starting an engine takes longer than most of them. `engine __stay` starts the process if there is none and prints where it listens and what each request has to bring. If it is gone, the host runs the call as a command of its own and looks for a new one meanwhile.
+
 On Windows:
 
 - It runs from a copy of the engine in `%LOCALAPPDATA%\PsychoEngine\resident`, because Windows does not replace a program that runs. So a build or an update of the engine works while it stays. The copy is as large as the engine. The next engine that leaves a process removes it.

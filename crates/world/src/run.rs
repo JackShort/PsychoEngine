@@ -123,6 +123,9 @@ impl Run{
      project.validate_with_plugins(&native_plugins)?;
      Self::of(project,code,seed,seat,tiles,native_plugins)
  }
+ /// The `simulation` of the runs that this project and its compiled scripts give.
+ pub fn identity(project:&Project,code:&[u8])->String{Self::named(project.simulation_id(),code)}
+ fn named(simulation:String,code:&[u8])->String{fingerprint(&(simulation,digest(code),"world-6"))}
  /// A run of a project that was just validated with the registered plugins.
  pub fn of_valid(project:Valid,code:&[u8],seed:u32,seat:u8)->Result<Self>{
      Self::of(project.0,code,seed,seat,&[],std::sync::Arc::new(crate::plugin::global_sim_registry()))
@@ -145,7 +148,7 @@ impl Run{
      }else{None};
      let opening=crate::levels::Opening::new(&template,source,native_plugins.clone())?;
      let (state,nav)=(opening.state(seed,seat)?,opening.nav.clone());
-     let id=fingerprint(&(simulation,digest(code),"world-6"));
+     let id=Self::named(simulation,code);
      let rules=Rules::new(code)?;
      let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,parted:BTreeMap::new(),native_plugins,template,state:state.clone(),nav,opening:Some(std::sync::Arc::new(opening)),simulation:id,initial:state,inputs:Tape::default(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None,exchange:Default::default(),taken:None};
      this.opening();Ok(this)

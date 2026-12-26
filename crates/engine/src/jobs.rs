@@ -169,7 +169,24 @@ pub(crate) fn manifest(db:&Db,build:&str)->Result<(PathBuf,Vec<u8>)>{
 /// Check both payloads against the exact manifest bytes authenticated above.
 pub fn simulation(db:&Db,build:&str)->Result<(world::Project,Vec<u8>,String)>{
     let ([project,code],seal)=payloads(db,build)?;
+    of_this_engine(build,&code)?;
     Ok((serde_json::from_slice(&project)?,code,seal))
+}
+/// A module as another version of the script engine would have compiled it, by its header.
+#[cfg(test)]
+pub(crate) fn by_another_engine(code:&[u8])->Vec<u8>{
+    let mut code=code.to_vec();code[8]^=1;code
+}
+fn of_this_engine(build:&str,code:&[u8])->Result<()>{
+    ensure!(!world::from_other_engine(code),"build {build} was made with another version of the engine, and this one can't run its scripts. Make a new build of the revision with build.create and start its runs again, or leave out build where the revision is enough");
+    Ok(())
+}
+/// Refuse a build that the desktop player of this engine can't run. In a browser every build runs,
+/// because it has its own player.
+pub(crate) fn plays_here(db:&Db,build:&str)->Result<()>{
+    let (base,_)=manifest(db,build)?;
+    // Whoever plays it checks the file itself.
+    fs::read(project::local(&base,&format!("app-{build}/orders.psbc"))?).map_or(Ok(()),|code|of_this_engine(build,&code))
 }
 /// The world and the program of a build as they were sealed, and the digest of its manifest.
 /// The checks take a small part of the time that opening the world does.
@@ -344,9 +361,21 @@ fn abandoned(db:&Db)->Result<Vec<PathBuf>>{
         .filter(|f|f.file_name().to_str().is_some_and(|n|n.starts_with("lease_")&&!alive.contains(n)))
         .map(|f|f.path()).collect())
 }
+/// Working folders of commands that were cut off: films, encoders, previews and the like. Each has
+/// a name of its own from `store::token`, and nothing tells whose it is. But they all write as they
+/// go, so one in which nothing changed for so long has nobody any more.
+fn forgotten(db:&Db,quiet:Duration)->Result<Vec<PathBuf>>{
+    let Ok(all)=fs::read_dir(project::local(&db.root,".engine/work")?) else{return Ok(vec![])};
+    let ours=|n:&str|n.rsplit_once('_').is_some_and(|(kind,id)|kind!="lease"&&id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()));
+    let still=|m:std::io::Result<fs::Metadata>|m.and_then(|m|m.modified()).is_ok_and(|t|t.elapsed().is_ok_and(|age|age>=quiet));
+    Ok(all.flatten().filter(|f|f.file_type().is_ok_and(|t|t.is_dir())&&f.file_name().to_str().is_some_and(ours))
+        .filter(|f|still(f.metadata())&&fs::read_dir(f.path()).is_ok_and(|inside|inside.flatten().all(|f|still(f.metadata()))))
+        .map(|f|f.path()).collect())
+}
 /// Every worker clears what others left. One that wakes with the computer renews its lease within
 /// two seconds, so a folder goes only if it is still nobody's after `pause`.
 fn sweep(db:&Db,pause:Duration)->Result<()>{
+    for path in forgotten(db,Duration::from_secs(24*3600))?{let _=fs::remove_dir_all(path);}
     let first=abandoned(db)?;
     if first.is_empty(){return Ok(())}
     thread::sleep(pause);
@@ -467,7 +496,8 @@ fn status(db:&Db,s:&Session,id:&str)->Result<Value>{
 /// The state of `job` once it has ended, or after `timeoutMs`.
 pub fn wait(db:&Db,s:&Session,a:&Value)->Result<Value>{
     let id=a.text("job")?;
-    let deadline=Instant::now()+Duration::from_millis(u64::from(a.int("timeoutMs",30000)?.min(3_600_000)));
+    let start=Instant::now();
+    let deadline=start+Duration::from_millis(u64::from(a.int("timeoutMs",30000)?.min(3_600_000)));
     loop{
         let result=status(db,s,id)?;
         match result.opt("state"){
@@ -476,7 +506,8 @@ pub fn wait(db:&Db,s:&Session,a:&Value)->Result<Value>{
             _=>return Ok(result)
         }
         if Instant::now()>=deadline{return Ok(result)}
-        thread::sleep(Duration::from_millis(60));
+        // Look often at first, so that a quick job does not wait.
+        thread::sleep((start.elapsed()/16).clamp(Duration::from_millis(5),Duration::from_millis(60)));
     }
 }
 fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
@@ -491,7 +522,9 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
         db.sql.query_row("select id from builds where revision=? order by created desc,rowid desc limit 1",[&revision],|r|r.get(0)).optional()?.context("build this revision with build.create first")?
     };
     if a.get("build").is_some(){
-        let (built,_,_)=simulation(db,&build)?;
+        // It brings its own player, so another version of the engine may have made it.
+        let ([built,_],_)=payloads(db,&build)?;
+        let built:world::Project=serde_json::from_slice(&built)?;
         ensure!(!built.budgets().is_native(),"build targets native (game.budgets.target = \"native\"); use export.native or set game.budgets.target to \"web\"");
     }
     let dir=locate(db,&build)?;
@@ -499,6 +532,7 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
     let sealed_manifest:Value=project::json_file(dir.join("manifest.json"))?;
     ensure!(sealed_manifest["target"].as_str()!=Some("native"),"build targets native (game.budgets.target = \"native\"); use export.native or set game.budgets.target to \"web\"");
     pack::require_notices(&sealed_manifest)?;
+    let layers=scenes_of(&dir,&sealed_manifest).and_then(|files|crate::browser_layers::exported(files.iter().map(|(name,data)|(name.as_str(),data))))?;
     let options=pack::ExportOptions::from_args(a)?;
     let debug_draw=pack::debug_draw_requested(a)?;
     let input=Path::new(a.text("path")?);
@@ -540,6 +574,7 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
                 ensure!(pack::verify(&dest).ok().as_ref()==Some(&exported_proof),"destination exists with different content. Choose an unused directory");
             }else{fs::rename(&temp,&dest)?;}
             let mut out=json!({"path":dest,"build":build,"revision":revision,"manifestSha256":exported_proof["manifestSha256"],"verified":exported_proof["verified"]});
+            if let Some(warning)=&layers{out["warnings"]=json!([warning]);}
             if let Some(profile)=a.get("deliveryProfile"){out["deliveryProfile"]=profile.clone();}
             if debug_draw{out["debugDraw"]=json!(true);}
             if options.active(){
@@ -552,6 +587,11 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
     })();
     if temp.exists(){let _=fs::remove_dir_all(&temp);}
     outcome
+}
+/// The files of a build that say what its scenes hold.
+fn scenes_of(dir:&Path,manifest:&Value)->Result<Vec<(String,Vec<u8>)>>{
+    let files=manifest["files"].as_object().into_iter().flatten().filter(|(name,_)|crate::browser_layers::wants(name));
+    files.map(|(name,entry)|Ok((name.clone(),pack::read_logical(dir,entry.text("path")?,Some(entry))?))).collect()
 }
 fn beneath_dist(db:&Db,path:&str)->Result<PathBuf>{
     let input=Path::new(path);
@@ -573,15 +613,26 @@ fn export_zip(db:&Db,s:&Session,a:&Value)->Result<Value>{
         Ok(out)
     })
 }
+/// The newest build of a revision for the desktop player. Nobody asked for just that one, so where
+/// another version of the engine made it, `make` gives one that plays, and the text says so.
+pub(crate) fn newest(db:&Db,revision:&str,make:impl FnOnce()->Result<String>)->Result<(String,Option<String>)>{
+    let id:String=db.sql.query_row("select id from builds where revision=? order by created desc,rowid desc limit 1",[revision],|r|r.get(0)).optional()?.context("build this revision with build.create first")?;
+    if plays_here(db,&id).is_ok(){return Ok((id,None))}
+    let build=make()?;
+    let told=format!("The newest build of this revision, {id}, was made with another version of the engine. This export has build {build} of the same revision, made with this one");
+    Ok((build,Some(told)))
+}
 /// The same sealed build as `export.web`, beside a desktop player.
 fn export_native(db:&Db,s:&Session,a:&Value)->Result<Value>{
     let op="export.native";
     if let Some(old)=store::receipt(&db.sql,&s.actor,op,store::request(a)?,a)?{return Ok(old)}
     let revision=crate::runner::resolve(db,s,a)?;
-    let build=if let Some(id)=a.opt("build"){id.to_string()}else{
-        db.sql.query_row("select id from builds where revision=? order by created desc,rowid desc limit 1",[&revision],|r|r.get(0)).optional()?.context("build this revision with build.create first")?
+    let (build,rebuilt)=match a.opt("build"){
+        Some(id)=>(id.to_string(),None),
+        None=>newest(db,&revision,||crate::preview::build(db,s,a,&revision))?,
     };
     let dir=locate(db,&build)?;
+    plays_here(db,&build)?;
     pack::verify(&dir)?;
     let player=desktop::find(desktop::Target::parse(a.opt("target"))?)?;
     let options=pack::NativeOptions{
@@ -610,6 +661,7 @@ fn export_native(db:&Db,s:&Session,a:&Value)->Result<Value>{
                 "manifestSha256":proof["manifestSha256"],"files":proof["files"],"playerSha256":proof["playerSha256"],"icon":proof["icon"]});
             if let Some(app)=proof.opt("app"){out["app"]=json!(dest.join(app))}
             for key in ["version","shaderCompiler","warnings"]{if let Some(v)=proof.get(key){out[key]=v.clone();}}
+            if let Some(why)=&rebuilt{out["rebuilt"]=json!(why)}
             desktop::check_place(&mut out);
             store::event(sql,"export.native",&s.actor,&json!({"build":build,"revision":revision}))?;
             Ok(out)
@@ -626,7 +678,11 @@ pub fn dispatch(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
             let mut out=plan(db,rev)?;
             if a.flag("usage"){
                 let p=store::read(&db.sql,rev)?;
-                out["usage"]=json!({"source":assets::source_usage(&p),"textures":crate::importers::texture_usage(&db.root,&p)?});
+                let textures=crate::importers::texture_usage(&db.root,&p)?;
+                if !p.budgets().is_native()&&let Some(why)=crate::browser_layers::sentence(&textures)&&let Some(list)=out["webPortabilityWarnings"].as_array_mut(){
+                    list.push(json!(why));
+                }
+                out["usage"]=json!({"source":assets::source_usage(&p),"textures":textures});
             }
             Ok(out)
         }
@@ -829,6 +885,27 @@ mod tests {
         left.sort();
         assert_eq!(left, ["job_cut.log", "lease_busy", "lease_wakes", "probe_1"]);
         sweep(&db, Duration::from_secs(3600))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_working_folder_goes_once_nothing_in_it_changes() -> Result<()> {
+        let dir = TempDir::new("jobs_forgotten")?;
+        let db = Db::open(&dir.0, "ada")?;
+        let work = dir.0.join(".engine/work");
+        let film = store::token(&db.sql, "cinema")?;
+        for name in [film.as_str(), "trial-stage", "lease_00112233445566778899aabbccddeeff"] {
+            fs::create_dir_all(work.join(name).join("states"))?;
+            fs::write(work.join(name).join("readback.bin"), "half")?;
+        }
+        thread::sleep(Duration::from_millis(1200));
+        let names = |quiet| -> Result<Vec<_>> { Ok(forgotten(&db, quiet)?.iter().map(|p| p.file_name().unwrap().to_owned()).collect()) };
+        assert_eq!(names(Duration::from_secs(1))?, [film.as_str()]);
+        // The folder keeps its time when a file in it is written again.
+        fs::write(work.join(&film).join("readback.bin"), "next")?;
+        assert!(names(Duration::from_secs(1))?.is_empty());
+        sweep(&db, Duration::ZERO)?;
+        assert!(work.join(&film).is_dir());
         Ok(())
     }
 

@@ -103,6 +103,11 @@ impl Textures {
         let all = package.maps.iter().map(|raw| pixels::every(raw)).collect::<Result<Vec<_>>>()?;
         Ok((!all.is_empty()).then_some(Self(all)))
     }
+    /// How many texels each texture has along a side, without unpacking any.
+    pub fn edges(asset: &Asset, bytes: &[u8]) -> Result<Vec<u32>> {
+        let edge = |raw: &Vec<u8>| Ok(material::parse(raw).map_err(anyhow::Error::msg)?.iter().map(|t| t.edge).max().unwrap_or(0));
+        decode(asset, bytes)?.maps.iter().map(edge).collect()
+    }
     /// All of a texture at its full size, with its edge in texels: four bytes
     /// for the colour and opacity of each, and four for the normal's x and y,
     /// roughness and metallic. `at` says how they are stored.

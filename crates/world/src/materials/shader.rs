@@ -4193,6 +4193,7 @@ return o;"#
                 "model_surface",
                 "deep_surface",
                 "living_surface",
+                "hair_surface",
                 "transparent",
                 "vis_resolve",
             ] {
@@ -4206,7 +4207,7 @@ return o;"#
             // Only the transparent pass can read the scene, and only it writes the gap.
             assert!(ep_uses("transparent", "scene_depth"));
             assert_eq!(linked.contains(SCENE_GAP_WGSL), compiled.bindings.surface_reads_scene);
-            for ep in ["surface", "model_surface", "deep_surface", "living_surface", "vis_resolve", "coverage"] {
+            for ep in ["surface", "model_surface", "deep_surface", "living_surface", "hair_surface", "vis_resolve", "coverage"] {
                 assert!(!ep_uses(ep, "scene_depth"), "{master_id}/{ep} must not bind the scene depth");
             }
 

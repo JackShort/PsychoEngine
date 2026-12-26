@@ -1,6 +1,6 @@
 //! Non-blocking optional pass timestamps. Query results are drained in short batches.
 //! Every resolve slot has a 256-byte aligned offset. No image copy or CPU wait is required.
-use crate::{gpu::empty, shared::Shared};
+use crate::{gpu::empty, gpu_parts::{self, Row}, shared::Shared};
 use serde_json::{Value, json};
 use wgpu::{self as w, Buffer, BufferUsages as B, Device, QuerySet};
 /// Pictures in a batch while every one of them is measured, see `Timer::next`.
@@ -255,6 +255,8 @@ const START_PAIR: u32 = LIGHTING_QUERIES / 2 + EXTRA_SCREEN_PASS_PAIRS as u32;
 /// When the picture before a measured one ended: its grading, then its interface. See `Timer::closing`.
 const CLOSE_PAIR: u32 = START_PAIR + 1;
 const QUERIES: u32 = 2 * CLOSE_PAIR + 2;
+#[cfg(test)]
+pub(crate) const PAIR_COUNT: usize = QUERIES as usize / 2;
 /// Every pair after the core passes and the interface.
 const OTHER_PAIRS: std::ops::Range<usize> = PAIRS as usize + 1..CLOSE_PAIR as usize;
 const STRIDE: u64 = (QUERIES as u64 * 8).next_multiple_of(w::QUERY_RESOLVE_BUFFER_ALIGNMENT);
@@ -280,6 +282,7 @@ pub struct Timer {
     lighting: Shared<[Option<(u32, f32)>; LIGHTING_PAIRS]>,
     core_latest: Shared<[Option<(u32, f32)>; PAIRS as usize]>,
     ready: Shared<Vec<f32>>,
+    parts: Shared<Vec<Row>>,
     summary: Shared<Option<FrameTimingSummary>>,
     detail: Option<Shared<Vec<f64>>>,
     prev_begin: Shared<Vec<u64>>,
@@ -323,6 +326,7 @@ impl Timer {
             frames: vec![],
             period: q.get_timestamp_period(),
             ready: Shared::default(),
+            parts: Shared::default(),
             summary: Shared::default(),
             detail: None,
             overlay: Shared::default(),
@@ -421,6 +425,7 @@ impl Timer {
         let lighting = self.lighting.clone();
         let core_latest = self.core_latest.clone();
         let result = self.ready.clone();
+        let parts = self.parts.clone();
         let summary = self.summary.clone();
         let detail = self.detail.clone();
         let prev_begin = self.prev_begin.clone();
@@ -562,6 +567,19 @@ impl Timer {
                     let closed = (2 * CLOSE_PAIR as usize..QUERIES as usize).map(t).max().unwrap_or(0);
                     let before = std::mem::replace(&mut *prev_end.borrow_mut(), end).max(closed);
                     let total_ms = frame_span(start, end, before) as f32 * scale;
+                    // Nobody asks for them in a browser.
+                    if cfg!(not(target_arch = "wasm32")) {
+                        let mut passes = (0..QUERIES as usize / 2)
+                            .filter(|&i| ran(i))
+                            .filter_map(|i| Some((fresh(i, &prev).filter(|&(a, b)| a >= start && b <= end)?, gpu_parts::part(i)?)))
+                            .map(|((a, b), part)| (a, b, part))
+                            .collect::<Vec<_>>();
+                        let mut parts = parts.borrow_mut();
+                        if parts.len() >= 2 * BATCH as usize {
+                            parts.drain(..BATCH as usize);
+                        }
+                        parts.push(gpu_parts::split(n, [start.max(before), end], &mut passes, scale));
+                    }
                     list.push(n as f32);
                     list.push(total_ms);
                     let mut intervals = [None; PAIRS as usize];
@@ -685,6 +703,11 @@ impl Timer {
     }
     pub fn drain(&self) -> Vec<f32> {
         std::mem::take(&mut self.ready.borrow_mut())
+    }
+    /// What each named pass took in the frames since the last call, at most two batches of them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn drain_parts(&self) -> Vec<Row> {
+        std::mem::take(&mut self.parts.borrow_mut())
     }
     /// Latest resolved frame's overlap-aware pass summary. Non-destructive and
     /// does not drain `ready`.

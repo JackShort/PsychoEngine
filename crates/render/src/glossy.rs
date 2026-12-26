@@ -156,7 +156,7 @@ impl Groups {
         let trace = second(
             d,
             p.trace.get_bind_group_layout(1),
-            &[(0, inputs.depth), (1, inputs.color), (2, inputs.notes), (3, &hits.view), (4, &rays.view)],
+            &[(0, inputs.depth), (1, inputs.color), (2, inputs.notes), (3, &hits.view), (4, &rays.view), (7, inputs.separated)],
         );
         let uniform = || [crate::gpu::buf(0, inputs.uniform)];
         let filter = [

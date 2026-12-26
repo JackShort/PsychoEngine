@@ -540,7 +540,7 @@ pub struct Transport{
  /// The turn of the last news and how many boxes there were with it.
  heard:(u32,usize),
  seen:Vec<BoxProxy>,chosen:Chosen,going:Going,seen_lamps:Vec<Radiance>,pub acceleration:Buffer,
- pub lights:Buffer,pub tiles:Buffer,pub cluster_words:Buffer,pub clusters:clusters::Clusters,pub layout:clusters::Layout,pub cluster_focus:[f32;3],pub heights:Buffer,pub changes:Buffer,
+ pub lights:Buffer,pub tiles:Buffer,pub cluster_words:Buffer,pub clusters:clusters::Clusters,pub layout:clusters::Layout,pub cluster_focus:[f32;3],pub changes:Buffer,
  pub statics:Vec<BoxProxy>,statics_all:Vec<BoxProxy>,statics_focus:Vec3,pub nodes:Vec<BoxProxy>,tree:BoxTree,growing:Option<world::parallel::Errand<Growing>>,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
  pub hot:Vec<Vec4>,pub compact:bool,pub changed:u32,pub rays:u32,pub coverage:tiles::Coverage,
  pub tile_origin:[f32;2],pub bytes:usize,
@@ -568,6 +568,7 @@ impl Transport{
        self.reach_tables=Some(before as usize/4);
        self.cluster_words=empty(d,"light clusters",B::STORAGE|B::COPY_DST,before as usize+crate::lamps::reach::MOST*crate::lamps::reach::WORDS*4);
        self.bytes+=(self.cluster_words.size()-before)as usize;
+       self.relief.forget();
    }
    self
  }
@@ -621,12 +622,14 @@ impl Transport{
    let traced=Traced{capacity:mesh.rows.len(),rows:mesh.rows.len(),tree:mesh.tree,albedo_cache:Default::default(),tlas_refits:0,reason:None,active:false,dirty:false,summary:{mesh.rows=vec![];mesh}};
    let lights=empty(d,"local lights",common|B::UNIFORM,clusters::MAX_LAMPS*std::mem::size_of::<Radiance>());
    // Decals keep their grid, rows, and relief links after the light clusters,
-   // followed by the overflow local shadow book for lamps 256..1024 and views 512..2048.
-   let cluster_words=empty(d,"light clusters",common,(clusters::WORDS+crate::decals::WORDS+crate::shadows::OVERFLOW_WORDS)*4);
+   // followed by the overflow local shadow book for lamps 256..1024 and views 512..2048,
+   // and by the ground around the camera.
+   let mut words=vec![0f32;relief::FIRST];
+   words.extend(terrain);
+   let cluster_words=upload(d,"light clusters",common,&words);
    let tiles=empty(d,"world light assignment",common|B::UNIFORM,16*16*32);
-   let heights=upload(d,"terrain heights",common,&terrain);
    let changes=empty(d,"probes to update",common,count*4);
-   let bytes=reflection_map.bytes+size*2+[&acceleration,&lights,&tiles,&cluster_words,&heights,&changes].iter().map(|b|b.size()as usize).sum::<usize>();
+   let bytes=reflection_map.bytes+size*2+[&acceleration,&lights,&tiles,&cluster_words,&changes].iter().map(|b|b.size()as usize).sum::<usize>();
    let covered_statics=cover(&manifest.proxies,&traced.summary.covered);
    let (statics,statics_all)=if covered_statics.len()<=MAX_STATIC_PROXIES{
        let mut statics=Vec::new();
@@ -645,7 +648,7 @@ impl Transport{
        let bind=group(d,&pipeline,&[buf(0,&buffers[0]),buf(1,&buffers[1]),buf(2,&by)]);
        (pipeline,bind,by)
    };
-   Self{origin:Vec3::ZERO,carry,carried:false,baked_reflections:None,rigid:rigid::Records::default(),going:Going::default(),chosen:Chosen::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,cells:None,drift:Default::default(),skipped:false.into(),quiet:0,clouds:Vec2::ZERO,reach_tables:None,glow:0,news:Default::default(),heard:(0,0),seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,statics_all,statics_focus:Vec3::ZERO,
+   Self{origin:Vec3::ZERO,carry,carried:false,baked_reflections:None,rigid:rigid::Records::default(),going:Going::default(),chosen:Chosen::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,cells:None,drift:Default::default(),skipped:false.into(),quiet:0,clouds:Vec2::ZERO,reach_tables:None,glow:0,news:Default::default(),heard:(0,0),seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],changes,statics,statics_all,statics_focus:Vec3::ZERO,
        nodes:Vec::with_capacity(2048),tree:BoxTree::default(),growing:None,bright:vec![],last:vec![],hot:vec![],compact,
        changed:0,rays:0,coverage:tiles::Coverage::default(),tile_origin:[0.,0.],bytes,
        #[cfg(not(target_arch="wasm32"))]hardware}
@@ -811,7 +814,7 @@ impl Transport{
     // Under another layer's ground, no probe sees what it saw.
     let invalidate=self.relief.settle(cells)||invalidate;
     for part in self.relief.follow(focus,relief::Ground{terrain:t,water_y,water:self.water_field.as_deref(),cells},film||f.counts[3]==0){
-        q.write(&self.heights,part.offset as u64*4,bytemuck::cast_slice(&part.values));
+        q.write(&self.cluster_words,(relief::FIRST+part.offset)as u64*4,bytemuck::cast_slice(&part.values));
     }
     let tile_origin=[(focus.x/8.).round()*8.,(focus.z/8.).round()*8.];
     let y_slices=if !self.compact&&self.layout.levels>=clusters::LEVELS{clusters::Y_SLICES}else{1};
@@ -838,6 +841,7 @@ impl Transport{
     let max_dynamic=(rigid::ROWS.saturating_sub(self.statics.len())+1)/2;
     // A picture of a film depends on nothing before it.
     if film{self.chosen.forget();self.tree.forget()}
+    if film&&invalidate{self.forget()}
     self.chosen.follow(&raw,focus,max_dynamic);
     let mut dynamic=self.chosen.pick(&raw);
     let mut remapped_planes:Vec<(usize,BoxProxy)>=Vec::new();
@@ -1045,6 +1049,12 @@ impl Transport{
         f.grid_old[k]=l.place(field.before[k]).extend(field.ready[k]as u32 as f32);
         f.grid_reach[k]=l.centre(focus).extend(l.fade);
     }
+ }
+ /// Forget what last woke probes. Else a box or lamp that moved in the picture before, or a
+ /// slow change that added up over several, would wake probes in the middle of the next one.
+ fn forget(&mut self){
+    self.seen.clear();self.seen_lamps.clear();self.hot.clear();
+    self.going=Going::default();self.drift=Default::default();
  }
  /// Restart the probes that this frame's changes reach. Answers whether an
  /// object moved. While as many boxes stand as before, only the `fresh` ones can have.
@@ -1731,6 +1741,30 @@ impl Transport{
  }
  #[cfg(not(target_arch="wasm32"))]
  #[test]
+ fn a_picture_of_a_film_wakes_the_same_probes_whatever_came_before(){
+    let Some((d,q))=crate::test_card::open(|a|a.limits()) else { return; };
+    let (env,terrain)=(world::Environment::default(),world::Terrain::default());
+    let lamp=|x:f32,watts:f32|Radiance{pos_radius:[x,2.,0.,6.],color_watts:[1.,1.,1.,watts],..Default::default()};
+    let actor=|x:f32|BoxProxy::bounds(vec3(x,0.,2.),vec3(x+1.,2.,3.),Vec3::splat(0.7),2,0.);
+    // What each draw of a picture traces and wakes. Nothing moves within one.
+    let picture=|t:&mut Transport,x:f32,watts:f32,sun:f32|(0..12).map(|i|{
+        let mut f=Frame::default();
+        f.counts[3]=i;f.sun=vec4(0.,1.,0.,sun);
+        t.update(&q,&mut f,Vec3::Y,&terrain,env.water_y,&[actor(x)],&[],&[lamp(x,watts)],i==0,64,(0,&[]),false);
+        (t.changed,t.field.list.clone(),t.hot.clone())
+    }).collect::<Vec<_>>();
+    let new=||Transport::new(&d,&Manifest::default(),false,&terrain,&env,crate::traced::Mesh::default());
+    let alone=picture(&mut new(),1.,40.,1.);
+    assert!(alone[1..].iter().all(|v|v.0==0),"nothing moves within the picture");
+    // A step that counts, one too short to count, another lamp and a slightly different sun.
+    for (x,watts,sun) in [(0.7,40.,1.),(0.99,40.,1.),(1.,60.,1.),(1.,40.,0.995)]{
+        let mut t=new();
+        // The step has to come within a picture as well as between two.
+        picture(&mut t,x-0.3,watts,sun);picture(&mut t,x,watts,sun);
+        assert!(picture(&mut t,1.,40.,1.)==alone,"after {x} {watts} {sun}");
+    }
+ }
+ #[test]
  fn install_traced_grows_acceleration_preserves_rigid_rows_and_rebuilds_hardware(){
     fn wait<T>(d:Option<&w::Device>,fut:impl std::future::Future<Output=T>)->T{
         let mut fut=std::pin::pin!(fut);
@@ -1911,7 +1945,7 @@ impl Transport{
  }
  #[test]fn frame_uniform_size_stays_within_webgpu_budget(){
     let bytes=std::mem::size_of::<Frame>();
-    assert_eq!(bytes,38_832);
+    assert_eq!(bytes,38_848);
     assert!(bytes<49_152,"Frame uniform exceeds 49,152 B headroom: {bytes} B");
     assert!(bytes<=65_536,"Frame uniform exceeds 64 KiB WebGPU limit: {bytes} B");
  }

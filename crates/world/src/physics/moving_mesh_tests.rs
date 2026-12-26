@@ -251,15 +251,19 @@ fn depth(a: Collider, b: Collider) -> Option<f64> {
 
 #[test]
 fn casts_against_a_translating_mesh_take_the_relative_motion() {
-    let target = mesh::SharedBody::new(kinematic(grid())).unwrap();
+    // No other test has this mesh. One that built the same tree meanwhile would replace it.
+    let lifted = |by: f32| {
+        let mut shape = grid();
+        if let Shape::Mesh { vertices, .. } = &mut shape {
+            vertices[0][1] += by;
+        }
+        shape
+    };
+    let target = mesh::SharedBody::new(kinematic(lifted(0.0005))).unwrap();
     // Bodies with the same mesh share its tree, and others do not.
-    let again = mesh::SharedBody::new(Body { friction: 0.3, ..kinematic(grid()) }).unwrap();
+    let again = mesh::SharedBody::new(Body { friction: 0.3, ..kinematic(lifted(0.0005)) }).unwrap();
     assert!(std::ptr::eq(target.tree().unwrap(), again.tree().unwrap()));
-    let mut other = grid();
-    if let Shape::Mesh { vertices, .. } = &mut other {
-        vertices[0][1] += 0.001;
-    }
-    let other = mesh::SharedBody::new(kinematic(other)).unwrap();
+    let other = mesh::SharedBody::new(kinematic(lifted(0.001))).unwrap();
     assert!(!std::ptr::eq(target.tree().unwrap(), other.tree().unwrap()));
     let shapes = shapes();
     let hulls = shapes.iter().map(|s| convex::prepare(s).unwrap()).collect::<Vec<_>>();

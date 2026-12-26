@@ -8,6 +8,7 @@
 mod build;
 mod clips;
 mod cuts;
+mod follows;
 mod hash;
 mod inherit;
 mod parts;
@@ -57,6 +58,7 @@ pub fn evaluate(doc: &Doc, cache: &mut Cache) -> Result<(Model, Stats)> {
     let made = built.and_then(|built| {
         let mut skeleton = doc.rig.as_ref().map(|r| rig::skeleton(r, doc)).transpose()?;
         let mut parts = parts::resolve(doc, &shapes, cache)?;
+        follows::settle(doc, &mut parts)?;
         let mut clips = clips::resolve(doc, &parts, skeleton.as_ref())?;
         let nodes = plan.owner.iter().flatten().count();
         let stats = Stats { nodes, built, reused: nodes - built };
@@ -395,6 +397,8 @@ fn unknown_part(doc: &Doc, name: &str, what: &str) -> Box<Fault> {
     Fault::new("unknown_part", format!("{what} `{name}`, but there is no such part. Parts: {list}.")).fix(fix)
 }
 
+#[cfg(test)]
+mod follow_tests;
 #[cfg(test)]
 mod clip_tests;
 #[cfg(test)]

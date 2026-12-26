@@ -242,6 +242,13 @@ fn soft_share(metres:f32,p:vec3f)->f32{
     return clamp(metres*f.lens.x*.25/max(depth,1e-3),0.,1.);
 }
 fn soft_taps(most:u32,share:f32)->u32{return clamp(u32(ceil(f32(most)*share)),min(most,4u),most);}
+// Hair shades itself by its thickness. `hair_stop` holds how much light a metre
+// of it takes, for each colour, while hair asks for its lamps, and else zero.
+// `hair_tint` is what the hair before the point does to the colour of the light.
+// Its mean is one, and the visibility holds the rest.
+const HAIR_SPREAD:f32=.02; // metres to each side that a point's light comes from
+var<private> hair_stop:vec3f;
+var<private> hair_tint:vec3f;
 // Percentage-closer soft shadow for a lamp with a source of `radius`
 // metres, like sun_soft. The mean blocker distance sets the disk: a contact
 // stays sharp and the edge widens with distance from the caster. Taps lie
@@ -253,7 +260,10 @@ fn soft_taps(most:u32,share:f32)->u32{return clamp(u32(ceil(f32(most)*share)),mi
 //   quarter wider than the source, so that a deep or tilted blocker counts
 //   as a whole.
 // Inverse depths are linear in the place of a tap, and so is the map's depth.
-fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f32,radius:f32,spot:bool)->f32{
+// Hair does not compare. Its taps say how far behind the first surface it lies,
+// and the light fades over that distance, as in hair_sun. `known` is the share of
+// the fade in the result, and zero for anything but hair.
+fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f32,radius:f32,spot:bool,known:f32)->f32{
     let m=view.clip;
     let row0=vec3f(m[0].x,m[1].x,m[2].x);
     let row1=vec3f(m[0].y,m[1].y,m[2].y);
@@ -270,11 +280,12 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
     let facing=dot(q-origin,n);
     let plane=select(vec3f(0.,0.,inverse),vec3f(dot(sx,n),dot(sy,n),dot(axis,n))/facing,abs(facing)>1e-5);
     // The cone narrows by this much per clip unit from its axis.
-    let cone=.8*view.lens.w/radius;
+    let cone=.8*view.lens.w/max(radius,1e-4);
     // A blocker a third of the way from the source shades this far across
     // the map: twice its radius at the receiver. The disk covers up to an
     // eighth of the view, or 16 texels of a small tile.
-    let reach=clamp(2.*radius*inverse/view.lens.w,1.5*unit,max(16.*unit,.25));
+    let hair=known>0.;
+    let reach=clamp(max(2.*radius,select(0.,HAIR_SPREAD,hair))*inverse/view.lens.w,1.5*unit,max(16.*unit,.25));
     // Where the point itself lies in the atlas. With the whole disk in this view, a
     // tap is only as far from there as it is from the point.
     let middle=(ndc*vec2f(.5,-.5)+.5)*view.rect.z+view.rect.xy;
@@ -292,8 +303,8 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
     let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
     let spin=TAU*fract(52.9829189*fract(dot(px,vec2f(.06711056,.00583715)))+phase);
     // A disk wider than 16 texels takes up to twice the taps.
-    let seen=soft_share(2.*radius,q);
-    let search=soft_taps(u32(f32(max(f.cascade.y,8u))*clamp(reach/(16.*unit),1.,2.)),seen);
+    let seen=soft_share(max(2.*radius,select(0.,HAIR_SPREAD,hair)),q);
+    let search=soft_taps(u32(f32(select(max(f.cascade.y,8u),4u,hair))*clamp(reach/(16.*unit),1.,2.)),seen);
     let start=vec2f(cos(spin),sin(spin));
     let per_depth=1./depth;
     let per_near=1./view.lens.y;
@@ -345,13 +356,31 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
     if found==0.{
         // Blockers just outside the cone tell how wide a disk to compare. The
         // comparison keeps to the cone, so they shade nothing themselves.
-        if passed==0.{return 1.;}
-        near=aside;found=passed;
-    }else if covered==f32(search){return 0.;}
+        if passed>0.{near=aside;found=passed;}
+        else if hair&&covered>0.{near=inverse;found=1.;}
+        else{return 1.;}
+    }else if covered==f32(search)&&(!hair||(d-found/near)>.12){
+        // Behind something, and for hair deeper than any light goes.
+        return 0.;
+    }
     // Penumbra radius at the receiver in metres, then in clip units.
     let width=radius*max(0.,d*near/found-1.);
-    let disk=clamp(width*inverse/view.lens.w,unit,reach);
-    let taps=soft_taps(u32(f32(max(f.cascade.z,12u))*clamp(disk/(16.*unit),1.,2.)),seen);
+    var disk=clamp(width*inverse/view.lens.w,unit,reach);
+    var taps=soft_taps(u32(f32(max(f.cascade.z,12u))*clamp(disk/(16.*unit),1.,2.)),seen);
+    var free=1.5*unit;
+    var least=.5*inverse;var most=2.*inverse;
+    var along=0.;
+    var through=vec3f(0.);
+    if hair{
+        // The spread of the light in the hair widens the cone to the source. The slope
+        // of the receiver counts for as far as light spreads.
+        free=max(HAIR_SPREAD*inverse/view.lens.w,1.5*unit);
+        // A soft edge wider than that takes the taps of the ordinary shadow.
+        if disk<=free{taps=8u;}
+        disk=max(disk,free);
+        least=1./(d+2.*HAIR_SPREAD);most=1./max(.5*d,d-2.*HAIR_SPREAD);
+        along=length(q-origin)*inverse;
+    }
     var lit=0.;
     turn=start;per=1./f32(taps);
     for(var k=0u;k<taps;k++){
@@ -360,8 +389,18 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
         let c=ndc+o;
         var tap=vec3f(middle+o*stride,1.);
         if !whole{tap=lamp_tap(view.rect.xyz,.5*unit,beside,c);}
-        let edge=max(clamp(dot(plane,vec3f(c,1.)),.5*inverse,2.*inverse),inverse+max(0.,length(o)-1.5*unit)*cone);
-        lit+=textureSampleCompareLevel(local_depth,local_filter,tap.xy,0,depth*(1.-view.lens.y*edge/tap.z));
+        let edge=max(clamp(dot(plane,vec3f(c,1.)),least,most),inverse+max(0.,length(o)-free)*cone);
+        if hair{
+            let first=1./((1.-textureLoad(local_depth,vec2i(tap.xy*side),0,0)*per_depth)*per_near*tap.z);
+            through+=exp(-hair_stop*max(0.,(1./edge-first)*along));
+        }
+        if known<1.{lit+=textureSampleCompareLevel(local_depth,local_filter,tap.xy,0,depth*(1.-view.lens.y*edge/tap.z));}
+    }
+    if hair{
+        // Each tap fades every colour, so a solid thing before some of them leaves no tint.
+        through=mix(vec3f(lit),through,known);
+        lit=dot(through,vec3f(1./3.));
+        hair_tint=through/max(lit,1e-6);
     }
     return lit*per;
 }
@@ -414,15 +453,23 @@ fn lamp_unshaded(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool,allow_mes
             let axial=select(max(abs(ray.x),max(abs(ray.y),abs(ray.z))),dot(ray,light.direction.xyz),spot);
             let metre=2.*max(0.,axial)*view.lens.w/view.lens.x;
             let slope=sqrt(max(0.,1.-oe_lamp_square(clamp(dot(n,-direction),0.,1.))));
-            let q=p+n*(.002+metre*f.shadow_pitch.y*slope)-direction*(.001+metre*f.shadow_pitch.z);
+            var q=p+n*(.002+metre*f.shadow_pitch.y*slope)-direction*(.001+metre*f.shadow_pitch.z);
+            // The ordinary shadow serves hair where the texels are too wide to measure
+            // a lock. A shift like the one above would hide thin layers. The depth in
+            // a texel is only as good as the texel is wide, on a slope.
+            var known=0.;
+            if hair_stop.x>0.{
+                known=1.-smoothstep(.012,.03,metre);
+                if known>0.{q=p-direction*(.0005+metre*min(1.,slope/max(sqrt(1.-slope*slope),1e-3)));}
+            }
             let pos=view.clip*vec4f(q,1.);
             let ndc=pos.xy/max(pos.w,.000001);
             // The offset of `q` can push a point at the seam of two faces out of
             // its own.
             if pos.w>0.&&pos.z>=0.&&pos.z<=pos.w&&all(abs(ndc)<=vec2f(select(1.1,1.,spot))){
                 let radius=lamp_source_radius(light);
-                if soft&&radius>0.&&(f.shading.x&LOCAL_SOFT_BIT)!=0u&&f.settings.x==0u&&dot(n,n)>.5{
-                    return lamp_soft(index,view,q,n,origin,ndc,pos.w,radius,spot);
+                if known>0.||(soft&&radius>0.&&(f.shading.x&LOCAL_SOFT_BIT)!=0u&&f.settings.x==0u&&dot(n,n)>.5){
+                    return lamp_soft(index,view,q,n,origin,ndc,pos.w,radius,spot,known);
                 }
                 return lamp_pcf(view,view.rect.xy+(ndc*vec2f(.5,-.5)+.5)*view.rect.zw,pos.z/pos.w);
             }

@@ -36,6 +36,8 @@ mod fill;
 mod paint;
 #[path = "visual_ready.rs"]
 mod ready;
+#[path = "visual_names.rs"]
+mod names;
 #[path = "visual_beat.rs"]
 mod beat;
 #[path = "visual_lists.rs"]
@@ -88,12 +90,16 @@ pub(crate) const GLOW_SLOT_HI_SHIFT: u32 = 20;
 /// Bit of `Object.custom_mat[2]` that keeps projected decals off a piece.
 /// Match `NO_DECALS` in `main.wgsl` and `custom_gbuf.wgsl`.
 pub(crate) const NO_DECALS: u32 = 1 << 24;
+/// Bits of `Object.custom_mat[2]` that leave only the faces that look away from
+/// the eye, or only those that look toward it. Match them in `main.wgsl`.
+const FAR_FACES: u32 = 1 << 25;
+const NEAR_FACES: u32 = 1 << 26;
 /// Bit of `Object.custom_mat[2]` that says one joint alone carries each
 /// triangle of a skinned piece. Match `ONE_JOINT` in `custom_gbuf.wgsl`.
-pub(crate) const ONE_JOINT: u32 = 1 << 25;
+pub(crate) const ONE_JOINT: u32 = 1 << 27;
 /// Bit of `Object.custom_mat[2]` for glass that shows the scene behind it straight. Match
 /// `STRAIGHT_GLASS` in `main.wgsl`.
-pub(crate) const STRAIGHT_GLASS: u32 = 1 << 26;
+pub(crate) const STRAIGHT_GLASS: u32 = 1 << 28;
 /// Packs 12-bit primary (`0..4096`) and glow/RTT (`0..4096`) material slots across
 /// `meta[2]`/`meta[3]` low bytes and `custom_mat[2]` bits `16..24`, preserving all
 /// shading/wind (`meta[2] >> 8`), morph/slab (`meta[3] >> 8`), and custom-material
@@ -341,14 +347,28 @@ struct Volume {
     /// Set for a piece that the level draws as glass and that may be a thin
     /// pane, see `find_panes`.
     panes: Option<art::visual::pane::Panes>,
+    /// Of glass, what hangs together. A piece of several draws them from back to
+    /// front. `first` counts as that of a piece does.
+    bodies: Vec<art::visual::bodies::Body>,
 }
 /// A piece's blend entry holds the depth of its glass up to one quarter. A thin
 /// pane adds this, which leaves the blend flag readable on either side of one
 /// half. `glass_pane` in main.wgsl reads it.
 const PANE: f32 = 0.375;
+/// Glass of several bodies draws as one where these are smaller in pixels.
+/// Each is a draw of its own, and a village has many windows.
+const BODY_PX: f32 = 24.;
+/// Whether this is glass with an inside. A thin pane draws one side for both,
+/// and a sheet has no other side.
+fn solid_glass(object: &Object) -> bool {
+    let entry = object.response.w;
+    let glass = entry - if entry > 0.5 { 1. } else { 0. };
+    object.custom_mat[0] == 0 && glass > 0. && glass < PANE && !both_sides()
+}
 #[cfg(test)]
 thread_local! {
-    /// Draws both sides of thin panes, for tests that compare the two ways.
+    /// Draws both sides of thin panes, and all glass in the order of its mesh,
+    /// for tests that compare the two ways.
     pub(crate) static BOTH_SIDES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 #[cfg(test)]
@@ -358,6 +378,24 @@ fn both_sides() -> bool {
 #[cfg(not(test))]
 const fn both_sides() -> bool {
     false
+}
+/// The pane that a mesh is where it stands, if one side may draw both.
+fn thin_pane(panes: Option<&art::visual::pane::Panes>, place: &Mat4, sight: Sight<'_>) -> Option<art::visual::pane::Pane> {
+    panes?.at(place).filter(|p| clear_of(p, place, sight))
+}
+/// One body of a piece of glass, by the instance of the whole piece.
+fn body_of(whole: &Object, body: &art::visual::bodies::Body, flat: bool, sight: Sight<'_>) -> (Object, Vec3) {
+    let [x, y, z] = whole.current;
+    let place = Mat4::from_cols(x, y, z, Vec4::W).transpose();
+    let scale = vec3(place.x_axis.length(), place.y_axis.length(), place.z_axis.length());
+    let pane = thin_pane(body.panes.as_ref().filter(|_| flat), &place, sight);
+    let mut object = *whole;
+    let blend = if whole.response.w > 0.5 { 1. } else { 0. };
+    object.response.w = blend + pane.map_or_else(|| 0.25 * body.depth.map_or(0., |d| d.at(scale)).clamp(0., 1.), |p| 0.25 * p.depth + PANE);
+    if let Some(p) = pane {
+        (object.response.z, object.uv_xform) = (p.axis as f32, Vec4::from_array(p.frame()));
+    }
+    (object, place.transform_point3(body.middle))
 }
 /// Whether every eye is far enough from a pane that none sees a far side whose
 /// near side the camera cuts away.
@@ -405,6 +443,7 @@ impl Volume {
             has_low_alpha: false,
             glass: None,
             panes: None,
+            bodies: vec![],
         }
     }
     fn new(p: &Piece, stream: &Stream, m: &Model) -> Self {
@@ -419,10 +458,30 @@ impl Volume {
         volume.include_alpha(stream, [p.first, p.count]);
         volume
     }
-    fn find_panes(&mut self, p: &Piece, shading: world::shading::Shading, stream: &Stream) {
-        if self.panes.is_none() && shading.transmission() > 0. {
-            let indices = &stream.indices[p.first as usize..][..p.count as usize];
+    /// Look at a piece that the level draws as glass. Returns its triangles in
+    /// the order of its bodies if they lie in another.
+    fn find_panes(&mut self, p: &Piece, shading: world::shading::Shading, stream: &Stream) -> Vec<u32> {
+        if shading.transmission() <= 0. || !self.bodies.is_empty() {
+            return vec![];
+        }
+        let indices = &stream.indices[p.first as usize..][..p.count as usize];
+        if self.panes.is_none() {
             self.panes = art::visual::pane::Panes::find(&stream.vertices, indices);
+        }
+        let Some((bodies, order)) = art::visual::bodies::split(&stream.vertices, indices) else { return vec![] };
+        self.bodies = bodies;
+        if order.is_empty() {
+            self.bodies.iter_mut().for_each(|b| b.first += p.first);
+        }
+        order
+    }
+    /// The same, and put such triangles behind all others.
+    fn split_glass(&mut self, p: &Piece, shading: world::shading::Shading, stream: &mut Stream) {
+        let order = self.find_panes(p, shading, stream);
+        if !order.is_empty() {
+            let first = stream.indices.len() as u32;
+            self.bodies.iter_mut().for_each(|b| b.first += first);
+            stream.indices.extend(order);
         }
     }
     fn measure_paint(&mut self, p: &Piece, stream: &Stream) {
@@ -1298,14 +1357,18 @@ pub enum Program {
     Plain = 0,
     /// Pieces with a relief map, and eyes.
     Deep = 1,
-    /// Skin and hair.
+    /// Skin.
     Living = 2,
+    /// Hair. What skin and hair need is large, and little of it is the same.
+    Hair = 3,
 }
 impl Program {
+    pub const ALL: [Self; 4] = [Self::Plain, Self::Deep, Self::Living, Self::Hair];
     /// The program for a family and whether its colour map has a relief map.
     pub fn of(family: usize, relief: bool) -> Self {
         match family {
-            3 | 4 => Self::Living,
+            3 => Self::Living,
+            4 => Self::Hair,
             7 => Self::Deep,
             _ if relief => Self::Deep,
             _ => Self::Plain,
@@ -1351,6 +1414,8 @@ struct Pending {
     half: Vec3,
     /// Of an opaque piece in view, its place in the planner's `boxes`.
     boxed: u32,
+    /// A closed piece of glass, whose far faces draw before the near ones.
+    faces: bool,
 }
 impl Pending {
     /// Where a solid piece goes in its batch: by its program, whether it has
@@ -1377,7 +1442,7 @@ struct Batch {
     builtin_end: usize,
     /// Where built-in opaque draws of each program begin within `0..builtin_end`.
     /// Each program's draws end where the next one's begin; the last ends at `builtin_end`.
-    starts: [usize; 3],
+    starts: [usize; Program::ALL.len()],
     /// Contiguous ranges within `builtin_end..draws.len()` partitioned with
     /// deferred ranges in `0..custom_gbuf_end` and forward ranges in `custom_gbuf_end..`.
     custom_ranges: Vec<CustomRange>,
@@ -1400,14 +1465,14 @@ impl Batch {
         self.pending.clear();
         self.draws.clear();
         self.builtin_end = 0;
-        self.starts = [0; 3];
+        self.starts = Default::default();
         self.custom_ranges.clear();
         self.custom_gbuf_end = 0;
     }
     fn compile(&mut self, objects: &[Object], instances: &mut Vec<Object>, transparent: bool) {
         self.draws.clear();
         self.builtin_end = 0;
-        self.starts = [0; 3];
+        self.starts = Default::default();
         self.custom_ranges.clear();
         self.custom_gbuf_end = 0;
         if transparent {
@@ -1418,14 +1483,21 @@ impl Batch {
                 .sort_by(|a, b| b.distance.total_cmp(&a.distance));
             if let Some(reach) = &mut self.reach {
                 reach.clear();
-                reach.extend(self.pending.iter().map(|item| item.reach));
+                // One for each instance below.
+                reach.extend(self.pending.iter().flat_map(|item| std::iter::repeat_n(item.reach, 1 + usize::from(item.faces))));
             }
             for item in self.pending.drain(..) {
                 let start = instances.len() as u32;
-                instances.push(objects[item.object as usize]);
+                let object = objects[item.object as usize];
+                for side in if item.faces { &[FAR_FACES, NEAR_FACES][..] } else { &[0] } {
+                    let mut object = object;
+                    object.custom_mat[2] |= side;
+                    instances.push(object);
+                }
+                let end = instances.len() as u32;
                 if let Some(last) = self.draws.last_mut() {
                     if last.indices.start == item.start && last.custom_master == item.custom_master && last.unlit == item.unlit {
-                        last.instances.end += 1;
+                        last.instances.end = end;
                         last.frosted |= item.frosted;
                         last.glass |= item.glass;
                         continue;
@@ -1433,7 +1505,7 @@ impl Batch {
                 }
                 self.draws.push(Draw {
                     indices: item.start..item.start + item.count,
-                    instances: start..start + 1,
+                    instances: start..end,
                     masked: item.masked,
                     custom_master: item.custom_master,
                     unlit: item.unlit,
@@ -1442,7 +1514,8 @@ impl Batch {
                 });
             }
             self.builtin_end = self.draws.len();
-            self.starts = [0, self.draws.len(), self.draws.len()];
+            self.starts = [self.draws.len(); Program::ALL.len()];
+            self.starts[0] = 0;
             return;
         }
         // Partition built-in (`custom_master == 0`) first, then deferred custom
@@ -1487,7 +1560,7 @@ impl Batch {
                 }
             } else if !finished_builtin {
                 self.builtin_end = self.draws.len();
-                for p in program as usize + 1..3 {
+                for p in program as usize + 1..Program::ALL.len() {
                     self.starts[p] = self.builtin_end;
                 }
                 finished_builtin = true;
@@ -1535,7 +1608,7 @@ impl Batch {
         self.custom_gbuf_end = self.custom_ranges.iter().take_while(|r| r.deferred).count();
         if !finished_builtin {
             self.builtin_end = self.draws.len();
-            for p in program as usize + 1..3 {
+            for p in program as usize + 1..Program::ALL.len() {
                 self.starts[p] = self.builtin_end;
             }
         }
@@ -1576,7 +1649,7 @@ impl Batch {
     /// Where the draws that `of` gives lie among all.
     fn span_of(&self, program: Program) -> Range<usize> {
         let i = program as usize;
-        self.starts[i]..if i + 1 < 3 { self.starts[i + 1] } else { self.builtin_end }
+        self.starts[i]..if i + 1 < self.starts.len() { self.starts[i + 1] } else { self.builtin_end }
     }
     /// Either the built-in solid (`!masked`) or masked (`masked`) opaque draws of one program.
     fn slice(&self, program: Program, masked: bool) -> &[Draw] {
@@ -1593,11 +1666,11 @@ impl Batch {
 struct Stats {
     /// Placements drawn as clusters, by the forward program each needs.
     /// Each program draws only its own placements from the shared cut.
-    cut_programs: [usize; 3],
+    cut_programs: [usize; Program::ALL.len()],
     /// Clustered placements that a material program shades.
     custom_cuts: usize,
     /// Opaque pieces shaded by each program, those drawn as clusters included.
-    programs: [usize; 3],
+    programs: [usize; Program::ALL.len()],
     hidden: usize,
     visible: usize,
     submitted: usize,
@@ -1715,6 +1788,7 @@ struct Planner {
     /// How far the origin of a streamed world has moved since the level opened.
     origin: Vec3,
     roots: Vec<Root>,
+    names: names::Names,
     ready: ready::Ready,
     beats: beat::Beats,
     models: Vec<SourceModel>,
@@ -2022,14 +2096,14 @@ impl Planner {
                         .and_then(|m| m.as_ref())
                         .and_then(|m| m.shading);
                     let s = part.finish.shading.or(pm_shading).or(piece.material.shading).unwrap_or_default();
-                    models[part.slot].volume[piece_idx].find_panes(piece, s, stream);
+                    models[part.slot].volume[piece_idx].split_glass(piece, s, stream);
                 }
             }
         }
         // A model with a page of its own waits for that, see `place_page`.
         for (model, gpu) in catalog.models.iter().zip(&mut models).filter(|(m, _)| m.page.is_none()) {
             for (piece, volume) in model.pieces.iter().zip(&mut gpu.volume) {
-                volume.find_panes(piece, piece.material.shading.unwrap_or_default(), stream);
+                volume.split_glass(piece, piece.material.shading.unwrap_or_default(), stream);
             }
         }
         for (model, &[_, reserved]) in catalog.models.iter().zip(&copies) {
@@ -2077,6 +2151,7 @@ impl Planner {
             frame: None,
             origin: Vec3::ZERO,
             roots,
+            names: Default::default(),
             ready,
             beats: Default::default(),
             models,
@@ -2310,11 +2385,11 @@ impl Planner {
             self.beats.plan(&mut self.roots, seconds, reset || audit || self.filming || gathers);
         }
         self.ready.pose(catalog, &mut self.roots, &mut self.models, &self.keys, seconds, joints, self.viewmodel_preview, skipped, &lookup);
-        let (simulated, fitting) = if has_any_pres_sim {
+        let (simulated, fitting, tying) = if has_any_pres_sim {
             let sim = &self.pres_sim;
-            ((0..self.roots.len()).map(|i| sim.moves_root(i)).collect(), (0..self.models.len()).map(|i| sim.is_fitting(i)).collect())
+            ((0..self.roots.len()).map(|i| sim.moves_root(i)).collect(), (0..self.models.len()).map(|i| sim.is_fitting(i)).collect(), (0..self.models.len()).map(|i| sim.is_tying(i)).collect())
         } else {
-            (vec![], vec![])
+            (vec![], vec![], vec![])
         };
         let (mut out, mut groups) = (std::mem::take(&mut self.lists), std::mem::take(&mut self.groups));
         out.open(self);
@@ -2347,6 +2422,7 @@ impl Planner {
             split_limit,
             simulated: &simulated,
             fitting: &fitting,
+            tying: &tying,
         };
         // Reports, the path tracer and what the player holds need more than the groups know.
         let alone = advancing || audit || gathers || env.attributes || env.has_viewmodels || self.viewmodel_preview.is_some();
@@ -2483,7 +2559,7 @@ impl Planner {
                             speed: part.speed,
                             looping,
                         };
-                        let layers = ready::Names::new(joints, &root.id, part.part_key, model).blend(joints);
+                        let layers = ready::Names::new(joints, &root.id, part, model).blend(joints, &state);
                         let (stats, clock, reused) = gpu.samples.clips.sample(&model.rig, &self.keys, controls, &mut part.pose, layers);
                         if !reused {
                             self.ready.weight += ready::weight(&model.rig, animation);
@@ -2961,7 +3037,7 @@ impl Planner {
                     // The near side of a thin pane can draw both, since they
                     // get the same light. A picture on the glass differs from
                     // side to side, and glass that bends is no flat pane.
-                    let pane = (paint.transmission > 0.
+                    let flat = paint.transmission > 0.
                         && !both_sides()
                         && paint.slab.is_none()
                         && !part.viewmodel
@@ -2971,10 +3047,8 @@ impl Planner {
                         && paint.custom[0] == 0
                         && paint.texture.is_none()
                         && paint.emissive.is_none()
-                        && !paint.screen)
-                    .then(|| gpu.volume[i].panes.as_ref()?.at(&matrix))
-                    .flatten()
-                    .filter(|p| clear_of(p, &matrix, sight));
+                        && !paint.screen;
+                    let pane = thin_pane(gpu.volume[i].panes.as_ref().filter(|_| flat), &matrix, sight);
                     let glass = pane.map_or(0.25 * depth, |p| 0.25 * p.depth + PANE);
                     // Without a texture nothing reads its coordinates. They
                     // say where on the pane a pixel is, and the repeat along
@@ -3093,6 +3167,7 @@ impl Planner {
                         masked: cutoff != 0. || gpu.volume[i].has_low_alpha || paint.masked_blend,
                         deferred: paint.deferred,
                         clear: paint.blend || opacity < 0.9999 || paint.transmission > 0.,
+                        flat,
                         foliage: cutoff != 0. || paint.family == world::shading::Family::Foliage,
                         strand,
                         slab: paint.slab.is_some(),
@@ -3151,7 +3226,7 @@ impl Planner {
                         _ => None,
                     };
                     let Some(sent) = sent else { continue };
-                    out.piece(&env, &who, &now, custom.as_deref(), part, model, i, sent);
+                    out.piece(&env, &who, &now, custom.as_deref(), part, model, gpu, i, sent);
                 }
                 part.rest = kept;
                 part.drawn = visible;
@@ -3561,6 +3636,9 @@ impl Visuals {
         let delta_bytes = (stream.deltas.len() + manifest.visuals.detail_deltas()) * size_of::<MorphDelta>();
         let morph_room = (limits.max_storage_buffer_binding_size as usize).saturating_sub(delta_bytes);
         let mut planner = Box::new(Planner::within(p, manifest, &mut stream, morph_room)?);
+        // Each body of a piece of glass can draw its far and its near faces.
+        let bodies = planner.roots.iter().flat_map(|r| &r.parts).flat_map(|part| &planner.models[part.slot].volume).map(|v| v.bodies.len()).sum::<usize>();
+        let instance_cap = (instance_cap + bodies * 2).min(storage_limit as usize / size_of::<Object>());
         // Checked as it was made. Packing can round what was not cooked for it.
         stream.pack();
         let most = storage_limit as usize / size_of::<Object>() / (1 + crate::cascades::CASCADES + usize::from(local_maps));
@@ -3853,10 +3931,12 @@ impl Visuals {
             );
             self.delta_count += stream.deltas.len();
         }
+        // Hair may take the vertices along.
+        let vertices = stream.vertices.len();
         let added_sim_bytes = self.planner.pres_sim.on_detail_installed(
             slot,
             catalog,
-            &stream,
+            &mut stream,
             self.vertex_count as u32,
             &self.device,
             &self.deltas,
@@ -3875,7 +3955,7 @@ impl Visuals {
         );
         self.planner.models[slot].loaded = Some(self.index_count as u32);
         self.planner.forget();
-        self.vertex_count += stream.vertices.len();
+        self.vertex_count += vertices;
         self.block_count += stream.blocks();
         self.index_count += stream.indices.len();
         Ok(true)
@@ -4052,7 +4132,7 @@ impl Visuals {
         actor_id: &str,
         bone: Option<&str>,
     ) -> Option<crate::decals::Attachment> {
-        let root = self.planner.roots.iter().find(|r| r.id == actor_id)?;
+        let root = self.planner.names.find(&self.planner.roots, actor_id)?;
         let visible = !root.hidden;
         let primary = root.parts.iter().find(|p| p.primary).or_else(|| root.parts.first());
         let mesh_world = primary.map_or(root.last_parent, |p| root.last_parent * p.local);
@@ -4232,6 +4312,11 @@ impl Visuals {
         self.planner.sim_reset = reset;
         self.planner.sim_dt = dt.clamp(0.0, crate::gpu_sim::MAX_SIM_DT);
         self.planner.sim_offline = offline;
+    }
+    /// Do all that is left to do before fine cloth and hair can draw, for a picture that
+    /// cannot wait. A game does it over some frames.
+    pub fn finish_fitting(&mut self) {
+        self.bytes += self.planner.pres_sim.fit_fine(&self.device, &self.deltas, true);
     }
     /// How the next `update` of a film moves cloth and hair. `obstacles` also collects the boxes
     /// of the scene when it only advances them.
@@ -4809,8 +4894,8 @@ impl Visuals {
             report["refinement"]["waiting"]=self.waiting(cuts);
         }
         // Opaque pieces by forward program, and those that draw clusters.
-        let names = ["plain", "deep", "living"];
-        report["forwardPrograms"]=json!({"plain":s.programs[0],"deep":s.programs[1],"living":s.programs[2],
+        let names = ["plain", "deep", "living", "hair"];
+        report["forwardPrograms"]=json!({"plain":s.programs[0],"deep":s.programs[1],"living":s.programs[2],"hair":s.programs[3],
             "customClusters":s.custom_cuts,
             "clusters":names.iter().zip(s.cut_programs).filter(|(_,n)|*n>0).map(|(k,_)|*k).collect::<Vec<_>>()});
         report["poseSamples"]=json!(s.sampled);
@@ -4918,6 +5003,7 @@ mod strand_tests {
             reach: Vec4::ZERO,
             half: Vec3::ZERO,
             boxed: 0,
+            faces: false,
         };
         let mut batch = Batch::default();
         // Two copies of one piece wear different materials: one plain, one skin.
@@ -4926,7 +5012,7 @@ mod strand_tests {
         batch.compile(&[Object::zeroed()], &mut instances, false);
         let starts: Vec<_> = batch.draws.iter().map(|d| (d.indices.start, d.instances.len())).collect();
         assert_eq!(starts, [(10, 1), (30, 2), (20, 2), (30, 1)]);
-        assert_eq!(batch.starts, [0, 2, 2]);
+        assert_eq!(batch.starts, [0, 2, 2, 4]);
         // With no skin or hair, every draw is plain.
         batch.pending.extend([piece(30, false), piece(10, false)]);
         batch.compile(&[Object::zeroed()], &mut instances, false);
@@ -4936,11 +5022,11 @@ mod strand_tests {
         batch.compile(&[Object::zeroed()], &mut instances, false);
         assert_eq!((batch.starts[2], batch.draws.len()), (1, 2));
         batch.compile(&[Object::zeroed()], &mut instances, false);
-        assert_eq!((batch.starts, batch.draws.len()), ([0; 3], 0));
+        assert_eq!((batch.starts, batch.draws.len()), ([0; 4], 0));
     }
     #[test]
     fn relief_and_eyes_draw_between_plain_pieces_and_skin_in_a_program_of_their_own() {
-        let piece = |start, program| Pending { start, count: 3, distance: 0., object: 0, program, masked: false, deferred: false, custom_master: 0, unlit: false, reach: Vec4::ZERO, half: Vec3::ZERO, boxed: 0, frosted: false, glass: false };
+        let piece = |start, program| Pending { start, count: 3, program, ..Default::default() };
         let mut batch = Batch::default();
         batch.pending.extend([
             piece(30, Program::Living),
@@ -4958,12 +5044,17 @@ mod strand_tests {
         // Without deep pieces, skin starts where plain ends.
         batch.pending.extend([piece(30, Program::Living), piece(10, Program::Plain)]);
         batch.compile(&[Object::zeroed()], &mut instances, false);
-        assert_eq!((batch.starts, batch.of(Program::Deep).len()), ([0, 1, 1], 0));
-        // Families: skin and hair live, eyes are deep with or without relief.
+        assert_eq!((batch.starts, batch.of(Program::Deep).len()), ([0, 1, 1, 2], 0));
+        // Hair comes last, after a program that draws nothing.
+        batch.pending.extend([piece(40, Program::Hair), piece(20, Program::Deep), piece(40, Program::Hair)]);
+        batch.compile(&[Object::zeroed()], &mut instances, false);
+        assert_eq!(batch.starts, [0, 0, 1, 1]);
+        assert_eq!((starts(batch.of(Program::Hair)), batch.of(Program::Living).len()), (vec![(40, 2)], 0));
+        // Families: skin and hair have their own, eyes are deep with or without relief.
         assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(|f| Program::of(f, false)), [
             Program::Plain, Program::Plain, Program::Plain, Program::Living,
-            Program::Living, Program::Plain, Program::Plain, Program::Deep]);
-        assert_eq!((Program::of(0, true), Program::of(3, true)), (Program::Deep, Program::Living));
+            Program::Hair, Program::Plain, Program::Plain, Program::Deep]);
+        assert_eq!((Program::of(0, true), Program::of(3, true), Program::of(4, true)), (Program::Deep, Program::Living, Program::Hair));
     }
 
     #[test]

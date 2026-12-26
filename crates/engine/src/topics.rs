@@ -84,7 +84,8 @@ const RULES:&[(&str,&str,&str)]=&[
  ("decal.bounds","Give each size axis 0.01–64 metres, an sRGB hex triplet, shape box or disc, and opacity, edge and roughness within 0–1.","component.Decal"),
  ("decal.capacity","Scenes may author any number of decals; the renderer culls to the nearest 256 active GPU decals per frame.","component.Decal"),
  ("bendVolume.bounds","Give each size axis 0.05–16 metres, rotation a unit quaternion, edge 0.01–4 metres, strength 0–1, flex 0.01–1 and easeIn and easeOut 0–10 seconds.","component.BendVolume"),
- ("bendVolume.capacity","A level holds at most 8 foliage bend volumes, authored and scripted together. Remove one, or move one from script with bends.set.","component.BendVolume"),
+ ("bendVolume.capacity","A level holds at most 4096 foliage bend volumes, authored and scripted together, and the 64 most important ones are drawn. Remove one, or move one from script with bends.set.","component.BendVolume"),
+ ("clearing.bounds","Give areas 1 to 32 rectangles with a size of 0.05–1000 metres and a center within ±1000 metres of the entity.","component.Clearing"),
  ("collider.radius","Set a finite positive collider radius.","component.Collider"),
  ("prefab.binding","The named prefab and the scene instance must both exist.","scene.query"),
  ("asset.reference","Import the source and assign an existing logical asset ID in the same revision.","asset.import"),
@@ -157,6 +158,11 @@ pub static INDEX: LazyLock<Vec<Value>>=LazyLock::new(||{
     if let Ok(controls)=reference::component("play.controls"){
         let mut row=definition("gameplay","controls","Keys, buttons, mouse and touch for a game: the fields of play.controls, its actions and axes.");
         for (to,from) in [("inputSchema","schema"),("example","example"),("script","script")]{row[to]=controls[from].clone()}
+        entries.push(row);
+    }
+    if let Ok(ground)=reference::component("terrain"){
+        let mut row=definition("gameplay","terrain","The simple ground of a scene: the fields of game.terrain, with hills, colours, trodden paths and brushes that raise or level it.");
+        for (to,from) in [("inputSchema","schema"),("example","example")]{row[to]=ground[from].clone()}
         entries.push(row);
     }
     let mut lib=definition("gameplay","useLibrary","Load a fresh instance of a registered helper module in the calling gameplay sandbox. Return JSON from methods exercised with sdk.invoke.");

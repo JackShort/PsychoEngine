@@ -180,6 +180,8 @@ pub struct Recipe {
     pub scale: f32,
     pub seed: u32,
     pub eye: bool,
+    /// The colour between bricks, when a recipe says so.
+    pub mortar: Option<Vec3>,
     /// Fine bumps all over, in the normal and roughness images.
     pub relief: Option<Relief>,
     /// Somebody chose the scale.
@@ -215,7 +217,7 @@ fn spread(seed: f64) -> u32 {
 impl Recipe {
     pub fn new(m: Option<&Material>, all: &serde_json::Map<String, Value>) -> Self {
         let Some(m) = m else {
-            return Self { family: Plain, look: Look::clay(), wear: 0., dirt: 0., scale: 1., seed: 0, eye: false, relief: None, scaled: false, shared: false, layers: vec![] };
+            return Self { family: Plain, look: Look::clay(), wear: 0., dirt: 0., scale: 1., seed: 0, eye: false, mortar: None, relief: None, scaled: false, shared: false, layers: vec![] };
         };
         let number = |k: &str| m.settings.get(k).and_then(Value::as_f64).map(|x| x as f32);
         let whole = |k: &str| all.get(k).and_then(Value::as_f64).map(|x| x as f32);
@@ -230,6 +232,7 @@ impl Recipe {
             scale: number("scale").unwrap_or(1.).max(1e-3),
             seed: spread(m.settings.get("seed").and_then(Value::as_f64).unwrap_or(0.)),
             eye: crate::kernel::eye::is_eye(m),
+            mortar: m.settings.get("mortar").and_then(Value::as_str).map(super::decal::color),
             relief: m.settings.get("relief").and_then(Value::as_str).and_then(|x| match x {
                 "cast" => Some(Relief::Cast),
                 "sand" => Some(Relief::Sand),

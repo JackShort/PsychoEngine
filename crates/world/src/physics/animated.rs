@@ -6,9 +6,10 @@
 use super::hit_region::{self, ActorRegions, BoneTransform, PosedHitRegion};
 use super::{FrameQueries, Hit, Physics, PhysicsQuery, QueryFilter, Shape};
 use crate::visual::evaluator::{Playback, Pose, Rig, Tracks};
-use crate::visual::placement;
+use crate::visual::{joints::Blend, placement};
 use crate::{Entity, Presentation, Project, Result, Stage, Terrain, valid_id};
 use glam::{DMat3, DQuat, Mat4, Quat, Vec3};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -122,7 +123,7 @@ impl Model {
             seconds: tick as f32 / crate::HZ as f32,
             ..Default::default()
         };
-        let state = source.unwrap_or(&fallback);
+        let state = &*staged(source.unwrap_or(&fallback));
         let parent = match source {
             Some(_) => placement::driven(state, self.anchor.relative),
             None => self.anchor.fallback,
@@ -146,7 +147,7 @@ impl Model {
             speed: self.speed,
             model,
         };
-        self.asset.rig.controlled(&self.asset.keys, playback, &mut pose);
+        self.asset.rig.controlled_staged(&self.asset.keys, playback, &mut pose, Blend::default().staged(state));
         self.nodes
             .iter()
             .map(|&n| {
@@ -162,9 +163,14 @@ impl Model {
     }
 }
 
+/// The actor as it is shown, with the pose of a running sequence.
+fn staged(state: &Presentation) -> Cow<'_, Presentation> {
+    if state.staged.is_some() { Cow::Owned(state.shown()) } else { Cow::Borrowed(state) }
+}
+
 /// Decoded pose binding shared across all scene actors referencing the same model asset.
 pub(crate) struct BoundAsset {
-    rig: Rig,
+    pub(crate) rig: Rig,
     keys: Tracks,
     correction: Option<[f32; 16]>,
     sockets: Vec<bool>,
@@ -363,6 +369,10 @@ fn load_bound_asset(
 }
 
 impl Catalog {
+    /// The bones of the model of an actor, if it has a pose binding.
+    pub(crate) fn rig(&self, id: &str) -> Option<&Rig> {
+        self.actors.get(id).map(|a| &a.asset.rig)
+    }
     /// The models that were read so far.
     pub(crate) fn assets(&self) -> Bound {
         self.assets.clone()
@@ -575,6 +585,7 @@ impl Catalog {
             .as_ref()
             .or_else(|| source.map(|(_, cur)| cur))
             .unwrap_or(&fallback);
+        let state = &*staged(state);
         let parent = if driven {
             placement::driven(state, model.anchor.relative)
         } else {
@@ -602,7 +613,7 @@ impl Catalog {
         model
             .asset
             .rig
-            .controlled(&model.asset.keys, playback, &mut pose);
+            .controlled_staged(&model.asset.keys, playback, &mut pose, Blend::default().staged(state));
         #[cfg(test)]
         cache.evals.set(cache.evals.get() + 1);
         let mut world = pose.world;
@@ -951,18 +962,20 @@ fn pose_region(
     ))
 }
 
-/// Whether [`query_bone`] can find this bone while the game runs. `models` keeps what was read.
-pub(crate) fn find_bone(p: &Project, id: &str, bone: &str, models: &mut Bound) -> Result<()> {
+/// The model of an entity, as [`Catalog::rig`] has it while the game runs. `models` keeps what was read.
+pub(crate) fn find_model(p: &Project, id: &str, models: &mut Bound) -> Result<Arc<BoundAsset>> {
     let visual = p.by_id(id).and_then(|e| e.components.visual.as_ref());
     let model = match visual.and_then(|v| v.asset.as_deref()) {
         Some(asset) => load_bound_asset(p, asset, models, &mut 0)?,
         None => None,
     };
-    let Some(model) = model else {
-        return Err(format!(
-            "{id} has no model with bones (run plugin.animation.bind on its model, or import or replace it with rebind: true)"
-        ));
-    };
+    model.ok_or_else(|| {
+        format!("{id} has no model with bones (run plugin.animation.bind on its model, or import or replace it with rebind: true)")
+    })
+}
+/// Whether [`query_bone`] can find this bone while the game runs.
+pub(crate) fn find_bone(p: &Project, id: &str, bone: &str, models: &mut Bound) -> Result<()> {
+    let model = find_model(p, id, models)?;
     let known = hit_region::valid_bone_name(bone) && model.rig.node_index(bone).is_some();
     if known { Ok(()) } else { Err(format!("the model of {id} has no bone {bone}")) }
 }

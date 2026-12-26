@@ -151,6 +151,39 @@ fn begin(db:&Db,rev:&str,build:Option<&str>,seed:Option<u32>,seat:u8)->Result<Ru
 }
 /// Sees each committed tick of a verifying replay, from 0 to the recorded tick.
 type Observer<'a>=dyn FnMut(&Run)->std::result::Result<(),String>+'a;
+/// Play a recording on a run at tick 0. The identity of a run covers its compiled scripts, which each
+/// version of the engine compiles in its own form. So a recording with another identity counts as
+/// well, if its inputs lead to the same state here.
+pub(crate) fn follow(run:&mut Run,r:&Recording,see:&mut Observer)->Result<()>{
+    if !r.epochs.is_empty()||r.simulation==run.simulation{return run.restore_observed(r,see).map_err(anyhow::Error::msg)}
+    let other=|e:String|if e.starts_with(world::OTHER_VERSION)||e=="incompatible_recording"{
+        anyhow::anyhow!("incompatible_recording: this was played with other scripts, another world or another version of the engine, and its inputs do not lead to the same state here. Start a new run, or record it again")
+    }else{anyhow::Error::msg(e)};
+    let mut replay=run.replay(r,&[],"").map_err(other)?;
+    see(replay.run()).map_err(anyhow::Error::msg)?;
+    loop{
+        let [tick,_]=replay.progress();
+        let done=replay.advance(||true).map_err(other)?;
+        if replay.progress()[0]>tick{see(replay.run()).map_err(anyhow::Error::msg)?;}
+        if done{break}
+    }
+    *run=replay.finish().map_err(other)?;
+    Ok(())
+}
+/// A recording for a player, which takes only those of the build or preview stage in `dir`. Gives
+/// another one with the same inputs and the same end, if this one was made by another version of
+/// the engine.
+pub(crate) fn fitting(db:&Db,revision:&str,dir:&std::path::Path,r:&Recording)->Result<Option<Recording>>{
+    if !r.epochs.is_empty(){return Ok(None)}
+    let name=dir.file_name().unwrap_or_default().to_string_lossy();
+    let code=std::fs::read(dir.join("orders.psbc")).or_else(|_|std::fs::read(dir.join(format!("app-{name}/orders.psbc"))))?;
+    let p=store::read(&db.sql,revision)?;
+    // An older build in a browser has its own player and its own recordings.
+    if world::from_other_engine(&code)||r.simulation==Run::identity(&p,&code){return Ok(None)}
+    let mut run=project::run(&p,&code,r.seed,r.seat)?;
+    follow(&mut run,r,&mut |_|Ok(()))?;
+    Ok(Some(run.recording()))
+}
 // A live reload can move the active revision off the build without changing
 // the program needed to reproduce every tick preceding that code epoch.
 fn restore(programs:&Loader,revision:&str,pin:Option<&str>,base:Option<&str>,r:&Recording,profile:bool,edits:Vec<world::Intervention>,ended:Option<Ended>,see:&mut Observer)->Result<Run>{
@@ -161,7 +194,7 @@ fn restore(programs:&Loader,revision:&str,pin:Option<&str>,base:Option<&str>,r:&
         &&state.saved().is_ok_and(|state|run.restore_from(r,&state,events,receipts).is_ok()){return Ok(run)}
     if let Some(last)=r.epochs.last(){
         let active=load(revision,pin)?;
-        ensure!(last.target==active.simulation,"recording targets a different revision");
+        ensure!(last.target==active.simulation,"recording targets a different revision, or another version of the engine made it. Its scripts changed while it played, so it can't go on here. Start a new run");
         for e in &r.epochs[..r.epochs.len()-1]{
             run.trust_epoch(e.clone(),&load(&e.to,None)?).map_err(anyhow::Error::msg)?;
         }
@@ -169,7 +202,7 @@ fn restore(programs:&Loader,revision:&str,pin:Option<&str>,base:Option<&str>,r:&
     }
     run.trust_edits(edits).map_err(anyhow::Error::msg)?;
     if profile{run.capture_profiles(timestamp)}
-    run.restore_observed(r,see).map_err(anyhow::Error::msg)?;
+    follow(&mut run,r,see)?;
     Ok(run)
 }
 fn resume(db:&Db,s:&Session,id:&str)->Result<Live>{recover(db,s,id,false)}
@@ -213,7 +246,8 @@ fn from_saved(programs:&Loader,keep:Option<&Db>,rev:String,old:Saved,profile:boo
     }
     run.paused_error=old.paused;
     let live=Live{base_build,origin:old.origin,build:old.build,stream:old.stream,revision:rev,run,version:old.version,patches:old.patches};
-    if let Some(db)=keep.filter(|_|fresh){live.keep(db,&old.recording);}
+    // What is kept only fits a recording of this version.
+    if let Some(db)=keep.filter(|_|fresh&&live.run.simulation==old.recording.simulation){live.keep(db,&old.recording);}
     Ok(live)
 }
 fn start(db:&Db,s:&Session,a:&Value)->Result<Live>{

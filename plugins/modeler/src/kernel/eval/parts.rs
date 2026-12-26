@@ -337,5 +337,5 @@ fn joint(j: &doc::Joint) -> Result<Joint> {
     if (j.kind == JointKind::Screw) != (pitch != 0.) || !pitch.is_finite() {
         return Err(Fault::new("joint_pitch", "A screw needs a pitch, the metres it moves along its axis in one turn. No other joint has one.").fix("pitch: 0.004"));
     }
-    Ok(Joint { kind: j.kind, axis, limits, pitch, physics: j.physics.clone() })
+    Ok(Joint { kind: j.kind, axis, limits, pitch, follows: None, physics: j.physics.clone() })
 }

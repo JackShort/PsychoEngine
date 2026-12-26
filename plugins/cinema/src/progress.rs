@@ -76,12 +76,10 @@ impl<F: FnMut(&Value) -> Result<()>> Tracker<F> {
         self.state["passesProcessed"] = json!(done);
         self.state["framePassesProcessed"] = json!((done - 1) % self.per_frame + 1);
     }
-    pub fn committed(&mut self, count: usize) -> Result<()> {
-        self.state["completed"] = json!(count);
-        self.state["passIndex"] = Value::Null;
-        self.state["pass"] = Value::Null;
-        self.state["samples"] = Value::Null;
-        self.stage("committed")
+    /// Frames that are complete on the drive. The next one is under way meanwhile.
+    pub fn count(&mut self, frames: usize) -> Result<()> {
+        self.state["completed"] = json!(frames);
+        self.pulse()
     }
     pub fn finalize(&mut self) -> Result<()> {
         self.state["frame"] = Value::Null;

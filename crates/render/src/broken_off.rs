@@ -16,11 +16,13 @@
 //! and `rest` before it.
 use std::{
     sync::{
-        Arc, Mutex, Weak,
+        Mutex, Weak,
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
+#[cfg(target_vendor = "apple")]
+use std::sync::Arc;
 use wgpu as w;
 pub use world::broken_off::listen;
 

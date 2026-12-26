@@ -6,7 +6,7 @@ import {createStudioBroker} from '../../tools/live/host.mjs'
 /** Keeps revisions as the engine does: each has a parent, a message and the operations that made it. */
 function journal(){
   const rows=[{revision:'r0',parent:null,message:'Start',ops:[]}]
-  const log=[],refuse={apply:false,revert:false}
+  const log=[],refuse={apply:false,revert:false,build:null,slow:0}
   let live={build:'b_r0',revision:'r0'}
   const head=()=>rows.at(-1).revision
   const commit=(message,ops)=>{rows.push({revision:'r'+rows.length,parent:head(),message,ops});return head()}
@@ -20,11 +20,29 @@ function journal(){
     }
     if(op==='revision.revert'){
       if(args.base!==head())throw Error('revision_conflict')
-      if(refuse.revert)throw Error('revert refused')
+      if(refuse.meanwhile){refuse.meanwhile();refuse.meanwhile=null;throw Error('revision_conflict')}
+      if(refuse.revert===true||refuse.revert===args.revision)throw Error('revert refused')
+      if(rows.some(r=>r.ops[0]?.undoes===args.revision))return {unchanged:true,revision:head()}
       return {revision:commit(args.message??'Revert '+args.revision,[{undoes:args.revision}])}
     }
+    if(op==='revision.diff'){
+      const from=rows.findIndex(r=>r.revision===args.base),to=rows.findIndex(r=>r.revision===args.revision),found=new Map()
+      for(const o of rows.slice(from+1,to+1).flatMap(r=>r.ops)){
+        const path='/scene/entities/'+String(o.entity).replaceAll('/','~1')
+        if(o.op==='remove')found.set(path,{path,kind:'remove'})
+        if(o.op==='set')found.set(path+o.field,{path:`${path}/components/${o.component}/${o.field}`,kind:'replace',after:o.value})
+        if(o.op==='parent')found.set(path+'/parent',{path:path+'/parent',kind:'replace',after:o.parent})
+      }
+      // Two pages, as in a project where much has changed.
+      const all=[...found.values()],start=args.cursor?1:0
+      return {rows:all.slice(start,start||all.length<2?all.length:1),...(!start&&all.length>1&&{cursor:'more'})}
+    }
     if(op==='revision.list')return {rows:[...rows].reverse().slice(0,args.limit)}
-    if(op==='build.create')return {id:args.revision}
+    if(op==='build.create'){
+      if(args.revision===refuse.build)throw Error('cannot be built')
+      return {id:args.revision}
+    }
+    if(op==='job.wait'&&refuse.slow)await new Promise(r=>setTimeout(r,refuse.slow))
     if(op==='job.wait')return {state:'succeeded',result:{build:'b_'+args.job}}
     if(op==='runtime.preflight')return {compatible:true}
     if(op==='runtime.apply'){if(refuse.apply)throw Error('no room on the card');return {applied:[]}}
@@ -63,4 +81,133 @@ test('the project gives back an edit that the running game cannot take',async()=
   j.refuse.revert=true
   const both=await j.act(move('Third'))
   assert.equal(both.rolledBack,false);assert.match(both.error,/rollback error/)
+})
+
+test('undo and redo walk through the edits, however many',async()=>{
+  const j=journal()
+  for(const n of [1,2,3])await j.act(move('Step '+n,n))
+  const undone=[]
+  for(let i=0;i<3;i++)undone.push((await j.act({op:'undo'})).did)
+  assert.deepEqual(undone,['Undid: Step 3','Undid: Step 2','Undid: Step 1'])
+  assert.deepEqual(j.rows.slice(4).map(r=>r.ops[0].undoes),['r3','r2','r1'])
+  assert.equal(j.rows.at(-1).message,'Undid: Step 1')
+  assert.equal((await j.act({op:'redo'})).did,'Did again: Step 1')
+  assert.equal((await j.act({op:'redo'})).did,'Did again: Step 2')
+  assert.equal((await j.act({op:'undo'})).did,'Undid: Step 2')
+  // A new edit ends what could be done again.
+  await j.act(move('Other'))
+  assert.match((await j.act({op:'redo'})).error,/Nothing to redo/)
+})
+
+test('without an edit of its own, undo goes back through what others did and never to and fro',async()=>{
+  const j=journal()
+  j.commit('An agent paints',[{}]);j.commit('An agent moves',[{}])
+  assert.equal((await j.act({op:'undo'})).did,'Undid: An agent moves')
+  assert.equal((await j.act({op:'undo'})).did,'Undid: An agent paints')
+  assert.match((await j.act({op:'undo'})).error,/Nothing to undo/)
+  assert.equal((await j.act({op:'redo'})).did,'Did again: An agent paints')
+  // An edit by hand comes first, also when an agent has written since.
+  await j.act(move('By hand'));j.commit('An agent again',[{}])
+  // and so does what was done again here.
+  assert.equal((await j.act({op:'undo'})).did,'Undid: By hand')
+  assert.equal((await j.act({op:'undo'})).did,'Undid: An agent paints')
+  assert.equal((await j.act({op:'undo'})).did,'Undid: An agent again')
+  assert.match((await j.act({op:'undo'})).error,/Nothing to undo/)
+})
+
+test('a hand and an agent change the same object at the same time',async()=>{
+  const set=(entity,component,field,value)=>({op:'set',entity,component,field,value})
+  const at=(x,entity='desk')=>set(entity,'Transform','translation',[x,0,0])
+  const was=(...x)=>Object.fromEntries(['desk','a/b'].slice(0,x.length).map((id,i)=>[id,{name:id==='desk'?'Desk':'',translation:[x[i],0,0],rotation:[0,0,0,1]}]))
+  // Another part of the object, and another object: both stay, and the line says nothing.
+  let j=journal()
+  j.commit('An agent',[set('desk','Visual','color','#fff'),set('desk','Transform','rotation',[0,1,0,0]),at(9,'lamp')])
+  assert.equal((await j.act({...move('Moved Desk by 1 m',1),seen:'r0',was:was(0)})).did,'Moved Desk by 1 m')
+  // The next one by hand starts from what the hand wrote itself, though the picture is older.
+  assert.equal((await j.act({...move('Moved Desk by 2 m',3),seen:'r0',was:was(1)})).did,'Moved Desk by 2 m')
+  // The same part: the hand's place counts, the line says so, and undo leaves the agent's place.
+  j.commit('An agent',[at(7)])
+  const line='Moved Desk by 1 m, after somebody else had moved it'
+  assert.equal((await j.act({...move('Moved Desk by 1 m',4),seen:'r0',was:was(3)})).did,line)
+  assert.equal(j.rows.at(-1).message,line)
+  assert.equal((await j.act({op:'undo'})).did,'Undid: '+line)
+  assert.deepEqual(j.rows.at(-1).ops,[{undoes:j.rows.at(-2).revision}])
+  // Of two objects one is gone: nothing is written, and the game then shows what the agent left.
+  j=journal()
+  j.commit('An agent',[at(5),{op:'remove',entity:'a/b'}])
+  const res=await j.act({op:'patch',message:'Moved 2 objects: desk, a/b',ops:[at(1),at(1,'a/b')],seen:'r0',was:was(0,0)})
+  assert.deepEqual([res.error,res.outdated],['Nothing was changed: somebody else has removed a/b.',true])
+  assert.equal(j.head(),'r1');assert.equal(j.live().revision,'r0')
+  assert.equal((await j.act({op:'showNewest'})).ok,true);assert.equal(j.live().revision,'r1')
+  // It hangs on something else, so its numbers mean another place.
+  j.commit('An agent',[{op:'parent',entity:'desk',parent:'room'}])
+  assert.match((await j.act({...move('Moved Desk',2),seen:'r1',was:was(5)})).error,/somebody else has hung Desk \(desk\) on something else/)
+})
+
+test('a newest state that the game cannot show leaves the project and the picture',async()=>{
+  const j=journal()
+  j.commit('An agent',[{}]);j.refuse.apply=true
+  assert.match((await j.act({op:'showNewest'})).error,/can't be shown: no room on the card/)
+  assert.deepEqual([j.rows.length,j.live().revision],[2,'r0'])
+})
+
+test('a hand that meets an agent just then writes on top of it',async()=>{
+  const j=journal()
+  const task=j.act({...move('Moved Desk',1),seen:'r0',was:{desk:{name:'Desk',translation:[0,0,0]}}})
+  await new Promise(r=>setTimeout(r,1));j.commit('An agent',[move('',5).ops[0]])
+  assert.equal((await task).did,'Moved Desk, after somebody else had moved it')
+})
+
+test('an undo that meets the change of an agent just then is tried again',async()=>{
+  const j=journal()
+  await j.act(move('By hand'))
+  j.refuse.meanwhile=()=>j.commit('An agent',[{}])
+  assert.equal((await j.act({op:'undo'})).did,'Undid: By hand')
+  assert.deepEqual(j.rows.slice(2).map(r=>r.message),['An agent','Undid: By hand'])
+})
+
+test('an undo that the game cannot show stays to be tried again, and one in conflict makes way',async()=>{
+  const j=journal()
+  await j.act(move('First'));await j.act(move('Second'))
+  j.refuse.apply=true
+  assert.match((await j.act({op:'undo'})).error,/rolled back cleanly/)
+  j.refuse.apply=false;j.refuse.revert='r2'
+  assert.match((await j.act({op:'undo'})).error,/^Second can't be undone: revert refused$/)
+  assert.equal((await j.act({op:'undo'})).did,'Undid: First')
+})
+
+test('the list of what can be placed has the models and prefabs, and their sizes',async()=>{
+  const assets={desk:{format:'model',settings:{report:{min:[-1,0,-.5],max:[1,.8,.5]}}},tone:{format:'audio'}}
+  const broker=createStudioBroker({config:{session:'s'},getLiveState:()=>({}),setLiveState(){},runPe:async(op,a)=>{
+    if(op==='asset.list')return {rows:Object.entries(assets).map(([id,v])=>({id,format:v.format})),cursor:null}
+    if(op==='asset.inspect')return {asset:assets[a.id]}
+    if(op==='prefab.list')return {prefabs:{seat:{Transform:{scale:[1,2,1]},Visual:{kind:'model',asset:'desk'}}}}
+    throw Error('unexpected '+op)
+  }})
+  const ask=more=>broker.handleAction({op:'placeable',...more})
+  assert.deepEqual((await ask()).items,[{kind:'model',id:'desk'},{kind:'prefab',id:'seat'}])
+  assert.deepEqual((await ask({kind:'model',id:'desk'})).box,{lo:[-1,0,-.5],hi:[1,.8,.5]})
+  const seat=await ask({kind:'prefab',id:'seat'})
+  assert.deepEqual([seat.box,seat.scale],[{lo:[-1,0,-.5],hi:[1,.8,.5]},[1,2,1]])
+})
+
+test('edits that come while the game builds are written at once and shown together',async()=>{
+  const j=journal();j.refuse.slow=400
+  const built=()=>j.log.filter(([op])=>op==='build.create').map(([,a])=>a.revision)
+  const all=[1,2,3,4].map(x=>j.act(move('Step '+x,x)))
+  const undo=j.act({op:'undo'})
+  assert.deepEqual((await Promise.all(all)).map(r=>r.revision),['r1','r2','r3','r4'])
+  assert.deepEqual(built().slice(0,2),['r1','r4'],'what came between is not built')
+  assert.equal((await undo).did,'Undid: Step 4','an undo waits for the edits before it')
+  assert.equal(j.live().revision,'r5')
+})
+
+test('of edits that are shown together only the one that fails goes back',async()=>{
+  const j=journal()
+  j.refuse.build='r4';j.refuse.slow=400
+  const all=await Promise.all([1,2,3,4].map(x=>j.act(move('Step '+x,x))))
+  assert.deepEqual(all.map(r=>Boolean(r.ok)),[true,true,true,false])
+  assert.match(all[3].error,/cannot be built/);assert.equal(all[3].rolledBack,true)
+  assert.deepEqual(j.rows.at(-1).ops,[{undoes:'r4'}]);assert.equal(j.live().revision,'r3')
+  assert.equal((await j.act({op:'undo'})).did,'Undid: Step 3')
 })

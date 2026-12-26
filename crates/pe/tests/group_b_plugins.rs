@@ -285,7 +285,8 @@ fn pe_api_exposes_all_group_b_commands_schemas_and_search_hits() {
     ] {
         assert!(cloth[1]["properties"][key].is_object(), "missing liveCloth.{key}");
     }
-    let hair = &prep["inputSchema"]["properties"]["settings"]["properties"]["liveGroom"];
+    // Hair can also keep still.
+    let hair = &prep["inputSchema"]["properties"]["settings"]["properties"]["liveGroom"]["oneOf"];
     for key in [
         "gravity",
         "wind",
@@ -299,7 +300,7 @@ fn pe_api_exposes_all_group_b_commands_schemas_and_search_hits() {
         "substeps",
         "colliders",
     ] {
-        assert!(hair["properties"][key].is_object(), "missing liveGroom.{key}");
+        assert!(hair[1]["properties"][key].is_object(), "missing liveGroom.{key}");
     }
     let limit = |name: &str| {
         prep["inputSchema"]["properties"]["settings"]["properties"][name]["properties"]

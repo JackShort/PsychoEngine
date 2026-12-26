@@ -41,25 +41,30 @@ fn rotation(q: Q) -> [f32; 4] {
     q.to_array().map(|x| snap(x, 8388608.))
 }
 
-/// The same direction, but no component beyond `most`. What an impulse or a
-/// contact makes faster than the world allows goes on at the limit, as in Unreal
-/// Engine and Box3D. A splinter in a blast must not end the tick for all.
-pub(super) fn capped(v: V, most: f32) -> V {
-    let (peak, most) = (v.abs().max_element(), f64::from(most));
-    if peak > most && peak.is_finite() { (v * (most / peak)).clamp(V::splat(-most), V::splat(most)) } else { v }
+/// Keep a speed or spin within its bound without turning it.
+pub(super) fn hold(v: &mut V, most: f32) {
+    let (most, size) = (f64::from(most), v.abs().max_element());
+    if v.is_finite() && size > most + 1e-6 {
+        *v *= most / size;
+    }
 }
-fn check_state(id: &str, origin: V, q: Q, v: V, w: V) -> Result<()> {
+/// Whether a body at `origin` with speed `v` leaves the world.
+pub(super) fn leaves(origin: V, v: V) -> bool {
+    let edge = f64::from(EDGE);
+    (0..3).any(|k| origin[k].abs() >= edge && origin[k] * v[k] > 0.)
+}
+/// Contradicting joints or a hard press can fling a light body. It keeps the
+/// largest speed and spin then, for the game must not stop.
+fn check_state(id: &str, origin: V, q: Q, v: &mut V, w: &mut V) -> Result<()> {
+    hold(v, MAX_SPEED);
+    hold(w, MAX_SPIN);
     if !origin.is_finite()
         || !q.is_finite()
         || !v.is_finite()
         || !w.is_finite()
         || origin.abs().max_element() > f64::from(MAX_POSITION)
-        || v.abs().max_element() > f64::from(MAX_SPEED) + 1e-6
-        || w.abs().max_element() > f64::from(MAX_SPIN) + 1e-6
     {
-        return Err(format!(
-            "Physics state outside position or speed bounds for {id}"
-        ));
+        return Err(format!("Physics state outside position bounds or not a number for {id}"));
     }
     Ok(())
 }
@@ -114,6 +119,8 @@ impl<'a> Rigid<'a> {
                 (vec(dest) - p) * hz,
                 rotation_delta(q, quat(orientation)) * hz,
             )
+        } else if leaves(p, vec(pose.velocity)) {
+            (V::ZERO, V::ZERO)
         } else {
             (vec(pose.velocity), vec(pose.angular_velocity))
         };
@@ -281,9 +288,25 @@ impl<'a> Rigid<'a> {
             self.support = Some((index, y));
         }
     }
+    /// What falls or flies out of the world stays at its edge, where it can
+    /// fall asleep. What a script moves goes where the script says.
+    fn stop_at_edge(&self, origin: V, v: &mut V, w: &mut V) {
+        if self.dynamic() && leaves(origin, *v) {
+            (*v, *w) = (V::ZERO, V::ZERO);
+        }
+    }
+    /// Whether gravity holds a body at the edge of the world like a floor would.
+    pub(super) fn pulled_out(&self, gravity: V) -> bool {
+        leaves(self.origin(), gravity * f64::from(self.body.gravity_scale))
+    }
+    fn stop(&mut self) {
+        let (mut v, mut w) = (self.v, self.w);
+        self.stop_at_edge(self.origin(), &mut v, &mut w);
+        (self.v, self.w) = (v, w);
+    }
     fn check(&mut self) -> Result<()> {
-        (self.v, self.w) = (capped(self.v, MAX_SPEED), capped(self.w, MAX_SPIN));
-        check_state(self.id, self.origin(), self.q, self.v, self.w)
+        self.stop();
+        check_state(self.id, self.origin(), self.q, &mut self.v, &mut self.w)
     }
     fn kick(&mut self, gravity: V, terrain: &Terrain, water: f64, dt: f64) -> Result<()> {
         let floats = self.body.buoyancy > 0.;
@@ -379,13 +402,13 @@ impl<'a> Rigid<'a> {
             sb.w = (sb.w + (sb.inv_inertia * self.torque) * dt)
                 / (1. + dt * (f64::from(self.body.angular_damping) + fraction * 1.5));
         }
-        (sb.v, sb.w) = (capped(sb.v, MAX_SPEED), capped(sb.w, MAX_SPIN));
-        check_state(self.id, sb.origin(), sb.q, sb.v, sb.w)
+        self.check_solver_body(sb)
     }
     fn drift(&mut self, dt: f64) -> Result<()> {
         if !self.enabled || self.sleeping || self.body.kind == BodyKind::Static {
             return Ok(());
         }
+        self.stop();
         self.p += self.v * dt;
         if self.w != V::ZERO {
             (self.q, self.w) = self.body.drift_rotation(self.q, self.w, self.moments, dt);
@@ -430,6 +453,10 @@ impl<'a> Rigid<'a> {
         self.w = w1 + q1 * w_loc_next;
         self.check()
     }
+    fn check_solver_body(&self, sb: &mut SolverBody) -> Result<()> {
+        self.stop_at_edge(sb.origin(), &mut sb.v, &mut sb.w);
+        check_state(self.id, sb.origin(), sb.q, &mut sb.v, &mut sb.w)
+    }
     fn drift_solver_body(
         &self,
         sb: &mut SolverBody,
@@ -439,8 +466,7 @@ impl<'a> Rigid<'a> {
         if !self.enabled || !sb.dynamic {
             return Ok(());
         }
-        // Contacts and joints have added to it since.
-        (sb.v, sb.w) = (capped(sb.v, MAX_SPEED), capped(sb.w, MAX_SPIN));
+        self.stop_at_edge(sb.origin(), &mut sb.v, &mut sb.w);
         if let Some(((p0, q0, v0, w0), (p1, q1, v1, w1))) = frame {
             let dq = (q1 * q0.conjugate()).normalize();
             sb.up = (q1 * V::Y).normalize();
@@ -452,7 +478,7 @@ impl<'a> Rigid<'a> {
                 sb.v = v1 + w1.cross(p_new - p1);
                 sb.w = w1;
                 sb.inv_inertia = self.inv_inertia_for(sb.q);
-                return check_state(self.id, sb.origin(), sb.q, sb.v, sb.w);
+                return self.check_solver_body(sb);
             }
             let p_loc = q0.conjugate() * (p_cur - p0);
             let q_loc = (q0.conjugate() * sb.q).normalize();
@@ -469,21 +495,20 @@ impl<'a> Rigid<'a> {
             sb.dp = p_new - sb.p0;
             sb.q = (q1 * q_loc_next).normalize();
             sb.inv_inertia = self.inv_inertia_for(sb.q);
-            sb.v = capped(v1 + w1.cross(p_new - p1) + q1 * v_loc, MAX_SPEED);
-            sb.w = capped(w1 + q1 * w_loc_next, MAX_SPIN);
-            return check_state(self.id, sb.origin(), sb.q, sb.v, sb.w);
+            sb.v = v1 + w1.cross(p_new - p1) + q1 * v_loc;
+            sb.w = w1 + q1 * w_loc_next;
+            return self.check_solver_body(sb);
         }
         if sb.sleeping && !sb.woken {
             return Ok(());
         }
+        hold(&mut sb.v, MAX_SPEED);
         sb.dp += sb.v * dt;
         if sb.w != V::ZERO {
             (sb.q, sb.w) = self.body.drift_rotation(sb.q, sb.w, self.moments, dt);
-            // Turning about another axis can be faster, with the same momentum.
-            sb.w = capped(sb.w, MAX_SPIN);
             sb.inv_inertia = self.inv_inertia_for(sb.q);
         }
-        check_state(self.id, sb.origin(), sb.q, sb.v, sb.w)
+        self.check_solver_body(sb)
     }
     /// The farthest a point of the collider lies from the body origin.
     fn reach(&self) -> f64 {
@@ -513,7 +538,7 @@ impl<'a> Rigid<'a> {
             && self.body.can_sleep
             && self.dynamic()
             && low_motion
-            && (!under_gravity || self.support.is_some() || self.supported_up || held)
+            && (!under_gravity || self.support.is_some() || self.supported_up || held || self.pulled_out(gravity))
             && self.force == V::ZERO
             && self.torque == V::ZERO
         {
@@ -536,11 +561,14 @@ impl<'a> Rigid<'a> {
         let supported = self.support.is_some();
         let sleeping = quiet >= SLEEP_TICKS;
         let support = self.support.map(|(i, _)| all[i].id.to_owned());
+        let (mut v, mut w) = (self.v, self.w);
+        hold(&mut v, MAX_SPEED);
+        hold(&mut w, MAX_SPIN);
         let mut pose = Pose {
             translation: vector(self.origin()),
             rotation: rotation(self.q),
-            velocity: if sleeping { [0.; 3] } else { vector(capped(self.v, MAX_SPEED)) },
-            angular_velocity: if sleeping { [0.; 3] } else { vector(capped(self.w, MAX_SPIN)) },
+            velocity: if sleeping { [0.; 3] } else { vector(v) },
+            angular_velocity: if sleeping { [0.; 3] } else { vector(w) },
             enabled: true,
             sleeping,
             grounded: supported,
@@ -2322,7 +2350,6 @@ pub(super) fn step(
     }
     world.broken_joints = broken;
     if !world.broken_joints.is_empty() {
-        found = None;
         for brk in &world.broken_joints {
             world.config.joints[brk.index].enabled = false;
             if let Some(slot) = world.joint_impulses.get_mut(brk.index) {

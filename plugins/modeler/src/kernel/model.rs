@@ -2,6 +2,7 @@
 //! the checks and the previews need. Angles are radians from here on.
 use crate::kernel::{
     doc::{self, ColliderKind, JointKind},
+    follow::{self, Follow},
     reach::{self, Reach},
     solid::{Bounds, Solid},
 };
@@ -26,12 +27,14 @@ impl Model {
         self.parts.iter().position(|p| p.name == name)
     }
     /// Part-to-model transforms. `pose` maps part names to joint values in
-    /// radians or metres. Missing parts stay at rest.
+    /// radians or metres. Missing parts stay at rest, and joints that follow
+    /// another go where that one takes them.
     pub fn world(&self, pose: &BTreeMap<String, f64>) -> Vec<DAffine3> {
-        reach::world(&self.parts, |_, p| {
+        let values = follow::values(&self.parts, |i| pose.get(&self.parts[i].name).copied().unwrap_or(0.));
+        reach::world(&self.parts, |i, p| {
             let rest = DAffine3::from_translation(p.origin);
-            match (&p.joint, pose.get(&p.name)) {
-                (Some(j), Some(&x)) => rest * j.motion(x),
+            match &p.joint {
+                Some(j) if values[i] != 0. => rest * j.motion(values[i]),
                 _ => rest,
             }
         })
@@ -118,6 +121,9 @@ pub struct Joint {
     pub limits: Option<[f64; 2]>,
     /// Metres along the axis for one turn. 0 for all but a screw.
     pub pitch: f64,
+    /// Moves with another joint and has no value of its own. The limits are
+    /// then what the other one lets it do.
+    pub follows: Option<Follow>,
     pub physics: serde_json::Map<String, serde_json::Value>,
 }
 impl Joint {

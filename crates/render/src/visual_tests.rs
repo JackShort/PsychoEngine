@@ -210,6 +210,7 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
     let whole = room(&planner);
     let view = View { eye: vec3(0., 0., 10.), clip: Mat4::from_scale(Vec3::splat(1e-3)), px: 1e6, compact: false };
     let (mut rebases, mut left) = (0, 0);
+    let mut gone = std::collections::BTreeSet::<String>::new();
     for tick in 0..300 {
         run.step().unwrap();
         let region = run.stream_region().unwrap();
@@ -221,6 +222,11 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
         let ids = planner.roots.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
         let unique = ids.iter().collect::<std::collections::BTreeSet<_>>();
         assert_eq!(unique.len(), ids.len(), "an entity is placed twice at tick {tick}");
+        // Whoever asks for an entity gets the one that stands in the list now.
+        let found = |id: &str| planner.names.find(&planner.roots, id);
+        assert!(planner.roots.iter().all(|r| found(&r.id).is_some_and(|f| std::ptr::eq(f, r))), "tick {tick}");
+        assert!(found("nobody").is_none() && gone.iter().all(|id| found(id).is_some() == unique.contains(id)), "tick {tick}");
+        gone.extend(ids.iter().cloned());
         for cell in live.cells() {
             for e in w.content(cell).unwrap().entities.iter().filter(|e| e.components.visual.is_some()) {
                 assert!(unique.contains(&e.id) || live.absent.contains(&e.id), "{} is missing", e.id);
@@ -405,6 +411,24 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
     planner.place_page(&manifest.visuals, pages[0], &pane, 300);
     let found = planner.models[slots[0]].volume[0].panes.as_ref().unwrap().at(&Mat4::IDENTITY).unwrap();
     assert!(found.axis == 2 && (found.depth - 0.02).abs() < 1e-4, "{found:?}");
+    // Two of them in one piece draw by themselves if each lies in one run, as
+    // the cook leaves them. From where they lie, a page can't bring them there.
+    for v in pane.vertices.clone() {
+        pane.vertices.push(ModelVertex { pos: [v.pos[0], v.pos[1], v.pos[2] - 1.], ..v });
+    }
+    pane.indices.extend(pane.indices.clone().iter().map(|i| 24 + i));
+    let shading = manifest.visuals.models[slots[0]].pieces[0].material.shading;
+    let model = &mut manifest.visuals.models[slots[0]];
+    model.pieces[0] = Piece::measure(&pane, 0).unwrap();
+    model.pieces[0].material.shading = shading;
+    let mut bodies = |pane: &Stream| {
+        let mut planner = Planner::new(&shell, &manifest, &mut stream).unwrap();
+        planner.place_page(&manifest.visuals, pages[0], pane, 300);
+        planner.models[slots[0]].volume[0].bodies.iter().map(|b| (b.first, b.count)).collect::<Vec<_>>()
+    };
+    assert_eq!(bodies(&pane), [(0, 36), (36, 36)]);
+    pane.indices.rotate_left(18);
+    assert_eq!(bodies(&pane), []);
 
     // The renderer hears of no cut, and every camera glides on in the tick that moves the origin.
     drop(region);
@@ -1786,7 +1810,7 @@ fn a_wide_map_draws_the_still_casters_that_reach_into_its_tiles() {
 fn a_lamp_face_draws_only_the_instances_that_reach_into_it() {
     let piece = |start, x: f32, radius| Pending {
         start, count: 3, distance: x, object: 0, program: Program::Plain, masked: false,
-        custom_master: 0, unlit: false, deferred: false, reach: vec4(x, 0., 0., radius), half: Vec3::splat(radius.abs()), boxed: 0, frosted: false, glass: false,
+        custom_master: 0, unlit: false, deferred: false, reach: vec4(x, 0., 0., radius), half: Vec3::splat(radius.abs()), boxed: 0, frosted: false, glass: false, faces: false,
     };
     let make = |start, x| piece(start, x, 0.5);
     let mut batch = Batch { reach: Some(vec![]), ..Default::default() };
@@ -1824,7 +1848,7 @@ fn opaque_batch_splits_solid_before_masked_and_sorts_front_to_back() {
     let mut make = |start, program, masked, distance, tag: u32| {
         let object = objects.len() as u32;
         objects.push(Object { meta: [tag, 0, 0, 0], ..Object::zeroed() });
-        Pending { start, count: 3, distance, object, program, masked, custom_master: 0, unlit: false, deferred: false, reach: Vec4::ZERO, half: Vec3::ZERO, boxed: 0, frosted: false, glass: false }
+        Pending { start, count: 3, distance, object, program, masked, custom_master: 0, unlit: false, deferred: false, reach: Vec4::ZERO, half: Vec3::ZERO, boxed: 0, frosted: false, glass: false, faces: false }
     };
     let mut batch = Batch::default();
     batch.pending.extend([

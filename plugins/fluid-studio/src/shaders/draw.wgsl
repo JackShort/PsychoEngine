@@ -46,8 +46,9 @@ fn surface(p:vec3f,n:vec3f,color:vec3f,jitter:f32)->vec3f{
  light+=3.14159*mix(.3*view.horizon.rgb,.5*(view.zenith.rgb+view.horizon.rgb),.5+.5*n.y);
  for(var k=0;k<i32(view.lines.w);k++){
   let l=lamps[k];let d=l.at.xyz-p;let r=dot(d,d)+l.at.w*l.at.w;
-  // Fire has a size, so it also reaches a little around the edge.
-  light+=l.power.rgb*max(dot(n,d)/sqrt(r)+.05,0.)/r;
+  // Fire has a size, so it also reaches around an edge. A ball that stands half
+  // behind one still gives 2/(3 pi) of its radius over its distance.
+  light+=l.power.rgb*(max(dot(n,d),0.)+.2122*l.at.w)/(r*sqrt(r));
  }
  return color*light/3.14159;
 }

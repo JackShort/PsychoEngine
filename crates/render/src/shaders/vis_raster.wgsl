@@ -1,7 +1,7 @@
 // Portable WebGPU Visibility Buffer compute rasterizer + GPU skinned cluster
 // bound updater.
 //
-// Zero 64-bit atomics, zero spinlocks, zero indirect compute dispatch: uses
+// Zero 64-bit atomics, zero spinlocks: uses
 // portable `atomic<u32>` and bounded strided workgroups only.
 //   1. `vis_raster_depth`: 64-lane workgroups striding over `sw_queue.items`;
 //      transforms vertices with the same rigid/skinned algebra as

@@ -128,9 +128,13 @@ pub struct Cutscene{
     #[serde(default,skip_serializing_if="Option::is_none")]pub next:Option<Next>,
     /// Where the pictures of now and of soon stand. A streamed world is loaded there as well.
     #[serde(default,skip_serializing_if="Vec::is_empty")]pub places:Vec<[f32;3]>,
+    /// The actors that wear a pose of the shot on screen, in order. The next shot takes it off.
+    #[serde(default,skip_serializing_if="Vec::is_empty")]pub posed:Vec<String>,
 }
 impl Cutscene{
-    fn idle(&self)->bool{self.playing.is_none()&&self.leaving.is_none()&&self.own.is_none()&&self.request.is_none()&&self.next.is_none()}
+    fn idle(&self)->bool{
+        self.playing.is_none()&&self.leaving.is_none()&&self.own.is_none()&&self.request.is_none()&&self.next.is_none()&&self.posed.is_empty()
+    }
     pub fn validate(&self)->Result<()>{
         let named=|name:&str,options:&Options|if valid_id(name){options.validate()}else{Err("invalid sequence name".into())};
         if let Some(p)=&self.playing{named(&p.name,&p.options)?}
@@ -139,6 +143,7 @@ impl Cutscene{
         let rising=|list:&[u8]|list.is_sorted_by(|a,b|a<b);
         if self.playing.as_ref().is_some_and(|p|!rising(p.voters())||!rising(&p.votes)||p.votes.iter().any(|s|!p.voters().contains(s))){return Err("invalid votes to skip a sequence".into())}
         if self.places.len()>MAX_PLACES||self.places.iter().flatten().any(|v|!v.is_finite()||v.abs()>200_000.){return Err("invalid places of a sequence".into())}
+        if !self.posed.is_sorted_by(|a,b|a<b)||!self.posed.iter().all(|id|valid_id(id)){return Err("invalid posed actors of a sequence".into())}
         if self.leaving.as_ref().is_some_and(|l|l.ticks>MAX_BLEND){return Err("invalid blend out of a sequence".into())}
         let lenses=self.playing.iter().filter_map(|p|p.from.as_ref()).chain(self.leaving.iter().map(|l|&l.from));
         lenses.chain(self.own.iter().map(|o|&o.camera)).try_for_each(Lens::validate)
@@ -216,6 +221,8 @@ pub(super) struct Due{
     pub events:Vec<Value>,
     pub sounds:Vec<Value>,
     writes:Writes,
+    /// How the shot on screen poses its actors. `None` leaves all as they are.
+    poses:Option<BTreeMap<String,crate::visual::film::Pose>>,
     snap:bool,cut:bool,cut_actors:Vec<String>,
 }
 /// What was held in the last tick, and what came with this one beside the controls.
@@ -279,6 +286,7 @@ impl Arcade{
             self.cutscene=Some(c);
             return Ok(due)
         }
+        due.poses=Some(BTreeMap::new());
         let shift=stage.frame_shift;
         let own=c.own.as_ref().map_or_else(||self.camera.clone(),|o|o.camera.clone());
         let request=c.request.take();
@@ -326,6 +334,11 @@ impl Arcade{
                 program.write(i,t,&stage.param_specs,shift,&mut due.writes);
             }
             due.snap=skip||first!=last||tick<=p.began;
+            // Unlike the rest a pose doesn't stay, so only what is on screen has one.
+            if !ends{
+                let rig=|id:&str|stage.animated_models.as_ref().ok()?.rig(id);
+                due.poses=Some(program.poses(to,rig,shift));
+            }
             let source=crate::params::ParamSource::Sequence;
             for (key,value) in &due.writes.params{self.params.set_typed(&stage.param_specs,key,value.clone(),source,tick)?}
             for t in program.triggers(after,to){
@@ -444,12 +457,36 @@ impl Arcade{
             lay!(translation,rotation,scale,tint,emission,opacity,clip,seconds);
         }
     }
+    /// Lay the poses of the shot over the actors, and take off those of the shot before.
+    pub(super) fn pose_cutscene(&mut self,due:&mut Due,locks:&crate::Locks){
+        let (Some(mut poses),Some(c))=(due.poses.take(),&mut self.cutscene) else{return};
+        // Who stands still keeps the pose until time goes on.
+        let still=|id:&str|locks.has("animation")||locks.actors.contains(id);
+        let mut posed=vec![];
+        for id in std::mem::take(&mut c.posed){
+            let Some(actor)=self.poses.get_mut(&id) else{continue};
+            if still(&id){
+                posed.push(id);
+            }else if !poses.contains_key(&id){
+                actor.staged=None;
+            }
+        }
+        poses.retain(|id,_|!still(id)&&self.sdk.as_ref().is_none_or(|s|s.members.contains_key(id)));
+        for (id,pose) in poses{
+            let Some(actor)=self.poses.get_mut(&id) else{continue};
+            actor.staged=Some(Box::new(pose));
+            posed.push(id);
+        }
+        posed.sort_unstable();
+        c.posed=posed;
+    }
     /// What a new shot shows of an actor doesn't blend with what the last one showed.
     pub(super) fn cut_actors(&mut self,due:&Due){
         for id in &due.cut_actors{
             if let (Some(now),Some(old))=(self.poses.get(id),self.previous.get_mut(id)){
                 (old.scale,old.tint,old.emission,old.opacity,old.seconds)=(now.scale,now.tint,now.emission,now.opacity,now.seconds);
                 old.clip.clone_from(&now.clip);
+                old.staged.clone_from(&now.staged);
             }
         }
     }

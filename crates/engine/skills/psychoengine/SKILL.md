@@ -5,7 +5,7 @@ description: Build, inspect and render PsychoEngine WebGPU games using the pe CL
 
 # PsychoEngine
 
-Run `pe doctor` to locate the player and verify the installation. In a built source checkout use `./pe`. Run `pe guide`, `pe search "water"`, `pe describe scene.patch` or `pe schema.describe Camera` to discover the installed version. Prefer the public operations. The engine handles packaging, the browser and GPU readback.
+Run `pe doctor` to locate the player and verify the installation. In a built source checkout use `./pe`. Run `pe guide`, `pe search "water"`, `pe describe scene.patch` or `pe schema.describe Camera` to discover the installed version. `--text` prints a guide as plain text instead of JSON. Prefer the public operations. The engine handles packaging, the browser and GPU readback.
 
 ## Start or reconnect
 
@@ -33,7 +33,7 @@ Use `pe guide gameplay` to add mechanics, `pe guide terrain` for Partitioned 3D 
 | --- | --- |
 | Partitioned 3D Mesh Terrain (`pe-terrain`) | Non-destructive JSON modifier stack compiling into watertight spatial `VMD1` mesh chunks, deduplicated 4-layer world-space triplanar PBR `MaterialInstance`s, and `Shape::Mesh` colliders (0 bytes in shipped `player.wasm`): 10 landforms, warm Metal/Vulkan/D3D12 GPU hydraulic + thermal erosion & physical masks (`flow`, `wear`, `sediment`, `talus`, `wetness`, `skyOcclusion`), 3D SDF `cave`/`arch`/`overhang`/`boolean`/`noise3d` (QEF Dual Contouring/Surface Nets), self-solving `pad`/auto-switchback `road`/monotonic `river`/`lake`, 3D `pe-pcg` scatter/graph coupling (`surfaceMode`, erosion masks, `avoidRoads`), and annotated 2×2 topographic PNG audits (`terrain.plan`, `terrain.build`, `terrain.inspect`, `terrain.sample3d`, `terrain.remove`, `scene.audit {checks:["terrain"]}`, `pe guide terrain`, `docs/terrain.md`, `plugins/terrain/README.md`) |
 | Projected PBR decals | Static `Decal` components plus 60 Hz runtime `decals:{spawn,set,remove,clear}` (TTL/fade, actor attachment, 512 GPU slots — `schema.describe Decal`, `docs/lighting-depth.md#decals`) |
-| Foliage bend volumes | `BendVolume` components plus 60 Hz `bends:{set,remove,clear}` press leaves with wind bend weights under an object and ease them back up (8 per level, actor attachment, visual only — `schema.describe BendVolume`, `docs/materials.md#bend-volumes`) |
+| Foliage bend volumes | `BendVolume` components plus 60 Hz `bends:{set,remove,clear}` press leaves with wind bend weights under an object and ease them back up (4,096 per level and 64 drawn, actor attachment, visual only — `schema.describe BendVolume`, `docs/materials.md#bend-volumes`) |
 | Spatial audio & acoustics | `play.audio.graphMix.spatial`: binaural HRTF, Doppler, air absorption, physics collider occlusion, diffraction, reverb zones & multi-hop portals (`audio.set`, `audio.render`, `pe guide audio`, `docs/spatial-audio.md`) |
 | Animation graphs, IK, FBIK & ragdolls | State machines, 1D/2D blend trees, inertialization, layers, look targets, two-bone IK, multi-effector FBIK, post-pose rig constraints, facial expressions, locomotion foot-planting & active/partial-body ragdolls (`animation.set`, `geometry.ragdoll`, `pe guide animation`, `docs/animation-graph.md`, `docs/locomotion.md`) |
 | Navmesh, dynamic obstacles & crowd steering | Agent-profile 3D navmeshes, runtime blocker rebaking, jump/drop/climb & fly/swim links, and cooperative crowd avoidance (`navigation.configure`, `navigation.route`, `navigation.prove`, `pe guide navigation`, `docs/navigation.md`) |

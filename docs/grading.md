@@ -41,6 +41,8 @@ Read `rgb8` for expected sRGB code values and `linearDisplay` to inspect highlig
 
 For calibration use `curve:"linear", bloom:0, sharpen:0, vignette:0, grain:0` with an exposure of 1. The `film` curve retains its own slight color adjustment at the default values. Use `neutral` or `linear` for an achromatic ramp.
 
+In play the glow comes from the finished picture before, moved to where everything is now, so it follows a light one frame later. The card then works on it early in the frame, when it would otherwise wait. After a cut, in a still and in a film it comes from the picture itself.
+
 ## Real-time optics
 
 A scripted step can return a lens with its own grade and focus settings.

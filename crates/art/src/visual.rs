@@ -13,6 +13,7 @@ const MAX_PROXY_BOXES: usize = 24;
 mod identity;
 mod morph;
 pub use morph::*;
+pub mod bodies;
 pub mod flow;
 pub mod glass;
 pub mod pack;
@@ -257,7 +258,20 @@ impl Stream {
     pub fn read(bytes: &[u8]) -> Result<Self, String> {
         Self::read_for(bytes, false)
     }
-    pub fn read_for(mut bytes: &[u8], native: bool) -> Result<Self, String> {
+    pub fn read_for(bytes: &[u8], native: bool) -> Result<Self, String> {
+        let mut stream = Self::packed_for(bytes, native)?;
+        if !stream.groups.is_empty() {
+            // In one piece. Growing it group by group costs many threads at once dearly.
+            stream.vertices.reserve_exact(pack::heads(&stream.groups).map(|h| h.count).sum());
+            stream.unpack();
+        }
+        if !bytes.is_empty() {
+            stream.validate_for(native)?;
+        }
+        Ok(stream)
+    }
+    /// Without the vertices, if they are packed, and without a look at what the lists say.
+    pub(crate) fn packed_for(mut bytes: &[u8], native: bool) -> Result<Self, String> {
         if bytes.is_empty() {
             return Ok(Self::default());
         }
@@ -304,12 +318,9 @@ impl Stream {
             if next != h[1] || held != blocks as usize {
                 return Err("incomplete vertex groups".into());
             }
-            // In one piece. Growing it group by group costs many threads at once dearly.
-            out.vertices.reserve_exact(next as usize);
-            out.unpack();
         }
         let vertices = if grouped {
-            std::mem::take(&mut out.vertices)
+            vec![]
         } else if legacy {
             read::<LegacyVertex>(&mut bytes, h[1] as usize)?
                 .into_iter()
@@ -365,7 +376,6 @@ impl Stream {
         if !bytes.is_empty() {
             return Err("trailing visual bytes".into());
         }
-        stream.validate_for(native)?;
         Ok(stream)
     }
     pub fn validate(&self) -> Result<(), String> {
@@ -421,6 +431,9 @@ pub struct Catalog {
     /// Where the light of placed parts lies, in a level that was baked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light: Option<light::Light>,
+    /// The large models of the resident stream. Only the cook knows them.
+    #[serde(skip)]
+    pub shares: Vec<crate::scene::foundation::Share>,
 }
 /// One model that streamed cells share.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

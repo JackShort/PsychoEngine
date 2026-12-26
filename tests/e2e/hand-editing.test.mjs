@@ -24,18 +24,45 @@ async function pe(op,args={},session=null){
 }
 const at=(translation,more={})=>({translation,rotation:[0,0,0,1],scale:[1,1,1],...more})
 const box=(id,name,place,size,color,parent)=>({op:'create',id,name,...(parent&&{parent}),components:{Transform:at(place),Visual:{kind:'box',size,color}}})
+/** A small model for the list: a box of 0.8 by 1.1 by 0.6 m that stands on its point. */
+function chair(){
+  const lo=[-.4,0,-.3],hi=[.4,1.1,.3],faces=[]
+  for(const axis of [0,1,2])for(const side of [0,1]){
+    const [j,k]=[0,1,2].filter(i=>i!==axis),quad=[[0,0],[1,0],[1,1],[0,1]].map(([a,b])=>{const p=[];p[axis]=side?hi[axis]:lo[axis];p[j]=a?hi[j]:lo[j];p[k]=b?hi[k]:lo[k];return p})
+    const flip=(side===1)!==(axis!==1),n=[0,0,0];n[axis]=side?1:-1
+    faces.push({quad:flip?[...quad].reverse():quad,n})
+  }
+  const pos=new Float32Array(faces.flatMap(f=>f.quad.flat())),nor=new Float32Array(faces.flatMap(f=>f.quad.flatMap(()=>f.n)))
+  const idx=new Uint16Array(faces.flatMap((_,i)=>[0,1,2,0,2,3].map(v=>v+i*4)))
+  const bin=Buffer.concat([pos,nor,idx].map(a=>Buffer.from(a.buffer)))
+  const json={asset:{version:'2.0'},scene:0,scenes:[{nodes:[0]}],nodes:[{mesh:0}],materials:[{pbrMetallicRoughness:{baseColorFactor:[.2,.5,.8,1],metallicFactor:0}}],
+    meshes:[{primitives:[{attributes:{POSITION:0,NORMAL:1},indices:2,material:0}]}],buffers:[{byteLength:bin.length}],
+    bufferViews:[{buffer:0,byteOffset:0,byteLength:288},{buffer:0,byteOffset:288,byteLength:288},{buffer:0,byteOffset:576,byteLength:72}],
+    accessors:[{bufferView:0,componentType:5126,count:24,type:'VEC3',min:lo,max:hi},{bufferView:1,componentType:5126,count:24,type:'VEC3'},{bufferView:2,componentType:5123,count:36,type:'SCALAR'}]}
+  const text=Buffer.from(JSON.stringify(json)),pad=Buffer.concat([text,Buffer.alloc((4-text.length%4)%4,32)]),head=Buffer.alloc(20),mid=Buffer.alloc(8)
+  head.write('glTF',0);head.writeUInt32LE(2,4);head.writeUInt32LE(28+pad.length+bin.length,8);head.writeUInt32LE(pad.length,12);head.write('JSON',16)
+  mid.writeUInt32LE(bin.length,0);mid.write('BIN\0',4)
+  return Buffer.concat([head,pad,mid,bin])
+}
 const near=(a,b,eps,note)=>a.forEach((v,i)=>assert.ok(Math.abs(v-b[i])<=eps,`${note}: [${a}] is not [${b}]`))
 
-test('objects are edited by hand like an agent edits them',{timeout:400_000},async t=>{
+test('objects are edited by hand like an agent edits them',{timeout:700_000},async t=>{
   const work=await fs.mkdtemp(path.join(os.tmpdir(),'pe-hand-'))
   let sid,instance,attachment
   try{
     await pe('project.create',{path:path.join(work,'desks'),template:'blank',id:'desks',name:'Desks',requestKey:key()})
     const session=await pe('session.open',{project:path.join(work,'desks'),branch:'main',requestKey:key()})
     sid=session.session
-    const {revision}=await pe('scene.patch',{base:session.revision,requestKey:key(),message:'Three desks',ops:[
+    const source=path.join(work,'desks','assets','chair.glb')
+    await fs.mkdir(path.dirname(source),{recursive:true});await fs.writeFile(source,chair())
+    const model=await pe('asset.import',{base:session.revision,requestKey:key(),id:'office-chair',path:source,settings:{visual:true},
+      author:'Test',license:'Original generated geometry',distribute:true},sid)
+    const {revision}=await pe('scene.patch',{base:model.revision,requestKey:key(),message:'Three desks',ops:[
       {op:'component.set',entity:'camera',component:'Transform',value:at([2,4,8])},
       {op:'component.set',entity:'camera',component:'Camera',value:{target:[0,.6,0],fov:48}},
+      {op:'prefab.define',prefab:'crate',components:{Transform:at([0,0,0]),Visual:{kind:'box',size:[.5,.5,.5],color:'#777766'}}},
+      box('ramp','Ramp',[4.6,.4,-3],[2,.2,3],'#667788'),
+      {op:'set',entity:'ramp',component:'Transform',field:'rotation',value:[0,0,Math.sin(Math.PI/12),Math.cos(Math.PI/12)]},
       box('desk-1','Desk 1',[-2.4,.4,0],[1.6,.8,.8],'#b5723c'),
       box('desk-2','Desk 2',[0,.4,0],[1.6,.8,.8],'#8c5a34'),
       box('desk-3','Desk 3',[2.4,.4,0],[1.6,.8,.8],'#d8a068'),
@@ -77,6 +104,7 @@ test('objects are edited by hand like an agent edits them',{timeout:400_000},asy
 
     await t.test('one object is moved, turned and scaled at its handles',async()=>{
       const start=await choose('desk-1')
+      assert.ok(!start.hand.notice?.error,'the editor opens without an error: '+start.hand.notice?.message)
       assert.deepEqual(start.hand.objects,['desk-1']);assert.equal(start.hand.tool,'move')
       assert.deepEqual(start.hand.handles.map(h=>h.name),['all','X','Y','Z'])
       const after=await pull('X',80,3,'Control')
@@ -124,6 +152,292 @@ test('objects are edited by hand like an agent edits them',{timeout:400_000},asy
       await press('n');await delay(300)
       const second=(await settled()).hand.objects
       assert.equal(first.length,1);assert.equal(second.length,1);assert.notDeepEqual(first,second)
+    })
+
+    await t.test('several objects are chosen with a frame and changed as one',async()=>{
+      const ids=['desk-1','desk-2','desk-3'],places=async()=>Promise.all(ids.map(async id=>(await stands(id)).translation))
+      await choose();await press('g')
+      /** Pull a frame over a part of the page. */
+      const frame=async(x0,y0,x1,y1,held)=>{
+        await input({type:'pointer',x:x0,y:y0},...(held?[{type:'down',key:held}]:[]),{type:'pointerdown'},
+          {type:'pointer',x:x1,y:y1,steps:8},{type:'pointerup'},...(held?[{type:'up',key:held}]:[]))
+        await delay(400)
+        return settled()
+      }
+      const middle=[]
+      for(const id of ids)middle.push((await choose(id)).hand.handles.find(h=>h.name==='all').at)
+      await choose()
+      const all=await frame(20,200,1100,600)
+      assert.deepEqual([...all.hand.objects].sort(),ids,'a child comes with its parent')
+      // Around the left one alone, then the right one as well.
+      const [l,,r]=middle
+      assert.deepEqual((await frame(20,200,l[0]+100,600)).hand.objects,['desk-1'])
+      assert.deepEqual([...(await frame(r[0]-150,200,1100,600,'Shift')).hand.objects].sort(),['desk-1','desk-3'])
+      assert.deepEqual((await frame(20,200,60,260)).hand.objects,[],'an empty frame chooses nothing')
+
+      await choose(...ids)
+      const before=await places(),total=(await pe('revision.list',{limit:1},sid)).total
+      await pull('Z',-30,30,'Control')
+      const after=await places(),by=after[0][2]-before[0][2]
+      assert.ok(Math.abs(by)>.05,'it moved by '+by)
+      after.forEach((p,i)=>near(p,[before[i][0],before[i][1],before[i][2]+by],2e-3,ids[i]))
+      assert.equal((await pe('revision.list',{limit:1},sid)).total,total+1,'one change for all')
+      assert.match((await history())[0],/^Moved 3 × Desk by -?[\d.]+ m along Z: desk-/)
+
+      await press('r','ArrowRight','ArrowRight','ArrowRight','Enter');await settled()
+      assert.match((await history())[0],/^Turned 3 × Desk by 45° about Y: desk-/)
+      const turned=await places(),gap=(a,b)=>Math.hypot(a[0]-b[0],a[2]-b[2])
+      for(const [i,k] of [[0,1],[1,2],[0,2]])assert.ok(Math.abs(gap(turned[i],turned[k])-gap(after[i],after[k]))<2e-3,'the distances stay')
+      assert.ok(Math.abs(turned[0][2]-after[0][2])>.5,'they turn about their common middle')
+
+      // Without a mouse: by name, or all that is in the picture.
+      await press('Slash');await input({type:'press',key:'l'},{type:'press',key:'a'},{type:'press',key:'m'},{type:'press',key:'Enter'});await delay(400)
+      assert.deepEqual((await settled()).hand.objects,['lamp-1'])
+      await input({type:'down',key:'Control'},{type:'press',key:'a'},{type:'up',key:'Control'});await delay(400)
+      const seen=(await settled()).hand.objects
+      assert.ok(ids.every(id=>seen.includes(id)),'chosen: '+seen)
+      await press('Escape')
+    })
+
+    await t.test('copying and deleting many objects are one step each to undo and redo',async()=>{
+      const ids=async()=>(await pe('scene.query',{limit:100},sid)).rows.map(r=>r.id).sort()
+      const total=async()=>(await pe('revision.list',{limit:1},sid)).total
+      const combo=async(...keys)=>{const k=keys.pop();await input(...keys.map(key=>({type:'down',key})),{type:'press',key:k},...keys.map(key=>({type:'up',key})));return settled()}
+      const start=await ids(),count=await total()
+      await choose('desk-1','desk-2')
+      const copies=(await combo('Control','d')).hand.objects
+      assert.deepEqual([...copies].sort(),['desk-4','desk-5'],'the copies are chosen')
+      assert.equal(await total(),count+1)
+      assert.match((await history())[0],/^Copied 2 × Desk by .*: desk-1 → desk-4, desk-2 → desk-5$/)
+      const now=await ids()
+      assert.equal(now.length,start.length+3,'the lamp on a desk is copied too')
+      const [a,b]=[(await stands('desk-1')).translation,(await stands('desk-4')).translation]
+      assert.ok(Math.hypot(a[0]-b[0],a[2]-b[2])>1,'they stand beside the objects')
+
+      await press('Delete');await settled()
+      assert.deepEqual(await ids(),start);assert.equal(await total(),count+2)
+      assert.equal((await history())[0],'Deleted 2 × Desk with 1 object on them: desk-4, desk-5')
+      await combo('Control','z');assert.deepEqual(await ids(),now)
+      assert.match((await history())[0],/^Undid: Deleted 2 × Desk/)
+      await combo('Control','z');assert.deepEqual(await ids(),start)
+      await combo('Control','y');assert.deepEqual(await ids(),now)
+      await combo('Control','y');assert.deepEqual(await ids(),start)
+      assert.match((await history())[0],/^Did again: Deleted 2 × Desk/)
+
+      // Pulled with Alt, the object stays and its copy goes.
+      await choose('desk-3');await press('g')
+      const from=await stands('desk-3'),after=await pull('Z',-25,25,'Alt')
+      assert.deepEqual((await stands('desk-3')).translation,from.translation)
+      assert.equal(after.hand.objects.length,1);assert.equal((await ids()).length,start.length+1)
+      assert.ok(Math.abs((await stands(after.hand.objects[0])).translation[2]-from.translation[2])>.05)
+      await combo('Control','z');assert.deepEqual(await ids(),start)
+    })
+
+    await t.test('an agent that writes meanwhile keeps its work',async()=>{
+      await choose('desk-1');await press('g')
+      const {revision}=await pe('session.attach',{},sid)
+      await pe('scene.patch',{base:revision,requestKey:key(),message:'An agent raises the lamp',ops:[{op:'set',entity:'lamp-1',component:'Transform',field:'translation',value:[.4,.9,0]}]},sid)
+      const before=(await stands('desk-1')).translation
+      await pull('X',-40,0,'Control')
+      assert.notDeepEqual((await stands('desk-1')).translation,before)
+      near((await stands('lamp-1')).translation,[.4,.9,0],1e-6,'the lamp')
+      // Undo takes back what the hand has done, not what the agent has.
+      await input({type:'down',key:'Control'},{type:'press',key:'z'},{type:'up',key:'Control'});await settled()
+      near((await stands('desk-1')).translation,before,1e-6,'back where it was')
+      near((await stands('lamp-1')).translation,[.4,.9,0],1e-6,'the lamp')
+      await press('Escape')
+    })
+
+    await t.test('an agent changes the object while the hand holds it',async()=>{
+      const agent=async(message,...ops)=>pe('scene.patch',{base:(await pe('session.attach',{},sid)).revision,requestKey:key(),message,ops},sid)
+      const set=(component,field,value)=>({op:'set',entity:'desk-1',component,field,value})
+      const start=await stands('desk-1')
+      // Holds the handle, lets the agent write, and lets go.
+      const during=async work=>{
+        await choose('desk-1');await press('g')
+        const [x,y]=await handle('X')
+        await input({type:'pointer',x,y},{type:'pointerdown'},{type:'pointer',x:x-40,y,steps:8})
+        await work()
+        await input({type:'pointer',x:x-50,y,steps:3},{type:'pointerup'})
+        return settled()
+      }
+      // Another part of it: both stay, and the line says nothing.
+      await during(()=>agent('An agent turns the desk',set('Transform','rotation',[0,1,0,0])))
+      let now=await stands('desk-1')
+      near(now.rotation,[0,1,0,0],1e-6,'the turn of the agent');assert.ok(now.translation[0]<start.translation[0]-.05,'pulled')
+      assert.doesNotMatch((await history())[0],/somebody else/)
+      // The same part: the hand's place counts, and undo brings back the agent's.
+      const theirs=[now.translation[0],now.translation[1],now.translation[2]-1]
+      const after=await during(()=>agent('An agent moves the desk',set('Transform','translation',theirs)))
+      assert.match((await history())[0],/^Moved Desk 1 \(desk-1\) by .* along X, after somebody else had moved it$/)
+      assert.match(after.hand.notice.message,/after somebody else had moved it/)
+      near([(await stands('desk-1')).translation[2]],[theirs[2]+1],1e-4,'the place of the hand')
+      await input({type:'down',key:'Control'},{type:'press',key:'z'},{type:'up',key:'Control'});await settled()
+      near((await stands('desk-1')).translation,theirs,1e-5,'the place of the agent')
+      // It is gone: nothing is written, the line says so by name, and the picture follows the agent.
+      const gone=await during(()=>agent('An agent removes the desk',{op:'remove',entity:'desk-1',recursive:true}))
+      assert.deepEqual([gone.hand.notice.message,gone.hand.notice.error],['Nothing was changed: somebody else has removed Desk 1 (desk-1).',true])
+      assert.equal((await history())[0],'An agent removes the desk')
+      assert.deepEqual(gone.hand.objects,[]);assert.equal(gone.revision,(await pe('session.attach',{},sid)).revision,'the picture shows the newest state')
+      const {revision}=await pe('session.attach',{},sid)
+      await pe('revision.revert',{base:revision,revision,requestKey:key()},sid)
+      await agent('An agent puts the desk back',{op:'component.set',entity:'desk-1',component:'Transform',value:start})
+      await press('Escape')
+    })
+
+    await t.test('a model from the list is put where the mouse points',async()=>{
+      const rows=async()=>(await pe('scene.query',{limit:100},sid)).rows
+      const list=async(...keys)=>{
+        await press('p');await delay(1200)
+        await input(...keys.map(k=>({type:'press',key:k})));await delay(1200)
+        return (await pe('runtime.selection',{attachment},sid)).hand.placing
+      }
+      // The ramp stood where the list opens, and now it looks at the camera. The next change by hand brings the agent's into the picture.
+      const {revision}=await pe('session.attach',{},sid)
+      await pe('scene.patch',{base:revision,requestKey:key(),ops:[{op:'set',entity:'ramp',component:'Transform',field:'translation',value:[-4.2,.6,-3]},
+        {op:'set',entity:'ramp',component:'Transform',field:'rotation',value:[0,0,-Math.sin(Math.PI/12),Math.cos(Math.PI/12)]}]},sid)
+      const start=(await rows()).length
+      assert.equal((await list('c','h','a','i','r','ArrowDown')).chosen,'office-chair')
+      // Seen under the mouse before anything is written.
+      await input({type:'pointer',x:560,y:560,steps:4});await delay(600)
+      const shown=(await pe('runtime.selection',{attachment},sid)).hand.placing
+      assert.ok(shown.spot,'it follows the mouse');assert.equal(shown.spot.on,null)
+      assert.ok(Math.abs(shown.spot.at[1])<.05,'on the ground: '+shown.spot.at)
+      assert.equal((await rows()).length,start)
+      await press('r','r')
+      await input({type:'pointerdown'},{type:'pointerup'});await delay(600)
+      const after=await settled()
+      assert.deepEqual(after.hand.objects,['office-chair'],'what was put down is chosen');assert.equal(after.hand.placing,null)
+      const chair=(await rows()).find(r=>r.id==='office-chair')
+      assert.equal(chair.name,'Office chair');assert.equal(chair.components.Visual.asset,'office-chair')
+      near(chair.components.Transform.translation,shown.spot.at,.05,'where the mouse was')
+      near(chair.components.Transform.rotation,[0,Math.sin(Math.PI/12),0,Math.cos(Math.PI/12)],1e-4,'turned by twice 15 degrees')
+      assert.match((await history())[0],/^Placed Office chair \(office-chair\) at X [-\d.]+, Y [-\d.]+, Z [-\d.]+$/)
+
+      // A prefab on a desk. Its point is its middle, and it stands on the top all the same.
+      await choose('desk-3')
+      const desk=(await settled()).hand.handles.find(h=>h.name==='all').at,top=await stands('desk-3')
+      await press('Escape')
+      assert.equal((await list('c','r','a','t','e','ArrowDown')).chosen,'crate')
+      // Up from the middle of the desk until the mouse is over its top.
+      const height=top.translation[1]+.4*top.scale[1]
+      let on
+      for(let up=20;up<140;up+=8){
+        await input({type:'pointer',x:desk[0],y:desk[1]-up});await delay(400)
+        on=(await pe('runtime.selection',{attachment},sid)).hand.placing.spot
+        if(on?.on==='desk-3'&&Math.abs(on.at[1]-height)<2e-3)break
+      }
+      assert.equal(on.on,'desk-3');near([on.at[1]],[height],2e-3,'over the top')
+      await input({type:'pointerdown'},{type:'pointerup'});await delay(600);await settled()
+      const crate=(await rows()).find(r=>r.id==='crate')
+      assert.ok(Math.abs(crate.components.Transform.translation[1]-height-.25)<3e-3,'it stands on the desk')
+      assert.match((await history())[0],/^Placed Crate \(crate\) at .* on desk-3$/)
+
+      // Along the slope it leans with the ramp.
+      await choose('ramp')
+      const ramp=(await settled()).hand.handles.find(h=>h.name==='all').at
+      await press('Escape')
+      await list('c','r','a','t','e','ArrowDown')
+      await input({type:'pointer',x:ramp[0],y:ramp[1],steps:4});await press('o');await delay(900)
+      await input({type:'pointerdown'},{type:'pointerup'});await delay(900);await settled()
+      const lean=(await stands('crate-2')).rotation
+      near(lean.map(v=>v*Math.sign(lean[3])),[0,0,-Math.sin(Math.PI/12),Math.cos(Math.PI/12)],.02,'it leans by 30 degrees')
+
+      // Without a mouse it goes to the middle of the picture.
+      const before=(await rows()).length
+      await list('c','h','a','i','r','ArrowDown','Enter');await delay(600)
+      assert.deepEqual((await settled()).hand.objects,['office-chair-2']);assert.equal((await rows()).length,before+1)
+      await press('Escape')
+    })
+
+    await t.test('objects hold on to a grid, to edges and to the ground',async()=>{
+      const steps=(v,g)=>Math.abs(v/g-Math.round(v/g))<2e-3
+      await press('Escape','Escape')
+      // What was placed before would be in the way of the edges.
+      const extra=(await pe('scene.query',{limit:100},sid)).rows.map(r=>r.id).filter(id=>/^(office-chair|crate|ramp)/.test(id))
+      await pe('scene.patch',{base:(await pe('session.attach',{},sid)).revision,requestKey:key(),ops:extra.map(entity=>({op:'remove',entity}))},sid)
+      await choose('desk-1');await press('g','b')
+      const on=await settled()
+      assert.equal(on.hand.grid,.5)
+      await press('ArrowRight','Enter');await settled()
+      assert.ok(steps((await stands('desk-1')).translation[0],.5),'an arrow key goes to the next line')
+      await pull('all',-60,40)
+      const at=(await stands('desk-1')).translation
+      assert.ok(steps(at[0],.5)&&steps(at[2],.5),'on the grid: '+at)
+      await press('b');assert.equal((await settled()).hand.grid,0)
+
+      // Two desks side by side, 0.04 m apart from being flush at the front.
+      const {revision}=await pe('session.attach',{},sid)
+      const put=(id,translation)=>[['translation',translation],['rotation',[0,0,0,1]],['scale',[1,1,1]]].map(([field,value])=>({op:'set',entity:id,component:'Transform',field,value}))
+      await pe('scene.patch',{base:revision,requestKey:key(),ops:[...put('desk-1',[-1.7,.4,1]),...put('desk-2',[0,.4,1.04]),...put('lamp-1',[.4,2,0])]},sid)
+      // The next change by hand brings the agent's into the picture.
+      await choose('desk-3');await press('PageUp','Enter');await settled()
+      await choose('desk-1');await press('v');assert.equal((await settled()).hand.edges,true)
+      await pull('X',3,0)
+      near((await stands('desk-1')).translation,[-1.6,.4,1],1e-3,'its side meets the other')
+      await pull('Z',-1,1)
+      near((await stands('desk-1')).translation,[-1.6,.4,1.04],1e-3,'flush at the front')
+      await press('v')
+
+      // Up to the next object with the keyboard, and down on what is below.
+      await press('ArrowLeft','ArrowLeft','ArrowLeft','Enter');await settled()
+      await input({type:'down',key:'Control'},{type:'press',key:'ArrowRight'},{type:'up',key:'Control'});await settled()
+      near((await stands('desk-1')).translation,[-1.6,.4,1.04],1e-3,'touching again')
+      assert.match((await history())[0],/^Moved Desk 1 \(desk-1\) by 0\.3 m along X up to desk-2$/)
+      await choose('lamp-1');await press('End');await settled()
+      near((await stands('lamp-1')).translation,[.4,.7,0],1e-3,'on its desk')
+      assert.equal((await history())[0],'Set Lamp (lamp-1) down on desk-2')
+      await choose('desk-3');await press('End');await settled()
+      assert.ok(Math.abs((await stands('desk-3')).translation[1]-.4*(await stands('desk-3')).scale[1])<1e-3,'on the ground')
+      assert.match((await history())[0],/^Set Desk 3 \(desk-3\) down on the ground$/)
+    })
+
+    await t.test('the hand need not wait until a change is in the picture',async()=>{
+      await choose('desk-3');await press('g')
+      const total=(await pe('revision.list',{limit:1},sid)).total,from=(await stands('desk-3')).translation
+      const [x,y]=await handle('Y')
+      // Three pulls, each from where the one before has left the handle.
+      const actions=[]
+      for(let i=0;i<3;i++)actions.push({type:'pointer',x,y:y-i*30},{type:'pointerdown'},{type:'pointer',x,y:y-(i+1)*30,steps:4},{type:'pointerup'},{type:'wait',ms:60})
+      await input(...actions)
+      const after=await settled(),to=(await stands('desk-3')).translation
+      assert.equal((await pe('revision.list',{limit:1},sid)).total,total+3,'each pull is a revision')
+      assert.ok(to[1]-from[1]>.5,'they add up: '+(to[1]-from[1]))
+      near(after.hand.numbers.translation,to,2e-3,'the numbers are those of the project')
+      assert.equal(after.liveRevision,after.headRevision)
+      await press('Escape')
+    })
+
+    await t.test('a damaged file never gets into the picture',async()=>{
+      const {revision}=await pe('session.attach',{},sid),live=(await settled()).liveBuild
+      const moved=await pe('scene.patch',{base:revision,requestKey:key(),ops:[{op:'set',entity:'desk-3',component:'Transform',field:'translation',value:[2,.4,-1]}]},sid)
+      const job=await pe('build.create',{revision:moved.revision,requestKey:key()},sid)
+      const {build}=(await pe('job.wait',{job:job.id,timeoutMs:120000},sid)).result
+      const apply=()=>pe('runtime.apply',{attachment,fromBuild:live,build,requestKey:key()},sid)
+      const digests=async id=>JSON.parse(await fs.readFile(path.join(builds,id,'manifest.json'))).files
+      const builds=path.join(work,'desks/.engine/builds'),[old,next]=[await digests(live),await digests(build)]
+      // The same length with one other byte. The file is a name of the one in other builds, so it is replaced.
+      const damage=async name=>{
+        const file=path.join(builds,build,'app-'+build,name),bytes=await fs.readFile(file),bad=Buffer.from(bytes)
+        bad[bad.length>>1]^=1;await fs.rm(file);await fs.writeFile(file,bad)
+        return async()=>{await fs.rm(file);await fs.writeFile(file,bytes)}
+      }
+      // What changed is read before the swap.
+      assert.notEqual(old['world.json'].sha256,next['world.json'].sha256)
+      let mend=await damage('world.json')
+      await assert.rejects(pe('runtime.preflight',{fromBuild:live,build},sid),/digest mismatch/)
+      await assert.rejects(apply(),/digest mismatch/)
+      await mend()
+      // What did not change is found when the game loads it.
+      const mesh='scenery/foundation.mesh'
+      assert.equal(old[mesh].sha256,next[mesh].sha256)
+      mend=await damage(mesh)
+      assert.equal((await pe('runtime.preflight',{fromBuild:live,build},sid)).compatible,true)
+      await assert.rejects(apply())
+      assert.equal((await pe('runtime.selection',{attachment},sid)).liveBuild,live,'the last picture stays')
+      await mend()
+      await apply()
+      assert.equal((await pe('runtime.selection',{attachment},sid)).liveBuild,build)
     })
 
   }finally{

@@ -13,6 +13,7 @@ pub mod visual;
 pub mod trace;
 pub mod landscape;
 pub mod cover;
+mod clearing;
 pub mod cloth;
 pub mod work;
 #[cfg(feature="cook")]

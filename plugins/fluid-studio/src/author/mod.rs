@@ -91,7 +91,7 @@ pub fn build(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     }
     let Some(revision) = out.opt("revision").filter(|_| !a.flag("dryRun") && !a.flag("stage")) else { return Ok(lean) };
     let mut ask = json!({"id":a["id"],"revision":revision});
-    for key in ["views", "moments", "channels", "waitMs"] {
+    for key in ["views", "moments", "channels", "waitMs", "background"] {
         if let Some(v) = a.get(key) {
             ask[key] = v.clone();
         }
@@ -177,7 +177,8 @@ pub fn inspect(db: &Db, s: &Session, a: &Value) -> Result<Value> {
 /// The answer of a job if it comes soon, else where to ask for it. `about`
 /// says what the job is for.
 fn wait_for(db: &Db, s: &Session, a: &Value, job: &Value, about: Value) -> Result<Value> {
-    let state = jobs::wait(db, s, &json!({"job":job["id"],"timeoutMs":a.int("waitMs", WAIT)?}))?;
+    let wait = if a.flag("background") { 0 } else { a.int("waitMs", WAIT)? };
+    let state = jobs::wait(db, s, &json!({"job":job["id"],"timeoutMs":wait}))?;
     match state.opt("state") {
         Some("succeeded") => Ok(state["result"].clone()),
         Some("failed") => Err(error::Fault(state["error"].clone()).into()),
@@ -218,7 +219,7 @@ fn look(db: &Db, s: &Session, a: &Value, watch: tool::Watch) -> Result<Value> {
             row["seconds"] = json!(f64::from(m.frame) / f64::from(doc.fps));
             row
         });
-        let bind = format!("{}/{}", drawn.run.digest, world::fingerprint(&page_query(a, &["limit", "waitMs", "requestKey"])));
+        let bind = format!("{}/{}", drawn.run.digest, world::fingerprint(&page_query(a, &["limit", "waitMs", "background", "requestKey"])));
         let paged = page(rows.collect(), &bind, a)?;
         for key in ["rows", "total", "truncated", "cursor"] {
             out[key] = paged[key].clone();
@@ -356,7 +357,7 @@ fn commands() -> [CommandDef; 4] {
             domain: "fluid",
             grant: "stage",
             effect: "edit",
-            signature: "base id source? path? params?:object quality? views?:array moments? channels?:array waitMs?:integer",
+            signature: "base id source? path? params?:object quality? views?:array moments? channels?:array waitMs?:integer background?:boolean",
             result: "id revision digest frames:integer bricks:integer cells:integer memoryMiB:integer smoke:number hottest:number fastest:number size:array divergence:object took:number seam?:object limited?:object notices:array previews:array thumbnails:array job? state? failed?:object",
             summary: "Simulate smoke, fire or an explosion from a recipe and see it: sources, burning, forces, wind and loops on sparse bricks. Returns a strip of moments, views from several sides and measured errors. Omit source to run the stored recipe with new params. Read guide fluid first.",
             handler: Arc::new(|ctx, args| {
@@ -369,7 +370,7 @@ fn commands() -> [CommandDef; 4] {
             domain: "fluid",
             grant: "read",
             effect: "read",
-            signature: "id revision? what? views?:array moments? channels?:array waitMs?:integer limit?:integer cursor? requestKey?",
+            signature: "id revision? what? views?:array moments? channels?:array waitMs?:integer background?:boolean limit?:integer cursor? requestKey?",
             result: "id revision what digest rows:array source params:object notices:array previews:array thumbnails:array job? state?",
             summary: "Look at a simulated fluid at any revision: any views, moments and channels (beauty, density, temperature, fuel, velocity, vorticity, slice, gas) on one sheet, numbers for every frame, or its recipe.",
             handler: Arc::new(|ctx, args| {
@@ -382,7 +383,7 @@ fn commands() -> [CommandDef; 4] {
             domain: "fluid",
             grant: "stage",
             effect: "edit",
-            signature: "base id as? entity? position?:array light?:boolean view? hide?:boolean frames?:integer ease?:number size?:integer maxBytes?:integer waitMs?:integer requestKey",
+            signature: "base id as? entity? position?:array light?:boolean view? hide?:boolean frames?:integer ease?:number size?:integer maxBytes?:integer waitMs?:integer background?:boolean requestKey",
             result: "asset id revision sheet:object emitter:object light?:object place:array size:array bytes:integer graphicsBytes:integer sharpFrom:number notices:array previews:array thumbnails:array job? state?",
             summary: "Turn a simulated fluid into a film that particles play in a game: a surface with its frames, lit by the scene, and an Emitter that fits it. Name an entity to put it there. The game holds nothing of the simulation. See guide fluid games.",
             handler: Arc::new(|ctx, args| {

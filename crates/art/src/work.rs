@@ -45,7 +45,7 @@ impl Shelf for Drawer {
     }
 }
 
-fn threads(items: usize) -> usize {
+pub(crate) fn threads(items: usize) -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get()).min(items)
 }
 fn join<T>(thread: std::thread::ScopedJoinHandle<'_, T>) -> T {
@@ -55,6 +55,10 @@ fn join<T>(thread: std::thread::ScopedJoinHandle<'_, T>) -> T {
 /// `make` for every item, in their order. The largest take the longest, so
 /// they go first and no thread starts on one when the rest are done.
 pub fn spread<I: Sync, T: Send>(items: &[I], size: impl Fn(&I) -> usize, make: impl Fn(&I) -> T + Sync) -> Vec<T> {
+    // A browser has no threads for this.
+    if threads(items.len()) < 2 {
+        return items.iter().map(make).collect();
+    }
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by_key(|&k| std::cmp::Reverse(size(&items[k])));
     let next = AtomicUsize::new(0);

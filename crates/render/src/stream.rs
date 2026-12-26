@@ -7,8 +7,8 @@ use serde_json::{json,Value};
 
 /// Everything outside the independently swappable Visual and PBR streams.
 /// Capture before procedural terrain appends its runtime instances.
-pub(crate) fn fixed_signature(m:&Manifest,base:&[u8],visual_bytes:usize)->String{
-    let geometry=if visual_bytes==0{m.pages[0].digest.clone()}else{world::digest(&base[..base.len()-visual_bytes])};
+pub(crate) fn fixed_signature(m:&Manifest,base:&[u8])->String{
+    let geometry=world::digest(&base[..Geometry::fixed_bytes(base).unwrap_or(base.len())]);
     let pages=m.pages.iter().filter(|p|p.id>0&&p.id<32).collect::<Vec<_>>();
     world::fingerprint(&(m.version,geometry,pages,&m.prototypes,&m.prototype_hierarchy,&m.proxies,&m.lights,&m.labels))
 }
@@ -76,7 +76,7 @@ impl Resources{
     check_manifest(&manifest,native)?;
     let mut g=Geometry::decode_for(&manifest.pages[0],base,native)?;
     art::refinement::validate_prototypes(&manifest,&g)?;
-    let fixed_signature=fixed_signature(&manifest,base,g.visuals.byte_len());
+    let fixed_signature=fixed_signature(&manifest,base);
     // Traced geometry comes from the same resident pages. The compact profile has none.
     let scenery_trace=crate::traced::scenery(&g,&manifest.traced,if compact{0}else{crate::traced::SCENERY_ROWS});
     let visuals=crate::visual::Visuals::new(d,q,p,&manifest,std::mem::take(&mut g.visuals),if compact{0}else{crate::traced::VISUAL_ROWS},budgets,sims)?;

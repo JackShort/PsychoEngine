@@ -108,6 +108,43 @@ fn settings_that_ask_in_vain_are_reported() {
     ]);
 }
 
+/// Strands come with the detailed mesh. The coarse one keeps their place with a triangle of no size.
+#[test]
+fn hair_moves_unless_its_settings_say_no() {
+    let mut stream = Stream::default();
+    stream.vertices.push(ModelVertex::new(Vec3::ZERO, Vec3::Y, Vec2::ZERO));
+    stream.indices.extend([0; 3]);
+    let hair = Piece { count: 3, tress: Some(art::visual::Tress::Strands), ..Default::default() };
+    let model = Model {
+        source: "head".into(),
+        pieces: vec![hair],
+        detail: Some(art::visual::Detail { page: 9, threshold: 4., ranges: vec![[0, 300]] }),
+        detail_vertex_count: 400,
+        ..Default::default()
+    };
+    let catalog = Catalog { models: vec![model], slots: vec![0], ..Default::default() };
+    let part = PartDiscovery { id: "", root_index: 0, part_index: 0, model_slot: 0, viewmodel: false, part_shading: None, local: Mat4::IDENTITY };
+    let mut project = world::fixtures::example();
+    project.scene.entities.retain(|e| e.components.visual.is_none());
+    project.scene.entities.push(serde_json::from_value(json!({"id": "head", "name": "Head", "components": {"Visual": {"kind": "model", "asset": "head"}}})).unwrap());
+    // Cloth has a setting of its own, and hair that keeps still is not fabric.
+    for (settings, moves) in [
+        (json!({}), true),
+        (json!({"liveGroom": true}), true),
+        (json!({"liveGroom": {"drag": 0.5}}), true),
+        (json!({"liveCloth": false}), true),
+        (json!({"liveGroom": false}), false),
+        (json!({"groomSim": false}), false),
+        (json!({"liveGroom": false, "liveCloth": true}), false),
+    ] {
+        project.assets.insert("head".into(), asset(settings.clone()));
+        let sim = PresentationSim::discover(&project, &catalog, &[], std::slice::from_ref(&part), &stream);
+        assert_eq!(sim.pending_detail_grooms.len(), usize::from(moves), "{settings}");
+        assert_eq!((sim.cloth_count(), stiff(&sim).len()), (0, 0), "{settings}: {:?}", stiff(&sim));
+        assert_eq!(PresentationSim::has_eligible_models(&catalog, &project), moves, "{settings}");
+    }
+}
+
 #[test]
 fn crews_keep_their_buffers_and_workgroups_within_the_card() {
     assert!(crew_sizes(&[], 100, 9).is_empty());

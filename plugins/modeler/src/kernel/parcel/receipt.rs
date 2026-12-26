@@ -1,7 +1,7 @@
 //! What is in a file: how much of everything, what takes the bytes, and what
 //! may trouble a program that reads it.
 use super::{Parcel, images, index};
-use crate::kernel::{check::tri, solid::Bounds};
+use crate::kernel::{check::tri, lint::grain, solid::Bounds};
 use glam::{DAffine3, DMat4, DQuat, DVec2, DVec3};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -342,16 +342,13 @@ impl Parcel {
             let first = seen.insert(s.mesh);
             for p in list {
                 let Some((m, size)) = p.material.and_then(|m| Some((m, edge.get(&m)?))).filter(|_| !p.uvs.is_empty()) else { continue };
-                let texels = f64::from(size[0]) * f64::from(size[1]);
                 let material = &self.list("materials")[m];
                 let repeats = !material["extras"]["modeler"]["repeats"].is_null();
                 let baked = !material["occlusionTexture"].is_null();
                 for t in &p.triangles {
                     let (at, uv) = (t.map(|i| p.points[i as usize]), t.map(|i| p.uvs[i as usize]));
-                    let area = cross(at).length() / 2.;
-                    if area > 0. {
-                        let flat = (uv[1] - uv[0]).perp_dot(uv[2] - uv[0]).abs() / 2.;
-                        dense.entry(m).or_default().push(((flat * texels / area).sqrt(), area));
+                    if let Some(g) = grain(at, uv, size.map(f64::from)) {
+                        dense.entry(m).or_default().push((g.texels, g.area));
                     }
                     if !first || repeats {
                         continue;

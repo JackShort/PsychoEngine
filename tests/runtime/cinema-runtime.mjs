@@ -167,7 +167,7 @@ async function seek(sample,compare){
   const raw=await read(prefix+'scenery.json',true)
   const graph=JSON.parse(raw)
   const [base,coarse,panorama]=await Promise.all([
-    read(prefix+'scenery/foundation.mesh'),
+    foundation(prefix,graph.pages),
     graph.materials?.length?read(prefix+'materials/coarse.mat'):new Uint8Array(),
     sky?read(prefix+'world.sky'):new Uint8Array()
   ])
@@ -187,14 +187,18 @@ export function open(config){
   // `start` tells of a failure.
   opened.catch(()=>{})
 }
+// The renderer takes the files of a foundation one after the other.
+const foundation=(prefix,pages)=>Promise.all(['foundation',...(pages[0]?.parts??[]).map(part=>part.name)]
+  .map(name=>read(prefix+'scenery/'+name+'.mesh'))).then(async files=>new Uint8Array(await new Blob(files).arrayBuffer()))
 async function load(config){
   settings=config
   run=undefined
   paths.clear()
   module??=await WebAssembly.compileStreaming(fetch('player_bg.wasm'))
+  const list=read('scenery.json',true)
   const [world,orders,meta,base,runtime]=await Promise.all([
-    read('world.json',true),read('orders.psbc'),read('scenery.json',true),
-    read('scenery/foundation.mesh'),init({module_or_path:module})
+    read('world.json',true),read('orders.psbc'),list,
+    list.then(text=>foundation('',JSON.parse(text).pages)),init({module_or_path:module})
   ])
   wasm=runtime
   const {width,height,shadows}=config

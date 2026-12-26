@@ -41,8 +41,9 @@ pub(crate) struct Pyramid {
     from_half: BindGroup,
     from_eighth: BindGroup,
     join: BindGroup,
-    /// What lies over the picture before when it had no particles.
-    clear: Image,
+    /// Stands for the particles over the picture before when it had none. Its size of
+    /// one texel tells `bloom_before` so.
+    none: Image,
     /// This picture has its glow already.
     ready: std::cell::Cell<bool>,
 }
@@ -63,14 +64,14 @@ impl Pyramid {
         let from_half = group(d, &p.eighth, &[sample(4, sampler), tex(6, &half.view)]);
         let from_eighth = group(d, &p.small, &[sample(4, sampler), tex(6, &eighth.view)]);
         let join = group(d, &p.join, &[sample(4, sampler), tex(6, &half.view), tex(10, &eighth.view), tex(12, &small.view)]);
-        let clear = make("no particles over the picture", [1, 1]);
-        Self { half, quarter, eighth, small, from_half, from_eighth, join, clear, ready: Default::default() }
+        let none = make("no particles over the picture", [1, 1]);
+        Self { half, quarter, eighth, small, from_half, from_eighth, join, none, ready: Default::default() }
     }
 
     /// Binds the picture before this one for `ahead`: the picture, how things have moved
     /// since, and the particles that lay over it.
     pub fn bind_before(&self, d: &Device, p: &Programs, uniform: &w::Buffer, sampler: &w::Sampler, [picture, motion]: [&Image; 2], particles: Option<&Image>) -> BindGroup {
-        let entries = [buf(0, uniform), tex(1, &picture.view), tex(2, &motion.view), sample(4, sampler), tex(54, &particles.unwrap_or(&self.clear).view)];
+        let entries = [buf(0, uniform), tex(1, &picture.view), tex(2, &motion.view), sample(4, sampler), tex(54, &particles.unwrap_or(&self.none).view)];
         group(d, &p.before, &entries)
     }
 

@@ -349,6 +349,8 @@ impl<'a> Controller<'a> {
         } else {
             vec(self.request.displacement)
         };
+        // One that falls by its script stays at the edge of the world, too.
+        let requested = if solver::leaves(start, requested) { V::ZERO } else { requested };
         let mut remaining = requested;
         let snap = f64::from(self.request.snap_distance) + 3. * SKIN;
         let top_down = self.physics.config().plane == Some(Plane::Xz);

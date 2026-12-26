@@ -4,6 +4,7 @@
 //! window, no textures and nothing of the game's renderer.
 pub mod device;
 pub mod draw;
+pub mod ground;
 mod multigrid;
 pub mod noise;
 pub mod solver;

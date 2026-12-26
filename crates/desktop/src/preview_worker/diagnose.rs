@@ -392,9 +392,7 @@ fn install_level_for_diagnose(
     let raw = active.store.text(&format!("{prefix}scenery.json"))?;
     let scenery_val: Value =
         serde_json::from_str(&raw).map_err(|e| format!("Invalid level scenery: {e}"))?;
-    let base = active
-        .store
-        .read(&format!("{prefix}scenery/foundation.mesh"))?;
+    let base = crate::bundle::foundation(&scenery_val, &prefix, |name| active.store.read(name))?;
     let coarse = read_optional(&active.store, &format!("{prefix}materials/coarse.mat"))?
         .unwrap_or_default();
     let sky = read_optional(&active.store, &format!("{prefix}world.sky"))?.unwrap_or_default();

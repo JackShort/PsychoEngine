@@ -276,7 +276,7 @@ fn the_document_on_models() {
         text.split(&format!("```{kind}\n")).skip(1).map(|t| t.split("```").next().unwrap()).collect()
     };
     let (recipes, calls, shell) = (blocks("js"), blocks("json"), blocks("sh"));
-    assert_eq!((recipes.len(), calls.len(), shell.len()), (6, 7, 1), "a new piece of code needs its line here");
+    assert_eq!((recipes.len(), calls.len(), shell.len()), (7, 7, 1), "a new piece of code needs its line here");
     let revision = || lab.service.call("session.attach", json!({"session":lab.session})).unwrap()["revision"].clone();
     let clean = |made: &Value| assert_eq!(made["report"]["ok"], true, "{}", made["report"]);
 
@@ -317,15 +317,20 @@ fn the_document_on_models() {
     let coated = lab.call("model.build", json!({"id":"animal","source":animal.to_owned() + recipes[2],"quality":"draft","views":[]}));
     assert!(coated["triangles"].as_u64().is_some_and(|t| t > 5000), "{coated}");
 
+    // A door with two leaves, of which one leads.
+    let door = lab.call("model.build", json!({"id":"door","source":recipes[3],"quality":"draft","place":{"as":"door_1"},"views":[]}));
+    clean(&door);
+    assert_eq!(lab.call("scene.query", json!({"id":"door_1.right","fields":["id"],"limit":1}))["rows"][0]["id"], "door_1.right");
+
     // A ram, placed with the script that moves it.
-    let ram = lab.call("model.build", json!({"id":"ram","source":recipes[3],"quality":"draft","place":{"as":"ram_1"},"views":[]}));
+    let ram = lab.call("model.build", json!({"id":"ram","source":recipes[4],"quality":"draft","place":{"as":"ram_1"},"views":[]}));
     clean(&ram);
     assert_eq!(lab.call("scene.query", json!({"id":"ram_1.rod","fields":["id"],"limit":1}))["rows"][0]["id"], "ram_1.rod");
 
     // Levels in a recipe, and of a model that was not made by one.
-    let made = lab.call("model.build", json!({"id":"levelled","source":recipe("lamp") + recipes[4],"quality":"draft","views":[]}));
-    assert!(made["levels"].as_array().is_some_and(|l| !l.is_empty()), "{made}");
     let made = lab.call("model.build", json!({"id":"levelled","source":recipe("lamp") + recipes[5],"quality":"draft","views":[]}));
+    assert!(made["levels"].as_array().is_some_and(|l| !l.is_empty()), "{made}");
+    let made = lab.call("model.build", json!({"id":"levelled","source":recipe("lamp") + recipes[6],"quality":"draft","views":[]}));
     let last = made["levels"].as_array().and_then(|l| l.last()).unwrap();
     assert_eq!(last["way"], "shell", "{made}");
     assert!(last["maps"]["texels"].is_u64(), "{made}");

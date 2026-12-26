@@ -175,7 +175,7 @@ impl Service{
                 let mut components:Vec<&str>=reference::COMPONENTS.to_vec();
                 let reg=crate::plugin::global_author_registry();
                 components.extend(reg.schemas().names());
-                return Ok(json!({"components":components,"ops":registry::all_ops(),"schema":world::ENGINE_API}))
+                return Ok(json!({"components":components,"settings":["terrain","play.controls"],"ops":registry::all_ops(),"schema":world::ENGINE_API}))
             },
             "rule.explain"=>return Ok(reference::rule(a.text("rule")?)),
             "project.create"=>return self.create(&a),

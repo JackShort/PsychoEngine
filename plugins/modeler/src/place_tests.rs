@@ -115,6 +115,49 @@ part("cap", cylinder(0.05, 0.02).at([0, 0.111, 0]), { parent: jar, joint: screw(
     assert!(!hidden() && lab.project().by_id("jar1.cap").is_none() && joints(&lab.project()).is_empty());
 }
 
+/// The plants of the ground stay out of the rooms, but not out of the yard.
+#[test]
+fn grass_stays_out_of_the_floor_of_a_house() {
+    let lab = Lab::new();
+    lab.put("scene.patch", json!({"base":lab.head(),"ops":[{"op":"game.set","field":"environment.vegetation","value":1}]})).unwrap();
+    let built = |source: &str, place: Value| lab.build(json!({"id":"house","source":source,"views":[],"quality":"draft","place":place})).unwrap()["notices"].to_string();
+    let areas = || lab.project().by_id("house").unwrap().components.clearing.clone().map(|c| c.areas.iter().map(|a| (a.center, a.size)).collect::<Vec<_>>());
+    // Two rooms at a right angle, of planks with gaps, and a tall chest that hides what is under it.
+    let house = r#"part("house", union(
+        box(0.19, 0.04, 4).row(20, [0.2, 0, 0]).at([0, 0.08, 0]), box(2, 0.1, 2).at([3, 0.05, 1]),
+        box(0.1, 2.5, 4).at([-2.05, 1.25, 0]), box(0.5, 1, 0.5).at([-1, 0.55, 0])))"#;
+    let said = built(house, json!({"at":[3, 0, 2],"turn":30}));
+    assert!(said.contains("Clearing"), "{said}");
+    let near = |a: &[f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 0.02 && (a[1] - b[1]).abs() < 0.02;
+    let two = areas().unwrap();
+    let covers = |x: f32, z: f32| two.iter().any(|(c, s)| (x - c[0]).abs() < s[0] / 2. && (z - c[1]).abs() < s[1] / 2.);
+    assert!(two.len() == 2 && covers(-1.98, -1.98) && covers(1.9, 1.9) && covers(3.9, 0.1) && covers(0.004, 0.5) && !covers(3., -0.1) && !covers(-2.1, 0.) && !covers(4.1, 1.), "{two:?}");
+    assert!(!built(house, json!({})).contains("Clearing"));
+
+    // Up in the air it takes no grass away, and back down it does.
+    built(house, json!({"at":[3, 2, 2]}));
+    assert_eq!(areas(), None);
+    built(house, json!({"at":[3, 0, 2]}));
+    // Another floor, another clearing, unless a person wrote it.
+    let hut = "part(\"house\", box(3, 0.2, 2).on([0, 0, 0]))";
+    built(hut, json!({}));
+    let one = areas().unwrap();
+    assert!(one.len() == 1 && near(&one[0].0, [0., 0.]) && near(&one[0].1, [3., 2.]), "{one:?}");
+    let patch = |value: Value| lab.put("scene.patch", json!({"base":lab.head(),"ops":[{"op":"component.set","entity":"house","component":"Clearing","value":value}]})).unwrap();
+    patch(json!({"areas":[{"size":[9, 9]}]}));
+    built(house, json!({}));
+    assert_eq!(areas().unwrap()[0].1, [9., 9.]);
+
+    // A tent has no floor, and a cart that may drive off leaves no bare patch.
+    for (id, source, place) in [
+        ("tent", "part(\"tent\", box(3, 2, 3).cut(box(2.9, 1.95, 2.9).on([0, -0.01, 0])).on([0, 0, 0]))", json!({})),
+        ("cart", "part(\"cart\", box(3, 0.2, 2).on([0, 0, 0]))", json!({"fixed":false})),
+    ] {
+        lab.build(json!({"id":id,"source":source,"views":[],"quality":"draft","place":place})).unwrap();
+        assert_eq!(lab.project().by_id(id).unwrap().components.clearing, None, "{id}");
+    }
+}
+
 /// A hall on the ground of a new project shows grass in its floor, and
 /// lowering the ground takes the hall along.
 #[test]

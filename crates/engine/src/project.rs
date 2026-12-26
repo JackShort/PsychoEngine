@@ -342,7 +342,9 @@ pub(crate) fn cook_scope_with(p:&Project,level:Option<&str>,looks:Option<&world:
     }
     crate::surfaces::bake_with_models(root,p,&mut cooked.index,dir,visuals.materials)?;
     let mut pages=cooked.index.pages.iter().zip(std::mem::take(&mut cooked.pages))
-        .map(|(meta,geom)|(dir.join(format!("scenery/{}.mesh",meta.name)),geom)).collect::<Vec<_>>();
+        .map(|(meta,geom)|(&meta.name,geom))
+        .chain(cooked.index.pages[0].parts.iter().map(|part|&part.name).zip(std::mem::take(&mut cooked.parts)))
+        .map(|(name,geom)|(dir.join(format!("scenery/{name}.mesh")),geom)).collect::<Vec<_>>();
     one_each(&mut pages);
     if let Some(kept)=kept{kept.keep(&mut pages)?;}
     fresh(&pages)?;
@@ -461,7 +463,7 @@ fn play_from(p:&Project,code:&[u8],checked:Option<Run>,route:&Value)->Result<Val
     }
     if !route["recording"].is_null(){
         let r:Recording=serde_json::from_value(route["recording"].clone())?;
-        run.restore(&r).map_err(anyhow::Error::msg)?;
+        crate::runner::follow(&mut run,&r,&mut |_|Ok(()))?;
     }else{
         run.advance(route["ticks"].as_u64().unwrap_or(p.game.tick_limit as u64).try_into()?).map_err(anyhow::Error::msg)?;
     }

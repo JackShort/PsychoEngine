@@ -544,19 +544,11 @@ fn joint_rows_constrain_pendulum_rope_motor_and_fixed_pose() {
 
 #[test]
 fn failed_tick_is_transactional() {
-    let mut w = free();
-    put(
-        &mut w,
-        "small",
-        Body {
-            mass: 0.001,
-            ..body(sphere(0.1))
-        },
-        [MAX_POSITION - 0.5, 1., 1.],
-    );
-    // It leaves the world within the tick.
-    w.apply("small", BodyAction::Force([1.0e8, 0., 0.]))
-        .unwrap();
+    let mut w = free().limit_pairs(Some(1));
+    for id in ["a", "b", "small"] {
+        put(&mut w, id, body(sphere(0.1)), [1.; 3]);
+    }
+    w.apply("small", BodyAction::Force([10., 0., 0.])).unwrap();
     let before = w.clone();
     assert!(w.step(&void(), 0.).is_err());
     assert_eq!(before, w);
@@ -1512,16 +1504,11 @@ fn contact_and_snapshot_limits_are_enforced_atomically() {
     assert!(serde_json::from_value::<Physics>(bad).is_err());
 
     // Step failures remain atomic and leave committed state untouched.
-    let mut atomic = free();
-    put(
-        &mut atomic,
-        "edge",
-        Body {
-            velocity: [100., 0., 0.],
-            ..body(sphere(0.5))
-        },
-        [MAX_POSITION - 0.01, 0., 0.],
-    );
+    let mut atomic = free().limit_pairs(Some(1));
+    for id in ["a", "b", "c"] {
+        let velocity = [100., 0., 0.];
+        put(&mut atomic, id, Body { velocity, ..body(sphere(0.5)) }, [0.; 3]);
+    }
     let before = atomic.clone();
     assert!(atomic.step(&void(), 0.).is_err());
     assert_eq!(atomic, before);
@@ -2326,3 +2313,18 @@ mod hit_query_tests;
 mod hit_region_tests;
 #[path = "box3d_tests.rs"]
 mod box3d_tests;
+
+#[test]
+fn a_box_with_a_center_says_how_to_move_it() {
+    let read = |shape: serde_json::Value| serde_json::from_value::<Body>(serde_json::json!({"kind":"static","shape":shape}));
+    for shape in [
+        serde_json::json!({"type":"box","halfExtents":[1, 1, 1],"center":[0, 1, 0]}),
+        serde_json::json!({"type":"capsule","radius":1,"halfHeight":1,"center":[0, 1, 0]}),
+    ] {
+        let text = read(shape).unwrap_err().to_string();
+        assert!(text.contains("child entity") && text.contains("convex"), "{text}");
+    }
+    let other = read(serde_json::json!({"type":"box","halfExtent":[1, 1, 1]})).unwrap_err().to_string();
+    assert!(other.contains("halfExtent") && !other.contains("child entity"), "{other}");
+    assert!(read(serde_json::json!({"type":"cylinder","radius":1,"halfHeight":1,"center":[0, 1, 0]})).is_ok());
+}

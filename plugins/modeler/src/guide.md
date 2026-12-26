@@ -16,7 +16,7 @@
 - A rig bends the same way: `"pose": {"forearm_right": [0, 0, 90]}` turns a bone about x, y and z, and `"focus": ["forearm_right"]` looks at it closely. `{"forearm_right": {"reach": [0.1, 1.3, -0.3], "pole": [1, -1, 0]}}` puts the wrist there. `{"view": "front", "clip": "wave", "time": 0.5}` draws a clip. Bend elbows, knees, shoulders and hips far before you call a character done.
 - `reference: {"path": "assets/photo.png", "view": "front"}` lays both outlines over each other and scores them. A photograph is better compared through its own camera, `{"path": …, "camera": {…}}`: see `model workflow`.
 - `restore: {"part": "seat", "revision": "r_…"}` brings one part back and leaves the rest alone.
-- `place: {"as": "chair_1", "at": [0, 0, 2], "turn": 90}` puts it in the scene with colliders and working joints. The height in `at` counts from the ground there, also on terrain from `terrain.build`. A model with bones gets a kinematic capsule for `moveAndSlide` and plays its first clip, or `"clip": "walk"`.
+- `place: {"as": "chair_1", "at": [0, 0, 2], "turn": 90}` puts it in the scene with colliders and working joints. The height in `at` counts from the ground there, also on terrain from `terrain.build`. Grass of the ground stays out of its floor by a `Clearing` component. A model with bones gets a kinematic capsule for `moveAndSlide` and plays its first clip, or `"clip": "walk"`.
 - `update: true` moves a model to the newest version of the libraries it uses.
 - `quality`: `draft`, `standard`, `high` or `ultra` textures. `draft` also leaves out the fine bumps of `displace`, so rough models rebuild faster. It stays until you name another.
 - `ms` in the answer says where the time went. Most of a large model goes to `textures` and `levels`. Both are kept with the project while the shapes, masks and level settings stay, so a build that only changes colours is quick, also from a new command. Settle the shapes with `quality: "draft"` or `only` first.
@@ -105,6 +105,26 @@ part("rod", [eye, cylinder(0.02, 0.6).at([0, 0.33, 0])], { reach: { from: arm.at
 - In a scene each is a child of the body it begins on, and the script `reach` moves it after the joints. It weighs on that body, collides with nothing and holds nothing up: a ram looks as if it lifted the arm, and the joint does it. Drive the joint, with `motorSpeed` and `maxTorque`.
 - In a file of `model.export` the clips carry it along. Without a clip it stays as it was modelled.
 - It is straight. A slack hose that hangs or bends is not among this: draw it with `spline` as a part of one side, or let it run over a wheel.
+
+## linkage
+
+A joint that moves with another one says which in `follows`. Then only the one that leads has a value: poses, clips, the checks and the game move that joint, and the others go along. Without it the check moves every joint alone and finds gaps and collisions that never happen.
+
+```js
+const frame = part("frame", union(box(0.1, 2.2, 0.1).at([-1.05, 1.1, 0]), box(0.1, 2.2, 0.1).at([1.05, 1.1, 0]), box(2.2, 0.1, 0.1).at([0, 2.25, 0])))
+const leaf = box(0.99, 2.15, 0.04)
+const left = part("left", leaf.at([-0.5, 1.125, 0]), { parent: frame, joint: hinge({ axis: "y", at: [-0.98, 1.1, -0.02], limits: [0, 100] }) })
+part("right", leaf.at([0.5, 1.125, 0]), { parent: frame, joint: hinge({ axis: "y", at: [0.98, 1.1, -0.02], follows: { joint: left, times: -1 } }) })
+```
+
+- `follows: left` moves by the same amount. `{ joint: left, times: -1 }` is a ratio in recipe units: this one's degrees or metres for each of the other's. The second leaf of a door is -1, a gear with twice the teeth -0.5, a rack `times: 2 * Math.PI * r / 360`, the crossing arm of a scissor lift -2 about the middle of the first arm, and its deck 1 about the end of the second, which keeps it level.
+- `{ joint: lever, values: [[-25, -16], [-10, -6], [0, 0]] }` lists pairs of the other's value and its own, with straight lines between. They cover the whole range of the other joint and have 0 at 0. For a cam on a `spin` they cover one turn: `[[0, 0], [180, 0.04], [360, 0]]`.
+- **`{ joint: lever, keeps: "link" }` is for bars that push each other.** `link` is a part with `reach` from one to the other and without `stretch`. This joint then goes wherever `link` keeps the length it has at rest: a lever and the board it lifts, a crank and its piston, steering rods, folding legs. It stays on the side to which it is bent in the model. If all is in line at rest it could go either way: build it a little bent, or give this joint limits to one side. If the leader goes further than the link allows, the error names the value where it ends.
+- Leave out `limits` for a joint that follows. They come from the one that leads, and `model.inspect` shows them.
+- One can follow another that follows a third. Each fold of a bellows follows the board: `{ joint: board, times: (i + 0.5) / 4 }`.
+- What leads is a hinge, slider, spin or screw. A ball leads nothing, and neither a ball nor a screw follows. For a screw that follows, use a `spin` and a slider that follows it by the pitch / 360.
+- `touches` still names parts that rub on each other where the loop closes, such as a roller under a deck.
+- In a scene the script `linkage` moves those that follow, with the motors of their own joints. Drive only the leader: `joints: {"gate.left": {motorSpeed: 1, maxTorque: 40}}`. **It works one way.** A push on the second leaf does not move the first, and a load on the deck does not weigh on the arm that leads, so give the leader the strength that looks right.
 
 ## levels
 
@@ -266,6 +286,8 @@ const drum = material("drum", "steel", { wear: 0, layers: [
 
 Look before you tune: `model.inspect {id, mask: "coat"}` draws in white where a layer lies, `{id, layer: "coat"}` what it looks like alone, and `{id, mask: "edges"}` a mask of the shape. A layer that shows nowhere is reported by the build.
 
+Old brick needs no layer. `material("hearth", "brick", { mortar: "#6b6258", wear: 0.7, dirt: 0.7 })`: above 0.2, `wear` rounds the bricks, breaks pieces off and washes out the joints, and `dirt` darkens the joints and leaves clouds of smoke on the wall. `mortar` is the colour of the joints, for this preset only. Soot around a fire is a layer that follows a part: `{ name: "soot", color: "#120f0d", roughness: 1, amount: 0.95, uneven: 0.8, on: { near: { part: "fire", width: 0.45 } } }`.
+
 Brushed metal: `anisotropy: { strength: 0.7 }` stretches highlights along the grain, on every face alike. The previews do not draw it. The game does.
 
 `finish({ masks: true })` adds one more texture to the model for a shader of your own: edges in red, corners and cavities in green, height in blue, up in alpha. It costs a texture, so leave it out unless something reads it.
@@ -296,6 +318,29 @@ Every build is measured. `problem` means it is broken or will misbehave, `warnin
 - **Size and budget**: `budget({ size, triangles })` in the recipe is checked every time. Use it when the size is known.
 
 Findings do not block a build. Leave one alone only when you can say why.
+
+## lint
+
+`scene.lint` finds what a picture of a scene hides. It measures the surfaces that the game draws, of models from recipes, imported ones and primitives alike. `scene.audit` looks at the colliders instead, so a scene wants both.
+
+- `moving`: something goes into another thing while the game runs, with how deep, where, and from which tick to which.
+- `inside`: a body that is not fixed stands in something at rest.
+- `floats`: a thing hangs less than half a metre above what is under it and touches nothing. Higher up it counts as hung there.
+- `buried`: most of it is under the ground.
+- `flicker`: two surfaces lie in one plane, look the same way, and somebody on the floor could see them.
+- `hidden`: a thing lies in another as a whole.
+- `dark`: a lamp stands inside something, its light ends within 5 cm, or nothing is near enough to be lit.
+- `texture`: a picture without coordinates, or pulled to more than eight times its length over a fifth of the surface.
+
+Two more only answer when you name them in `kinds`, since much of what they say is meant. `collider` tells how far each collider stands out of what is drawn, so that a player bumps into nothing, or falls short of it, so that they walk into the thing. `coarse` names models with less than an eighth of the texels per metre of the solid things beside them.
+
+At rest it needs nothing but the scene. For what moves, start a run, step it through what you want to see (open the door, work the bellows), and pass `run` with `ticks: [from, to, step]`. `near: 5` then also tells where something passes another thing with less than 5 mm between them.
+
+Two fixed things that stand in each other are only counted, since walls, posts and rocks are built that way and no measurement tells a band across a door from a gate in its frame. Look at them once with `kinds: ["built"], pictures: true`. Parts of one placement, and things that a joint holds together, are never told against each other: the checks of `model.build` do that. Name other pairs that are meant in `allow`.
+
+Work with a baseline in a scene that has old faults: `save: "monday"` keeps what is there, `against: "monday"` tells only what is new or got more than a millimetre and a tenth deeper, and what is solved. A thing that was renamed is found again if the same asset stands within 5 cm.
+
+It leaves out models past three million triangles in sum and pairs whose surfaces are too tangled to follow, such as two dense trees in one place, and says which (`left`, `givenUp`). A character with bones is measured in the pose it was modeled in, and a thing that changes its size during a run is not measured there.
 
 ## weapons
 

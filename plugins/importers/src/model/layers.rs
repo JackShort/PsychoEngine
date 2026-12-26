@@ -41,6 +41,10 @@ impl Pool {
     fn unique(&self) -> usize {
         self.surfaces + self.slots.len()
     }
+    /// Layers on the graphics card. Slots that nobody took below the last one count too.
+    fn needs(&self) -> usize {
+        self.used.last().map_or(0, |&slot| slot as usize + 1).max(self.unique())
+    }
 }
 
 #[test]
@@ -62,7 +66,9 @@ fn pool_keeps_high_slots_and_counts_overflow_only_once() {
     assert_eq!(pool.unique(), MAX_TEXTURES);
     assert_eq!(pool.place("extra").slot, None);
     assert!(!pool.place("extra").first);
-    assert_eq!(pool.unique(), MAX_TEXTURES + 1);
+    assert_eq!((pool.unique(), pool.needs()), (MAX_TEXTURES + 1, MAX_TEXTURES + 1));
+    let far = Pool { used: BTreeSet::from([0, 299]), surfaces: 2, slots: BTreeMap::new() };
+    assert_eq!((far.unique(), far.needs()), (2, 300));
 }
 
 #[derive(Default)]
@@ -80,6 +86,7 @@ struct Row<'a> {
 }
 struct Usage {
     stored: usize,
+    needs: usize,
     unique: usize,
     report: Value,
     top: String,
@@ -187,7 +194,7 @@ fn measure(root: &Path, p: &Project, cache: &mut Digests) -> Result<Usage> {
         .map(|r| format!("{} ({} layers, {} in no other model)", r.asset, r.layers, r.only))
         .collect::<Vec<_>>()
         .join(", ");
-    Ok(Usage { stored, unique, report, top })
+    Ok(Usage { stored, needs: pool.needs(), unique, report, top })
 }
 
 /// Why export has no slot left. `p` is the project or level being cooked.
@@ -211,6 +218,9 @@ pub fn texture_usage(root: &Path, p: &Project) -> Result<Value> {
     levels.sort_by(|(a, x), (b, y)| (y.unique, y.stored).cmp(&(x.unique, x.stored)).then(a.cmp(b)));
     let (level, fullest) = levels.first().context("no level to report")?;
     let mut out = fullest.report.clone();
+    // A browser opens a level only if it has all the layers of it.
+    let needs = levels.iter().map(|(_, u)| u.needs).max();
+    out["browser"] = json!({"limit": art::material::BROWSER_LAYERS, "needs": needs});
     if level.is_some() {
         out["level"] = json!(level);
         out["levels"] = levels.iter().take(LEVELS).map(|(level, u)| json!({
