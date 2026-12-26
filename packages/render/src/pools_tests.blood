@@ -1,0 +1,63 @@
+namespace pe_render
+
+priv fn card_of(kind: GpuCardKind, gib: f64) -> GpuCard {
+    let bytes = (gib * GIB_U64.to_f64()).to_u64()
+    GpuCard { kind, total: .Some(bytes), budget: .Some(bytes), used: .Some(0u64), source: "test" }
+}
+
+priv fn level(tier: QualityTier) -> RenderBudgets { resolve_render_budgets(tier, BudgetOverrides.none(), 16384u32) }
+
+/// A level whose project names a total
+priv fn level_with_total(tier: QualityTier, mib: u32) -> RenderBudgets {
+    let own = BudgetOverrides.none()
+    own.gpu_budget_mib = .Some(mib)
+    resolve_render_budgets(tier, own, 16384u32)
+}
+
+priv fn pools_mib(b: RenderBudgets) -> [u64; 3] { [b.texture_pool / MIB_U64, b.geometry_budget / MIB_U64, b.shadow_pool / MIB_U64] }
+
+test "pools fit their share of the card and shrink together" {
+    let ultra = level(.Ultra)
+    std.test.assert_eq("16 GB", pools_mib(fit_pool_budgets(ultra, .Some(card_of(.Discrete, 16.0f64)))), [3000u64, 1024u64, 1152u64])
+    assert fit_pool_budgets(ultra, .None) == ultra
+    assert fit_pool_budgets(ultra, .Some(GpuCard.unknown(.Discrete))) == ultra
+    let kinds: [(GpuCardKind, f64); 2] = [(.Discrete, POOL_SHARE_DISCRETE), (.Integrated, POOL_SHARE_SHARED)]
+    let sizes: [f64; 4] = [1.0f64, 2.0f64, 4.0f64, 6.0f64]
+    for (kind, share) in kinds {
+        for gib in sizes {
+            let cut = fit_pool_budgets(ultra, .Some(card_of(kind, gib)))
+            let sum = (cut.texture_pool + cut.geometry_budget + cut.shadow_pool).to_f64()
+            let room = gib * GIB_U64.to_f64() * share
+            assert sum <= room && sum > room - 4.0f64
+            // The same factor for each pool
+            let factor = cut.texture_pool.to_f64() / ultra.texture_pool.to_f64()
+            assert std.f64.abs(cut.geometry_budget.to_f64() / ultra.geometry_budget.to_f64() - factor) < 0.000001f64
+            assert std.f64.abs(cut.shadow_pool.to_f64() / ultra.shadow_pool.to_f64() - factor) < 0.000001f64
+            assert cut.virtual_cache_bytes <= cut.texture_pool
+        }
+    }
+}
+
+test "a project's total caps the pools, and a large one leaves them" {
+    std.test.assert_eq("large", pools_mib(fit_pool_budgets(level_with_total(.Standard, 2048u32), .None)), [600u64, 128u64, 288u64])
+    let tight = level_with_total(.Standard, 256u32)
+    let cut = fit_pool_budgets(tight, .None)
+    assert cut.texture_pool + cut.geometry_budget + cut.shadow_pool <= 180u64 * MIB_U64
+    // The smaller of the card and the project counts.
+    assert fit_pool_budgets(tight, .Some(card_of(.Discrete, 16.0f64))) == cut
+}
+
+test "the frame never takes the room of a pool" {
+    // Without a known card the pools have their own room: to fill them changes nothing.
+    std.test.assert_eq("empty pools", rest_budget_bytes(level(.Standard), .None, 0u64), 384u64 * MIB_U64)
+    std.test.assert_eq("full pools", rest_budget_bytes(level(.Standard), .None, 500u64 * MIB_U64), 384u64 * MIB_U64)
+    std.test.assert_eq("silent card", rest_budget_bytes(level(.Standard), .Some(GpuCard.unknown(.Discrete)), 500u64 * MIB_U64), 384u64 * MIB_U64)
+    // Phones, and projects that name a total, count everything.
+    std.test.assert_eq("compact", rest_budget_bytes(level(.Compact), .None, 50u64 * MIB_U64), 142u64 * MIB_U64)
+    std.test.assert_eq("total", rest_budget_bytes(level_with_total(.Standard, 512u32), .None, 100u64 * MIB_U64), 412u64 * MIB_U64)
+    // A card: whatever the full pools leave
+    let left = rest_budget_bytes(level(.Ultra), .Some(card_of(.Discrete, 16.0f64)), 0u64)
+    std.test.assert_eq("however full", rest_budget_bytes(level(.Ultra), .Some(card_of(.Discrete, 16.0f64)), 3u64 * GIB_U64), left)
+    std.test.assert_eq("16 GB", left / MIB_U64, 10388u64)
+    std.test.assert_eq("tiny", rest_budget_bytes(level(.Ultra), .Some(card_of(.Discrete, 0.001f64)), 0u64), 0u64)
+}
