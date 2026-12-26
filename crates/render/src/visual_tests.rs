@@ -210,6 +210,7 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
     let whole = room(&planner);
     let view = View { eye: vec3(0., 0., 10.), clip: Mat4::from_scale(Vec3::splat(1e-3)), px: 1e6, compact: false };
     let (mut rebases, mut left) = (0, 0);
+    let mut gone = std::collections::BTreeSet::<String>::new();
     for tick in 0..300 {
         run.step().unwrap();
         let region = run.stream_region().unwrap();
@@ -221,6 +222,11 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
         let ids = planner.roots.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
         let unique = ids.iter().collect::<std::collections::BTreeSet<_>>();
         assert_eq!(unique.len(), ids.len(), "an entity is placed twice at tick {tick}");
+        // Whoever asks for an entity gets the one that stands in the list now.
+        let found = |id: &str| planner.names.find(&planner.roots, id);
+        assert!(planner.roots.iter().all(|r| found(&r.id).is_some_and(|f| std::ptr::eq(f, r))), "tick {tick}");
+        assert!(found("nobody").is_none() && gone.iter().all(|id| found(id).is_some() == unique.contains(id)), "tick {tick}");
+        gone.extend(ids.iter().cloned());
         for cell in live.cells() {
             for e in w.content(cell).unwrap().entities.iter().filter(|e| e.components.visual.is_some()) {
                 assert!(unique.contains(&e.id) || live.absent.contains(&e.id), "{} is missing", e.id);

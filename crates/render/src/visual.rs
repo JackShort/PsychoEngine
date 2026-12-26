@@ -35,6 +35,8 @@ mod fill;
 mod paint;
 #[path = "visual_ready.rs"]
 mod ready;
+#[path = "visual_names.rs"]
+mod names;
 #[path = "visual_beat.rs"]
 mod beat;
 #[path="visual_cells.rs"]
@@ -1685,6 +1687,7 @@ struct Planner {
     /// How far the origin of a streamed world has moved since the level opened.
     origin: Vec3,
     roots: Vec<Root>,
+    names: names::Names,
     ready: ready::Ready,
     beats: beat::Beats,
     models: Vec<SourceModel>,
@@ -2029,6 +2032,7 @@ impl Planner {
             frame: None,
             origin: Vec3::ZERO,
             roots,
+            names: Default::default(),
             ready,
             beats: Default::default(),
             models,
@@ -4585,7 +4589,7 @@ impl Visuals {
         actor_id: &str,
         bone: Option<&str>,
     ) -> Option<crate::decals::Attachment> {
-        let root = self.planner.roots.iter().find(|r| r.id == actor_id)?;
+        let root = self.planner.names.find(&self.planner.roots, actor_id)?;
         let visible = !root.hidden;
         let primary = root.parts.iter().find(|p| p.primary).or_else(|| root.parts.first());
         let mesh_world = primary.map_or(root.last_parent, |p| root.last_parent * p.local);
