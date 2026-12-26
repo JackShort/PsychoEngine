@@ -1,0 +1,156 @@
+/// How a level comes apart into clumps.
+namespace pe_render
+
+priv const FIELD_SIDE: u64 = 6u64
+
+/// Small triangles, `n` to a cell of a grid of cells that lies across the view, with a joint for
+/// each cell. The indices go in order.
+priv fn clump_field(n: u64, joint: |u64| -> u64) -> Vec<art.ModelVertex> {
+    let out: Vec<art.ModelVertex> = []
+    for cell in 0u64..FIELD_SIDE * FIELD_SIDE {
+        let x = (cell % FIELD_SIDE).to_f32() / FIELD_SIDE.to_f32() * 2.0f32 - 1.0f32
+        let y = (cell / FIELD_SIDE).to_f32() / FIELD_SIDE.to_f32() * 2.0f32 - 1.0f32
+        for t in 0u64..n {
+            for d in ([[0.02f32, 0.02f32], [0.3f32, 0.02f32], [0.02f32, 0.3f32]]) {
+                let v = art.ModelVertex.new(pe_math.vec3(x + d[0u64] * (t + 1u64).to_f32() / n.to_f32(), y + d[1u64], 0.0f32), pe_math.Vec3.unit_z(), pe_math.vec2(0.0f32, 0.0f32))
+                v.joints = [joint(cell).to_u16(), 0u16, 0u16, 0u16]
+                v.weights = [255u8, 0u8, 0u8, 0u8]
+                out.push(v)
+            }
+        }
+    }
+    out
+}
+
+priv fn in_order(n: u64) -> Vec<u32> { [i.to_u32() for i in 0u64..n] }
+
+test "a level comes apart where another joint begins" {
+    // Three cells of 100 triangles to a joint.
+    let vertices = clump_field(100u64, |cell: u64| -> u64 { cell / 3u64 })
+    let indices = in_order(vertices.len())
+    let c = level_clumps(vertices, indices, true, 0u32)
+    assert c.len() == 36u64
+    let next = 0u64
+    let sizes = [128u64, 128u64, 44u64]
+    for k in 0u64..36u64 {
+        assert c[k].first() == next && c[k].count() == sizes[k % 3u64] && c[k].joint() == (k / 3u64).to_u32()
+        for i in next * 3u64..(next + c[k].count()) * 3u64 {
+            for a in 0u64..3u64 { assert std.f32.abs(vertices[i].pos[a] - c[k].mid[a]) <= c[k].half[a] + 1e-6f32 }
+        }
+        next += c[k].count()
+    }
+    // Without joints only the count matters.
+    let rigid = level_clumps(vertices, indices, false, 0u32)
+    assert rigid.len() == 29u64 && rigid[0u64].joint() == CLUMP_RIGID
+    // Several joints on one triangle bend it.
+    let bent = clump_field(100u64, |cell: u64| -> u64 { cell * 0u64 })
+    bent[4u64].joints[0u64] = 1u16
+    bent[700u64].weights = [200u8, 55u8, 0u8, 0u8]
+    let loose: Vec<(u64, u64)> = []
+    for one in level_clumps(bent, indices, true, 0u32) { if one.joint() == CLUMP_LOOSE { loose.push((one.first(), one.count())) } }
+    assert loose.len() == 2u64 && loose[0u64] == (1u64, 1u64) && loose[1u64] == (233u64, 1u64)
+    // One joint after another is not worth it.
+    let each = clump_field(1u64, |cell: u64| -> u64 { cell })
+    assert level_clumps(each, in_order(each.len()), true, 0u32).is_empty()
+}
+
+@inline
+priv fn way_of(c: CutClump) -> u32 { c.moves >> 16u32 & 255u32 }
+
+priv fn axis_vector(axis: u64, value: f32) -> pe_math.Vec3 {
+    pe_math.vec3(if axis == 0u64 { value } else { 0.0f32 }, if axis == 1u64 { value } else { 0.0f32 }, if axis == 2u64 { value } else { 0.0f32 })
+}
+
+test "a run has a way that it faces, and small ones go together" {
+    // A box of 200 triangles to a side, then one of ten.
+    let vertices: Vec<art.ModelVertex> = []
+    for n in ([200u64, 10u64]) {
+        for side in 0u64..6u64 {
+            let axis = side / 2u64
+            let out = axis_vector(axis, if side % 2u64 == 0u64 { 1.0f32 } else { -1.0f32 })
+            let u = axis_vector((axis + 1u64) % 3u64, 1.0f32)
+            let v = out.cross(u)
+            for t in 0u64..n {
+                let at = out.scale(3.0f32).add(v.scale(t.to_f32() / n.to_f32()))
+                for p in ([at, at.add(u), at.add(v.scale(0.01f32))]) { vertices.push(art.ModelVertex.new(p, out, pe_math.vec2(0.0f32, 0.0f32))) }
+            }
+        }
+    }
+    let indices = in_order(vertices.len())
+    let c = level_clumps(vertices, indices, false, indices.len().to_u32())
+    assert c.len() == 14u64
+    for k in 0u64..12u64 {
+        assert c[k].first() == 200u64 * (k / 2u64) + 128u64 * (k % 2u64) && c[k].count() == (if k % 2u64 == 0u64 { 128u64 } else { 72u64 })
+        let w = way_of(c[k])
+        let way = [(w % 3u32).to_f32() - 1.0f32, (w / 3u32 % 3u32).to_f32() - 1.0f32, (w / 9u32).to_f32() - 1.0f32]
+        for a in 0u64..3u64 { assert way[a] == (if a != k / 4u64 { 0.0f32 } else if k / 2u64 % 2u64 == 0u64 { 1.0f32 } else { -1.0f32 }) }
+        assert c[k].moves >> 24u32 == 0u32
+    }
+    // Two sides that face away from each other face no way.
+    assert c[12u64].first() == 1200u64 && c[12u64].count() == 30u64 && c[13u64].first() == 1230u64 && c[13u64].count() == 30u64
+    assert way_of(c[12u64]) == CLUMP_ANY && way_of(c[13u64]) == CLUMP_ANY
+    // Nor does what may show its back.
+    for one in level_clumps(vertices, indices, false, 0u32) { assert way_of(one) == CLUMP_ANY }
+}
+
+/// Columns that map z to `n` and span its plane.
+priv fn beside(n: pe_math.Vec3) -> pe_math.Vec3 {
+    let sign = if n.z >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let a = -1.0f32 / (sign + n.z)
+    let b = n.x * n.y * a
+    pe_math.vec3(b, sign + n.y * n.y * a, -n.y)
+}
+
+test "no view that shows a front leaves the run out" {
+    // Triangles that lean up to 50 degrees away from each other.
+    let corners: Vec<pe_math.Vec3> = []
+    let normals: Vec<pe_math.Vec3> = []
+    let (sx, cx) = std.f32.sin_cos(0.6f32)
+    let (sy, cy) = std.f32.sin_cos(0.4f32)
+    for t in 0u64..100u64 {
+        let (sa, ca) = std.f32.sin_cos(t.to_f32() * 0.7f32)
+        let (sb, cb) = std.f32.sin_cos(t.to_f32() / 100.0f32 * 0.43f32)
+        let p = pe_math.vec3(ca * sb, sa * sb, cb)
+        let q = pe_math.vec3(cy * p.x + sy * p.z, p.y, cy * p.z - sy * p.x)
+        let n = pe_math.vec3(q.x, cx * q.y - sx * q.z, sx * q.y + cx * q.z)
+        let u = beside(n)
+        let at = pe_math.vec3((t % 10u64).to_f32(), (t / 10u64).to_f32(), 0.3f32 * (t % 7u64).to_f32())
+        for c in ([at, at.add(u.scale(0.5f32)), at.add(n.cross(u).scale(0.5f32))]) { corners.push(c) }
+        normals.push(corners[t * 3u64 + 1u64].sub(at).cross(corners[t * 3u64 + 2u64].sub(at)).normalize())
+    }
+    let ways = clump_ways()
+    let way = clump_cone(normals, ways)
+    let k = way >> 16u32 & 255u32
+    assert k != CLUMP_ANY
+    let lo = pe_math.Vec3.splat(CUT_FAR)
+    let hi = pe_math.Vec3.splat(-CUT_FAR)
+    for p in corners {
+        lo = low_corner(lo, p)
+        hi = high_corner(hi, p)
+    }
+    let mid = lo.add(hi).scale(0.5f32)
+    let half = hi.sub(lo).scale(0.5f32)
+    let axis = ways[k.to_u64()]
+    let sine = (way >> 24u32).to_f32() / 255.0f32
+    let reach = [12.0f32, 40.0f32, 900.0f32]
+    let left_out = 0u64
+    for i in 0u64..4000u64 {
+        // Points all over a sphere.
+        let y = 1.0f32 - (i.to_f32() + 0.5f32) / 2000.0f32
+        let r = std.f32.sqrt(1.0f32 - y * y)
+        let (s, c) = std.f32.sin_cos(i.to_f32() * 2.399963f32)
+        let eye = mid.add(pe_math.vec3(r * c, y, r * s).scale(reach[i % 3u64]))
+        // As `turned_away` in clumps.wgsl.
+        let away = mid.sub(eye)
+        let along = away.dot(axis)
+        let deep = along - (std.f32.abs(axis.x) * half.x + std.f32.abs(axis.y) * half.y + std.f32.abs(axis.z) * half.z)
+        if deep * std.f32.sqrt(1.0f32 - sine * sine) > sine * (away.sub(axis.scale(along)).length() + half.length()) {
+            left_out += 1u64
+            for t in 0u64..100u64 {
+                let a = corners[t * 3u64]
+                assert corners[t * 3u64 + 1u64].sub(a).cross(corners[t * 3u64 + 2u64].sub(a)).dot(eye.sub(a)) <= 1e-4f32
+            }
+        }
+    }
+    assert left_out > 300u64
+}

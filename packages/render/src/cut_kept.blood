@@ -1,0 +1,262 @@
+/// Levels that stand unpacked beside the outputs of the cuts.
+///
+/// A placement far away draws one whole level frame after frame, and so do all its copies. So the
+/// triangles of such a level are unpacked once, into the front of every output, and all that draw
+/// it start there. A level that found no room, or whose turn has not come, is unpacked into the
+/// shared output for each placement, as nodes are.
+///
+/// The corners name the vertices of the page of the level, so a level stays only while its page
+/// does. For the card each level is one more entry behind the addresses of the pages: where it
+/// starts, and whether it is there. It marks those that it draws like pages, too.
+///
+/// Port of `crates/render/src/cut_kept.rs`.
+namespace pe_render
+
+/// Indices that may be unpacked in one frame.
+priv const KEPT_RATION: u64 = 3u64 << 20u64
+/// Indices that one workgroup unpacks, whole triangles. As UNPACKED in refinement.wgsl.
+priv const KEPT_TASK: u32 = 3072u32
+/// Observed frames after which a level that nothing drew gives way to others.
+priv const KEPT_HOLD: u64 = 90u64
+/// Marks triangles of a page among the tasks.
+priv const KEPT_PACKED: u32 = 0x80000000u32
+
+@derive(Copy, Eq, Show)
+priv struct KeptLevel {
+    page: u32
+    /// Where it starts in the foundation, or 0 when it is all of a page
+    first: u32
+    count: u32
+    /// Its indices of triangles whose back never shows, at the front
+    closed: u32
+    /// Whether joints move it
+    skinned: bool
+    at: Option<u32> = .None
+}
+
+/// What one workgroup unpacks: where that starts and goes, which of the level's indices, and how
+/// many.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+priv struct KeptTask { source: u32, to: u32, from: u32, count: u32 }
+
+pub struct CutKept {
+    /// Entries of pages before those of levels
+    pages: u64
+    levels: Vec<KeptLevel>
+    /// The first level of each group
+    starts: Vec<u32>
+    /// For each page the level that is all of it
+    of_page: Vec<u32>
+    /// Indices in front of every output
+    pub room: u64
+    gaps: RunList
+    /// What the card has yet to unpack, and the level that each belongs to
+    tasks: Vec<KeptTask> = []
+    task_levels: Vec<u64> = []
+    unpack: pe_gpu_abi.ComputePipeline
+    /// Kept for their memory
+    fresh: Vec<u64> = []
+    old: Vec<u64> = []
+}
+
+/// The indices of a level in the foundation, and what tells it apart into clumps.
+@derive(Copy, Eq, Show)
+pub struct KeptRange { pub level: u64, pub first: u64, pub end: u64, pub skinned: bool, pub closed: u32 }
+
+/// `used` marks the groups that anything places, and `most` is what may lie in front of an output.
+pub fn CutKept.new(mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule, groups: [art.ClusterGroup], used: [bool], pages: u64, most: u64) -> CutKept fails { pe_gpu_abi.AbiError } {
+    let levels: Vec<KeptLevel> = []
+    let starts: Vec<u32> = []
+    let of_page: Vec<u32> = Vec.filled<u32>(pages, CUT_NOTHING)
+    let sum = 0u64
+    for i in 0u64..groups.len() {
+        starts.push(levels.len().to_u32())
+        if !used[i] { continue }
+        for k in 0u64..std.num.min(groups[i].apex.len(), art.CLUSTER_MAX_APEX) {
+            let a = groups[i].apex[k]
+            if a.page != 0u32 { of_page[a.page.to_u64()] = levels.len().to_u32() }
+            levels.push(KeptLevel { page: a.page, first: a.first, count: a.count, closed: a.closed, skinned: groups[i].bones.len() > 0u64 })
+            sum += a.count.to_u64()
+        }
+    }
+    // A binding may start at every 64th index.
+    let room = std.num.min((sum + 63u64) / 64u64 * 64u64, most / 64u64 * 64u64)
+    CutKept {
+        pages, levels: move levels, starts: move starts, of_page: move of_page, room, gaps: RunList.new(room.to_u32())
+        unpack: d.create_compute_pipeline(0u32, module, "unpack_levels", false)?
+    }
+}
+
+/// Entries behind those of the pages.
+@inline
+pub fn CutKept.len(s: CutKept) -> u64 { s.levels.len() }
+
+/// The level that is all of a page.
+pub fn CutKept.level(s: CutKept, page: u32) -> Option<u64> {
+    let k = page.to_u64()
+    if k >= s.of_page.len() || s.of_page[k] == CUT_NOTHING { return .None }
+    .Some(s.of_page[k].to_u64())
+}
+
+/// What tells a level apart into clumps: whether joints move it, and its indices of triangles
+/// whose back never shows.
+pub fn CutKept.tells(s: CutKept, level: u64) -> (bool, u32) { (s.levels[level].skinned, s.levels[level].closed) }
+
+/// The levels in the foundation.
+pub fn CutKept.founded(s: CutKept) -> Vec<KeptRange> {
+    let out: Vec<KeptRange> = []
+    for k in 0u64..s.levels.len() {
+        let l = s.levels[k]
+        if l.page != 0u32 { continue }
+        out.push(KeptRange { level: k, first: l.first.to_u64(), end: l.first.to_u64() + l.count.to_u64(), skinned: l.skinned, closed: l.closed })
+    }
+    out
+}
+
+/// The first level of each level's group.
+pub fn CutKept.heads(s: CutKept) -> Vec<u32> {
+    let heads: Vec<u32> = Vec.filled<u32>(s.levels.len(), 0u32)
+    for k in 0u64..s.starts.len() {
+        let end = if k + 1u64 < s.starts.len() { s.starts[k + 1u64].to_u64() } else { heads.len() }
+        for i in s.starts[k].to_u64()..end { heads[i] = s.starts[k] }
+    }
+    heads
+}
+
+/// The entry of the first level of a group.
+pub fn CutKept.entry(s: CutKept, group: u64) -> u32 {
+    s.pages.to_u32() + (if group < s.starts.len() { s.starts[group] } else { 0u32 })
+}
+
+/// How many levels stand there, and their indices.
+pub fn CutKept.held(s: CutKept) -> (u64, u64) {
+    let n = 0u64
+    let sum = 0u64
+    for l in s.levels { if l.at.is_some() { n += 1u64; sum += l.count.to_u64() } }
+    (n, sum)
+}
+
+/// Writes two words of the table of addresses.
+priv fn write_address(mut d: pe_gpu_abi.GpuDevice, addresses: pe_gpu_abi.Buffer, entry: u64, pair: [u32; 2]) fails { pe_gpu_abi.AbiError } {
+    let bytes = [0u8; 8]
+    for i in 0u64..8u64 { bytes[i] = (pair[i / 4u64] >> (8u32 * (i % 4u64).to_u32()) & 255u32).to_u8() }
+    d.queue_write_buffer(addresses, (entry * 8u64).to_u32(), bytes)?
+}
+
+fn CutKept.tell(s: CutKept, mut d: pe_gpu_abi.GpuDevice, addresses: pe_gpu_abi.Buffer, level: u64) fails { pe_gpu_abi.AbiError } {
+    let pair = if s.levels[level].at is .Some(at) { [at, 1u32] } else { [0u32, 0u32] }
+    write_address(mut d, addresses, s.pages + level, pair)?
+}
+
+fn CutKept.release(mut s: CutKept, mut d: pe_gpu_abi.GpuDevice, addresses: pe_gpu_abi.Buffer, level: u64) fails { pe_gpu_abi.AbiError } {
+    let .Some(at) = s.levels[level].at else { return }
+    s.levels[level].at = .None
+    let to = 0u64
+    for i in 0u64..s.tasks.len() {
+        if s.task_levels[i] == level { continue }
+        s.tasks[to] = s.tasks[i]
+        s.task_levels[to] = s.task_levels[i]
+        to += 1u64
+    }
+    s.tasks.truncate(to)
+    s.task_levels.truncate(to)
+    s.gaps.release(at, s.levels[level].count)
+    s.tell(mut d, addresses, level)?
+}
+
+/// A page came, moved or goes.
+pub fn CutKept.lose(mut s: CutKept, mut d: pe_gpu_abi.GpuDevice, addresses: pe_gpu_abi.Buffer, page: u32) fails { pe_gpu_abi.AbiError } {
+    if s.level(page) is .Some(level) { s.release(mut d, addresses, level)? }
+}
+
+/// Finds a place for what the cuts drew lately. `needed` has the last frame that each entry was
+/// marked in, up to `seen`, and `offsets` the pages.
+pub fn CutKept.follow(mut s: CutKept, mut d: pe_gpu_abi.GpuDevice, addresses: pe_gpu_abi.Buffer, offsets: [[u32; 2]], needed: [u64], seen: u64) fails { pe_gpu_abi.AbiError } {
+    // What gave way may only be written over once its frame is encoded.
+    if s.room == 0u64 || s.tasks.len() > 0u64 { return }
+    let pages = s.pages
+    let last = { level: u64 => if pages + level < needed.len() { needed[pages + level] } else { 0u64 } }
+    s.fresh.clear()
+    for k in 0u64..s.levels.len() {
+        let l = s.levels[k]
+        if l.at.is_some() || l.count == 0u32 || l.count.to_u64() > s.room { continue }
+        let drawn = last(k)
+        if drawn > 0u64 && drawn + 8u64 >= seen { s.fresh.push(k) }
+    }
+    if s.fresh.is_empty() { return }
+    let fresh = std.mem.take(mut s.fresh)
+    let old = std.mem.take(mut s.old)
+    // Large ones first, which cost the most as they are.
+    fresh.sort_by({ a: u64, b: u64 => s.levels[b].count.cmp(s.levels[a].count) })
+    old.clear()
+    for k in 0u64..s.levels.len() { if s.levels[k].at.is_some() && last(k) + KEPT_HOLD < seen { old.push(k) } }
+    old.sort_by({ a: u64, b: u64 => last(b).cmp(last(a)) })
+    let done = 0u64
+    for k in fresh {
+        let l = s.levels[k]
+        let count = l.count
+        if done > 0u64 && done + count.to_u64() > KEPT_RATION { continue }
+        let page = l.page.to_u64()
+        let source = l.first
+        let packed = 0u32
+        if page != 0u64 {
+            if page >= offsets.len() || offsets[page][1u64] != 1u32 { continue }
+            // Triangles of a page have their words counted three times there.
+            source = offsets[page][0u64] / 3u32
+            packed = KEPT_PACKED
+        }
+        let place = s.gaps.alloc_tight(count)
+        while place.is_none() {
+            let .Some(gone) = old.try_pop() else { break }
+            s.release(mut d, addresses, gone)?
+            place = s.gaps.alloc_tight(count)
+        }
+        let .Some(at) = place else { continue }
+        s.levels[k].at = .Some(at)
+        s.tell(mut d, addresses, k)?
+        let from = 0u32
+        while from < count {
+            s.tasks.push(KeptTask { source, to: at, from, count: std.num.min(count - from, KEPT_TASK) | packed })
+            s.task_levels.push(k)
+            from += KEPT_TASK
+        }
+        done += count.to_u64()
+    }
+    s.fresh = move fresh
+    s.old = move old
+}
+
+/// Unpacks what `follow` found a place for, in front of every output, before any cut of the frame.
+pub fn CutKept.unpack_into(mut s: CutKept, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, source: pe_gpu_abi.Buffer, outputs: [pe_gpu_abi.Buffer]) fails { KeepError, pe_gpu_abi.AbiError } {
+    if s.tasks.is_empty() { return }
+    let list = k.filled(.Geometry, "levels to unpack", gpu.BUF_STORAGE, std.pod.vec_as_bytes<KeptTask>(s.tasks))?
+    e.begin_compute_pass("unpack levels")
+    e.set_compute_pipeline(s.unpack)
+    for out in outputs {
+        let group = k.dev.create_bind_group(s.unpack.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(6u32, source), whole(7u32, out), whole(19u32, list)])?
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, [])
+        e.dispatch_workgroups(s.tasks.len().to_u32(), 1u32, 1u32)
+        k.let_go([group.lease])
+    }
+    e.end_compute_pass()
+    k.release_buffer(.Geometry, list)
+    s.tasks.clear()
+    s.task_levels.clear()
+}
+
+/// Sends commands of the cut itself between two pictures.
+priv fn send_aside(mut k: Keeper, e: pe_gpu_abi.CommandEncoder) fails { pe_gpu_abi.AbiError } {
+    let sent = k.dev.submit_hidden(e)?
+    // The card keeps what these commands read until they are done.
+    let _ = k.dev.complete_fence(sent)
+}
+
+/// What stands in front of one output goes in front of a new one, too.
+pub fn CutKept.carry(s: CutKept, mut k: Keeper, from: pe_gpu_abi.Buffer, to: pe_gpu_abi.Buffer) fails { pe_gpu_abi.AbiError } {
+    if s.held().0 == 0u64 { return }
+    let e = pe_gpu_abi.CommandEncoder.new()
+    e.copy_buffer_to_buffer(from, 0u32, to, 0u32, (s.room * 4u64).to_u32())
+    send_aside(mut k, e)?
+}

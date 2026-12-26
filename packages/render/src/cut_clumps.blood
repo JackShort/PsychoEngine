@@ -1,0 +1,499 @@
+/// Levels drawn by clumps.
+///
+/// A level is one choice for a whole placement, so at the full detail of a city each house hands
+/// over tens of thousands of triangles of which the eye sees a quarter: the rest is its far side,
+/// its rooms and what stands behind other houses. So a level is told apart into runs of up to 128
+/// triangles that move with one joint and face about the same way, each with its box, and the
+/// camera draws only those in sight. The packer lays the triangles out for that and says whose
+/// backs never show.
+///
+/// What was behind the depth of the last frame waits. Once the rest is drawn, it is held against
+/// that depth, and what is not hidden after all is drawn as well. So nothing is ever missing,
+/// whatever moved. Since the picture has two draws of such a placement then, only one that notes
+/// its triangles uses this. All else that draws from a cut takes whole levels.
+///
+/// The boxes are worked out as a page comes. They hold for as long as it stays, wherever it moves.
+/// Those of levels in the foundation are there from the start. See clumps.wgsl for what the card
+/// does.
+///
+/// Port of `crates/render/src/cut_clumps.rs`.
+namespace pe_render
+
+/// Triangles of one clump at most
+priv const CLUMP_MOST: u64 = 128u64
+/// Clumps that one workgroup looks at, and words that it keeps about them
+priv const CLUMP_GROUP: u64 = 64u64
+priv const CLUMP_WORDS: u64 = CLUMP_GROUP + 2u64
+/// Moved by no joint, and by more than one
+priv const CLUMP_RIGID: u32 = 0xffffu32
+priv const CLUMP_LOOSE: u32 = 0xfffeu32
+/// Runs of fewer triangles go together, whichever way they face. To look at one costs about as
+/// much as to draw this many.
+priv const CLUMP_FEW: u64 = 16u64
+/// It has no way that it faces, or its backs show.
+priv const CLUMP_ANY: u32 = 13u32
+
+/// A run of triangles of one level, as `Clump` in clumps.wgsl.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct CutClump {
+    pub mid: [f32; 3] = [0.0f32; 3]
+    /// First triangle of the level, above how many follow it
+    pub run: u32 = 0u32
+    pub half: [f32; 3] = [0.0f32; 3]
+    /// What moves it, the way it faces, and the sine of how far any triangle turns away from that
+    pub moves: u32 = 0u32
+}
+
+pub fn CutClump.joint(c: CutClump) -> u32 { c.moves & 0xffffu32 }
+pub fn CutClump.first(c: CutClump) -> u64 { (c.run >> 8u32).to_u64() }
+pub fn CutClump.count(c: CutClump) -> u64 { (c.run & 255u32).to_u64() + 1u64 }
+
+/// The one joint that moves a vertex, or `CLUMP_LOOSE`.
+@inline
+priv fn clump_joint(v: art.ModelVertex) -> u32 {
+    if v.weights[1u64] == 0u8 && v.weights[2u64] == 0u8 && v.weights[3u64] == 0u8 { v.joints[0u64].to_u32() } else { CLUMP_LOOSE }
+}
+
+/// The ways that a clump may face, by their number. That of `CLUMP_ANY` is none.
+priv fn clump_ways() -> [pe_math.Vec3; 27] {
+    let out = [pe_math.Vec3.zero(); 27]
+    for k in 0u64..27u64 {
+        if k == CLUMP_ANY.to_u64() { continue }
+        out[k] = pe_math.vec3((k % 3u64).to_f32() - 1.0f32, (k / 3u64 % 3u64).to_f32() - 1.0f32, (k / 9u64).to_f32() - 1.0f32).normalize()
+    }
+    out
+}
+
+/// The way that the triangles of a run face, as in `CutClump.moves`. From where one sees the back
+/// of all of them, nothing of a closed level is lost without them. `normals` has their unit
+/// normals without those of flat ones.
+priv fn clump_cone(normals: [pe_math.Vec3], ways: [pe_math.Vec3; 27]) -> u32 {
+    let sum = pe_math.Vec3.zero()
+    for n in normals { sum = sum.add(n) }
+    let best = 0u64
+    let most = -CUT_FAR
+    for k in 0u64..27u64 {
+        if k == CLUMP_ANY.to_u64() { continue }
+        let along = ways[k].dot(sum)
+        if along >= most { best = k; most = along }
+    }
+    let least = 1.0f32
+    for n in normals { least = pe_math.f32_min(least, n.dot(ways[best])) }
+    // Beyond 60 degrees hardly any view is behind all of them.
+    if normals.is_empty() || least < 0.5f32 { return CLUMP_ANY << 16u32 }
+    // The last bits of a normal are noise.
+    let sine = std.f32.sqrt(pe_math.f32_max(1.0f32 - least * least, 0.0f32))
+    best.to_u32() << 16u32 | pe_math.f32_max(std.f32.ceil(sine * 255.0f32 - 0.05f32), 0.0f32).to_u32() << 24u32
+}
+
+/// Triangles that lie together: the first, how many, what moves them, whether their back may show,
+/// and the way that they face.
+@derive(Copy)
+priv struct ClumpRun { first: u64, count: u64, joint: u32, open: bool, way: u32 }
+
+/// Joins the last run to the one before it where both are short and move alike.
+priv fn close_run(mut runs: Vec<ClumpRun>) {
+    let n = runs.len()
+    if n < 2u64 { return }
+    let a = runs[n - 2u64]
+    let b = runs[n - 1u64]
+    if a.joint != b.joint || std.num.min(a.count, b.count) >= CLUMP_FEW || a.count + b.count > 2u64 * CLUMP_FEW { return }
+    runs[n - 2u64] = ClumpRun { first: a.first, count: a.count + b.count, joint: a.joint, open: a.open || b.open, way: CUT_NOTHING }
+    runs.truncate(n - 1u64)
+}
+
+@inline
+priv fn clump_corner(vertices: [art.ModelVertex], index: u32) -> pe_math.Vec3 { pe_math.Vec3.from_array(vertices[index.to_u64()].pos) }
+
+/// Tells a level apart, in the order of its triangles, where the first `closed` indices are of
+/// triangles whose back never shows. Nothing when it falls into so many pieces that a look at each
+/// would cost more than drawing them, or into one, which the look at the whole placement takes care
+/// of.
+pub fn level_clumps(vertices: [art.ModelVertex], indices: [u32], skinned: bool, closed: u32) -> Vec<CutClump> {
+    let triangles = indices.len() / 3u64
+    let tight = closed.to_u64() / 3u64
+    let runs: Vec<ClumpRun> = []
+    for t in 0u64..triangles {
+        let i = indices[t * 3u64]
+        let j = indices[t * 3u64 + 1u64]
+        let k = indices[t * 3u64 + 2u64]
+        let joint = CLUMP_RIGID
+        if skinned {
+            joint = clump_joint(vertices[i.to_u64()])
+            if clump_joint(vertices[j.to_u64()]) != joint || clump_joint(vertices[k.to_u64()]) != joint { joint = CLUMP_LOOSE }
+        }
+        let open = t >= tight
+        let way = art.cluster_facing(clump_corner(vertices, i), clump_corner(vertices, j), clump_corner(vertices, k))
+        let n = runs.len()
+        if n > 0u64 {
+            let r = runs[n - 1u64]
+            if r.joint == joint && r.open == open && r.way == way && r.count < CLUMP_MOST {
+                runs[n - 1u64].count += 1u64
+                continue
+            }
+        }
+        close_run(mut runs)
+        if runs.len() > triangles / 4u64 + 8u64 { return [] }
+        runs.push(ClumpRun { first: t, count: 1u64, joint, open, way })
+    }
+    close_run(mut runs)
+    if runs.len() < 2u64 { return [] }
+    let ways = clump_ways()
+    let normals: Vec<pe_math.Vec3> = Vec.with_capacity<pe_math.Vec3>(CLUMP_MOST)
+    let out: Vec<CutClump> = Vec.with_capacity<CutClump>(runs.len())
+    for r in runs {
+        let lo = pe_math.Vec3.splat(CUT_FAR)
+        let hi = pe_math.Vec3.splat(-CUT_FAR)
+        for c in r.first * 3u64..(r.first + r.count) * 3u64 {
+            let p = clump_corner(vertices, indices[c])
+            lo = low_corner(lo, p)
+            hi = high_corner(hi, p)
+        }
+        let way = CLUMP_ANY << 16u32
+        if !r.open && r.joint != CLUMP_LOOSE {
+            normals.clear()
+            for t in r.first..r.first + r.count {
+                let a = clump_corner(vertices, indices[t * 3u64])
+                let n = clump_corner(vertices, indices[t * 3u64 + 1u64]).sub(a).cross(clump_corner(vertices, indices[t * 3u64 + 2u64]).sub(a))
+                let over = 1.0f32 / n.length()
+                if std.f32.is_finite(over) && over > 0.0f32 { normals.push(n.scale(over)) }
+            }
+            way = clump_cone(normals, ways)
+        }
+        out.push(CutClump {
+            mid: lo.add(hi).scale(0.5f32).to_array(), run: (r.first << 8u64 | (r.count - 1u64)).to_u32()
+            half: hi.sub(lo).scale(0.5f32).to_array(), moves: r.joint | way
+        })
+    }
+    out
+}
+
+/// A group for one of the cut's programs. Its lease goes into the list, by which the owner gives
+/// all of them back.
+priv fn bind_cut(mut d: pe_gpu_abi.GpuDevice, mut leases: Vec<gpu.ResourceId>, program: pe_gpu_abi.ComputePipeline, entries: [pe_gpu_abi.BindGroupEntry]) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
+    let made = d.create_bind_group(program.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries)?
+    leases.push(made.lease)
+    made
+}
+
+/// A buffer from `front` bytes on.
+@inline
+priv fn behind(binding: u32, buffer: pe_gpu_abi.Buffer, front: u64) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry { binding, res_kind: pe_gpu_abi.RES_BUFFER, res_id: buffer.id, offset: front.to_u32(), size: 0u32 }
+}
+
+@inline
+priv fn run_program(mut e: pe_gpu_abi.CommandEncoder, program: pe_gpu_abi.ComputePipeline, group: pe_gpu_abi.BindGroup) {
+    e.set_compute_pipeline(program)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, [])
+}
+
+@derive(Copy)
+priv struct ClumpPrograms {
+    line_up: pe_gpu_abi.ComputePipeline
+    cull: pe_gpu_abi.ComputePipeline
+    sum: pe_gpu_abi.ComputePipeline
+    fit: pe_gpu_abi.ComputePipeline
+    draw: pe_gpu_abi.ComputePipeline
+    fill: pe_gpu_abi.ComputePipeline
+    cull_late: pe_gpu_abi.ComputePipeline
+    sum_late: pe_gpu_abi.ComputePipeline
+    draw_late: pe_gpu_abi.ComputePipeline
+    fill_late: pe_gpu_abi.ComputePipeline
+}
+
+/// What one view binds.
+@derive(Copy)
+priv struct ClumpGroups {
+    line_up: pe_gpu_abi.BindGroup
+    cull: pe_gpu_abi.BindGroup
+    sum: pe_gpu_abi.BindGroup
+    fit: pe_gpu_abi.BindGroup
+    draw: pe_gpu_abi.BindGroup
+    fill: pe_gpu_abi.BindGroup
+    cull_late: pe_gpu_abi.BindGroup
+    sum_late: pe_gpu_abi.BindGroup
+    draw_late: pe_gpu_abi.BindGroup
+    fill_late: pe_gpu_abi.BindGroup
+}
+
+/// What the first run and both together may draw, in indices, and where their part of the output
+/// starts.
+@derive(Copy, Eq, Show)
+priv struct ClumpShare { at: u64 = 0u64, output: u64 = 0u64, first: u64 = 0u64, both: u64 = 0u64 }
+
+/// The tables of the cut that the clumps read.
+@derive(Copy)
+priv struct ClumpNeighbours {
+    uniform: pe_gpu_abi.Buffer
+    placements: pe_gpu_abi.Buffer
+    pages: pe_gpu_abi.Buffer
+    floors: pe_gpu_abi.Buffer
+    grants: pe_gpu_abi.Buffer
+    draws: pe_gpu_abi.Buffer
+    feedback: pe_gpu_abi.Buffer
+    source: pe_gpu_abi.Buffer
+    out: pe_gpu_abi.Buffer
+    /// Indices in front of the output
+    front: u64
+    depth: pe_gpu_abi.ImageView
+    wide: pe_gpu_abi.ImageView
+    joints: Option<pe_gpu_abi.Buffer>
+    skins: Option<pe_gpu_abi.Buffer>
+}
+
+pub struct CutClumps {
+    /// All clumps of the pages that are in, as the card has them
+    rows: Vec<CutClump> = []
+    pool: RunList
+    /// For each level its first clump and how many
+    spans: Vec<KeptSpan>
+    /// Entries of pages before those of levels
+    pages: u64
+    /// By the first level of a group, the workgroups that its largest one takes
+    largest: Vec<u32>
+    /// The first level of the group of each level
+    heads: Vec<u32>
+    programs: ClumpPrograms
+    table: pe_gpu_abi.Buffer
+    told: pe_gpu_abi.Buffer
+    lines: pe_gpu_abi.Buffer
+    groups: pe_gpu_abi.Buffer
+    verdicts: pe_gpu_abi.Buffer
+    /// Stands in for the joints of a world without any
+    none: pe_gpu_abi.Buffer
+    /// Indices behind the output that they may fill, or 0 while nothing does
+    pub room: u64 = 0u64
+    share: ClumpShare = ClumpShare {}
+    /// Whether every whole cut fits in there
+    whole: bool = false
+    /// Whether the run that is being recorded takes part
+    pub live: bool = false
+    /// Whether the last picture drew what is noted by clumps
+    pub habit: bool = false
+}
+
+/// First and count, as the card reads them.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct KeptSpan { pub first: u32 = 0u32, pub count: u32 = 0u32 }
+
+priv const CUT_TABLE: u32 = gpu.BUF_STORAGE | gpu.BUF_COPY_SRC
+
+/// `heads` has the first level of each level's group, `pages` the entries before those of the
+/// levels.
+pub fn CutClumps.new(mut k: Keeper, pages: u64, move heads: Vec<u32>) -> CutClumps fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    let text = linked_text(join_text([WGSL_REFINEMENT, WGSL_CLUMPS]), TextOptions {})?
+    let module = k.dev.create_shader_module("clumps of levels", text)?
+    let programs = ClumpPrograms {
+        line_up: k.dev.create_compute_pipeline(0u32, module, "line_up", false)?
+        cull: k.dev.create_compute_pipeline(0u32, module, "cull_clumps", false)?
+        sum: k.dev.create_compute_pipeline(0u32, module, "sum_clumps", false)?
+        fit: k.dev.create_compute_pipeline(0u32, module, "fit_clumps", false)?
+        draw: k.dev.create_compute_pipeline(0u32, module, "draw_clumps", false)?
+        fill: k.dev.create_compute_pipeline(0u32, module, "copy_clumps", false)?
+        cull_late: k.dev.create_compute_pipeline(0u32, module, "cull_late", false)?
+        sum_late: k.dev.create_compute_pipeline(0u32, module, "sum_late", false)?
+        draw_late: k.dev.create_compute_pipeline(0u32, module, "draw_late", false)?
+        fill_late: k.dev.create_compute_pipeline(0u32, module, "copy_late", false)?
+    }
+    let n = heads.len()
+    CutClumps {
+        pool: RunList.new(0u32), spans: Vec.filled<KeptSpan>(n, KeptSpan {}), pages, largest: Vec.filled<u32>(n, 0u32), programs
+        table: k.buffer(.Geometry, "clumps", 32u64, CUT_TABLE)?
+        told: k.buffer(.Geometry, "clumps of levels", std.num.max(pages + n, 1u64) * 8u64, CUT_TABLE)?
+        lines: k.buffer(.Geometry, "placements by clumps", 64u64, CUT_TABLE)?
+        groups: k.buffer(.Geometry, "clump walk", 16u64, CUT_TABLE | gpu.BUF_INDIRECT)?
+        verdicts: k.buffer(.Geometry, "clumps in sight", 2u64 * CLUMP_WORDS * 4u64, CUT_TABLE)?
+        none: k.buffer(.Geometry, "no joints", 128u64, gpu.BUF_STORAGE)?
+        heads: move heads
+    }
+}
+
+pub fn CutClumps.bytes(c: CutClumps) -> u64 { c.table.size + c.told.size + c.lines.size + c.groups.size + c.verdicts.size + c.none.size }
+
+fn CutClumps.give_back(c: CutClumps, mut k: Keeper) {
+    for b in ([c.table, c.told, c.lines, c.groups, c.verdicts, c.none]) { k.release_buffer(.Geometry, b) }
+}
+
+/// How many clumps there are.
+pub fn CutClumps.held(c: CutClumps) -> u64 { c.pool.used().to_u64() }
+
+/// How many workgroups the largest level takes of the group whose first level has this entry.
+@inline
+fn CutClumps.blocks_of(c: CutClumps, entry: u32) -> u64 {
+    let at = entry.to_u64()
+    if at < c.pages || at - c.pages >= c.largest.len() { return 0u64 }
+    c.largest[at - c.pages].to_u64()
+}
+
+fn CutClumps.count_group(mut c: CutClumps, level: u64) {
+    let head = c.heads[level]
+    let most = 0u32
+    let at = head.to_u64()
+    while at < c.heads.len() && c.heads[at] == head {
+        most = std.num.max(most, (c.spans[at].count + CLUMP_GROUP.to_u32() - 1u32) / CLUMP_GROUP.to_u32())
+        at += 1u64
+    }
+    c.largest[head.to_u64()] = most
+}
+
+fn CutClumps.make_room(mut c: CutClumps, more: u32) {
+    c.pool.extend(more)
+    c.rows.reserve(more.to_u64())
+    for _ in 0u32..more { c.rows.push(CutClump {}) }
+}
+
+/// Takes the clumps of levels that stay for good, all at once. `levels` and `clumps` go together.
+fn CutClumps.fill(mut c: CutClumps, mut k: Keeper, levels: [KeptRange], clumps: [Vec<CutClump>]) fails { KeepError, pe_gpu_abi.AbiError } {
+    let n = 0u64
+    for i in 0u64..clumps.len() { n += clumps[i].len() }
+    if n == 0u64 { return }
+    // As much again for pages, at first.
+    c.make_room((n + std.num.max(n, 4096u64)).to_u32())
+    for i in 0u64..levels.len() {
+        let count = clumps[i].len()
+        if count == 0u64 { continue }
+        let .Some(at) = c.pool.alloc(count.to_u32()) else { continue }
+        for j in 0u64..count { c.rows[at.to_u64() + j] = clumps[i][j] }
+        c.spans[levels[i].level] = KeptSpan { first: at, count: count.to_u32() }
+    }
+    for i in 0u64..c.heads.len() { if c.heads[i].to_u64() == i { c.count_group(i) } }
+    c.renew_table(mut k)?
+    k.dev.queue_write_buffer(c.told, (c.pages * 8u64).to_u32(), std.pod.vec_as_bytes<KeptSpan>(c.spans))?
+}
+
+fn CutClumps.renew_table(mut c: CutClumps, mut k: Keeper) fails { KeepError, pe_gpu_abi.AbiError } {
+    let table = k.filled(.Geometry, "clumps", CUT_TABLE, std.pod.vec_as_bytes<CutClump>(c.rows))?
+    k.release_buffer(.Geometry, c.table)
+    c.table = table
+}
+
+/// A page came with these. True when a buffer was replaced.
+fn CutClumps.place(mut c: CutClumps, mut k: Keeper, level: u64, clumps: [CutClump]) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    c.lose(mut k.dev, level)?
+    let n = clumps.len().to_u32()
+    if n == 0u32 { return false }
+    let place = c.pool.alloc(n)
+    let grown = place.is_none()
+    if grown {
+        c.make_room(std.num.max(std.num.max(n, c.pool.capacity / 2u32), 4096u32))
+        place = c.pool.alloc(n)
+    }
+    let .Some(at) = place else { return grown }
+    for j in 0u64..clumps.len() { c.rows[at.to_u64() + j] = clumps[j] }
+    if grown {
+        c.renew_table(mut k)?
+    } else {
+        k.dev.queue_write_buffer(c.table, at * 32u32, std.pod.slice_to_bytes<CutClump>(clumps))?
+    }
+    c.tell(mut k.dev, level, KeptSpan { first: at, count: n })?
+    grown
+}
+
+pub fn CutClumps.lose(mut c: CutClumps, mut d: pe_gpu_abi.GpuDevice, level: u64) fails { pe_gpu_abi.AbiError } {
+    let s = c.spans[level]
+    if s.count == 0u32 { return }
+    c.pool.release(s.first, s.count)
+    c.tell(mut d, level, KeptSpan {})?
+}
+
+fn CutClumps.tell(mut c: CutClumps, mut d: pe_gpu_abi.GpuDevice, level: u64, span: KeptSpan) fails { pe_gpu_abi.AbiError } {
+    c.spans[level] = span
+    c.count_group(level)
+    write_address(mut d, c.told, c.pages + level, [span.first, span.count])?
+}
+
+/// Readies the tables for a frame with `rows` placements, whose largest levels take `wanted`
+/// workgroups together. Their part of the output starts at `front` and `output`, and is as large as
+/// they all are when `whole`. True when a buffer was replaced.
+fn CutClumps.ready(mut c: CutClumps, mut k: Keeper, rows: u64, wanted: u64, front: u64, output: u64, whole: bool) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    let blocks = std.num.clamp(wanted, 1u64, 65_535u64)
+    let fresh = false
+    if c.verdicts.size < (blocks + 1u64) * CLUMP_WORDS * 4u64 {
+        let next = k.buffer(.Geometry, "clumps in sight", (std.num.min(blocks + blocks / 4u64, 65_535u64) + 1u64) * CLUMP_WORDS * 4u64, CUT_TABLE)?
+        k.release_buffer(.Geometry, c.verdicts)
+        c.verdicts = next
+        fresh = true
+    }
+    let size = (rows + 3u64) * 16u64
+    if c.lines.size != size {
+        let next = k.buffer(.Geometry, "placements by clumps", size, CUT_TABLE)?
+        k.release_buffer(.Geometry, c.lines)
+        c.lines = next
+        fresh = true
+    }
+    c.whole = whole
+    let both = c.room / 3u64 * 3u64
+    let share = ClumpShare { at: front + output, output, first: if whole { both } else { c.room / 4u64 * 3u64 }, both }
+    if fresh || share != c.share {
+        c.share = share
+        let words: Vec<u8> = []
+        for w in ([share.at, output, share.first, share.both]) { push_word(mut words, w.to_u32()) }
+        k.dev.queue_write_buffer(c.lines, ((rows + 2u64) * 16u64).to_u32(), words)?
+    }
+    fresh
+}
+
+/// What the first run may fill.
+pub fn CutClumps.first(c: CutClumps) -> u64 { c.share.first }
+
+fn CutClumps.bind(c: CutClumps, mut d: pe_gpu_abi.GpuDevice, mut leases: Vec<gpu.ResourceId>, by: ClumpNeighbours) -> ClumpGroups fails { pe_gpu_abi.AbiError } {
+    let p = c.programs
+    let sight = [
+        whole(0u32, by.uniform), whole(2u32, by.placements), view(5u32, by.depth), view(10u32, by.wide), whole(21u32, c.lines)
+        whole(23u32, c.table), whole(24u32, c.verdicts), whole(25u32, by.joints ?? c.none), whole(26u32, by.skins ?? c.none)
+    ]
+    let draw = [whole(8u32, by.draws), whole(21u32, c.lines), whole(24u32, c.verdicts)]
+    let fill = [whole(6u32, by.source), behind(7u32, by.out, by.front * 4u64), whole(21u32, c.lines), whole(23u32, c.table), whole(24u32, c.verdicts)]
+    ClumpGroups {
+        line_up: bind_cut(mut d, mut leases, p.line_up, [
+            whole(2u32, by.placements), whole(3u32, by.pages), whole(11u32, by.floors), whole(12u32, by.grants), whole(20u32, c.told)
+            whole(21u32, c.lines), whole(22u32, c.groups), whole(24u32, c.verdicts)
+        ])?
+        cull: bind_cut(mut d, mut leases, p.cull, sight)?
+        sum: bind_cut(mut d, mut leases, p.sum, [whole(21u32, c.lines), whole(24u32, c.verdicts)])?
+        fit: bind_cut(mut d, mut leases, p.fit, [whole(11u32, by.floors), whole(12u32, by.grants), whole(21u32, c.lines), whole(24u32, c.verdicts)])?
+        draw: bind_cut(mut d, mut leases, p.draw, draw)?
+        fill: bind_cut(mut d, mut leases, p.fill, fill)?
+        cull_late: bind_cut(mut d, mut leases, p.cull_late, sight)?
+        sum_late: bind_cut(mut d, mut leases, p.sum_late, [whole(9u32, by.feedback), whole(21u32, c.lines), whole(24u32, c.verdicts)])?
+        draw_late: bind_cut(mut d, mut leases, p.draw_late, draw)?
+        fill_late: bind_cut(mut d, mut leases, p.fill_late, fill)?
+    }
+}
+
+/// After the placements chose their levels, before the output is shared out.
+fn CutClumps.sort_out(c: CutClumps, mut e: pe_gpu_abi.CommandEncoder, b: ClumpGroups) {
+    run_program(mut e, c.programs.line_up, b.line_up)
+    e.dispatch_workgroups(1u32, 1u32, 1u32)
+    run_program(mut e, c.programs.cull, b.cull)
+    e.dispatch_indirect(c.groups, 0u32)
+    run_program(mut e, c.programs.sum, b.sum)
+    e.dispatch_workgroups(1u32, 1u32, 1u32)
+    run_program(mut e, c.programs.fit, b.fit)
+    e.dispatch_workgroups(1u32, 1u32, 1u32)
+}
+
+/// After it was, for `rows` placements.
+fn CutClumps.lay_out(c: CutClumps, mut e: pe_gpu_abi.CommandEncoder, b: ClumpGroups, rows: u64) {
+    run_program(mut e, c.programs.draw, b.draw)
+    e.dispatch_workgroups(((rows + 63u64) / 64u64).to_u32(), 1u32, 1u32)
+    run_program(mut e, c.programs.fill, b.fill)
+    e.dispatch_indirect(c.groups, 0u32)
+}
+
+/// Once the depth of the first run is there.
+fn CutClumps.catch_up(c: CutClumps, mut e: pe_gpu_abi.CommandEncoder, b: ClumpGroups, rows: u64) {
+    run_program(mut e, c.programs.cull_late, b.cull_late)
+    e.dispatch_indirect(c.groups, 0u32)
+    run_program(mut e, c.programs.sum_late, b.sum_late)
+    e.dispatch_workgroups(1u32, 1u32, 1u32)
+    run_program(mut e, c.programs.draw_late, b.draw_late)
+    e.dispatch_workgroups(((rows + 63u64) / 64u64).to_u32(), 1u32, 1u32)
+    run_program(mut e, c.programs.fill_late, b.fill_late)
+    e.dispatch_indirect(c.groups, 0u32)
+}
