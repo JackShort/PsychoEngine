@@ -105,30 +105,37 @@ pub fn SurfaceAlbedoCache.insert_rgba(mut c: SurfaceAlbedoCache, slot: u32, edge
     true
 }
 
+/// Reads the colour map of a packet that is prepared for the card, for the slot that its surface has here.
+/// Without one it is the slot that the packet names. Returns the slot if there is a new map.
+pub fn SurfaceAlbedoCache.ingest_prepared(mut c: SurfaceAlbedoCache, packet: [u8], slot: Option<u32>) -> Option<u32> {
+    let head = art.prepared_material_header(packet, packet.len()) catch {
+        e => {
+            c.left_out = .Some(e)
+            return .None
+        }
+    }
+    let side = std.num.min(head.edge, art.ALBEDO_EDGE)
+    let bytes = 4u64 * side.to_u64() * side.to_u64()
+    // Encoded maps carry small colours behind their levels. In plain ones a level is as small.
+    let at = head.end
+    if !head.format.compressed() {
+        at = head.start
+        let n = head.edge.to_u64()
+        while n > side.to_u64() {
+            at += 4u64 * n * n
+            n /= 2u64
+        }
+    }
+    let own = slot ?? head.slot
+    if c.insert_rgba(own, side, packet[at..at + bytes]) { .Some(own) } else { .None }
+}
+
 /// Reads the colour maps of a stream of materials, packed or prepared for the card. Returns the
 /// slots that got a new map. What cannot be read is left out, see `left_out`.
 pub fn SurfaceAlbedoCache.ingest_stream(mut c: SurfaceAlbedoCache, stream: [u8]) -> Vec<u32> {
     let updated: Vec<u32> = []
     if art.is_prepared_material(stream) {
-        let head = art.prepared_material_header(stream, stream.len()) catch {
-            e => {
-                c.left_out = .Some(e)
-                return updated
-            }
-        }
-        let side = std.num.min(head.edge, art.ALBEDO_EDGE)
-        let bytes = 4u64 * side.to_u64() * side.to_u64()
-        // Encoded maps carry small colours behind their levels. In plain ones a level is as small.
-        let at = head.end
-        if !head.format.compressed() {
-            at = head.start
-            let n = head.edge.to_u64()
-            while n > side.to_u64() {
-                at += 4u64 * n * n
-                n /= 2u64
-            }
-        }
-        if c.insert_rgba(head.slot, side, stream[at..at + bytes]) { updated.push(head.slot) }
+        if c.ingest_prepared(stream, .None) is .Some(slot) { updated.push(slot) }
         return updated
     }
     let layers = art.parse_material_stream(stream) catch {
