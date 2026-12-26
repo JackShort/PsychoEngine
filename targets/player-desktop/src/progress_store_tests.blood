@@ -1,0 +1,152 @@
+/// The store of progress against the list that all players run, and the keeper between it and a run.
+namespace pe_player_desktop
+
+fn progress_cases() -> str needs { std.sys.Fs } {
+    let at_root = std.sys.Fs.read_text("tests/fixtures/progress.json") catch { _ => "" }
+    if at_root.len() > 0u64 { return at_root }
+    std.sys.Fs.read_text("../../tests/fixtures/progress.json") catch { _ => "" }
+}
+
+fn document_text(d: Option<world.ProgressDocument>) -> str { match d { .Some(found) => found.text(), .None => "null" } }
+
+/// Only the page needs this, as its worker answers later: the run that got the last offer has begun,
+/// and the one before it may have written since.
+fn begin_run(mut p: Progress) -> Option<world.ProgressDocument> needs { std.sys.Fs } {
+    p.own = 0u64
+    if serial_of(p.look().document) > p.offered { p.offer(true) } else { .None }
+}
+
+fn raw_text(c: std.json.Cursor) -> str fails { std.json.Bad } { std.text.from_utf8_lossy(c.raw()?) }
+
+fn write_of(c: std.json.Cursor) -> world.ProgressWrite needs { std.test.Asserts } fails { std.json.Bad } {
+    let sections = raw_text(c.field("sections")?)?
+    match world.read_progress_sections(sections) {
+        .Ok(read) => world.ProgressWrite { read: c.field("read")?.as_u64()?, sections: read.clone() }
+        .Err(why) => {
+            std.test.assert_eq("sections", why, "")
+            world.ProgressWrite { read: 0u64, sections: Vec.new<world.ProgressSection>() }
+        }
+    }
+}
+
+/// One line of the list that changes a file or looks at one. Says whether it was such a line.
+fn file_step(folder: SaveFolder, step: std.json.Cursor, at: str) -> bool needs { std.sys.Fs, std.test.Asserts } fails { std.json.Bad } {
+    let key = |name: str| -> str { "game.a/game.progress-v1.${name}" }
+    if step.opt_str("cut")? is .Some(name) {
+        let whole = folder.get(key(name)) ?? ""
+        let bytes: [u8] = whole
+        assert bytes.len() > 2u64
+        assert folder.set(key(name), std.text.from_utf8_lossy(bytes[0u64..bytes.len() - 2u64]))
+        return true
+    }
+    if step.opt_str("put")? is .Some(name) {
+        assert folder.set(key(name), raw_text(step.field("text")?)?)
+        return true
+    }
+    let .Some(name) = step.opt_str("has")? else { return false }
+    let found = folder.get(key(name))
+    std.test.assert_eq("${at}: ${name} is there", found is .Some(_), step.bool_or("found", true)?)
+    if step.opt_field("sections")? is .Some(wanted) {
+        let text = found ?? "{}"
+        let all: [u8] = text
+        let kept = raw_text(std.json.Cursor.new(all).field("sections")?)?
+        std.test.assert_eq("${at}: ${name}", kept, raw_text(wanted)?)
+    }
+    true
+}
+
+test "the desktop and the browser store progress alike" {
+    provide { std.sys.SystemFs } {
+        let list = progress_cases()
+        let all: [u8] = list
+        let cases = std.json.Cursor.new(all)
+        let count = 0u64
+        while cases.next_elem()? is .Some(case) {
+            let data = fresh_saves("progress-${count}")
+            count += 1u64
+            let title = case.field("name")?.as_str()?
+            let names = Vec.new<str>()
+            let players = Vec.new<Progress>()
+            let steps = case.field("steps")?
+            let line = 0u64
+            while steps.next_elem()? is .Some(step) {
+                let at = "${title}, step ${line}"
+                line += 1u64
+                if file_step(SaveFolder.new(data), step, at)? { continue }
+                let who = step.field("who")?.as_str()?
+                let i = 0u64
+                while i < names.len() && names[i] != who { i += 1u64 }
+                if i == names.len() {
+                    // The name before the dot is the build.
+                    let build = if who.starts_with("one") { "one" } else { "two" }
+                    players.push(Progress.new("a/game", build, SaveFolder.new(data)))
+                    names.push(who.clone())
+                }
+                let what = step.field("do")?.as_str()?
+                let given = if what == "offer" { players[i].offer(false) }
+                    else if what == "resume" { players[i].offer(true) }
+                    else if what == "begin" { begin_run(mut players[i]) }
+                    else { players[i].store(write_of(step.field("write")?)?) }
+                let text = document_text(given)
+                if text != "null" { assert world.check_progress(text) is .Ok(_) }
+                std.test.assert_eq(at, text, raw_text(step.field("gives")?)?)
+                if step.opt_field("status")? is .Some(status) { std.test.assert_eq("${at}: status", players[i].status.text(), raw_text(status)?) }
+            }
+            let _ = try std.sys.Fs.remove_tree(data)
+        }
+        // A list that was not found would test nothing.
+        assert count == 7u64
+    }
+}
+
+fn coins(n: u64) -> world.ProgressWrite {
+    let sections = Vec.new<world.ProgressSection>()
+    sections.push(world.ProgressSection { name: "a", version: 1u64, data: "{\"n\":${n}}" })
+    world.ProgressWrite { read: 0u64, sections: move sections }
+}
+
+test "a folder that nobody can write to keeps progress until the end" {
+    provide { std.sys.SystemFs } {
+        let data = fresh_saves("denied")
+        assert (try std.sys.Fs.make_dir_all(SAVE_TEST_DIR)).is_ok()
+        std.sys.Fs.write(data, std.bytes.of_str("a file where the folder should be"))?
+        let k = ProgressKeeper.new(Progress.new("g", "b", SaveFolder.new(data)))
+        assert k.start(false, false, 0u64) is .None
+        assert k.take(coins(1u64), 0u64) is .None
+        std.test.assert_eq("first", k.progress.status.text(), "{\"mode\":\"memory\",\"serial\":1}")
+        // Writes that come soon after wait for each other, and a new run waits for none.
+        for n in 2u64..9u64 { assert k.take(coins(n), n * 100u64) is .None }
+        assert k.progress.status.serial == 1u64
+        let again = k.start(true, false, 900u64)
+        assert again is .Some(d) && d.sections[0u64].data == "{\"n\":8}" && d.serial == 2u64 && d.resumed
+        // A recording from somebody else neither gets nor changes it.
+        assert k.start(true, true, 950u64) is .None
+        assert k.take(coins(50u64), 5000u64) is .None
+        assert k.flush(5000u64) is .None
+        std.sys.Fs.remove(data)?
+        let own = k.start(false, false, 6000u64)
+        assert own is .Some(d) && d.serial == 2u64 && !d.resumed
+        assert k.take(coins(9u64), 7000u64) is .None
+        std.test.assert_eq("room again", k.progress.status.text(), "{\"mode\":\"persistent\",\"serial\":3}")
+        // The time between two writes is a second.
+        assert k.take(coins(10u64), 7999u64) is .None
+        assert k.progress.status.serial == 3u64
+        assert k.tick(8000u64) is .None
+        assert k.progress.status.serial == 4u64
+        let _ = try std.sys.Fs.remove_tree(data)
+    }
+}
+
+test "progress that got too large leaves the last one in place" {
+    provide { std.sys.SystemFs } {
+        let data = fresh_saves("large")
+        let p = Progress.new("g", "b", SaveFolder.new(data))
+        assert p.store(coins(1u64)) is .None
+        let large = coins(2u64)
+        large.sections[0u64].data = "{\"x\":\"${std.text.repeat("y", world.PROGRESS_MAX_BYTES)}\"}"
+        assert p.store(large) is .None
+        std.test.assert_eq("status", p.status.text(), "{\"mode\":\"persistent\",\"serial\":1,\"reason\":\"size\"}")
+        assert p.offer(false) is .Some(d) && d.sections[0u64].data == "{\"n\":1}"
+        let _ = try std.sys.Fs.remove_tree(data)
+    }
+}
