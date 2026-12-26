@@ -26,12 +26,10 @@ fn controls_of(p: world.Project) -> world.ControlPlan {
     match p.game.play { .Some(play) => play.controls.clone_plan(), .None => world.ControlPlan.none() }
 }
 
-/// What the project sounds like, from `play.audio` of its `game.json`. Without it nothing is heard.
-fn sounds_of_game(game: str) -> sound.SoundPlan {
-    let v = std.json.Value.parse(game) catch { _ => return sound.SoundPlan.new() }
-    let .Some(play) = v.get_view("play") else { return sound.SoundPlan.new() }
-    let .Some(audio) = play.get_view("audio") else { return sound.SoundPlan.new() }
-    match move sound.SoundPlan.read(std.json.encode<std.json.Value>(audio)) { .Ok(plan) => move plan, .Err(_) => sound.SoundPlan.new() }
+/// What the project sounds like. Without `play.audio` nothing is heard.
+fn sounds_of_game(p: world.Project) -> sound.SoundPlan {
+    let .Some(play) = p.game.play else { return sound.SoundPlan.new() }
+    match move sound.SoundPlan.read(play.audio_json) { .Ok(plan) => move plan, .Err(_) => sound.SoundPlan.new() }
 }
 
 /// Where the camera of the game listens. The volume of a cutscene and the tension of the music come
@@ -82,8 +80,15 @@ fn PlayedGame.begin(mut p: PlayedGame, mut speaker: SoundOutput) needs { pe.ffi.
     if !p.game.has_started() { return }
     // What the log has already is not heard.
     let _ = p.log.news(p.game.events())
-    speaker.tick(p.game.tick(), heard_from(p.game), [], true)
+    p.sound_tick(mut speaker, [], true)
     p.tell_phase(mut speaker)
+}
+
+/// Lets the last tick be heard. The sounds that the game has started by name come first: those that are
+/// not told before a tick end with it.
+priv fn PlayedGame.sound_tick(p: PlayedGame, mut speaker: SoundOutput, news: [sound.SoundNews], jumped: bool) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if p.game.arcade() is .Some(a) { speaker.set_named(named_sounds(a.named_sounds)) }
+    speaker.tick(p.game.tick(), heard_from(p.game), news, jumped)
 }
 
 priv fn PlayedGame.tell_phase(mut p: PlayedGame, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
@@ -116,8 +121,7 @@ fn PlayedGame.play_tick(mut p: PlayedGame, mut t: PlayedTurn, mut speaker: Sound
     if t.played == t.due || !p.game.step_with(t.offer, t.played == 0u32) { return false }
     t.played += 1u32
     let news = p.log.news(p.game.events())
-    // Once the world counts the sounds that a game starts by name, `set_named` goes before this.
-    speaker.tick(p.game.tick(), heard_from(p.game), news.view_of(), false)
+    p.sound_tick(mut speaker, news.view_of(), false)
     true
 }
 
@@ -173,7 +177,7 @@ needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads, pe.ffi.sdl3.Sdl3Raw, pe.ffi.
 
     let devices = DeviceInput.new(controls_of(read.project), window.seen.flags & pe.ffi.sdl3.SEEN_FOCUSED != 0u32)
     let played = PlayedGame { name: name.clone(), game: move game, log: LogReader { told: 0u64 }, phase: .Menu }
-    let speaker = SoundOutput.open(.Device, sounds_of_game(text_or("${root}/game.json", "")), sound.SoundPrefs.new())
+    let speaker = SoundOutput.open(.Device, sounds_of_game(read.project), sound.SoundPrefs.new())
     played.begin(mut speaker)
     let done = play_until_closed(cli.max_frames, mut window, mut backend, mut shown, mut devices, mut played, mut speaker)
     // The sound ends before SDL does, whatever became of the game.
