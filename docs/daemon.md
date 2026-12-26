@@ -20,6 +20,24 @@ pe --socket \\.\pipe\psychoengine-dev session.list
 
 Configure `--root` and `--grants` on the daemon. A client that passes `--socket` together with its own root or a narrowed grant list is refused before it connects. If the daemon runs with `--actor NAME`, clients pass the same `--actor`; a request for another actor is answered with an error.
 
+## Commands over HTTP
+
+`pe serve --http PORT` gives out the files of a folder and takes commands at `http://127.0.0.1:PORT/api/rpc` and `/api/mcp`. Any website that is open in a browser on the same computer can send requests to that address, so the service checks each one:
+
+| Request | What it needs |
+| --- | --- |
+| All of them | `Host` is `127.0.0.1:PORT` or `localhost:PORT` |
+| Commands: everything under `/api` except `GET /api/status` | Also `Authorization: Bearer TOKEN`, and an `Origin` that is this address or missing |
+| Commands with a body | Also `Content-Type: application/json` |
+
+Anything else gets 403, or 415 for the wrong type of body, and nothing is done.
+
+**The token** is new for each start. The first line that `pe serve` prints holds it as `token`. Keep that line to yourself: with the token a program can do everything that the service may. No answer of the service contains it. With `--quiet` nothing is printed, so the service then only gives out files and its state.
+
+```sh
+curl http://127.0.0.1:4178/api/rpc -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"api":1,"id":1,"op":"daemon.status","args":{}}'
+```
+
 ## A process that stays
 
 A single command such as `pe run.step` ends after its call, and a large world takes seconds to open. So a command on a run that waited half a second or longer for its world starts a process that stays. Later commands on runs go to it by themselves and find the world open. There is nothing to set up, and the answers are the same.

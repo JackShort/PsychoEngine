@@ -1,0 +1,88 @@
+/// The check of web requests in the service itself: a refused command does nothing, and the token
+/// is in the start line and nowhere else. `web_guard_tests.blood` of the engine has the rules.
+namespace pe
+
+priv const WEB_TEST_TOKEN: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+/// The answer to `raw` and whether the service ends after it.
+priv fn ask_service(raw: str) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.SqliteRaw } {
+    let svc = engine.EngineService.local("/projects/web-requests", engine.Project.blank("web", "Web"))
+    let filter = PluginFilter.all_compiled()
+    let reg = match register_stock_plugins(mut svc.plugins, filter) {
+        .Ok(r) => move r
+        .Err(_) => return ("no plugins", false)
+    }
+    let bundle = StockPluginBundle.new(filter)
+    let mcp = engine.McpServer.new([], .None)
+    let opts = DaemonOptions {
+        socket_path: .None
+        http_port: .Some(0u16)
+        serve_dir: "no-such-folder"
+        repo_root: "no-such-folder"
+        project_dir: .None
+        once: false
+        self_test: false
+        quiet: true
+    }
+    let req = match engine.try_parse_complete_http_request(raw) {
+        .Ok(.Some(r)) => move r
+        _ => return ("no request", false)
+    }
+    let (wire, stop) = dispatch_http_request(
+        req, opts, .Some(4178u16), WEB_TEST_TOKEN, mut svc, mut mcp, bundle, reg, .None, 1u64, 1u64,
+    )
+    (std.text.from_utf8_lossy(wire.view_of()), stop)
+}
+
+test "a service ends only for who has the token" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.sqlite.SqliteRaw } {
+        let host = "Host: 127.0.0.1:4178\r\n"
+        let key = "Authorization: Bearer ${WEB_TEST_TOKEN}\r\n"
+        let ending = "{\"api\":1,\"id\":1,\"op\":\"daemon.shutdown\",\"args\":{}}"
+        let body = "Content-Length: ${ending.len()}\r\n\r\n${ending}"
+
+        let (a, a_ends) = ask_service("POST /api/shutdown HTTP/1.1\r\n${host}\r\n")
+        assert a.starts_with("HTTP/1.1 403 Forbidden\r\n") && !a_ends
+        let (b, b_ends) = ask_service("POST /api/shutdown HTTP/1.1\r\n${host}${key}\r\n")
+        assert b.starts_with("HTTP/1.1 200 OK\r\n") && b_ends
+
+        // As a foreign page can send it without asking first
+        let (c, c_ends) = ask_service("POST /api/rpc HTTP/1.1\r\n${host}Origin: https://evil.example\r\nContent-Type: text/plain\r\n${body}")
+        assert c.starts_with("HTTP/1.1 403 Forbidden\r\n") && !c_ends
+        let (d, d_ends) = ask_service("POST /api/rpc HTTP/1.1\r\n${host}${key}Content-Type: application/json\r\n${body}")
+        assert d.starts_with("HTTP/1.1 200 OK\r\n") && d_ends
+
+        // The question that a browser asks first gets no permission
+        let (e, _) = ask_service("OPTIONS /api/rpc HTTP/1.1\r\n${host}Origin: https://evil.example\r\nAccess-Control-Request-Method: POST\r\n\r\n")
+        assert e.starts_with("HTTP/1.1 403 Forbidden\r\n") && !e.contains("Access-Control-Allow")
+    }
+}
+
+test "the token is in the start line and in no answer" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.sqlite.SqliteRaw } {
+        let host = "Host: 127.0.0.1:4178\r\n"
+        let key = "Authorization: Bearer ${WEB_TEST_TOKEN}\r\n"
+        let (state, _) = ask_service("GET /api/status HTTP/1.1\r\n${host}\r\n")
+        assert state.starts_with("HTTP/1.1 200 OK\r\n") && state.contains("\"ready\":true")
+        assert !state.contains(WEB_TEST_TOKEN)
+        let asked = "{\"api\":1,\"id\":1,\"op\":\"daemon.status\",\"args\":{}}"
+        let (told, _) = ask_service("POST /api/rpc HTTP/1.1\r\n${host}${key}Content-Type: application/json\r\nContent-Length: ${asked.len()}\r\n\r\n${asked}")
+        assert told.contains("\"ready\":true") && !told.contains(WEB_TEST_TOKEN)
+        let (page, _) = ask_service("GET / HTTP/1.1\r\n${host}\r\n")
+        assert page.starts_with("HTTP/1.1 200 OK\r\n") && !page.contains(WEB_TEST_TOKEN)
+    }
+
+    let line = build_ready_line_json("{\"ok\":true,\"ready\":true}", .Some(4178u16), WEB_TEST_TOKEN)
+    assert line == "{\"ok\":true,\"ready\":true,\"token\":\"${WEB_TEST_TOKEN}\"}"
+    // Without an address there is nothing to protect and nothing to tell
+    assert build_ready_line_json("{\"ok\":true}", .None, "") == "{\"ok\":true}"
+}
+
+test "each start draws a token of its own" {
+    provide { std.sys.Random.Live } {
+        match (new_web_token(), new_web_token()) {
+            (.Ok(a), .Ok(b)) => assert engine.is_hex_64(a) && engine.is_hex_64(b) && a != b
+            _ => assert false
+        }
+    }
+}

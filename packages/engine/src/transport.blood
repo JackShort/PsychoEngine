@@ -161,10 +161,30 @@ pub fn build_pipe_sddl(sid: str) -> Result<str, EngineFault> {
 // Minimal Deterministic HTTP/1.1 Dispatch Framing + `pe.ffi.net-tls` Bridge
 // ---------------------------------------------------------------------------
 
+/// One header line. `name` is in small letters, both sides are trimmed.
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
 pub struct HttpRequest {
     pub method: str
     pub path: str
+    /// All of them, also those that came twice (`web_guard.blood`).
+    pub headers: Vec<HttpHeader>
     pub body: str
+}
+
+/// The header lines of `head`, which starts with the request line.
+priv fn parse_http_headers(head: str) -> Vec<HttpHeader> {
+    let out = Vec.new<HttpHeader>()
+    let lines = head.split("\n")
+    for li in 1u64..lines.len() {
+        if split_once_byte(lines[li].trim(), 58u8) is .Some((k, v)) {
+            out.push(HttpHeader { name: ascii_lower(k.trim()), value: v.trim() })
+        }
+    }
+    out
 }
 
 pub struct HttpResponse {
@@ -193,7 +213,7 @@ pub fn parse_http_request(raw: str) -> Result<HttpRequest, EngineFault> {
         .Some((p, _)) => p
         .None => rest
     }
-    .Ok(HttpRequest { method, path, body })
+    .Ok(HttpRequest { method, path, headers: parse_http_headers(head), body })
 }
 
 priv fn split_once_str(haystack: str, needle: str) -> Option<(str, str)> {
@@ -317,14 +337,12 @@ pub fn try_parse_complete_http_request(buf: [u8]) -> Result<Option<HttpRequest>,
     }
     let path = match split_once_byte(rest, 32u8) { .Some((p, _)) => p, .None => rest }
     let content_len: u64 = 0u64
-    for li in 1u64..lines.len() {
-        let ln = lines[li].trim()
-        if split_once_byte(ln, 58u8) is .Some((k, v)) {
-            if ascii_lower(k.trim()) == "content-length" {
-                content_len = std.num.parse_u64(v.trim()) catch {
-                    std.Malformed => return .Err(EngineFault.new("bad_http", "invalid Content-Length"))
-                    std.Overflow => return .Err(EngineFault.new("bad_http", "oversized Content-Length"))
-                }
+    let headers = parse_http_headers(head)
+    for hi in 0u64..headers.len() {
+        if headers[hi].name == "content-length" {
+            content_len = std.num.parse_u64(headers[hi].value) catch {
+                std.Malformed => return .Err(EngineFault.new("bad_http", "invalid Content-Length"))
+                std.Overflow => return .Err(EngineFault.new("bad_http", "oversized Content-Length"))
             }
         }
     }
@@ -340,7 +358,7 @@ pub fn try_parse_complete_http_request(buf: [u8]) -> Result<Option<HttpRequest>,
     } else {
         ""
     }
-    .Ok(.Some(HttpRequest { method, path, body }))
+    .Ok(.Some(HttpRequest { method, path, headers: move headers, body }))
 }
 
 /// Encodes a versioned daemon request envelope (`{"api":1,"id":...,"actor":...,"op":...,"args":...}`).
