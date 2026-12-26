@@ -38,7 +38,7 @@ pub struct ListFrame {
     pub pair: f32 = 0.0f32
     pub wind: f32 = 0.0f32
     pub wind_clock: f32 = 0.0f32
-    pub bends: Vec<BendRow>
+    pub bends: Vec<PlantBend>
     pub bends_moving: bool = false
     pub seconds: f32 = 0.0f32
     /// After a cut in the view nothing has a history.
@@ -176,7 +176,7 @@ struct CutCaster {
 
 /// Whether a clustered caster is drawn by any shadow map of this picture.
 @derive(Copy)
-pub struct CutCast {
+pub struct PieceCast {
     pub job: u32
     pub drawn: bool
     pub place: pe_math.Mat4
@@ -215,8 +215,8 @@ struct PieceSent {
     hits: PieceHits
     place: pe_math.Mat4
     old: pe_math.Mat4
-    bounds: PieceBox
-    reach: PieceBox
+    bounds: PieceBounds
+    reach: PieceBounds
     joints: u32 = 0u32
     morph: u32 = 0u32
     simulated: bool = false
@@ -271,7 +271,7 @@ struct ActorLists {
     /// Of every caster of the sun, which maps keep it and which draw it every time.
     masks: Vec<[u32; 2]>
     sums: SunState
-    boxes: Vec<PieceBox>
+    boxes: Vec<PieceBounds>
     placed: Vec<CutPlaced>
     ranges: Vec<MasterRange>
     cut_casters: Vec<CutCaster>
@@ -327,7 +327,7 @@ priv fn ActorLists.clear(mut l: ActorLists) {
 /// Neighbours in the list of actors, and what they show.
 pub struct ActorGroup {
     index: u32
-    pub actors: Vec<Actor>
+    pub actors: Vec<SceneActor>
     lists: ActorLists
 }
 
@@ -336,7 +336,7 @@ fn ActorGroup.fill(mut g: ActorGroup, f: ListFrame, models: [DrawModel], states:
     for i in 0u64..g.actors.len() { g.lists.show(g.index, mut g.actors[i], f, models, states, posed) }
 }
 
-priv fn ActorLists.show(mut l: ActorLists, group: u32, mut a: Actor, f: ListFrame, models: [DrawModel], states: [ActorState], posed: [PosedPiece]) {
+priv fn ActorLists.show(mut l: ActorLists, group: u32, mut a: SceneActor, f: ListFrame, models: [DrawModel], states: [ActorState], posed: [PosedPiece]) {
     let state = ActorState { visible: a.visible }
     let parent = a.fallback
     let driven = false
@@ -384,8 +384,8 @@ priv fn ActorLists.show(mut l: ActorLists, group: u32, mut a: Actor, f: ListFram
 }
 
 /// Finds the boxes of all pieces, without and with the plants pressed down.
-priv fn ActorPart.measure(mut p: ActorPart, f: ListFrame, model: DrawModel, world: pe_math.Mat4, rests: bool, posed: [PosedPiece], first: Option<u32>) -> (PieceBox, PieceBox) {
-    let (all, seen) = (PieceBox {}, PieceBox {})
+priv fn ActorPart.measure(mut p: ActorPart, f: ListFrame, model: DrawModel, world: pe_math.Mat4, rests: bool, posed: [PosedPiece], first: Option<u32>) -> (PieceBounds, PieceBounds) {
+    let (all, seen) = (PieceBounds {}, PieceBounds {})
     if p.kept && rests {
         if !p.sways { return (p.bounds, p.bounds) }
         for i in 0u64..model.pieces.len() {
@@ -402,7 +402,7 @@ priv fn ActorPart.measure(mut p: ActorPart, f: ListFrame, model: DrawModel, worl
     let keeps = rests && model.stays()
     p.sways = false
     for i in 0u64..model.pieces.len() {
-        let (place, b, travel) = (world, PieceBox {}, 0.0f32)
+        let (place, b, travel) = (world, PieceBounds {}, 0.0f32)
         let moves = false
         if model.pieces[i].posed {
             if first is .Some(at) {
@@ -445,7 +445,7 @@ priv fn ActorPart.measure(mut p: ActorPart, f: ListFrame, model: DrawModel, worl
 }
 
 /// Finds out where a part is seen and which detail it shows.
-priv fn ActorLists.choose(mut l: ActorLists, f: ListFrame, who: PieceOwner, mut part: ActorPart, model: DrawModel, state: ActorState, world: pe_math.Mat4, rests: bool, driven: bool, bounds: PieceBox, seen: PieceBox) -> PartNow {
+priv fn ActorLists.choose(mut l: ActorLists, f: ListFrame, who: PieceOwner, mut part: ActorPart, model: DrawModel, state: ActorState, world: pe_math.Mat4, rests: bool, driven: bool, bounds: PieceBounds, seen: PieceBounds) -> PartNow {
     let fresh = f.reset || !part.drawn
     let broken = part.broken is .Some(true) && state.pieces is .Some(_)
     let (center, r) = (bounds.center(), bounds.radius())
@@ -536,13 +536,13 @@ priv fn ActorLists.choose(mut l: ActorLists, f: ListFrame, who: PieceOwner, mut 
 }
 
 /// Whether a shadow map of a lamp may see a box.
-priv fn ListFrame.lamp_sees(f: ListFrame, b: PieceBox, center: pe_math.Vec3, radius: f32) -> bool {
+priv fn ListFrame.lamp_sees(f: ListFrame, b: PieceBounds, center: pe_math.Vec3, radius: f32) -> bool {
     if f.lamps_known { return f.lamps.reaches(center, b.half()) }
     f.sight.distance(center) <= 140.0f32 + radius || (f.pair > 0.0f32 && center.distance(f.focus) <= f.pair + radius)
 }
 
 /// Which maps see the shadow of a piece. `still` is one that surely does not move.
-priv fn PartNow.casts(now: PartNow, f: ListFrame, b: PieceBox, reach: PieceBox, still: bool, haze: bool) -> PieceHits {
+priv fn PartNow.casts(now: PartNow, f: ListFrame, b: PieceBounds, reach: PieceBounds, still: bool, haze: bool) -> PieceHits {
     let hits = PieceHits {}
     if haze {
         if f.haze is .Some(map) {
@@ -649,7 +649,7 @@ priv fn ActorLists.show_part(mut l: ActorLists, f: ListFrame, given: PieceOwner,
 }
 
 @inline
-priv fn ActorLists.in_view(l: ActorLists, f: ListFrame, now: PartNow, part: ActorPart, b: PieceBox) -> bool {
+priv fn ActorLists.in_view(l: ActorLists, f: ListFrame, now: PartNow, part: ActorPart, b: PieceBounds) -> bool {
     now.visible && !part.shadow_only && f.eyes(part.held).sees(b.lo, b.hi, 0.04f32)
 }
 
@@ -769,7 +769,7 @@ priv fn same_place(a: pe_math.Mat4, b: pe_math.Mat4) -> bool {
 }
 
 /// The number of a shadow after what bends its caster, and after the wind if that moves it.
-priv fn ListFrame.bent_stamp(f: ListFrame, from: u64, reach: PieceBox, bent: bool, wind: bool) -> u64 {
+priv fn ListFrame.bent_stamp(f: ListFrame, from: u64, reach: PieceBounds, bent: bool, wind: bool) -> u64 {
     let h = ShadowFold { value: from }
     if wind {
         h.float(f.wind)

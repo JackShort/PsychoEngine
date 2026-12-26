@@ -185,7 +185,7 @@ priv fn list_model(kind: u32) -> DrawModel {
         let k = i.to_f32()
         pieces.push(ModelPiece {
             first: 100u32 * kind + 30u32 * i, count: 3u32 * (i + 2u32)
-            rest: PieceBox { lo: pe_math.vec3(-1.0f32 - 0.1f32 * k, 0.0f32, -0.5f32), hi: pe_math.vec3(1.0f32, 1.0f32 + 0.2f32 * k, 0.5f32) }
+            rest: PieceBounds { lo: pe_math.vec3(-1.0f32 - 0.1f32 * k, 0.0f32, -0.5f32), hi: pe_math.vec3(1.0f32, 1.0f32 + 0.2f32 * k, 0.5f32) }
         })
     }
     let m = DrawModel.of(move pieces)
@@ -262,15 +262,29 @@ priv fn list_lens(f: f32) -> pe_math.Mat4 {
 
 priv fn turned_back(q: pe_math.Quat) -> pe_math.Quat { pe_math.Quat.from_xyzw(-q.x, -q.y, -q.z, q.w) }
 
-priv fn list_view(eye: pe_math.Vec3, look: pe_math.Quat, f: f32, px: f32, compact: bool) -> ListView {
+/// A camera with a lens of `f` that looks along the axis that `look` turns.
+fn test_view(eye: pe_math.Vec3, look: pe_math.Quat, f: f32, px: f32, compact: bool) -> ListView {
     let turn = turned_at(turned_back(look), pe_math.Vec3.zero())
     ListView { eye, clip: list_lens(f).mul_mat4(turn).mul_mat4(pe_math.Mat4.from_translation(eye.neg())), px, compact }
+}
+
+/// A map of the sun that reaches `ext` metres to each side of a point.
+fn test_map(sun: pe_math.Quat, at: pe_math.Vec3, ext: f32) -> pe_math.Mat4 {
+    along(0.0f32, 0.0f32, 0.5f32).mul_mat4(pe_math.Mat4.from_scale(pe_math.vec3(1.0f32 / ext, 1.0f32 / ext, 1.0f32 / 300.0f32)))
+        .mul_mat4(turned_at(sun, pe_math.Vec3.zero())).mul_mat4(pe_math.Mat4.from_translation(at.neg()))
+}
+
+fn test_actions(mut q: TestRng) -> [CascadeAction; 5] {
+    let kinds: [CascadeAction; 5] = [.Skip, .Full, .BuildStaticAndCompose, .ComposeOverStatic, .PatchStaticAndCompose]
+    let actions: [CascadeAction; 5] = [.Skip, .Skip, .Skip, .Skip, .Skip]
+    for k in 0u64..5u64 { actions[k] = kinds[q.one(5u32).to_u64()] }
+    actions
 }
 
 /// Where an actor is and all that the generator chose for it.
 struct ListActor {
     kind: u32
-    actor: Actor
+    actor: SceneActor
     state: ActorState
     turn: pe_math.Quat = pe_math.Quat.identity()
 }
@@ -282,7 +296,7 @@ priv fn list_actor(mut r: TestRng, i: u32, kind: u32, held: bool, mut jobs: u32)
     let q = r.turn()
     let s = r.vec(0.5f32, 2.0f32)
     let driven = r.one(4u32) != 0u32
-    let actor = Actor.new(2000u32 + i, [])
+    let actor = SceneActor.new(2000u32 + i, [])
     actor.placed = r.one(20u32) == 0u32
     let child = r.one(10u32) == 0u32 && i > 0u32 && driven
     actor.visible = r.one(30u32) != 0u32
@@ -395,7 +409,7 @@ priv fn pose_pieces(l: InstanceLists, kinds: [u32], states: [ActorState], mut po
                 let to = world.w_axis.truncate()
                 posed[at + j] = PosedPiece {
                     place: world, joints: 1u32
-                    bounds: if j == 1u64 && v >= 4.0f32 { PieceBox { lo: to, hi: to } } else { l.models[5u64].pieces[j].rest.moved(world.mul_mat4(joint)) }
+                    bounds: if j == 1u64 && v >= 4.0f32 { PieceBounds { lo: to, hi: to } } else { l.models[5u64].pieces[j].rest.moved(world.mul_mat4(joint)) }
                 }
             }
         }
@@ -411,14 +425,14 @@ priv fn load_page(mut l: InstanceLists, model: u64, page: Option<u32>) {
 priv fn list_pictures(run: ListRun, frames: u32) -> Vec<[u64; 7]> {
     let r = TestRng { seed: run.seed }
     let kinds: Vec<u32> = [LIST_KINDS[r.one(16u32).to_u64()] for _ in 0u32..run.actors]
-    let (actors, states, posed): (Vec<Actor>, Vec<ActorState>, Vec<PosedPiece>) = ([], [], [])
+    let (actors, states, posed): (Vec<SceneActor>, Vec<ActorState>, Vec<PosedPiece>) = ([], [], [])
     let jobs = 0u32
     for i in 0u32..run.actors {
         let own = list_actor(mut r, i, kinds[i.to_u64()], run.held, mut jobs)
         let ListActor { kind, actor, state, .. } = move own
         if kind == 4u32 || kind == 8u32 {
             actor.posed = .Some(posed.len().to_u32())
-            for _ in 0u32..3u32 { posed.push(PosedPiece { place: pe_math.Mat4.identity(), bounds: PieceBox {} }) }
+            for _ in 0u32..3u32 { posed.push(PosedPiece { place: pe_math.Mat4.identity(), bounds: PieceBounds {} }) }
         }
         actors.push(move actor)
         states.push(state)
@@ -475,15 +489,15 @@ priv fn list_pictures(run: ListRun, frames: u32) -> Vec<[u64; 7]> {
 /// Fills what the pictures ask about.
 priv fn InstanceLists.look_from(mut l: InstanceLists, run: ListRun, t: u32, eye: pe_math.Vec3, look: pe_math.Quat, sun: pe_math.Quat) {
     let now = t.to_f32()
-    let views: Vec<ListView> = [list_view(eye, look, 1.5f32, 900.0f32, t >= 27u32)]
+    let views: Vec<ListView> = [test_view(eye, look, 1.5f32, 900.0f32, t >= 27u32)]
     if run.views > 1u64 {
         let aside = look.mul_quat(pe_math.Quat.from_xyzw(0.0f32, 0.5f32, 0.0f32, 1.0f32).normalize()).normalize()
-        views.push(list_view(eye.add(pe_math.vec3(10.0f32, 1.0f32, 0.0f32)), aside, 1.1f32, 500.0f32, true))
+        views.push(test_view(eye.add(pe_math.vec3(10.0f32, 1.0f32, 0.0f32)), aside, 1.1f32, 500.0f32, true))
     }
     l.frame.sight.look(views)
     l.frame.own_hand = run.held
     let hand: Vec<ListView> = []
-    if run.held && t % 10u32 != 9u32 { hand.push(list_view(eye, look, 2.2f32, 1200.0f32, false)) }
+    if run.held && t % 10u32 != 9u32 { hand.push(test_view(eye, look, 2.2f32, 1200.0f32, false)) }
     l.frame.hand.look(hand)
     l.frame.keyed = run.keys
     l.frame.lamps_known = run.reach
@@ -504,16 +518,13 @@ priv fn InstanceLists.look_from(mut l: InstanceLists, run: ListRun, t: u32, eye:
     if t >= 8u32 {
         let step = if t < 16u32 { now * 0.2f32 } else { 3.0f32 }
         for k in 0u32..3u32 {
-            l.frame.bends.push(BendRow {
+            l.frame.bends.push(PlantBend {
                 base: eye.add(pe_math.vec3(k.to_f32() * 4.0f32 - 4.0f32 + step, -3.0f32, -8.0f32)).extend(0.8f32)
                 turn: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, 1.0f32), size: pe_math.vec4(3.0f32, 2.0f32, 3.0f32, 0.5f32), reach: pe_math.vec4(30.0f32, 2.0f32, 0.1f32, 0.0f32)
             })
         }
     }
-    let map = |ext: f32| -> pe_math.Mat4 {
-        along(0.0f32, 0.0f32, 0.5f32).mul_mat4(pe_math.Mat4.from_scale(pe_math.vec3(1.0f32 / ext, 1.0f32 / ext, 1.0f32 / 300.0f32)))
-            .mul_mat4(turned_at(sun, pe_math.Vec3.zero())).mul_mat4(pe_math.Mat4.from_translation(eye.neg()))
-    }
+    let map = |ext: f32| -> pe_math.Mat4 { test_map(sun, eye, ext) }
     l.frame.sun = .None
     if run.sun {
         let far = |ext: f32| -> OrthoFrustum {
@@ -656,9 +667,7 @@ priv fn InstanceLists.digest_cast(mut l: InstanceLists, t: u32, eye: pe_math.Vec
     let d = TestDigest {}
     let before = l.instances.len()
     let q = TestRng { seed: t * 77u32 + 5u32 }
-    let kinds: [CascadeAction; 5] = [.Skip, .Full, .BuildStaticAndCompose, .ComposeOverStatic, .PatchStaticAndCompose]
-    let actions: [CascadeAction; 5] = [.Skip, .Skip, .Skip, .Skip, .Skip]
-    for k in 0u64..5u64 { actions[k] = kinds[q.one(5u32).to_u64()] }
+    let actions = test_actions(mut q)
     let tiles: [Option<SunTiles>; 2] = [.None, .None]
     for k in 0u64..2u64 {
         if q.one(2u32) != 0u32 { continue }
