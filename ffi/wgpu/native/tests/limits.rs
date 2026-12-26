@@ -8,7 +8,7 @@ use std::{path::Path, ptr::null};
 #[test]
 fn an_image_can_have_as_many_layers_as_the_limits_say() {
     for (backend, name) in [(1, "Vulkan"), (2, "Metal"), (4, "Direct3D 12")] {
-        let card = card::open(backend, Path::new("off"));
+        let card = card::open(backend, false, Path::new("off"));
         if card == 0 {
             println!("{name}: skipped, no card");
             continue;

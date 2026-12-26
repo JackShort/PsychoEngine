@@ -36,7 +36,7 @@ fn the_second_context_finds_what_the_first_one_compiled() {
 
     let mut counted = vec![];
     for _ in 0..2 {
-        let context = card::open(4, &folder);
+        let context = card::open(4, false, &folder);
         if context == 0 {
             println!("skipped: no card for Direct3D 12");
             return;

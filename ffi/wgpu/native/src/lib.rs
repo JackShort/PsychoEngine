@@ -105,6 +105,12 @@ pub struct CardMemory {
     _pad: u32,
 }
 
+#[repr(C)]
+pub struct Submissions {
+    sent: u64,
+    done: u64,
+}
+
 /// Only for its size: what raw.blood says about the surface.
 #[repr(C)]
 pub struct SurfaceExtras([u32; 4]);
@@ -349,6 +355,17 @@ pub unsafe extern "C" fn pe_wgpu_context_configure_surface(id: u64, config: *con
 #[unsafe(no_mangle)]
 pub extern "C" fn pe_wgpu_context_poll_timeout(id: u64, submission: u64, milliseconds: u32) -> i32 {
     context(id).map_or(2, |c| c.poll(submission, Duration::from_millis(milliseconds.into())))
+}
+
+/// How many submissions were sent, and up to which one the card has finished them.
+/// Never waits. After a loss everything counts as done.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_wgpu_context_submissions(id: u64, out: *mut Submissions) -> i32 {
+    let Some(c) = context(id).filter(|_| !out.is_null()) else { return -1 };
+    let (sent, done) = c.progress();
+    // SAFETY: the caller's promise.
+    unsafe { put(out, Submissions { sent, done }) };
+    0
 }
 
 /// Why Direct3D 12 lost the device, 0 while it has not. -3 where something else
