@@ -1,0 +1,578 @@
+/// The digests here come from runs of `crates/render/src/lighting/field.rs` at commit 01d63e8e on
+/// the same input.
+namespace pe_render
+
+/// A guard at the edge of each grid, in cells, that lighting never reads: the
+/// grid moves by whole cells while its reach follows the focus smoothly.
+/// `grid_weight` in global.wgsl has the same numbers.
+priv fn grid_guard() -> pe_math.Vec3 { pe_math.vec3(1.0f32, 0.75f32, 1.0f32) }
+
+priv fn grid_fold(k: u64, v: u64) -> u64 { k.rotate_left(5u64) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15u64) }
+
+priv fn near_box(at: pe_math.Vec3, by: f32) -> (pe_math.Vec3, pe_math.Vec3) { (less_by(at, by), more_by(at, by)) }
+
+/// Share of the new sample. A probe holds the mean of its samples since the
+/// restart, later ones counting more as the light they bounce settles too.
+priv fn entry_share(entry: u32) -> f32 {
+    let held = (entry >> 18u32) & 63u32
+    if held == HELD_FILM { return 0.157f32 }
+    if held == HELD_FILM_CHANGED { return 0.542f32 }
+    let past = if held > SAMPLES_MOST.to_u32() { held - SAMPLES_MOST.to_u32() } else { 0u32 }
+    4.0f32 / ((held + past * (SAMPLES_MORE_HELD - 1u32)).to_f32() + 4.0f32)
+}
+
+priv fn entry_factor(entry: u32) -> u32 { (entry >> 16u32) & 3u32 }
+
+priv fn run_grids(mut f: ProbeGrids, focus: pe_math.Vec3, from: u32, to: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in from..to {
+        f.follow(focus)
+        f.schedule(i, 12u32, false, [])
+        out.push(f.scheduled)
+    }
+    out
+}
+
+priv fn largest(v: [u32]) -> u32 {
+    let most = 0u32
+    for n in v { most = std.num.max(most, n) }
+    most
+}
+
+/// Distance of a record's probe from the centre of its grid, in cells.
+priv fn cells_from_centre(f: ProbeGrids, i: u64) -> f32 {
+    let k = f.level_of(i)
+    let c = f.levels[k].cell(i - f.offset(k), f.first[k])
+    let last = f.levels[k].last()
+    grid_cell(c.x * 2i32 - last.x, c.y * 2i32 - last.y, c.z * 2i32 - last.z).to_vec3().length() * 0.5f32
+}
+
+/// Restart what a crowd of lorries around `at` reaches.
+priv fn wake_lorries(mut f: ProbeGrids, at: pe_math.Vec3) {
+    let (far, near) = (near_box(at, 9.0f32), near_box(at, 3.0f32))
+    for k in 0u64..3u64 {
+        f.wake(k, far.0, far.1, 40.0f32, SAMPLES_AROUND)
+        f.wake(k, near.0, near.1, 2.0f32, SAMPLES_NEAR)
+    }
+}
+
+test "a probe asks for more rays exactly where a bright sphere reaches" {
+    let f = ProbeGrids.new(false)
+    for focus in [pe_math.vec3(0.0f32, 0.0f32, 0.0f32), pe_math.vec3(37.3f32, 4.1f32, -81.7f32), pe_math.vec3(-900.2f32, 60.0f32, 412.9f32)] {
+        f.follow(focus)
+        let far = focus.add(pe_math.vec3(500.0f32, 0.0f32, 0.0f32))
+        let spheres = [
+            focus.extend(6.0f32), focus.add(pe_math.vec3(9.3f32, 1.2f32, -20.4f32)).extend(13.0f32), far.extend(13.0f32),
+            focus.sub(pe_math.vec3(30.0f32, 8.0f32, 30.0f32)).extend(0.4f32),
+        ]
+        let bits: Vec<u64> = []
+        f.shone_on(mut bits, 1u64, spheres)
+        let level = f.levels[1]
+        let found = 0u64
+        for i in 0u64..level.dims[3].to_u64() {
+            let p = level.place(f.first[1].add(level.cell(i, f.first[1])))
+            let within = false
+            for b in spheres { if b.truncate().distance_squared(p) < b.w * b.w { within = true } }
+            assert ((bits[i / 64u64] >> (i % 64u64)) & 1u64 != 0u64) == within
+            if within { found += 1u64 }
+        }
+        assert found > 0u64
+    }
+}
+
+test "a frame never traces more than the limit and no probe waits for ever" {
+    for v in [(false, 12u32), (true, 9u32)] {
+        let (compact, rays) = v
+        let f = ProbeGrids.new(compact)
+        let last = Vec.filled<u32>(f.count(), 0u32)
+        let longest = 0u32
+        for i in 0u32..900u32 {
+            // Around a running player, lamps and all.
+            let at = pe_math.vec3(i.to_f32() * 0.1f32, 1.0f32, 0.0f32)
+            f.follow(at)
+            wake_lorries(mut f, at)
+            f.schedule(i, rays, false, [at.extend(6.0f32)])
+            assert f.scheduled <= f.limit && f.scheduled + rays > f.limit
+            for e in f.list {
+                if entry_factor(e) == ENTRY_EMPTY { continue }
+                let slot = (e & 0xffffu32).to_u64()
+                longest = std.num.max(longest, i - last[slot])
+                last[slot] = i
+            }
+        }
+        for n in last { longest = std.num.max(longest, 900u32 - n) }
+        // A resting probe is traced once in 128 frames anyway.
+        assert longest < 160u32
+        // A still may take longer over each frame, so its light rests within a second.
+        let still = ProbeGrids.new(compact)
+        still.hurry = true
+        let frames = 0u32
+        while frames == 0u32 || still.settling() {
+            still.follow(pe_math.Vec3.unit_y())
+            still.schedule(frames, rays, false, [])
+            assert still.scheduled <= still.limit * HURRIED_RAYS
+            frames += 1u32
+        }
+        assert still.awake() == 0u64 && frames >= SAMPLES_REST.to_u32() && frames < 80u32
+        // Without bounce light there is nothing to wait for.
+        still.hold()
+        still.wake_all(SAMPLES_CHANGED)
+        assert !still.settling()
+    }
+}
+
+test "a cold field lights every place at once and voids what must wait" {
+    for v in [(false, 12u32), (true, 9u32)] {
+        let (compact, rays) = v
+        let f = ProbeGrids.new(compact)
+        let valid = Vec.filled<bool>(f.count(), true)
+        let full = 0u32
+        for i in 0u32..40u32 {
+            f.follow(pe_math.Vec3.unit_y())
+            f.schedule(i, rays, false, [])
+            for e in f.list { valid[(e & 0xffffu32).to_u64()] = entry_factor(e) != ENTRY_EMPTY }
+            // No record of another place is ever read.
+            let all = true
+            for n in 0u64..f.count() {
+                assert valid[n] == (f.samples[n] > 0u8)
+                if !valid[n] { all = false }
+            }
+            if i == 0u32 {
+                let lit = 0u32
+                for n in f.offset(2u64)..f.count() { if valid[n] { lit += 1u32 } }
+                // One wide probe of each eight.
+                assert lit >= f.levels[2].dims[3] / 8u32
+            }
+            if full == 0u32 && all { full = i + 1u32 }
+        }
+        assert full >= 9u32 && full <= 20u32
+    }
+}
+
+test "the nearest probes go first" {
+    let f = ProbeGrids.new(false)
+    let _ = run_grids(mut f, pe_math.Vec3.zero(), 0u32, 1200u32)
+    f.wake_all(SAMPLES_CHANGED)
+    let done = Vec.filled<u32>(f.count(), 0u32)
+    for i in 1200u32..1230u32 {
+        f.follow(pe_math.Vec3.zero())
+        f.schedule(i, 12u32, false, [])
+        for e in f.list { done[(e & 0xffffu32).to_u64()] += 1u32 }
+    }
+    let sums = [0u32; 2]
+    let counts = [0u32; 2]
+    for i in 0u64..f.count() {
+        let far = cells_from_centre(f, i)
+        let k = if far < 5.0f32 { 0u64 } else if far >= 10.0f32 { 1u64 } else { continue }
+        sums[k] += done[i]
+        counts[k] += 1u32
+    }
+    assert sums[0].to_f32() / counts[0].to_f32() > 2.0f32 * sums[1].to_f32() / counts[1].to_f32()
+}
+
+priv fn grid_reach(l: GridLevel) -> pe_math.Vec3 { l.last().to_vec3().scale(0.5f32).sub(grid_guard()).mul(l.step) }
+
+test "the grids reach two hundred metres and the street below a tenth floor" {
+    for compact in [false, true] {
+        let f = ProbeGrids.new(compact)
+        let wide = grid_reach(f.levels[2])
+        assert wide.x * 2.0f32 >= 400.0f32
+        assert compact || wide.y - f.levels[2].lift > 30.0f32
+        // The floor under a player and the ceiling above lie in the fine grid.
+        let fine = grid_reach(f.levels[1])
+        assert fine.y - f.levels[1].lift > 1.7f32 && fine.y + f.levels[1].lift > 3.0f32
+        assert f.count() < 65536u64
+    }
+}
+
+test "the shaders have the numbers of the probe grids" {
+    assert WGSL_GLOBAL.contains("-vec3f(1.,.75,1.)")
+    assert WGSL_PROBES.contains("select(select(4./(held+4.),.157,held==$HELD_FILM.),.542,held==$HELD_FILM_CHANGED.)")
+    assert WGSL_PROBES.contains("select(0.,(named-$SAMPLES_MOST.)*${SAMPLES_MORE_HELD - 1u32}.,named>$SAMPLES_MOST.&&named<$HELD_FILM.)")
+}
+
+/// Updates that a fine probe gets until its light holds `SAMPLES_REST`, on average.
+priv fn fine_updates(mut f: ProbeGrids, from: u32) -> u32 needs { std.test.Asserts } {
+    let (lo, hi) = (f.offset(1u64).to_u32(), f.offset(2u64).to_u32())
+    let n = 0u32
+    for i in from..from + 1200u32 {
+        f.follow(pe_math.Vec3.unit_y())
+        f.schedule(i, 12u32, false, [])
+        for e in f.list {
+            let slot = e & 0xffffu32
+            if slot >= lo && slot < hi && entry_share(e) >= 4.0f32 / SAMPLES_REST.to_f32() { n += 1u32 }
+        }
+    }
+    assert f.awake() == 0u64
+    f.wake_all(SAMPLES_CHANGED)
+    n / (hi - lo)
+}
+
+test "a new probe averages straight on and a relit one forgets first" {
+    let f = ProbeGrids.new(false)
+    let new = fine_updates(mut f, 0u32)
+    let relit = fine_updates(mut f, 1200u32)
+    assert relit + SAMPLES_CHANGED.to_u32() == new + 20u32
+}
+
+test "a step along any axis replaces one plane" {
+    for axis in [grid_cell(1i32, 0i32, 0i32), grid_cell(0i32, 1i32, 0i32), grid_cell(0i32, 0i32, 1i32)] {
+        let f = ProbeGrids.new(false)
+        let start = pe_math.vec3(3.1f32, 31.2f32, -7.7f32)
+        let _ = run_grids(mut f, start, 0u32, 400u32)
+        let level = f.levels[1]
+        let before = f.first[1]
+        f.follow(start.add(axis.to_vec3().mul(level.step)))
+        assert f.first[1].sub(before) == axis
+        assert f.before[1] == before
+        let at = f.offset(1u64)
+        let fresh = 0u32
+        for n in f.samples.view_of()[at..at + level.dims[3].to_u64()] { if n == 0u8 { fresh += 1u32 } }
+        assert fresh == (if axis.y == 1i32 { level.dims[0] * level.dims[2] } else { level.dims[1] * level.dims[2] })
+        // Each cell keeps its slot, and no two cells share one.
+        let used = Vec.filled<bool>(level.dims[3].to_u64(), false)
+        for y in 0i32..level.dims[1].to_i32() {
+            for z in 0i32..level.dims[2].to_i32() {
+                for x in 0i32..level.dims[0].to_i32() {
+                    let s = level.slot(f.first[1].add(grid_cell(x, y, z)))
+                    assert !used[s]
+                    used[s] = true
+                }
+            }
+        }
+    }
+}
+
+/// Where a streamed world has its origin for somebody at `at`, in cells of 64 metres.
+priv fn origin_near(at: pe_math.Vec3) -> pe_math.Vec3 {
+    let c = at.scale(1.0f32 / 64.0f32)
+    pe_math.vec3(std.f32.round(c.x), std.f32.round(c.y), std.f32.round(c.z)).scale(-64.0f32)
+}
+
+test "a moved origin keeps every probe" {
+    for compact in [false, true] {
+        let still = ProbeGrids.new(compact)
+        let moving = ProbeGrids.new(compact)
+        for i in 0u32..1200u32 {
+            // A walk through cells of 64 metres, up a tower at the end.
+            let up = if i > 900u32 { i - 900u32 } else { 0u32 }
+            let at = pe_math.vec3(i.to_f32() * 0.3931f32, 1.6171f32 + up.to_f32() * 0.2917f32, i.to_f32() * -0.1277f32)
+            let by = origin_near(at)
+            moving.shift(by)
+            still.follow(at)
+            moving.follow(at.add(by))
+            if i % 90u32 == 0u32 {
+                let (lo, hi) = (less_by(at, 2.0f32), at.add(pe_math.vec3(1.0f32, 3.0f32, 2.0f32)))
+                for k in 0u64..3u64 {
+                    still.wake(k, lo, hi, 9.0f32, SAMPLES_NEAR)
+                    moving.wake(k, lo.add(by), hi.add(by), 9.0f32, SAMPLES_NEAR)
+                }
+            }
+            let lamp = more_by(at, 1.0f32)
+            still.schedule(i, 12u32, false, [lamp.extend(5.0f32)])
+            moving.schedule(i, 12u32, false, [lamp.add(by).extend(5.0f32)])
+            assert still.first == moving.first && still.before == moving.before && still.ready == moving.ready
+            assert still.list == moving.list
+            for k in 0u64..3u64 {
+                for cell in [grid_cell(0i32, 0i32, 0i32), still.first[1]] {
+                    assert still.levels[k].place(cell).add(by).distance(moving.levels[k].place(cell)) < 1.0e-3f32
+                }
+            }
+        }
+    }
+}
+
+test "a still scene rests below a tenth and a change is back in half a second" {
+    for compact in [false, true] {
+        let f = ProbeGrids.new(compact)
+        let at = pe_math.vec3(0.4f32, 30.6f32, 2.0f32)
+        assert largest(run_grids(mut f, at, 0u32, 1200u32)) <= f.limit
+        let rest = largest(run_grids(mut f, at, 1200u32, 1500u32))
+        assert rest < 2750u32
+        assert f.awake() == 0u64
+        // After two quiet minutes every probe holds three times as much, for the same
+        // rays, and that makes none of them slower to follow what wakes it.
+        assert largest(run_grids(mut f, at, 1500u32, 9000u32)) <= rest
+        for e in f.list { assert entry_share(e) >= 0.02f32 && entry_share(e) < 0.025f32 }
+        f.wake_all(SAMPLES_CHANGED)
+        let old = Vec.filled<f32>(f.count(), 1.0f32)
+        let far: Vec<f32> = [cells_from_centre(f, i) for i in 0u64..f.count()]
+        let keeps: Vec<[f32; 3]> = []
+        for i in 9000u32..9090u32 {
+            f.follow(at)
+            f.schedule(i, if compact { 9u32 } else { 12u32 }, false, [])
+            assert f.scheduled <= f.limit
+            for e in f.list { old[(e & 0xffffu32).to_u64()] *= 1.0f32 - entry_share(e) }
+            if i % 30u32 != 29u32 { continue }
+            // The most old light left within so many cells of the centre.
+            let left = [0.0f32; 3]
+            for n in 0u64..old.len() {
+                for c in 0u64..3u64 { if far[n] <= [4.0f32, 8.0f32, 99.0f32][c] { left[c] = pe_math.f32_max(left[c], old[n]) } }
+            }
+            keeps.push(left)
+        }
+        // The probes around the focus have the new light after half a
+        // second, those they see after a second, and then all of them.
+        assert keeps.len() == 3u64
+        assert keeps[0][0] < 0.13f32 && keeps[1][1] < 0.08f32 && keeps[2][2] < 0.08f32
+    }
+}
+
+test "a probe that enters gets its rays before the others" {
+    // The grids move on while everything around them changes, so that far
+    // more probes are due than a frame has rays for.
+    let f = ProbeGrids.new(false)
+    let _ = run_grids(mut f, pe_math.Vec3.zero(), 0u32, 60u32)
+    for i in 0u32..40u32 {
+        f.follow(pe_math.vec3(i.to_f32() * 2.5f32, 0.0f32, 0.0f32))
+        f.wake_all(SAMPLES_CHANGED)
+        f.schedule(60u32 + i, 12u32, false, [])
+        for e in f.list { assert entry_factor(e) != ENTRY_EMPTY }
+        for n in f.samples { assert n != 0u8 }
+    }
+}
+
+test "a slow change keeps the probes awake and never restarts them" {
+    let f = ProbeGrids.new(false)
+    let drift = ProbeDrift.new()
+    let at = pe_math.Vec3.unit_y()
+    assert drift.check([Watched { now: 0.0f32, least: 0.002f32 }]) == .Some(SAMPLES_CHANGED)
+    let _ = run_grids(mut f, at, 0u32, 1200u32)
+    let most = 0.0f32
+    for i in 0u32..2000u32 {
+        if drift.check([Watched { now: i.to_f32() * 0.00008f32, least: 0.002f32 }]) is .Some(n) {
+            assert n == SAMPLES_DRIFT
+            f.wake_all(n)
+        }
+        f.follow(at)
+        f.schedule(1200u32 + i, 12u32, false, [])
+        if i > 100u32 { for e in f.list { most = pe_math.f32_max(most, entry_share(e)) } }
+    }
+    assert most > 0.0f32 && most < 0.19f32
+    // Every probe took part within a short time of the end.
+    assert f.awake() > f.count() * 3u64 / 4u64
+    // Cloud shadows at 15 m/s wake nothing. Each resting probe takes its
+    // turn in the time they need for a few metres.
+    let _ = run_grids(mut f, at, 3200u32, 4400u32)
+    let turns = Vec.filled<u32>(f.count(), 0u32)
+    let rays = 0u32
+    for i in 4400u32..4656u32 {
+        f.follow(at)
+        f.slide(0.25f32)
+        f.schedule(i, 12u32, false, [])
+        rays = std.num.max(rays, f.scheduled)
+        for e in f.list {
+            turns[(e & 0xffffu32).to_u64()] += 1u32
+            assert entry_share(e) < 0.1f32
+        }
+    }
+    assert f.awake() == 0u64
+    assert rays < f.limit * 2u32 / 5u32
+    for i in 0u64..turns.len() {
+        if i < f.offset(2u64) { assert turns[i] >= 8u32 && turns[i] <= 11u32 } else { assert turns[i] >= 4u32 && turns[i] <= 7u32 }
+    }
+}
+
+test "a change wakes the probes around it only" {
+    let f = ProbeGrids.new(false)
+    let _ = run_grids(mut f, pe_math.Vec3.zero(), 0u32, 1200u32)
+    f.wake(1u64, pe_math.vec3(-0.5f32, 0.0f32, -0.5f32), pe_math.vec3(0.5f32, 1.8f32, 0.5f32), 1.22f32, SAMPLES_NEAR)
+    let woken = f.awake()
+    assert woken >= 8u64 && woken < 120u64
+    assert f.woken.to_u64() == woken
+    // A box outside the grid wakes nothing.
+    f.wake(1u64, pe_math.vec3(500.0f32, 0.0f32, 0.0f32), pe_math.vec3(501.0f32, 1.0f32, 1.0f32), 2.0f32, SAMPLES_NEAR)
+    assert f.awake() == woken
+}
+
+/// A number from 0 up to 1 that depends on `i` and `n`.
+priv fn part_of(i: u32, n: u32) -> f32 { (i.wrapping_mul(2654435761u32).rotate_left(n * 5u32) % 1000u32).to_f32() / 1000.0f32 }
+
+test "a box wakes exactly the probes within its margin" {
+    for compact in [false, true] {
+        let f = ProbeGrids.new(compact)
+        let focus = pe_math.vec3(103.0f32, 7.0f32, -41.0f32)
+        let _ = run_grids(mut f, focus, 0u32, 1200u32)
+        f.follow(focus)
+        let plain = f.samples.clone()
+        let before = plain.clone()
+        for i in 0u32..240u32 {
+            let k = i.to_u64() % 3u64
+            let level = f.levels[k]
+            let lo = focus.add(less_by(pe_math.vec3(part_of(i, 0u32), part_of(i, 1u32), part_of(i, 2u32)), 0.5f32).mul(level.step).scale(26.0f32))
+            let hi = lo.add(pe_math.vec3(part_of(i, 3u32), part_of(i, 4u32), part_of(i, 5u32)).scale(9.0f32))
+            let margin = part_of(i, 6u32) * level.step.x * 9.0f32
+            let samples = [SAMPLES_NEAR, SAMPLES_AROUND, SAMPLES_DRIFT][(i / 3u32).to_u64() % 3u64]
+            f.wake(k, lo, hi, margin, samples)
+            for at in 0u64..level.dims[3].to_u64() {
+                let p = level.place(f.first[k].add(level.cell(at, f.first[k])))
+                if p.distance_squared(p.max(lo).min(hi)) <= margin * margin {
+                    let n = f.offset(k) + at
+                    plain[n] = std.num.min(plain[n], level.updates(samples))
+                }
+            }
+            assert f.samples == plain
+        }
+        assert f.samples != before
+    }
+}
+
+test "a film traces every probe and forgets how the field was reached" {
+    let a = ProbeGrids.new(false)
+    let b = ProbeGrids.new(false)
+    let _ = run_grids(mut a, pe_math.Vec3.zero(), 0u32, 77u32)
+    let _ = run_grids(mut b, pe_math.vec3(9.0f32, 4.0f32, 1.0f32), 0u32, 500u32)
+    a.clear()
+    a.follow(pe_math.Vec3.one())
+    a.schedule(0u32, 96u32, true, [])
+    b.clear()
+    b.follow(pe_math.Vec3.one())
+    b.schedule(0u32, 96u32, true, [])
+    assert a.list == b.list
+    assert a.list.len() == a.count()
+    a.follow(pe_math.Vec3.one())
+    a.schedule(1u32, 96u32, true, [])
+    for e in a.list { assert entry_share(e) == 0.157f32 && e >> 24u32 == 1u32 }
+}
+
+test "fine probes reach into a room below the ground" {
+    for compact in [false, true] {
+        let f = ProbeGrids.new(compact)
+        let level = f.levels[1]
+        for y in [30.0f32, 28.5f32, 27.5f32] {
+            let low = level.first(pe_math.vec3(24.0f32, y, 12.4f32))
+            assert level.place(low).y < y - 3.0f32 && level.place(low.add(level.last())).y > y + 2.0f32
+        }
+        // The coarse grid still counts on that room's floor when the
+        // focus is in the air, eight metres above it.
+        assert grid_reach(f.levels[0]).y - f.levels[0].lift > 9.0f32
+    }
+}
+
+test "a jump and a lost frame start over" {
+    let f = ProbeGrids.new(false)
+    let there = pe_math.Vec3.unit_x().scale(60.0f32)
+    let _ = run_grids(mut f, pe_math.Vec3.zero(), 0u32, 600u32)
+    f.follow(there)
+    assert f.ready == [true, false, true]
+    f.schedule(600u32, 12u32, false, [])
+    assert f.list.len() >= f.levels[1].dims[3].to_u64()
+    f.clear()
+    f.follow(there)
+    assert f.ready == [false; 3]
+    // Probes that still wait for their first rays are forgotten as well:
+    // the frames that follow are those of a new field.
+    let _ = run_grids(mut f, there, 0u32, 3u32)
+    let waiting = 0u32
+    for n in f.waited { if n > 0u8 { waiting += 1u32 } }
+    assert waiting > 0u32
+    f.clear()
+    let new = ProbeGrids.new(false)
+    for i in 0u32..40u32 {
+        let _ = run_grids(mut f, there, i, i + 1u32)
+        let _ = run_grids(mut new, there, i, i + 1u32)
+        assert f.list == new.list
+    }
+}
+
+/// What a frame of the grids is, folded into `k`.
+priv fn grid_digest(k: u64, f: ProbeGrids) -> u64 {
+    let all = k
+    for e in f.list { all = grid_fold(all, e.to_u64()) }
+    all = grid_fold(grid_fold(all, f.scheduled.to_u64()), f.woken.to_u64())
+    for cells in [f.first, f.before] {
+        for c in cells { for v in [c.x, c.y, c.z] { all = grid_fold(all, v.to_u32().to_u64()) } }
+    }
+    for n in 0u64..3u64 {
+        let p = f.levels[n].place(f.first[n])
+        all = grid_fold(all, if f.ready[n] { 1u64 } else { 0u64 })
+        all = grid_fold(all, std.f32.to_bits(p.x).to_u64() ^ (std.f32.to_bits(p.y).to_u64() << 16u64) ^ (std.f32.to_bits(p.z).to_u64() << 32u64))
+    }
+    grid_fold(all, 2u64 * f.awake() + (if f.settling() { 1u64 } else { 0u64 }))
+}
+
+/// A walk with lights that change around it, a cut to another scene, a still, a film and a
+/// frozen frame. Answers with what it is after every 250 frames.
+priv fn walked_grids(compact: bool) -> Vec<u64> {
+    let rng = pe_math.Dice.new(31u32)
+    let f = ProbeGrids.new(compact)
+    let out: Vec<u64> = []
+    let all = 0u64
+    for i in 0u32..1500u32 {
+        let up = if i > 900u32 { i - 900u32 } else { 0u32 }
+        let at = pe_math.vec3(i.to_f32() * 0.3931f32, 1.6171f32 + up.to_f32() * 0.2917f32, i.to_f32() * -0.1277f32)
+        let by = origin_near(at)
+        at = at.add(by)
+        f.shift(by)
+        f.follow(at)
+        for n in 0u32..i % 4u32 {
+            let k = (rng.next_u32() % 3u32).to_u64()
+            let x = rng.f(-30.0f32, 30.0f32)
+            let y = rng.f(-6.0f32, 6.0f32)
+            let z = rng.f(-30.0f32, 30.0f32)
+            let r = rng.f(0.0f32, 9.0f32)
+            let m = rng.f(0.0f32, 20.0f32)
+            let s = [SAMPLES_CHANGED, SAMPLES_NEAR, SAMPLES_AROUND, SAMPLES_DRIFT, SAMPLES_PASSING][(rng.next_u32() % 5u32).to_u64()]
+            let (lo, hi) = near_box(at.add(pe_math.vec3(x, y, z)), r)
+            all = grid_fold(all, (if f.reaches(k, lo, hi, m) { 1u64 } else { 0u64 }) + 2u64 * n.to_u64())
+            if i % 200u32 > 60u32 { f.wake(k, lo, hi, m, s) }
+        }
+        if i % 90u32 == 0u32 {
+            for k in 0u64..3u64 { f.wake(k, less_by(at, 2.0f32), at.add(pe_math.vec3(1.0f32, 3.0f32, 2.0f32)), 9.0f32, SAMPLES_NEAR) }
+        }
+        f.slide(if i % 40u32 < 20u32 { rng.f(0.0f32, 0.6f32) } else { 0.0f32 })
+        if i == 400u32 { f.clear() }
+        if i == 700u32 { f.wake_all(SAMPLES_CHANGED) }
+        if i == 1000u32 { f.wake_all(SAMPLES_DRIFT) }
+        f.hurry = i >= 1200u32 && i < 1230u32
+        let film = i >= 1300u32 && i < 1304u32
+        let rays = if film { 96u32 } else if compact { 9u32 } else { 12u32 }
+        let side = rng.f(-20.0f32, 20.0f32)
+        let glow = at.add(pe_math.vec3(side, 1.0f32, 3.0f32)).extend(rng.f(1.0f32, 14.0f32))
+        if i == 1350u32 { f.hold() } else { f.schedule(i, rays, film, [more_by(at, 1.0f32).extend(5.0f32), glow]) }
+        all = grid_digest(all, f)
+        if i % 250u32 == 249u32 { out.push(all) }
+    }
+    out
+}
+
+/// What five thousand frames in one place schedule.
+priv fn rested_grids(compact: bool) -> u64 {
+    let f = ProbeGrids.new(compact)
+    let all = 0u64
+    for i in 0u32..5000u32 {
+        f.follow(pe_math.vec3(0.4f32, 30.6f32, 2.0f32))
+        f.schedule(i, 12u32, false, [])
+        for e in f.list { all = grid_fold(all, e.to_u64()) }
+    }
+    all
+}
+
+priv fn drifted() -> u64 {
+    let rng = pe_math.Dice.new(5u32)
+    let d = ProbeDrift.new()
+    let all = 0u64
+    let now = [Watched { now: 0.0f32, least: 0.01f32 }, Watched { now: 1.0f32, least: 0.0f32 }, Watched { now: 5.0f32, least: 0.3f32 }]
+    for i in 0u32..4000u32 {
+        for v in mut now {
+            let by = rng.f(-0.01f32, 0.0102f32)
+            v.now += by * pe_math.f32_max(v.least, 1.0e-6f32) * (if i % 100u32 == 0u32 { 1500.0f32 } else { 20.0f32 })
+        }
+        if i == 2000u32 { all = grid_fold(all, d.check([now[0], now[1]]).unwrap_or(0u8).to_u64()) }
+        all = grid_fold(all, d.check(now).unwrap_or(0u8).to_u64())
+    }
+    all
+}
+
+test "a walk schedules the same rays as the other engine" {
+    let wide: Vec<u64> = [2350965333283912914u64, 4509377932667420222u64, 1724494203053506432u64, 10028357471430981367u64, 14679264145402858032u64, 463281922723677471u64]
+    let compact: Vec<u64> = [13697404484865800905u64, 2490061097466321777u64, 650993511569077942u64, 11630746953094871616u64, 6884456647026817255u64, 15107998915440713847u64]
+    assert walked_grids(false) == wide
+    assert walked_grids(true) == compact
+}
+
+test "a rest schedules the same rays as the other engine" {
+    assert rested_grids(false) == 3495703244281691715u64
+    assert rested_grids(true) == 16386747839769709631u64
+    assert drifted() == 12020242384411650805u64
+}

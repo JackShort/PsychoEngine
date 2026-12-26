@@ -1,0 +1,688 @@
+/// The probe grids around the player, and which probes are traced each frame.
+///
+/// Three grids of growing cells follow the focus along all three axes. A
+/// probe's record stays in one slot, the remainder of its world cell, while a
+/// grid moves: a step replaces one plane of probes and leaves the others.
+/// World cells count from where the level opened, so they stay the same when
+/// a streamed world moves its origin.
+/// A changed light or object restarts the probes it can reach, those are
+/// traced again until their average settles, and then they rest.
+/// The processor decides all of it from the scene's own values, never from what
+/// comes back from the card, so a run of frames always schedules the same rays.
+///
+/// Port of `crates/render/src/lighting/field.rs`.
+namespace pe_render
+
+/// Samples a probe averages before it rests. One whose light changed stays at
+/// `SAMPLES_AROUND` on the way for its level's `hold` updates, where every new sample
+/// keeps the same share. A plain mean would settle before the old light of a
+/// closed room has gone through its many bounces. A new probe has no old light
+/// and goes straight on: held there, its light swings with the few samples.
+pub const SAMPLES_REST: u8 = 40u8
+/// Samples a resting probe goes on to hold from its occasional updates, which
+/// steadies light from a small bright spot that few rays meet.
+pub const SAMPLES_MOST: u8 = 56u8
+/// A probe that nothing has woken for so many turns after that, about half a minute, holds
+/// `SAMPLES_MORE_HELD` samples more every `QUIET_EVERY` turns, up to `QUIET_STEPS` times. Its few
+/// rays would otherwise keep moving the light of a still wall by a percent. What no rule below
+/// foresaw then takes a minute and a half to show instead of half a minute.
+priv const QUIET_TURNS: u8 = 14u8
+priv const QUIET_EVERY: u8 = 6u8
+priv const QUIET_STEPS: u8 = 5u8
+/// `probes.wgsl` has the same number.
+pub const SAMPLES_MORE_HELD: u32 = 22u32
+/// Sample counts a probe goes back to when the light around it changes. At
+/// three, six updates replace 95 percent of the old light. At eighteen it
+/// follows a slow change such as the time of day without a visible step.
+pub const SAMPLES_CHANGED: u8 = 3u8
+pub const SAMPLES_NEAR: u8 = 5u8
+pub const SAMPLES_AROUND: u8 = 8u8
+pub const SAMPLES_DRIFT: u8 = 18u8
+/// The same for a moving box, close to it and farther off. It restarts the
+/// probes in every frame, so at fewer samples their light would jitter. Close
+/// to it they stay urgent: small shares in every frame follow it as fast as
+/// large ones now and then, and flicker half as much.
+pub const SAMPLES_BESIDE: u8 = 18u8
+pub const SAMPLES_PASSING: u8 = 20u8
+/// With fewer samples than this a probe goes ahead of its grid's own pace.
+priv const SAMPLES_URGENT: u8 = 20u8
+/// One in this many resting probes is traced each frame, which corrects what
+/// no rule below foresaw.
+priv const REST_TURNS: u32 = 128u32
+/// Metres that cloud shadows travel while each resting probe of the coarse, the
+/// fine and the wide grid is traced once. Their edges are far wider, so the
+/// light follows them without waking.
+priv const CLOUD_METRES: [f32; 3] = [8.0f32, 8.0f32, 16.0f32]
+/// With more new probes than this in one frame each takes the usual rays.
+priv const NEW_WITH_MORE_RAYS: u64 = 1600u64
+/// How many times the usual rays a frame of a still may trace. With this many
+/// nearly every probe gets its turn in every frame.
+pub const HURRIED_RAYS: u32 = 8u32
+/// The most cells a grid has along one axis.
+priv const GRID_MOST_CELLS: u64 = 24u64
+/// Ray factors of a list entry.
+pub const ENTRY_MORE: u32 = 1u32
+pub const ENTRY_FEWER: u32 = 2u32
+/// Marks a record invalid without tracing.
+pub const ENTRY_EMPTY: u32 = 3u32
+/// Marks one probe in eight, on every other cell along each axis.
+priv const ONE_IN_EIGHT: u8 = 128u8
+/// Steps of the order in which due probes get their rays.
+priv const QUEUE_STEPS: u64 = 380u64
+/// Cells by which a probe that has just entered goes ahead of one that holds light.
+/// It enters at the edge of its grid, where it would otherwise come last.
+priv const ENTERED_AHEAD: u64 = 48u64
+/// Values past any sample count, for the fixed shares a film blends with.
+pub const HELD_FILM: u32 = 62u32
+pub const HELD_FILM_CHANGED: u32 = 63u32
+
+/// A cell of a grid, or cells along each axis.
+@derive(Copy, Eq, Show)
+pub struct GridCell {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+@inline pub fn grid_cell(x: i32, y: i32, z: i32) -> GridCell { GridCell { x, y, z } }
+@inline @overflow(wrap) pub fn GridCell.add(a: GridCell, b: GridCell) -> GridCell { GridCell { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline @overflow(wrap) pub fn GridCell.sub(a: GridCell, b: GridCell) -> GridCell { GridCell { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline pub fn GridCell.min(a: GridCell, b: GridCell) -> GridCell { GridCell { x: std.num.min(a.x, b.x), y: std.num.min(a.y, b.y), z: std.num.min(a.z, b.z) } }
+@inline pub fn GridCell.max(a: GridCell, b: GridCell) -> GridCell { GridCell { x: std.num.max(a.x, b.x), y: std.num.max(a.y, b.y), z: std.num.max(a.z, b.z) } }
+@inline pub fn GridCell.to_vec3(c: GridCell) -> pe_math.Vec3 { pe_math.vec3(c.x.to_f32(), c.y.to_f32(), c.z.to_f32()) }
+/// Whole numbers towards zero.
+@inline priv fn whole_cell(v: pe_math.Vec3) -> GridCell { GridCell { x: v.x.to_i32(), y: v.y.to_i32(), z: v.z.to_i32() } }
+@inline priv fn floored(v: pe_math.Vec3) -> pe_math.Vec3 { pe_math.vec3(std.f32.floor(v.x), std.f32.floor(v.y), std.f32.floor(v.z)) }
+@inline priv fn ceiled(v: pe_math.Vec3) -> pe_math.Vec3 { pe_math.vec3(std.f32.ceil(v.x), std.f32.ceil(v.y), std.f32.ceil(v.z)) }
+@inline priv fn less_by(v: pe_math.Vec3, by: f32) -> pe_math.Vec3 { pe_math.vec3(v.x - by, v.y - by, v.z - by) }
+@inline priv fn more_by(v: pe_math.Vec3, by: f32) -> pe_math.Vec3 { pe_math.vec3(v.x + by, v.y + by, v.z + by) }
+/// The remainder of a cell, never below zero.
+@inline @overflow(wrap) priv fn wrapped_cell(v: i32, n: i32) -> i32 { let r = v % n; if r < 0i32 { r + n } else { r } }
+
+@derive(Copy, Eq, Show)
+pub struct GridLevel {
+    /// Cells along x, y and z, and how many that are
+    pub dims: [u32; 4]
+    pub step: pe_math.Vec3
+    /// Height of cell 0, and how far the grid's centre lies above the focus.
+    ground: f32
+    lift: f32
+    /// Cells over which the next level takes over, along the ground. Two
+    /// thirds of it apply to height.
+    pub fade: f32
+    /// Frames between two updates of a settling probe, and the most probes
+    /// updated in a frame after a large change.
+    pace: u32
+    most: u32
+    hold: u8
+    /// Where the origin of a streamed world has gone: whole cells, and what
+    /// is left over.
+    moved: GridCell = GridCell { x: 0i32, y: 0i32, z: 0i32 }
+    over: pe_math.Vec3 = pe_math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+}
+
+/// Cells `side` along the ground and `high`, of `across` and `up` metres.
+priv fn grid_level(side: u32, high: u32, across: f32, up: f32, ground: f32, lift: f32, fade: f32, pace: u32, most: u32, hold: u8) -> GridLevel {
+    GridLevel {
+        dims: [side, high, side, side * side * high], step: pe_math.vec3(across, up, across)
+        ground, lift, fade, pace, most, hold
+    }
+}
+
+@inline
+pub fn GridLevel.size(l: GridLevel) -> GridCell { GridCell { x: l.dims[0].to_i32(), y: l.dims[1].to_i32(), z: l.dims[2].to_i32() } }
+
+/// The highest cell, counted from the lowest one.
+@inline
+pub fn GridLevel.last(l: GridLevel) -> GridCell { l.size().sub(grid_cell(1i32, 1i32, 1i32)) }
+
+pub fn GridLevel.centre(l: GridLevel, focus: pe_math.Vec3) -> pe_math.Vec3 { focus.add(pe_math.Vec3.unit_y().scale(l.lift)) }
+
+/// The lowest cell of the grid around `focus`. It depends on nothing else,
+/// so a path walked twice places the probes alike.
+pub fn GridLevel.first(l: GridLevel, focus: pe_math.Vec3) -> GridCell {
+    let c = l.centre(focus).sub(l.base()).div(l.step)
+    let low = c.sub(l.last().to_vec3().scale(0.5f32))
+    whole_cell(pe_math.vec3(std.f32.round(low.x), std.f32.round(low.y), std.f32.round(low.z))).sub(l.moved)
+}
+
+/// Updates after which a probe holds this many samples, and the reverse.
+@inline
+@overflow(wrap)
+pub fn GridLevel.updates(l: GridLevel, samples: u8) -> u8 { if samples > SAMPLES_AROUND { samples + l.hold } else { samples } }
+
+@inline
+@overflow(wrap)
+pub fn GridLevel.held(l: GridLevel, updates: u8) -> u8 {
+    if updates <= SAMPLES_AROUND { return updates }
+    std.num.max(if updates > l.hold { updates - l.hold } else { 0u8 }, SAMPLES_AROUND)
+}
+
+/// The samples that a list entry names. Its 6 bits have no room for the largest numbers,
+/// so each one past `SAMPLES_MOST` stands for a step of `SAMPLES_MORE_HELD`.
+@inline
+@overflow(wrap)
+priv fn GridLevel.named(l: GridLevel, updates: u8) -> u8 {
+    let loud = l.updates(SAMPLES_MOST) + QUIET_TURNS
+    let quiet = if updates > loud { updates - loud } else { 0u8 }
+    let steps = (quiet + QUIET_EVERY - 1u8) / QUIET_EVERY
+    std.num.min(l.held(updates), SAMPLES_MOST) + std.num.min(steps, QUIET_STEPS)
+}
+
+/// The place that cells in the frame's own coordinates count from.
+priv fn GridLevel.base(l: GridLevel) -> pe_math.Vec3 { pe_math.Vec3.unit_y().scale(l.ground).add(l.over) }
+
+pub fn GridLevel.place(l: GridLevel, cell: GridCell) -> pe_math.Vec3 { cell.add(l.moved).to_vec3().mul(l.step).add(l.base()) }
+
+/// `by` is how far the level's opening place lies from where it was.
+priv fn GridLevel.shift(mut l: GridLevel, by: pe_math.Vec3) {
+    let step = l.step.as_dvec3()
+    let far = by.as_dvec3().div(step)
+    let cells = pe_math.dvec3(std.f64.floor(far.x), std.f64.floor(far.y), std.f64.floor(far.z))
+    l.moved = GridCell { x: cells.x.to_i32(), y: cells.y.to_i32(), z: cells.z.to_i32() }
+    l.over = by.as_dvec3().sub(cells.mul(step)).as_vec3()
+}
+
+/// Cell of a slot, counted from the lowest one.
+pub fn GridLevel.cell(l: GridLevel, slot: u64, first: GridCell) -> GridCell {
+    let (i, w, size) = (slot.to_i32(), l.dims[0].to_i32(), l.size())
+    let c = grid_cell(i % w, i / (w * w), i / w % w).sub(first)
+    GridCell { x: wrapped_cell(c.x, size.x), y: wrapped_cell(c.y, size.y), z: wrapped_cell(c.z, size.z) }
+}
+
+@inline
+@overflow(wrap)
+pub fn GridLevel.slot(l: GridLevel, cell: GridCell) -> u64 {
+    let size = l.size()
+    let (x, y, z) = (wrapped_cell(cell.x, size.x), wrapped_cell(cell.y, size.y), wrapped_cell(cell.z, size.z))
+    (x + z * size.x + y * (size.x * size.z)).to_u64()
+}
+
+pub struct ProbeGrids {
+    pub levels: [GridLevel; 3]
+    /// Lowest cell now, and in the frame before, whose records the update reads.
+    pub first: [GridCell; 3] = [GridCell { x: 0i32, y: 0i32, z: 0i32 }; 3]
+    pub before: [GridCell; 3] = [GridCell { x: 0i32, y: 0i32, z: 0i32 }; 3]
+    /// Whether the frame before left records for the level.
+    pub ready: [bool; 3] = [false; 3]
+    placed: bool = false
+    /// Updates of each probe since its last restart: see `GridLevel.held`.
+    pub samples: Vec<u8>
+    /// Updates of each probe since it entered, which spread its rays evenly.
+    turns: Vec<u8>
+    /// Whole cells from each probe to the centre of its grid, and `ONE_IN_EIGHT`.
+    cells: Vec<u8>
+    /// Frames a due probe has waited for its rays.
+    waited: Vec<u8>
+    /// New probes whose old record is already marked invalid.
+    void: Vec<bool>
+    /// Kept for the room they have.
+    due: Vec<u32> = Vec.new<u32>()
+    order: Vec<u32> = Vec.new<u32>()
+    keys: Vec<u16> = Vec.new<u16>()
+    shone: Vec<u64> = Vec.new<u64>()
+    /// The most rays of a frame, film aside.
+    pub limit: u32
+    /// A still waits for its light, so its frames may take longer: probes that
+    /// have not come to rest are due in every frame, with `HURRIED_RAYS` times the rays.
+    pub hurry: bool = false
+    /// Which of the `REST_TURNS` turns of each level's resting probes the cloud
+    /// shadows passed over in this frame, from and up to.
+    clouds: [[f32; 2]; 3] = [[0.0f32; 2]; 3]
+    /// This frame's probes, packed by `probe_entry`.
+    pub list: Vec<u32>
+    /// Rays per probe before a level's factor.
+    pub rays: u32 = 0u32
+    pub scheduled: u32 = 0u32
+    pub woken: u32 = 0u32
+}
+
+/// A list entry: 16 bits for the record, 2 for the ray factor, 6 for the
+/// samples held and 8 for the turn. `update_probes` in probes.wgsl reads it.
+@inline
+pub fn probe_entry(slot: u32, factor: u32, held: u32, turn: u8) -> u32 {
+    slot | (factor << 16u32) | (held << 18u32) | (turn.to_u32() << 24u32)
+}
+
+/// `compact` for the profile of small devices.
+pub fn ProbeGrids.new(compact: bool) -> ProbeGrids {
+    // Coarse, fine and wide, in the order of their records.
+    let levels = if compact {
+        [
+            grid_level(18u32, 10u32, 6.6f32, 2.63f32, -0.23f32, 0.0f32, 2.0f32, 8u32, 600u32, 20u8),
+            grid_level(16u32, 8u32, 1.65f32, 1.36f32, -0.42f32, 0.8f32, 2.0f32, 5u32, 700u32, 20u8),
+            grid_level(18u32, 8u32, 27.0f32, 11.0f32, -0.23f32, 4.0f32, 2.0f32, 16u32, 600u32, 0u8),
+        ]
+    } else {
+        [
+            grid_level(24u32, 12u32, 4.91f32, 2.16f32, -0.23f32, 0.0f32, 3.0f32, 8u32, 1400u32, 20u8),
+            grid_level(24u32, 12u32, 1.22f32, 1.04f32, -0.42f32, 0.8f32, 2.5f32, 5u32, 2304u32, 20u8),
+            grid_level(24u32, 12u32, 20.2f32, 8.0f32, -0.23f32, 4.0f32, 2.0f32, 16u32, 1400u32, 0u8),
+        ]
+    }
+    let count = 0u64
+    for l in levels { count += l.dims[3].to_u64() }
+    ProbeGrids {
+        levels
+        samples: Vec.filled<u8>(count, 0u8)
+        turns: Vec.filled<u8>(count, 0u8)
+        cells: Vec.filled<u8>(count, 0u8)
+        waited: Vec.filled<u8>(count, 0u8)
+        void: Vec.filled<bool>(count, false)
+        limit: if compact { 5_958u32 } else { 27_492u32 }
+        list: Vec.with_capacity<u32>(count)
+    }
+}
+
+pub fn ProbeGrids.count(f: ProbeGrids) -> u64 { f.samples.len() }
+
+/// Index of a level's first record.
+pub fn ProbeGrids.offset(f: ProbeGrids, level: u64) -> u64 {
+    let at = 0u64
+    for k in 0u64..level { at += f.levels[k].dims[3].to_u64() }
+    at
+}
+
+/// Forget every record, as after a cut to another scene or a lost update.
+pub fn ProbeGrids.clear(mut f: ProbeGrids) {
+    f.placed = false
+    for v in mut f.void { v = false }
+    // Or the order of the first rays would tell of the scene before.
+    for v in mut f.waited { v = 0u8 }
+    f.clouds = [[0.0f32; 2]; 3]
+}
+
+/// Count from a new origin, `by` from the first one. Every probe keeps its
+/// cell, its record and its samples.
+pub fn ProbeGrids.shift(mut f: ProbeGrids, by: pe_math.Vec3) { for k in 0u64..3u64 { f.levels[k].shift(by) } }
+
+@inline @overflow(wrap) priv fn within_cells(d: i32, n: i32) -> bool { d < n && -d < n }
+
+/// Move the grids to `focus`. Probes that enter start without history.
+@overflow(wrap)
+pub fn ProbeGrids.follow(mut f: ProbeGrids, focus: pe_math.Vec3) {
+    f.woken = 0u32
+    let start = 0u64
+    for k in 0u64..3u64 {
+        let level = f.levels[k]
+        let (count, old, new, size) = (level.dims[3].to_u64(), f.first[k], level.first(focus), level.size())
+        let by = new.sub(old)
+        let kept = f.placed && within_cells(by.x, size.x) && within_cells(by.y, size.y) && within_cells(by.z, size.z)
+        f.ready[k] = kept
+        f.before[k] = if kept { old } else { new }
+        f.first[k] = new
+        if new != old || !f.placed {
+            let last = level.last()
+            for i in 0u64..count {
+                let c = level.cell(i, new)
+                let far = grid_cell(c.x * 2i32 - last.x, c.y * 2i32 - last.y, c.z * 2i32 - last.z).to_vec3().length() * 0.5f32
+                let even = (((c.x + new.x) | (c.y + new.y) | (c.z + new.z)) & 1i32) == 0i32
+                f.cells[start + i] = far.to_u8() | (if even { ONE_IN_EIGHT } else { 0u8 })
+            }
+        }
+        if !kept {
+            for i in start..start + count { f.samples[i] = 0u8 }
+        } else if new != old {
+            for y in 0i32..size.y {
+                for z in 0i32..size.z {
+                    for x in 0i32..size.x {
+                        let cell = new.add(grid_cell(x, y, z))
+                        let was = cell.sub(old)
+                        if was.x < 0i32 || was.y < 0i32 || was.z < 0i32 || was.x >= size.x || was.y >= size.y || was.z >= size.z {
+                            f.samples[start + level.slot(cell)] = 0u8
+                        }
+                    }
+                }
+            }
+        }
+        start += count
+    }
+    f.placed = true
+}
+
+/// Take every probe back to `samples`, if it holds more.
+pub fn ProbeGrids.wake_all(mut f: ProbeGrids, samples: u8) {
+    if samples < SAMPLES_DRIFT { f.woken = f.count().to_u32() }
+    let start = 0u64
+    for k in 0u64..3u64 {
+        let count = f.levels[k].dims[3].to_u64()
+        let to = f.levels[k].updates(samples)
+        let part = f.samples.slice_mut(start, start + count)
+        for n in mut part { n = std.num.min(n, to) }
+        start += count
+    }
+}
+
+/// Let resting probes follow cloud shadows that travelled so many metres
+/// since the last frame.
+pub fn ProbeGrids.slide(mut f: ProbeGrids, metres: f32) {
+    let all = REST_TURNS.to_f32()
+    for k in 0u64..3u64 {
+        let to = f.clouds[k][1]
+        let from = if to >= all { to - all } else { to }
+        f.clouds[k] = [from, from + pe_math.f32_min(metres / CLOUD_METRES[k], 1.0f32) * all]
+    }
+}
+
+/// Whether a level has probes within `margin` metres of a box, about.
+pub fn ProbeGrids.reaches(f: ProbeGrids, k: u64, lo: pe_math.Vec3, hi: pe_math.Vec3, margin: f32) -> bool {
+    let level = f.levels[k]
+    let (first, last) = (level.place(f.first[k]), level.place(f.first[k].add(level.last())))
+    let (a, b) = (less_by(lo, margin), more_by(hi, margin))
+    a.x <= last.x && a.y <= last.y && a.z <= last.z && b.x >= first.x && b.y >= first.y && b.z >= first.z
+}
+
+/// Restart the probes of a level within `margin` metres of a box.
+@overflow(wrap)
+pub fn ProbeGrids.wake(mut f: ProbeGrids, k: u64, lo: pe_math.Vec3, hi: pe_math.Vec3, margin: f32, samples: u8) {
+    let start = f.offset(k)
+    let level = f.levels[k]
+    let (base, size, first) = (level.base(), level.size(), f.first[k].add(level.moved))
+    let to_samples = level.updates(samples)
+    let from = whole_cell(ceiled(less_by(lo, margin).sub(base).div(level.step))).max(first).sub(first)
+    let to = whole_cell(floored(more_by(hi, margin).sub(base).div(level.step))).min(first.add(level.last())).sub(first)
+    if from.x > to.x || from.y > to.y || from.z > to.z { return }
+    // The square of the distance along each axis, and the part of the slot.
+    let (across, across_at) = axis_ways(from.x, to.x, first.x, level.moved.x, size.x, 1i32, level.step.x, base.x, lo.x, hi.x)
+    let (up, up_at) = axis_ways(from.y, to.y, first.y, level.moved.y, size.y, size.x * size.z, level.step.y, base.y, lo.y, hi.y)
+    let (along, along_at) = axis_ways(from.z, to.z, first.z, level.moved.z, size.z, size.x, level.step.z, base.z, lo.z, hi.z)
+    let reach = margin * margin
+    let woken = 0u32
+    let part = f.samples.slice_mut(start, start + level.dims[3].to_u64())
+    for y in from.y.to_u64()..to.y.to_u64() + 1u64 {
+        for z in from.z.to_u64()..to.z.to_u64() + 1u64 {
+            let d = up[y] + along[z]
+            if d > reach { continue }
+            let row = up_at[y] + along_at[z]
+            for x in from.x.to_u64()..to.x.to_u64() + 1u64 {
+                let at = row + across_at[x]
+                // Added up in the order x, y, z, whose rounding decides at the edge.
+                if part[at] > to_samples && across[x] + up[y] + along[z] <= reach {
+                    woken += 1u32
+                    part[at] = to_samples
+                }
+            }
+        }
+    }
+    f.woken += woken
+}
+
+/// For the cells `from..=to` of one axis, counted from the lowest: the square of the distance from
+/// `lo..hi`, and what they add to the slot.
+@overflow(wrap)
+priv fn axis_ways(from: i32, to: i32, first: i32, moved: i32, size: i32, stride: i32, step: f32, base: f32, lo: f32, hi: f32) -> ([f32; 24], [u64; 24]) {
+    let far = [0.0f32; 24]
+    let part = [0u64; 24]
+    for i in from.to_u64()..to.to_u64() + 1u64 {
+        let cell = first + i.to_i32()
+        let p = cell.to_f32() * step + base
+        let d = p - pe_math.f32_clamp(p, lo, hi)
+        far[i] = d * d
+        part[i] = (wrapped_cell(cell - moved, size) * stride).to_u64()
+    }
+    (far, part)
+}
+
+/// A bit for each slot of a level whose probe stands within one of these spheres. Leaves the list
+/// empty if there are none.
+pub fn ProbeGrids.shone_on(f: ProbeGrids, mut bits: Vec<u64>, k: u64, spheres: [pe_math.Vec4]) {
+    bits.clear()
+    if spheres.is_empty() { return }
+    let (level, first) = (f.levels[k], f.first[k])
+    for _ in 0u64..(level.dims[3].to_u64() + 63u64) / 64u64 { bits.push(0u64) }
+    let (low, last) = (level.place(first), level.last())
+    for s in spheres {
+        let (centre, square) = (s.truncate(), s.w * s.w)
+        // One cell more than the sphere needs, so that rounding leaves none out.
+        let from = whole_cell(floored(less_by(centre, s.w).sub(low).div(level.step))).max(grid_cell(0i32, 0i32, 0i32))
+        let to = whole_cell(ceiled(more_by(centre, s.w).sub(low).div(level.step))).min(last)
+        for y in from.y..to.y + 1i32 {
+            for z in from.z..to.z + 1i32 {
+                for x in from.x..to.x + 1i32 {
+                    let cell = first.add(grid_cell(x, y, z))
+                    if centre.distance_squared(level.place(cell)) < square {
+                        let slot = level.slot(cell)
+                        bits[slot / 64u64] |= 1u64 << (slot % 64u64)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Choose this frame's probes. `film` traces every probe with that many
+/// rays, as an offline frame has no budget and must not depend on what
+/// was drawn before it. Fine probes within the spheres of `bright` ask for
+/// four times the rays.
+/// Any other frame keeps to `limit` rays, or to `HURRIED_RAYS` times that. Probes that do not fit
+/// stay due, and go first by how near they are and how long they waited.
+@overflow(wrap)
+pub fn ProbeGrids.schedule(mut f: ProbeGrids, frame: u32, rays: u32, film: bool, bright: [pe_math.Vec4]) {
+    f.list.clear()
+    f.rays = rays
+    f.scheduled = 0u32
+    if film {
+        f.schedule_film(rays)
+        return
+    }
+    let new = 0u64
+    for n in f.samples { if n == 0u8 { new += 1u64 } }
+    let due = std.mem.take(mut f.due)
+    due.clear()
+    let shone = std.mem.take(mut f.shone)
+    f.shone_on(mut shone, 1u64, bright)
+    let extra = 0u32
+    let start = 0u64
+    for k in 0u64..3u64 {
+        let count = f.levels[k].dims[3].to_u64()
+        extra += f.gather_due(mut due, k, start, frame, new <= NEW_WITH_MORE_RAYS, shone.view_of()[..if k == 1u64 { shone.len() } else { 0u64 }])
+        start += count
+    }
+    f.shone = move shone
+    let limit = if f.hurry { f.limit * HURRIED_RAYS } else { f.limit }
+    let most = (limit / std.num.max(rays, 1u32)).to_u64()
+    if due.len() > most { f.queue(mut due, new > NEW_WITH_MORE_RAYS) }
+    // What the plain rays leave goes to those that asked for more.
+    let taken = std.num.min(due.len(), most)
+    let spare = (most - taken).to_u32() / 3u32
+    if extra > spare && due.len() <= most { f.queue(mut due, false) }
+    for v in due.view_of()[..taken] {
+        let more = (v >> 16u32) != 0u32 && spare > 0u32
+        if more { spare -= 1u32 }
+        f.take((v & 0xffffu32).to_u64(), if more { ENTRY_MORE } else { 0u32 })
+    }
+    for v in due.view_of()[taken..] {
+        let i = (v & 0xffffu32).to_u64()
+        f.waited[i] = std.num.min(f.waited[i].to_u32() + 1u32, 255u32).to_u8()
+        // The record of a probe that just entered belongs to another place.
+        if f.samples[i] == 0u8 && !f.void[i] {
+            f.void[i] = true
+            f.list.push(probe_entry(i.to_u32(), ENTRY_EMPTY, 0u32, 0u8))
+        }
+    }
+    f.due = move due
+}
+
+/// Add the probes of a level that are due, with a one in the high half if they ask for more
+/// rays. Answers with how many do. `new_ask` lets the new ones ask.
+@overflow(wrap)
+priv fn ProbeGrids.gather_due(f: ProbeGrids, mut due: Vec<u32>, k: u64, start: u64, frame: u32, new_ask: bool, shone: [u64]) -> u32 {
+    let level = f.levels[k]
+    let count = level.dims[3].to_u64()
+    let samples = f.samples.view_of()[start..start + count]
+    let waited = f.waited.view_of()[start..start + count]
+    let urgent = 0u32
+    for n in samples { if level.held(n) < SAMPLES_URGENT { urgent += 1u32 } }
+    let rest = level.updates(SAMPLES_REST)
+    let spread = std.num.max((urgent + level.most - 1u32) / level.most, 1u32)
+    let (from, to) = (f.clouds[k][0], f.clouds[k][1])
+    let extra = 0u32
+    let (width, first) = (level.dims[0], start.to_u32())
+    for at in 0u64..samples.len() {
+        let (n, i) = (samples[at], at.to_u32())
+        // Neighbours along every axis take their turns apart.
+        let turn = i + i / width * 3u32
+        let ready = if n == 0u8 {
+            true
+        } else if level.held(n) < SAMPLES_URGENT {
+            f.hurry || (turn + frame) % spread == 0u32
+        } else if n < rest {
+            f.hurry || (turn + frame) % level.pace == 0u32
+        } else {
+            let own = (turn % REST_TURNS).to_f32()
+            (turn + frame) % REST_TURNS == 0u32 || (own >= from && own < to) || own + REST_TURNS.to_f32() < to
+        }
+        if !ready && waited[at] == 0u8 { continue }
+        let wants = if n == 0u8 && new_ask { 1u32 }
+            else if at / 64u64 < shone.len() { ((shone[at / 64u64] >> (at % 64u64)) & 1u64).to_u32() }
+            else { 0u32 }
+        extra += wants
+        due.push((first + i) | (wants << 16u32))
+    }
+    extra
+}
+
+/// Update one probe with `rays` times its factor.
+@overflow(wrap)
+priv fn ProbeGrids.take(mut f: ProbeGrids, i: u64, factor: u32) {
+    let k = f.level_of(i)
+    let level = f.levels[k]
+    let before = f.samples[i]
+    let turn = if before == 0u8 { 0u8 } else { f.turns[i] + 1u8 }
+    f.turns[i] = turn
+    let (from, to) = (f.clouds[k][0], f.clouds[k][1])
+    let moving = to > from
+    let held = if moving { std.num.min(level.held(before), SAMPLES_REST) } else { level.named(before) }
+    let last = level.updates(SAMPLES_MOST) + (if moving { 0u8 } else { QUIET_TURNS + QUIET_EVERY * QUIET_STEPS })
+    let n = before + (if factor == ENTRY_MORE && before < SAMPLES_AROUND { 3u8 } else { 1u8 })
+    // Fewer updates than this since it entered: nothing has changed since.
+    if before <= SAMPLES_AROUND && n > SAMPLES_AROUND && turn <= SAMPLES_AROUND { n += level.hold }
+    f.samples[i] = std.num.min(n, last)
+    f.waited[i] = 0u8
+    f.void[i] = false
+    f.scheduled += if factor == ENTRY_MORE { f.rays * 4u32 } else { f.rays }
+    f.list.push(probe_entry(i.to_u32(), factor, held.to_u32(), turn))
+}
+
+priv fn ProbeGrids.schedule_film(mut f: ProbeGrids, rays: u32) {
+    let start = 0u64
+    for k in 0u64..3u64 {
+        let level = f.levels[k]
+        // Distant light varies slowly, and a film traces many rays.
+        let (factor, each) = if k == 2u64 && rays >= 48u32 { (ENTRY_FEWER, rays / 4u32) } else { (0u32, rays) }
+        for i in start..start + level.dims[3].to_u64() {
+            let n = f.samples[i]
+            let held = if n == 0u8 { 0u32 } else if n <= SAMPLES_AROUND { HELD_FILM_CHANGED } else { HELD_FILM }
+            let turn = if n == 0u8 { 0u8 } else { f.turns[i].wrapping_add(1u8) }
+            f.turns[i] = turn
+            f.samples[i] = level.updates(SAMPLES_REST)
+            f.scheduled += each
+            f.list.push(probe_entry(i.to_u32(), factor, held, turn))
+        }
+        start += level.dims[3].to_u64()
+    }
+    for v in mut f.waited { v = 0u8 }
+    for v in mut f.void { v = false }
+}
+
+/// Level of a record.
+@inline
+pub fn ProbeGrids.level_of(f: ProbeGrids, i: u64) -> u64 {
+    let coarse = f.levels[0].dims[3].to_u64()
+    if i < coarse { 0u64 } else if i < coarse + f.levels[1].dims[3].to_u64() { 1u64 } else { 2u64 }
+}
+
+/// Put probes in the order in which they get their rays: by cells from
+/// the centre of their grid, less a cell for every frame waited. Probes
+/// that hold most of their light stand behind those that changed. `cold`
+/// is a field that starts over. One in eight probes of the larger grids
+/// goes first there, so that every place has light from the first frame.
+@overflow(wrap)
+priv fn ProbeGrids.queue(mut f: ProbeGrids, mut due: Vec<u32>, cold: bool) {
+    let ends = [0u32; 380]
+    let rest = [f.levels[0].updates(SAMPLES_REST), f.levels[1].updates(SAMPLES_REST), f.levels[2].updates(SAMPLES_REST)]
+    let keys = std.mem.take(mut f.keys)
+    keys.clear()
+    for v in due {
+        let i = (v & 0xffffu32).to_u64()
+        let k = f.level_of(i)
+        let (n, cells) = (f.samples[i], f.cells[i])
+        let key = if cold && n == 0u8 && k != 1u64 && (cells & ONE_IN_EIGHT) != 0u8 {
+            if k == 0u64 { 1u64 } else { 0u64 }
+        } else {
+            let settled = (if f.levels[k].held(n) >= SAMPLES_URGENT { 6u64 } else { 0u64 }) + (if n >= rest[k] { 6u64 } else { 0u64 })
+            let entered = if n == 0u8 { ENTERED_AHEAD } else { 0u64 }
+            258u64 + ENTERED_AHEAD + (cells & 127u8).to_u64() + settled - entered - f.waited[i].to_u64()
+        }
+        ends[key] += 1u32
+        keys.push(key.to_u16())
+    }
+    let at = 0u32
+    for i in 0u64..QUEUE_STEPS {
+        let n = ends[i]
+        ends[i] = at
+        at += n
+    }
+    let order = std.mem.take(mut f.order)
+    order.clear()
+    order.append_copy(due)
+    for i in 0u64..due.len() {
+        let key = keys[i].to_u64()
+        order[ends[key].to_u64()] = due[i]
+        ends[key] += 1u32
+    }
+    std.mem.swap(mut due, mut order)
+    f.order = move order
+    f.keys = move keys
+}
+
+/// Update nothing, for a frozen field.
+pub fn ProbeGrids.hold(mut f: ProbeGrids) {
+    f.list.clear()
+    f.scheduled = 0u32
+}
+
+/// Whether a still should be drawn again, because its light has not come to rest.
+pub fn ProbeGrids.settling(f: ProbeGrids) -> bool { f.hurry && f.scheduled > 0u32 && f.awake() > 0u64 }
+
+/// Probes that have not come to rest.
+pub fn ProbeGrids.awake(f: ProbeGrids) -> u64 {
+    let awake = 0u64
+    let start = 0u64
+    for k in 0u64..3u64 {
+        let end = start + f.levels[k].dims[3].to_u64()
+        let rest = f.levels[k].updates(SAMPLES_REST)
+        for n in f.samples.view_of()[start..end] { if n < rest { awake += 1u64 } }
+        start = end
+    }
+    awake
+}
+
+/// A value that the whole field depends on, and the smallest change of it that matters.
+@derive(Copy, Eq, Show)
+pub struct Watched {
+    pub now: f32
+    pub least: f32
+}
+
+/// Values the whole field depends on, against those at the last restart. A
+/// slow change is never lost between frames, however small each step is.
+pub struct ProbeDrift { seen: Vec<f32> = Vec.new<f32>() }
+
+pub fn ProbeDrift.new() -> ProbeDrift { ProbeDrift {} }
+
+/// Answers with the samples to restart at, if any.
+pub fn ProbeDrift.check(mut d: ProbeDrift, now: [Watched]) -> Option<u8> {
+    let most = 0.0f32
+    if d.seen.len() == now.len() {
+        for i in 0u64..now.len() {
+            most = pe_math.f32_max(std.f32.abs(now[i].now - d.seen[i]) / pe_math.f32_max(now[i].least, 1.0e-6f32), most)
+        }
+    } else {
+        most = 3.40282347e38f32
+    }
+    if most < 1.0f32 { return .None }
+    d.seen.clear()
+    for v in now { d.seen.push(v.now) }
+    .Some(if most > 10.0f32 { SAMPLES_CHANGED } else { SAMPLES_DRIFT })
+}
