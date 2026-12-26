@@ -142,11 +142,18 @@ priv fn settle(mut r: Ring) {
     r.start_at(first)
 }
 
-priv fn overlaid(subject: [Vec<DVec2>], clip: [Vec<DVec2>], rule: overlay.Rule, fill: overlay.Fill, memory: Memory) -> Region {
+priv fn overlaid(subject: [Vec<DVec2>], clip: [Vec<DVec2>], rule: overlay.Rule, fill: overlay.Fill, memory: Memory) -> Region fails { kernel.Fault } {
     // Slivers thinner than the grid are rounding, not shape.
     let solid = |r: Ring| -> bool { r.len() >= 3 && std.f64.abs(r.area()) > r.perimeter() * memory.size * 2.0 }
+    let shapes = match try overlay.combine(subject, clip, rule, fill) {
+        .Ok(found) => found
+        .Err(_) => {
+            fail kernel.Fault.new("outline_tangled", "The edges of these outlines do not close to rings where they cross.")
+                .with_fix("move them a little, or join fewer of them at once")
+        }
+    }
     let areas: Vec<Area> = []
-    for shape in move overlay.combine(subject, clip, rule, fill) {
+    for shape in move shapes {
         let outer = Ring.empty()
         let holes: Vec<Ring> = []
         let is_outer = true
@@ -199,7 +206,7 @@ priv fn union(items: [Region]) -> Region fails { kernel.Fault } {
     // An outline winds once round what it holds and not at all round its holes, so a point is in one
     // of them where the sum is not zero. All go at once: one after another, a thousand holes would
     // be read a thousand times.
-    let out = overlaid(paths(items), [], .Subject, .NonZero, Memory.new(items))
+    let out = overlaid(paths(items), [], .Subject, .NonZero, Memory.new(items))?
     pinched(out)?
     out
 }
@@ -209,7 +216,7 @@ priv fn cut(from: Region, tools: [Region]) -> Region fails { kernel.Fault } {
     if !tools.is_empty() {
         let all: Vec<Region> = [from.clone()]
         for t in tools { all.push(t.clone()) }
-        out = overlaid(path(from), paths(tools), .Difference, .NonZero, Memory.new(all))
+        out = overlaid(path(from), paths(tools), .Difference, .NonZero, Memory.new(all))?
     }
     if out.areas.is_empty() { fail nothing("cut", " because the tools cover all of it", "make the tools smaller or move them") }
     pinched(out)?
@@ -220,7 +227,7 @@ priv fn intersect(items: [Region]) -> Region fails { kernel.Fault } {
     some_outline(items, "intersection")?
     let memory = Memory.new(items)
     let out = items[0].clone()
-    for i in 1..items.len() { out = overlaid(path(out), path(items[i]), .Intersect, .NonZero, memory) }
+    for i in 1..items.len() { out = overlaid(path(out), path(items[i]), .Intersect, .NonZero, memory)? }
     if out.areas.is_empty() { fail nothing("intersection", " because they do not overlap", "move them until they overlap") }
     pinched(out)?
     out
@@ -229,11 +236,11 @@ priv fn intersect(items: [Region]) -> Region fails { kernel.Fault } {
 /// Move every edge sideways. Loops that turn inside out wind the other way and are dropped, because
 /// only places that the outline winds around counter-clockwise count (Chen and McMains 2005,
 /// "Polygon Offsetting by Computing Winding Numbers").
-priv fn grown(from: Region, by: f64, round: bool, mut detail: Detail) -> Region {
+priv fn grown(from: Region, by: f64, round: bool, mut detail: Detail) -> Region fails { kernel.Fault } {
     let raw: Vec<Ring> = []
     for a in from.areas { for r in a.rings { raw.push(moved_ring(r, by, round, mut detail)) } }
     let all: Vec<Region> = [Region { areas: [Area { rings: move raw }] }]
-    overlaid(paths(all), [], .Subject, .Positive, Memory.new(all))
+    overlaid(paths(all), [], .Subject, .Positive, Memory.new(all))?
 }
 priv fn moved_ring(r: Ring, by: f64, round: bool, mut detail: Detail) -> Ring {
     let n = r.len()
@@ -276,13 +283,13 @@ priv fn moved_ring(r: Ring, by: f64, round: bool, mut detail: Detail) -> Ring {
 priv fn offset(from: Region, by: f64, round: bool, mut detail: Detail) -> Region fails { kernel.Fault } {
     finite("by", [by])?
     if by == 0.0 { return from.clone() }
-    let out = grown(from, by, round, mut detail)
+    let out = grown(from, by, round, mut detail)?
     if out.areas.is_empty() {
         // The largest inset that leaves something, by halving.
         let (least, most) = (0.0f64, std.f64.abs(by))
         for _ in 0u32..30 {
             let middle = (least + most) * 0.5
-            if grown(from, -middle, round, mut detail).areas.is_empty() { most = middle } else { least = middle }
+            if grown(from, -middle, round, mut detail)?.areas.is_empty() { most = middle } else { least = middle }
         }
         fail kernel.Fault.new("offset_too_big", "An offset of ${show(by)} leaves nothing. This outline vanishes at about ${show(-least)}.")
             .with_fix("`by: ${show(-std.f64.floor(least * 0.5 * 1.0e4) / 1.0e4)}`")

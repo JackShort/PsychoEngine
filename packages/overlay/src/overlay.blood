@@ -55,15 +55,24 @@ fn Grid.place(g: Grid, p: Point) -> DVec2 { DVec2.new(p.x.to_f64() * g.step + g.
 /// Combine two groups of closed rings. The result is a list of shapes. Each is a list of rings: an
 /// outside, which turns counter-clockwise, and its holes, which turn clockwise.
 @deterministic
-pub fn combine(subject: [Vec<DVec2>], clip: [Vec<DVec2>], rule: Rule, fill: Fill) -> Vec<Vec<Vec<DVec2>>> {
+pub fn combine(subject: [Vec<DVec2>], clip: [Vec<DVec2>], rule: Rule, fill: Fill) -> Vec<Vec<Vec<DVec2>>> fails { Tangled } {
     let grid = Grid.around(subject, clip)
     let segments: Vec<Segment> = []
     for ring in subject { add_ring(mut segments, [grid.point(p) for p in ring], Count { subject: 1, clip: 0 }) }
     for ring in clip { add_ring(mut segments, [grid.point(p) for p in ring], Count { subject: 0, clip: 1 }) }
     if segments.is_empty() { return [] }
     split(mut segments)
+    let shapes = try Graph.new(segments, fill, rule).shapes(rule)
+    let shapes = match shapes {
+        .Ok(found) => found
+        // Columns miss an end that lies on an upright edge between two of them. Bands miss nothing.
+        .Err(_) => {
+            split_by_bands(mut segments, 0)
+            Graph.new(segments, fill, rule).shapes(rule)?
+        }
+    }
     let out: Vec<Vec<Vec<DVec2>>> = []
-    for shape in Graph.new(segments, fill, rule).shapes(rule) {
+    for shape in shapes {
         let rings: Vec<Vec<DVec2>> = []
         for ring in shape.rings { rings.push([grid.place(p) for p in ring]) }
         out.push(move rings)

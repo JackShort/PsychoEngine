@@ -4,6 +4,10 @@
 /// Walks around the result: along the links from node to node until a ring closes.
 namespace overlay
 
+/// The links do not close to rings.
+@derive(Copy)
+pub struct Tangled {}
+
 /// An outside ring with the holes in it.
 struct Shape { rings: Vec<Vec<Point>> }
 
@@ -68,14 +72,15 @@ priv fn span(center: Point, a: Point, b: Point) -> i64 {
 }
 
 /// Walk one ring, beginning with `link`. An outside starts at the upper end of the link and a hole
-/// at the lower one.
+/// at the lower one. It cannot end if an edge was not split where another one meets it.
 @deterministic
-priv fn ring_from(g: Graph, link: u64, is_hole: bool, mut walked: Vec<bool>) -> Vec<Point> {
+priv fn ring_from(g: Graph, link: u64, is_hole: bool, mut walked: Vec<bool>) -> Vec<Point> fails { Tangled } {
     let first = g.links[link]
     let (start, node, last) = if is_hole { (first.edge.a, first.b, first.a) } else { (first.edge.b, first.a, first.b) }
     let ring: Vec<Point> = [start]
     walked[link] = true
     let i = link
+    let idle = 0u64
     while node != last {
         i = g.next(i, node, !is_hole, walked)
         let l = g.links[i]
@@ -86,6 +91,9 @@ priv fn ring_from(g: Graph, link: u64, is_hole: bool, mut walked: Vec<bool>) -> 
             ring.push(l.edge.b)
             node = l.a
         }
+        // Without a new link the walk soon goes in circles for ever.
+        if walked[i] { idle += 1 } else { idle = 0 }
+        if idle > 2 * walked.len() { fail Tangled {} }
         walked[i] = true
     }
     ring
@@ -93,7 +101,7 @@ priv fn ring_from(g: Graph, link: u64, is_hole: bool, mut walked: Vec<bool>) -> 
 
 /// All rings of the result: outsides counter-clockwise, each with its holes clockwise.
 @deterministic
-fn Graph.shapes(g: Graph, rule: Rule) -> Vec<Shape> {
+fn Graph.shapes(g: Graph, rule: Rule) -> Vec<Shape> fails { Tangled } {
     let out: Vec<Shape> = []
     let holes: Vec<Vec<Point>> = []
     let anchors: Vec<Owned> = []
@@ -107,7 +115,7 @@ fn Graph.shapes(g: Graph, rule: Rule) -> Vec<Shape> {
         }
         let start = g.highest(link, walked)
         let is_hole = rule.is_above(g.links[start].sides)
-        let ring = ring_from(g, start, is_hole, mut walked)
+        let ring = ring_from(g, start, is_hole, mut walked)?
         let changed = drop_middles(mut ring)
         if ring.len() < 3 {
             link += 1

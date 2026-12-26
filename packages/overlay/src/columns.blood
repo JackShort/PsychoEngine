@@ -4,6 +4,11 @@
 
 /// Finds edges that meet among very many: the plane is cut into columns, and only pieces of edges in
 /// the same column are compared.
+///
+/// An upright edge on the border between two columns belongs to the one on its right. An edge that
+/// comes from the left and stops there is in the other column, so that meeting is missed, just as in
+/// the original: which edges are split decides the points of the result. `combine` knows what to do
+/// when the outline does not close because of it.
 namespace overlay
 
 /// The part of an edge that lies in one column, with the box around that part.
@@ -17,21 +22,11 @@ struct Piece {
     high: i32
 }
 
-/// An upright edge on the border between two columns.
-@derive(Copy)
-struct Upright {
-    index: u64
-    x: i32
-    low: i32
-    high: i32
-}
-
 struct Columns {
     left: i32
     /// The width of a column as a power of two.
     power: i32
     pieces: Vec<Vec<Piece>>
-    uprights: Vec<Upright>
 }
 
 /// None if the edges are too narrow to be cut into columns.
@@ -46,7 +41,7 @@ fn Columns.new(segments: Vec<Segment>) -> Option<Columns> {
     let log = 63 - std.u64.leading_zeros(wide.to_u64()).to_i32()
     let power = if log > most { log - most } else { 1i32 }
     let count = ((right - left) >> power).to_u64() + 1
-    .Some(Columns { left, power, pieces: Vec.from_fn(count, |_: u64| -> Vec<Piece> { [] }), uprights: [] })
+    .Some(Columns { left, power, pieces: Vec.from_fn(count, |_: u64| -> Vec<Piece> { [] }) })
 }
 @inline @overflow(wrap) @deterministic
 fn Columns.of(c: Columns, x: i32) -> u64 { ((x - c.left) >> c.power).to_u64() }
@@ -59,7 +54,6 @@ fn Columns.add(mut c: Columns, index: u64, edge: Edge) {
     let (low, high) = edge.heights()
     let from = c.of(edge.a.x)
     if edge.a.x == edge.b.x {
-        if from > 0 && edge.a.x == c.start(from) { c.uprights.push(Upright { index, x: edge.a.x, low, high }) }
         c.pieces[from].push(Piece { index, edge, left: edge.a.x, right: edge.b.x, low, high })
         return
     }
@@ -117,7 +111,6 @@ priv fn split_by_columns(mut segments: Vec<Segment>) {
     while again && segments.len() > 2 {
         again = false
         marks.clear()
-        columns.uprights.clear()
         for i in 0..columns.pieces.len() { columns.pieces[i].clear() }
         for i in 0..segments.len() { columns.add(i, segments[i].edge) }
         for i in 0..columns.pieces.len() {
@@ -125,7 +118,6 @@ priv fn split_by_columns(mut segments: Vec<Segment>) {
             columns.pieces[i].sort_unstable_by(|a: Piece, b: Piece| -> Ordering { a.low.cmp(b.low) })
             if mark_pieces(columns.pieces[i], mut marks, radius_of(round)) { again = true }
         }
-        mark_uprights(columns, mut marks)
         if marks.is_empty() { return }
         apply(mut segments, mut marks)
         round += 1
@@ -165,29 +157,4 @@ priv fn mark_piece(a: Piece, b: Piece, mut marks: Vec<Mark>, radius: i64) -> boo
 fn Piece.is_near(p: Piece, at: Point, radius: i64) -> bool {
     let r = radius.to_i32()
     p.left - r <= at.x && at.x <= p.right + r && p.low - r <= at.y && at.y <= p.high + r
-}
-
-/// An upright edge on a border is kept in the column on its right. Of the ends that lie on it, only
-/// those of edges in that same column are found. One that comes from the left and stops at the border
-/// is not, exactly as in the original: which edges are split decides the points of the result.
-@deterministic
-priv fn mark_uprights(columns: Columns, mut marks: Vec<Mark>) {
-    let i = 0u64
-    while i < columns.uprights.len() {
-        let x = columns.uprights[i].x
-        let ends: Vec<Point> = []
-        let column = columns.of(x)
-        if column < columns.pieces.len() {
-            for p in columns.pieces[column] { if p.edge.b.x == x { ends.push(p.edge.b) } }
-        }
-        ends.sort_unstable()
-        while i < columns.uprights.len() && columns.uprights[i].x == x {
-            let u = columns.uprights[i]
-            i += 1
-            for k in ends.view_of().partition_point(|p: Point| -> bool { p.y <= u.low })..ends.len() {
-                if ends[k].y >= u.high { break }
-                marks.push(Mark { index: u.index, point: ends[k] })
-            }
-        }
-    }
 }

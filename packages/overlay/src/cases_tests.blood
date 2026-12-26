@@ -1,0 +1,305 @@
+/// Awkward outlines, made from a number, and what the original makes of them. The digests are of the
+/// bits of its results, for every rule and every way to fill.
+namespace overlay
+
+@derive(Copy)
+priv struct Random { state: u64 }
+@overflow(wrap)
+priv fn Random.next(mut r: Random) -> u64 {
+    r.state = r.state * 6364136223846793005 + 1442695040888963407
+    r.state >> 24
+}
+priv fn Random.below(mut r: Random, n: u64) -> u64 { r.next() % n }
+priv fn Random.unit(mut r: Random) -> f64 { r.next().to_f64() / 1099511627776.0 }
+priv fn Random.whole(mut r: Random, n: u64) -> f64 { r.below(n).to_f64() }
+
+priv fn lattice(mut r: Random, mut out: Vec<Vec<DVec2>>, rings: u64, points: u64, size: u64, step: f64) {
+    for _ in 0..rings {
+        let n = 3 + r.below(points)
+        let ring: Vec<DVec2> = []
+        for _ in 0..n {
+            let x = r.whole(size) * step
+            let y = r.whole(size) * step
+            ring.push(DVec2.new(x, y))
+        }
+        out.push(move ring)
+    }
+}
+priv fn ring_of(points: [[f64; 2]; 4]) -> Vec<DVec2> { [DVec2.new(p[0], p[1]) for p in points] }
+priv fn square(x: f64, y: f64, w: f64, h: f64, hole: bool) -> Vec<DVec2> {
+    if hole { ring_of([[x, y], [x, y + h], [x + w, y + h], [x + w, y]]) } else { ring_of([[x, y], [x + w, y], [x + w, y + h], [x, y + h]]) }
+}
+/// Its lowest corner often lies on the edge of another ring.
+priv fn diamond(x: f64, y: f64, d: f64, hole: bool) -> Vec<DVec2> {
+    if hole { ring_of([[x - d, y], [x, y + d], [x + d, y], [x, y - d]]) } else { ring_of([[x - d, y], [x, y - d], [x + d, y], [x, y + d]]) }
+}
+priv fn star(mut r: Random, x: f64, y: f64, n: u64, least: f64, most: f64, back: bool) -> Vec<DVec2> {
+    let ring: Vec<DVec2> = []
+    for i in 0..n {
+        let k = if back { n - 1 - i } else { i }
+        let (s, c) = pe_math.libm_sin_cos(k.to_f64() / n.to_f64() * 6.283185307179586)
+        let d = least + (most - least) * r.unit()
+        ring.push(DVec2.new(x + c * d, y + s * d))
+    }
+    ring
+}
+
+priv fn group(mut r: Random, kind: u64, mut out: Vec<Vec<DVec2>>) {
+    match kind {
+        // On a small lattice nearly everything touches
+        0 => {
+            let a = 1 + r.below(6)
+            let b = 1 + r.below(8)
+            let c = 2 + r.below(9)
+            lattice(mut r, mut out, a, b, c, 0.25)
+        }
+        1 => {
+            let rings = 1 + r.below(4)
+            for _ in 0..rings {
+                let ring: Vec<DVec2> = []
+                let n = 3 + r.below(40)
+                for _ in 0..n {
+                    let x = r.unit() * 2.0 - 1.0
+                    let y = r.unit() * 2.0 - 1.0
+                    ring.push(DVec2.new(x, y))
+                }
+                out.push(move ring)
+            }
+        }
+        // Squares in squares
+        2 => {
+            let rings = 1 + r.below(12)
+            for _ in 0..rings {
+                let x = r.whole(10)
+                let y = r.whole(10)
+                let w = r.whole(8) + 1.0
+                let h = r.whole(8) + 1.0
+                out.push(square(x, y, w, h, false))
+                if w > 2.0 && h > 2.0 {
+                    let hole = r.below(4) != 0
+                    out.push(square(x + 1.0, y + 1.0, w - 2.0, h - 2.0, hole))
+                }
+            }
+        }
+        // Slivers
+        3 => {
+            let rings = 1 + r.below(5)
+            for _ in 0..rings {
+                let thin = 1.0 / (1u64 << r.below(34)).to_f64()
+                let dx = r.unit() - 0.5
+                let dy = r.unit() - 0.5
+                let ring: Vec<DVec2> = []
+                let n = 3 + r.below(9)
+                for _ in 0..n {
+                    let t = r.unit() * 4.0 - 2.0
+                    let e = (r.unit() - 0.5) * thin
+                    ring.push(DVec2.new(dx * t - dy * e, dy * t + dx * e))
+                }
+                out.push(move ring)
+            }
+        }
+        // A long walk through itself
+        4 => {
+            let (x, y) = (0.0f64, 0.0f64)
+            let ring: Vec<DVec2> = []
+            let n = 100 + r.below(500)
+            for _ in 0..n {
+                x += r.unit() - 0.5
+                y += r.unit() - 0.5
+                ring.push(DVec2.new(x, y))
+            }
+            out.push(move ring)
+        }
+        // Rings with holes at very different sizes
+        5 => {
+            let size = 1.0 / 1024.0 * (1u64 << r.below(24)).to_f64()
+            let rings = 1 + r.below(8)
+            for _ in 0..rings {
+                let x = r.unit() * 6.0 * size
+                let y = r.unit() * 6.0 * size
+                let n = 3 + r.below(60)
+                out.push(star(mut r, x, y, n, size, size * 2.0, false))
+                if r.below(2) == 0 {
+                    let n = 3 + r.below(40)
+                    out.push(star(mut r, x, y, n, size * 0.3, size * 0.99, true))
+                }
+            }
+        }
+        // Many diamonds, holes with their lowest corner on edges, more than 32 shapes
+        6 => {
+            let rings = 60 + r.below(200)
+            for _ in 0..rings {
+                let x = r.whole(60)
+                let y = r.whole(60)
+                let d = r.whole(6) + 1.0
+                out.push(diamond(x, y, d, false))
+                if d > 1.0 { out.push(diamond(x, y, d - 1.0, true)) }
+            }
+        }
+        // Rings of nothing
+        7 => {
+            let rings = 1 + r.below(4)
+            for _ in 0..rings {
+                let ring: Vec<DVec2> = []
+                let px = r.whole(4)
+                let py = r.whole(4)
+                let n = r.below(9)
+                for _ in 0..n {
+                    if r.below(2) == 0 {
+                        px = r.whole(4)
+                        if r.below(2) != 0 { py = r.whole(4) }
+                    }
+                    ring.push(DVec2.new(px, py))
+                }
+                out.push(move ring)
+            }
+        }
+        // Thousands of small rings
+        8 => {
+            let rings = 350 + r.below(3000)
+            for _ in 0..rings {
+                let x = r.whole(700) * 0.5
+                let y = r.whole(700) * 0.5
+                if r.below(2) == 0 {
+                    let d = r.whole(8) + 1.0
+                    let hole = r.below(3) == 0
+                    out.push(diamond(x, y, d * 0.5, hole))
+                } else {
+                    let n = 3 + r.below(12)
+                    let back = r.below(4) == 0
+                    out.push(star(mut r, x, y, n, 0.5, 4.0, back))
+                }
+            }
+        }
+        // A plate with a grid of round holes, and islands in them
+        9 => {
+            let n = 2 + r.below(30)
+            out.push(square(0.0, 0.0, n.to_f64(), n.to_f64(), false))
+            for i in 0..n {
+                for k in 0..n {
+                    let (x, y) = (i.to_f64() + 0.5, k.to_f64() + 0.5)
+                    out.push(star(mut r, x, y, 12, 0.4, 0.4, true))
+                    if r.below(3) == 0 { out.push(star(mut r, x, y, 5, 0.1, 0.38, false)) }
+                }
+            }
+        }
+        // Tall and thin, wide and flat
+        10 => {
+            let (w, h) = if r.below(2) == 0 { (1000.0f64, 0.001f64) } else { (0.00001f64, 100.0f64) }
+            let rings = 1 + r.below(300)
+            for _ in 0..rings {
+                let ring: Vec<DVec2> = []
+                let x = r.unit() * w
+                let y = r.unit() * h
+                let n = 3 + r.below(5)
+                for _ in 0..n {
+                    let px = x + r.unit() * w * 0.05
+                    let py = y + r.unit() * h * 0.05
+                    ring.push(DVec2.new(px, py))
+                }
+                out.push(move ring)
+            }
+        }
+        // Upright and level edges on powers of two, for the borders between columns
+        _ => {
+            let rings = 200 + r.below(2500)
+            for _ in 0..rings {
+                let x = r.whole(1024)
+                let y = r.whole(1024)
+                let w = r.whole(32) + 1.0
+                let h = r.whole(32) + 1.0
+                let hole = r.below(3) == 0
+                out.push(square(x, y, w, h, hole))
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn case(kind: u64, seed: u64) -> (Vec<Vec<DVec2>>, Vec<Vec<DVec2>>) {
+    let r = Random { state: (kind * 1000003 + seed) * 0x9e37_79b9_7f4a_7c15 }
+    let _ = r.next()
+    let _ = r.next()
+    let subject: Vec<Vec<DVec2>> = []
+    let clip: Vec<Vec<DVec2>> = []
+    group(mut r, kind, mut subject)
+    group(mut r, kind, mut clip)
+    // Sometimes off the middle
+    if r.below(3) == 0 {
+        let x = r.unit() * 100.0
+        let y = r.unit() * 100.0
+        for i in 0..subject.len() { for k in 0..subject[i].len() { subject[i][k] = subject[i][k] + DVec2.new(x, y) } }
+        for i in 0..clip.len() { for k in 0..clip[i].len() { clip[i][k] = clip[i][k] + DVec2.new(x, y) } }
+    }
+    (move subject, move clip)
+}
+@overflow(wrap)
+priv fn fold(h: u64, x: u64) -> u64 { (h ^ x) * 1099511628211 }
+priv fn of_rings(h: u64, rings: [Vec<DVec2>]) -> u64 {
+    let out = fold(h, rings.len())
+    for r in rings {
+        out = fold(out, r.len())
+        for p in r { out = fold(fold(out, std.f64.to_bits(p.x)), std.f64.to_bits(p.y)) }
+    }
+    out
+}
+
+/// One digest over the results for the cases of a kind.
+priv fn digest(kind: u64, from: u64, to: u64) -> u64 {
+    let all = 14695981039346656037u64
+    for seed in from..to {
+        let (subject, clip) = case(kind, seed)
+        for rule in [Rule.Subject, Rule.Intersect, Rule.Difference] {
+            for fill in [Fill.NonZero, Fill.Positive] {
+                let out = (try combine(subject, clip, rule, fill)).ok() ?? []
+                let h = fold(14695981039346656037, out.len())
+                for s in out { h = of_rings(h, s) }
+                all = fold(all, h)
+            }
+        }
+    }
+    all
+}
+
+test "outlines on a small lattice, where nearly everything touches" { assert digest(0, 0, 300) == 0x50d3c3e7c2073a88 }
+test "outlines that cross themselves at random" { assert digest(1, 0, 6) == 0x66a595eb198e22d3 }
+test "squares in squares" { assert digest(2, 0, 300) == 0x60ce25d395759c63 }
+test "slivers" { assert digest(3, 3, 6) == 0x35bd591c3c20c65e }
+test "a long walk through itself" { assert digest(4, 0, 6) == 0x17c866b44051d7e6 }
+test "rings with holes, from very small to very large" { assert digest(5, 0, 60) == 0x5f338a05c746fa36 }
+test "holes that begin on an edge of another ring" { assert digest(6, 0, 6) == 0x8138b0ea6cc2fead }
+test "rings of nothing" { assert digest(7, 0, 300) == 0x28ace7de43068418 }
+test "thousands of small rings, enough for bands and for columns" { assert digest(8, 0, 5) == 0xe7330e4dbc8f41a1 }
+test "a plate with many holes and islands in them" { assert digest(9, 0, 6) == 0x43acd6668ad60d2f }
+test "outlines far wider than high and far higher than wide" { assert digest(10, 0, 5) == 0xcca4b2481afb861b }
+test "upright and level edges, also on the borders of columns" { assert digest(11, 0, 6) == 0xcf0cbe5cd4885ccb }
+
+// The original never ends here: an edge that stops at an upright one on the border of two columns
+// does not split it, and its walk goes in circles. So the area is counted square by square.
+test "columns that miss a meeting do not end in a walk without end" {
+    let (subject, clip) = case(11, 260)
+    let low = DVec2.splat(1.0e9)
+    for ring in subject { for p in ring { low = DVec2.new(std.f64.min(low.x, p.x), std.f64.min(low.y, p.y)) } }
+    let wide = 1100u64
+    let times: Vec<i32> = Vec.filled(wide * wide, 0)
+    for ring in subject {
+        // The two corners across from each other, and the way around.
+        let (a, b) = (ring[0] - low, ring[2] - low)
+        let by: i32 = if ring[1].x == ring[0].x { -1 } else { 1 }
+        for y in std.f64.round(a.y).to_u64()..std.f64.round(b.y).to_u64() {
+            for x in std.f64.round(a.x).to_u64()..std.f64.round(b.x).to_u64() { times[y * wide + x] += by }
+        }
+    }
+    let (any, more) = (0.0f64, 0.0f64)
+    for t in times {
+        if t != 0 { any += 1.0 }
+        if t > 0 { more += 1.0 }
+    }
+    for (fill, want) in [(Fill.NonZero, any), (Fill.Positive, more)] {
+        let sum = 0.0
+        for shape in combine(subject, clip, .Subject, fill)? {
+            for r in shape { for i in 0..r.len() { let (p, q) = (r[i] - low, r[(i + 1) % r.len()] - low); sum += (p.x * q.y - p.y * q.x) * 0.5 } }
+        }
+        assert std.f64.abs(sum - want) < 1.0e-6 * std.f64.max(want, 1.0)
+    }
+}
