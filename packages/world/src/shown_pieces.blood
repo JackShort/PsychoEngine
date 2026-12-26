@@ -1,0 +1,90 @@
+/// What a picture keeps of a broken model, so that the next one costs only what moved since.
+namespace world
+
+/// Notes that a plugin leaves for a joint. Any other number stands for what its matrix was made of, and
+/// the same number again means the same matrix.
+///
+/// The piece is where the model has it.
+pub const PIECE_HOME: u64 = 1u64
+/// Nothing shows, the matrix has only zeros.
+pub const PIECE_HIDDEN: u64 = 2u64
+/// It is somewhere else at every moment.
+pub const PIECE_MOVES: u64 = 3u64
+
+/// The pieces of one broken model, kept by whoever draws it and filled by `Run.pieces_into`
+pub struct ShownPieces {
+    /// The `pieces_version` that it shows. 0 while the model is whole.
+    pub version: u64
+    /// One matrix for each joint, in the space of the model. One of zeros shows nothing.
+    pub joints: Vec<pe_math.Mat4>
+    /// The joints that the last call wrote, in rising order. All others are as they were.
+    pub changed: Vec<u32>
+    /// It stays like this until the entity is among those that a tick touched (`Poses.touch`), so until
+    /// then nobody has to ask.
+    pub still: bool
+    priv notes: Vec<u64>
+    priv next: Vec<u64>
+}
+
+pub fn ShownPieces.new() -> ShownPieces {
+    ShownPieces {
+        version: 0u64
+        joints: Vec.new<pe_math.Mat4>()
+        changed: Vec.new<u32>()
+        still: true
+        notes: Vec.new<u64>()
+        next: Vec.new<u64>()
+    }
+}
+
+/// The model is whole.
+pub fn ShownPieces.clear(mut p: ShownPieces) {
+    p.version = 0u64
+    p.joints.clear()
+    p.changed.clear()
+    p.still = true
+    p.notes.clear()
+}
+
+/// Lets the next call write everything. For a run that went somewhere else than to the next tick,
+/// because the numbers of its versions can come a second time.
+pub fn ShownPieces.forget(mut p: ShownPieces) {
+    p.version = 0xffff_ffff_ffff_ffffu64
+    p.still = false
+    p.notes.clear()
+}
+
+// --- For the plugin that fills it: `begin`, then `wants` for each joint that is not at home, `finish`
+
+pub fn ShownPieces.begin(mut p: ShownPieces, joints: u64) {
+    p.changed.clear()
+    p.next.clear()
+    for _ in 0u64..joints { p.next.push(PIECE_HOME) }
+    if p.notes.len() == joints { return }
+    p.notes.clear()
+    p.joints.clear()
+    for _ in 0u64..joints {
+        p.notes.push(0u64)
+        p.joints.push(pe_math.Mat4.identity())
+    }
+}
+
+/// Whether the plugin has to write this joint's matrix. Of two notes for one joint the later counts.
+pub fn ShownPieces.wants(mut p: ShownPieces, joint: u64, note: u64) -> bool {
+    let again = p.next[joint] != PIECE_HOME
+    p.next[joint] = note
+    again || note == PIECE_MOVES || p.notes[joint] != note
+}
+
+/// `home` is the matrix of all joints for which `wants` was not called.
+pub fn ShownPieces.finish(mut p: ShownPieces, version: u64, still: bool, home: pe_math.Mat4) {
+    for i in 0u64..p.next.len() {
+        let note = p.next[i]
+        if note != PIECE_MOVES && note == p.notes[i] { continue }
+        if note == PIECE_HOME { p.joints[i] = home }
+        p.changed.push(i.to_u32())
+    }
+    std.mem.swap(mut p.notes, mut p.next)
+    p.version = version
+    p.still = still
+}

@@ -181,7 +181,7 @@ test "a tower of a project comes down in the world as on main" {
 test "a building breaks when a piece is worn out, and a repair makes it whole" {
     let r = Ruin.of(one_ruin(), DRY)?
     r.pass(1u32)?
-    assert world.PluginServices.pieces(r.state, "house0", 1.0f32) is .None
+    assert pieces_of_ruin(r.state, "house0", 1.0f32) is .None
     assert world.PluginServices.pieces_version(r.state, "nobody", 1.0f32) is .None
     // Too weak for any piece
     assert r.tell(2u32, "strike", r#"{"point":[104.1,7.7,56.3],"radius":4.1,"damage":1}"#)?.contains("\"affected\":1")
@@ -189,9 +189,9 @@ test "a building breaks when a piece is worn out, and a repair makes it whole" {
     assert r.ask("condition", r#"{"target":"house0"}"#)?.contains("\"broken\":false")
 
     let _ = r.tell(3u32, "strike", r#"{"point":[104.1,7.7,56.3],"radius":4.1,"damage":71}"#)?
-    let .Some(joints) = world.PluginServices.pieces(r.state, "house0", 0.5f32) else { assert false; return }
+    let .Some(shown) = pieces_of_ruin(r.state, "house0", 0.5f32) else { assert false; return }
     // One for each piece and one for each heap, which has nothing in it yet
-    assert joints.len() == 114u64 && mat4_is_zero(joints[112u64])
+    assert shown.joints.len() == 114u64 && shown.joints[112u64] == mat4_zero()
     let first = world.PluginServices.pieces_version(r.state, "house0", 0.0f32)
     assert first is .Some(_) && first != world.PluginServices.pieces_version(r.state, "house0", 0.5f32)
     r.pass(3u32)?
@@ -202,7 +202,7 @@ test "a building breaks when a piece is worn out, and a repair makes it whole" {
     assert r.tell(4u32, "repair", r#"{"target":"house0"}"#)?.contains("\"accepted\":true")
     r.poses.finish_tick()
     assert r.poses.changed().len() == 1u64
-    assert world.PluginServices.pieces(r.state, "house0", 1.0f32) is .None
+    assert pieces_of_ruin(r.state, "house0", 1.0f32) is .None
     assert r.physics.body_ref("house0") is .None
 }
 
@@ -386,8 +386,8 @@ impl world.PluginServices for OneRuin {
         match s.ruin { .Some(state) => world.PluginServices.pieces_version(state, entity, alpha), .None => .None }
     }
 
-    fn pieces(s: OneRuin, entity: str, alpha: f32) -> Option<Vec<pe_math.Mat4>> {
-        match s.ruin { .Some(state) => world.PluginServices.pieces(state, entity, alpha), .None => .None }
+    fn pieces_into(s: OneRuin, entity: str, alpha: f32, mut out: world.ShownPieces) -> bool {
+        match s.ruin { .Some(state) => world.PluginServices.pieces_into(state, entity, alpha, mut out), .None => false }
     }
 }
 
@@ -516,12 +516,14 @@ test "a game breaks a tower by a script, and going back mends it" {
             if at == tick { assert "$tick ${mark_of_run(run)}" == "$tick $mark" }
         }
     }
-    let .Some(joints) = run.pieces("house0", 1.0f32) else { assert false; return }
-    assert run.is_broken("house0") && joints.len() == 114u64
+    let shown = world.ShownPieces.new()
+    assert run.pieces_into("house0", 1.0f32, mut shown)
+    assert run.is_broken("house0") && shown.joints.len() == 114u64
 
     // Before the first blow it is whole.
     assert run.seek(5u32) is .Ok(_)
     assert mark_of_run(run) == "44ff62db2c0179dd" && !run.is_broken("house0")
+    assert !run.pieces_into("house0", 1.0f32, mut shown) && shown.joints.is_empty()
     let .Some(state) = run.plugins.ruin else { assert false; return }
     assert state.models.defs.len() == 1u64
     // The way back goes on from the state that was kept at tick 120, and falls as it did.

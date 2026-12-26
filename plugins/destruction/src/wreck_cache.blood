@@ -225,69 +225,52 @@ pub fn CacheTrack.frame_at(tr: CacheTrack, tick_f: f32) -> Option<(u64, f32)> {
     .Some((if lo > 0u64 { lo - 1u64 } else { 0u64 }, sub))
 }
 
-@deterministic
-pub fn CacheTrack.joints(tr: CacheTrack, t: WreckTable, tick_f: f32) -> (bool, Vec<pe_math.Mat4>) {
-    let .Some((idx0, sub)) = tr.frame_at(tick_f) else { return (false, Vec.new<pe_math.Mat4>()) }
-    let f0 = tr.frames[idx0]
-    if !f0.broken { return (false, Vec.new<pe_math.Mat4>()) }
-    let t0 = tr.tick_at(tick_f)
-    let has_f1 = (idx0 + 1u64) < tr.frames.len() && tr.frames[idx0 + 1u64].tick == t0.saturating_add(1u32)
-    let idx1 = if has_f1 { idx0 + 1u64 } else { idx0 }
-    let f1 = tr.frames[idx1]
+/// Writes what differs from the picture before. False if the track shows the entity whole at that time.
+priv fn CacheTrack.show(tr: CacheTrack, t: WreckTable, tick_f: f32, version: u64, still: bool, mut out: world.ShownPieces) -> bool {
+    let .Some((place, sub)) = tr.frame_at(tick_f) else { return false }
+    let f0 = tr.frames[place]
+    if !f0.broken { return false }
+    if version == out.version {
+        out.changed.clear()
+        out.still = still
+        return true
+    }
+    let has_next = (place + 1u64) < tr.frames.len() && tr.frames[place + 1u64].tick == tr.tick_at(tick_f).saturating_add(1u32)
+    let f1 = tr.frames[if has_next { place + 1u64 } else { place }]
+    let between = has_next && sub > 1.0e-5f32
 
-    let total = t.parts.len() + t.mounds.len()
-    let own = Vec.with_capacity<pe_math.Mat4>(total)
-    for _ in 0u64..total { own.push(pe_math.Mat4.identity()) }
-    for mi in 0u64..f0.moved.len() {
-        let e = f0.moved[mi]
-        let m = if sub > 1.0e-5f32 && has_f1 {
-            match motion_map_get(f1.moved.view_of(), e.part) {
-                .Some(m1) => e.motion.mix(m1, sub)
-                .None => e.motion.mix(e.motion, 0.0f32)
-            }
+    out.begin(t.parts.len() + t.mounds.len())
+    for i in 0u64..f0.moved.len() {
+        let e = f0.moved[i]
+        let part = e.part.to_u64()
+        if between && motion_map_get(f1.moved.view_of(), e.part) is .Some(to) && to != e.motion {
+            if out.wants(part, world.PIECE_MOVES) { out.joints[part] = t.placed(e.motion.mix(to, sub)) }
         } else {
-            e.motion.mix(e.motion, 0.0f32)
+            t.show_lying(mut out, part, e.motion)
         }
-        own[e.part.to_u64()] = m
     }
-    for ci in 0u64..f0.crumbling.len() {
-        let ce = f0.crumbling[ci]
-        let part = t.parts[ce.part.to_u64()]
-        let size = pe_math.f32_clamp((ce.left.to_f32() - sub) / WRECK_CRUMBLE_TICKS.to_f32(), 0.02f32, 1.0f32)
-        let foot = pe_math.Vec3.new(part.center[0u64], part.center[1u64] - part.half[1u64], part.center[2u64])
-        let nfoot = pe_math.Vec3.new(-foot.x, -foot.y, -foot.z)
-        let sc = pe_math.Mat4.from_scale(pe_math.Vec3.new(0.5f32 + 0.5f32 * size, size, 0.5f32 + 0.5f32 * size))
-        let shrink = pe_math.Mat4.from_translation(foot).mul_mat4(sc).mul_mat4(pe_math.Mat4.from_translation(nfoot))
-        own[ce.part.to_u64()] = ce.motion.mix(ce.motion, 0.0f32).mul_mat4(shrink)
+    for i in 0u64..f0.crumbling.len() {
+        let e = f0.crumbling[i]
+        t.show_crumbling(mut out, e.part.to_u64(), e.motion, e.left.to_f32() - sub)
     }
-    for gi in 0u64..f0.gone.len() { own[f0.gone[gi].to_u64()] = mat4_zero() }
-    let h0 = Vec.with_capacity<f32>(t.mounds.len())
-    let h1 = Vec.with_capacity<f32>(t.mounds.len())
-    for _ in 0u64..t.mounds.len() { h0.push(0.0f32); h1.push(0.0f32) }
-    for hi0 in 0u64..f0.heaps.len() { h0[f0.heaps[hi0].mound.to_u64()] = f0.heaps[hi0].height }
-    for hi1 in 0u64..f1.heaps.len() { h1[f1.heaps[hi1].mound.to_u64()] = f1.heaps[hi1].height }
+    for i in 0u64..f0.gone.len() {
+        let part = f0.gone[i].to_u64()
+        if out.wants(part, world.PIECE_HIDDEN) { out.joints[part] = mat4_zero() }
+    }
     for i in 0u64..t.mounds.len() {
-        let full = h0[i] + (h1[i] - h0[i]) * sub
-        if full <= 0.0f32 {
-            own[t.parts.len() + i] = mat4_zero()
-        } else {
-            let m = t.mounds[i]
-            let wide = 0.4f32 + 0.6f32 * std.f32.sqrt(full)
-            let atv = pe_math.Vec3.from_array(m.at)
-            let natv = pe_math.Vec3.new(-atv.x, -atv.y, -atv.z)
-            own[t.parts.len() + i] = pe_math.Mat4.from_translation(atv)
-                .mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.new(wide, full, wide)))
-                .mul_mat4(pe_math.Mat4.from_translation(natv))
-        }
+        let from = f0.height_of(i)
+        t.show_heap(mut out, i, from + (f1.height_of(i) - from) * sub)
     }
-    if t.place is .Some(pair) {
-        let pl = pair[0u64]
-        let bk = pair[1u64]
-        for i in 0u64..own.len() {
-            if !mat4_is_zero(own[i]) { own[i] = bk.mul_mat4(own[i]).mul_mat4(pl) }
-        }
+    out.finish(version, still, t.placed(pe_math.Mat4.identity()))
+    true
+}
+
+priv fn CacheFrame.height_of(f: CacheFrame, mound: u64) -> f32 {
+    let height: f32 = 0.0f32
+    for i in 0u64..f.heaps.len() {
+        if f.heaps[i].mound.to_u64() == mound { height = f.heaps[i].height }
     }
-    (true, move own)
+    height
 }
 
 pub struct CacheRecorder {
@@ -622,26 +605,24 @@ pub fn Wrecks.tick_caches<P: WreckStands, G: WreckLand>(mut w: Wrecks, models: W
     }
 }
 
-/// What of its track it shows between two ticks, and the number of that picture.
+priv fn CachePlayback.stands_still(pb: CachePlayback) -> bool { std.f32.abs(pb.tick_f - pb.prev_tick_f) <= 1.0e-6f32 }
+
+/// What of its track it shows between two ticks, and the number of that picture. Bit 31 tells it from
+/// the numbers of a fall.
 priv fn CachePlayback.time(pb: CachePlayback, alpha: f32) -> (f32, u64) {
-    let high = pb.version.to_u64() << 32u64
-    if std.f32.abs(pb.tick_f - pb.prev_tick_f) <= 1.0e-6f32 { return (pb.tick_f, high | 1u64) }
+    let high = (pb.version.to_u64() << 32u64) | 0x8000_0000u64
+    if pb.stands_still() { return (pb.tick_f, high | 1u64) }
     let at = pb.prev_tick_f + (pb.tick_f - pb.prev_tick_f) * alpha
     (at, high | std.f32.to_bits(at).to_u64() | 1u64)
 }
 
-/// `.None` if no track plays on the entity. The inner one is for a track that shows it whole.
-pub fn Wrecks.playback_pieces(w: Wrecks, models: WreckModels, entity: str, alpha: f32) -> Option<Option<WreckPieces>> {
-    let .Some(pb) = w.playbacks.get_view(entity) else { return .None }
-    let .Some(def) = models.defs.get_view(entity) else { return .None }
-    let .Some(tr) = w.caches.get_view(pb.name) else { return .None }
+/// False if the track shows the entity whole.
+fn CachePlayback.show(pb: CachePlayback, tr: CacheTrack, t: WreckTable, alpha: f32, mut out: world.ShownPieces) -> bool {
     let (at, version) = pb.time(alpha)
-    let (broken, joints) = tr.joints(def.table, at)
-    if !broken { return .Some(.None) }
-    .Some(.Some(WreckPieces { version, joints: move joints }))
+    tr.show(t, at, version, pb.stands_still(), mut out)
 }
 
-/// The number that `playback_pieces` gives, without the pieces
+/// `.None` if no track plays on the entity. The inner one is for a track that shows it whole.
 pub fn Wrecks.playback_version(w: Wrecks, models: WreckModels, entity: str, alpha: f32) -> Option<Option<u64>> {
     let .Some(pb) = w.playbacks.get_view(entity) else { return .None }
     if !models.defs.contains(entity) { return .None }
@@ -824,6 +805,7 @@ priv fn wreck_from_json(v: std.json.Value) -> Wreck fails { DestructionError } {
         heaps: move heaps
         next: jget_u32(v, "next") ?? 1u32
         version: jget_u32(v, "version") ?? 0u32
+        seen: jget_u32(v, "version") ?? 0u32
         broken: jget_bool(v, "broken") ?? false
         falling: jget_bool(v, "falling") ?? false
         unsure: jget_bool(v, "unsure") ?? false
