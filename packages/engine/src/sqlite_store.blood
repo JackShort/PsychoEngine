@@ -659,7 +659,7 @@ priv fn open_with(
         }
         let mem = ProjectStore.open_in_memory(root, proj, actor)
         mem.checkout_files = on_disk.clone_map()
-        write_store(handle, mem, true)?
+        write_store(handle, mem, true, "")?
         return .Ok(SqliteProjectStore {
             root: root.clone()
             db_path: db_path.clone()
@@ -850,24 +850,29 @@ priv fn take_changed_files(
         st.checkout_revision = rev.id.clone()
     }
     st.checkout_files = on_disk.clone_map()
-    write_store(handle, st, true)?
+    write_store(handle, st, true, "")?
     .Ok(StoreNotice { code: "files_imported", message, paths: changed.clone() })
 }
 
 /// Saves what has changed in `st` since the last save, in one transaction, and with `files_read` what
 /// the project's files are. Does nothing if nothing has changed, so a program that only looks does not
 /// count as one that has saved.
+///
+/// `more` are statements for tables that `st` does not know. They are saved with it or not at all.
+/// Alone they do not count as a save.
 priv fn write_store(
     handle: u64,
     st: ProjectStore,
     files_read: bool,
+    more: str,
 ) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
     let from = parse_u64_or(run_sql(handle, "SELECT changes FROM temp.seen;")?, 0u64)
     if from > st.changed.len() {
         return .Err(EngineFault.new("not_saved", "The change is not saved: this is an older state than the one that was saved last."))
     }
-    if !files_read && from == st.changed.len() { return .Ok(()) }
-    let sql = save_script(st, from, files_read)?
+    let unchanged = !files_read && from == st.changed.len()
+    if unchanged && more.len() == 0u64 { return .Ok(()) }
+    let sql = if unchanged { "BEGIN IMMEDIATE;\n${more}COMMIT;\n" } else { save_script(st, from, files_read, more)? }
     match pe.ffi.sqlite.run(handle, sql) {
         .Ok(_) => .Ok(())
         .Err(e) => {
@@ -884,23 +889,20 @@ fn save_script(
     st: ProjectStore,
     from: u64,
     files_read: bool,
+    more: str,
 ) -> Result<str, EngineFault> {
     let sql = std.bytes.Bytes.with_capacity(4096u64)
     sql.push_str("BEGIN IMMEDIATE;\n${COUNT_SAVE_SQL}, changes=${st.changed.len()};\nPRAGMA defer_foreign_keys=ON;\n")
     append_changes(mut sql, st, from)?
     if files_read { append_checkout(mut sql, st) }
+    sql.push_str(more)
     sql.push_str("COMMIT;\n")
     .Ok(sql.into_str_lossy())
 }
 
 /// Saves the current state. After an error it is only in memory.
 pub fn SqliteProjectStore.sync_store(db: SqliteProjectStore) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
-    write_store(db.handle, db.store, false)
-}
-
-/// Saves the store of an `EngineService` that this database was opened for.
-pub fn SqliteProjectStore.sync_from_external(db: SqliteProjectStore, st: ProjectStore) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
-    write_store(db.handle, st, false)
+    write_store(db.handle, db.store, false, "")
 }
 
 /// Closes the database. Everything after that is an error.
