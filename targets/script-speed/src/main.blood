@@ -1,0 +1,88 @@
+/// Runs small games with many actors and prints the time of a tick: `script-speed [actors] [moved]`.
+namespace script_speed
+
+const HEAD: str = "@derive(std.Json)\npub struct State { who: Vec<pe.Id> = [], units: Vec<Unit> = [] }\n@derive(std.Json)\npub struct Unit { hp: f32, at: [f32; 3], kind: u32 }\npub fn step(mut s: State, mut f: pe.Frame) {\n    if s.who.len() == 0u64 {\n        for i in 0u64..MOVEDu64 {\n            s.who.push(f.actor(i))\n            s.units.push(Unit { hp: 1.0f32, at: [0.0f32, 0.0f32, 0.0f32], kind: 0u32 })\n        }\n    }\nBODY}\n"
+const TEN: str = "{\"version\":1,\"behaviors\":{\"walk\":{\"script\":\"walk\",\"batch\":BATCH,\"budget\":100000,\"read\":[\"Transform\"],\"write\":[\"Transform\"]}}}"
+const WALK: str = "@derive(std.Json)\npub struct State { n: u32 = 0u32 }\n"
+
+/// A game for the measurement: its name, what the project says, and its files.
+struct Case { name: str, settings: str, files: Vec<pe_script.GameFile>, bound: bool }
+
+fn world_step(moved: u64, body: str) -> pe_script.GameFile { pe_script.GameFile { name: "game", text: HEAD.replace("MOVED", "${moved}").replace("BODY", body) } }
+fn cases(moved: u64) -> Vec<Case> {
+    let idle = pe_script.GameFile { name: "game", text: "pub fn step(mut s: pe.Plain, mut f: pe.Frame) {}\n" }
+    let one = "{\"version\":1}"
+    [
+        Case { name: "nothing", settings: one.clone(), files: [idle.clone()], bound: false }
+        Case { name: "the world reads poses", settings: one.clone(), files: [world_step(moved, "    for i in 0u64..s.who.len() { s.units[i].at = f.pose(s.who[i]).translation }\n")], bound: false }
+        Case { name: "the world moves actors", settings: one.clone(), files: [world_step(moved, "    for id in s.who {\n        let p = f.pose(id)\n        f.set_translation(id, [p.translation[0] + 0.01f32, p.translation[1], p.translation[2]])\n    }\n")], bound: false }
+        Case { name: "the same by name", settings: one.clone(), files: [world_step(moved, "    for i in 0u64..s.who.len() {\n        let name = \"unit_$${i}\"\n        let p = f.pose(name)\n        f.set_translation(name, [p.translation[0] + 0.01f32, p.translation[1], p.translation[2]])\n    }\n")], bound: false }
+        Case {
+            name: "a behavior moves each", settings: TEN.replace("BATCH", "false"), bound: true
+            files: [idle.clone(), pe_script.GameFile { name: "walk", text: "${WALK}pub fn on_tick(mut me: pe.Own<State, pe.Plain>, mut f: pe.Frame) {\n    me.state.n += 1u32\n    let id = f.me()\n    let p = f.pose(id)\n    f.set_translation(id, [p.translation[0] + 0.01f32, p.translation[1], p.translation[2]])\n}\n" }]
+        }
+        Case {
+            name: "a behavior moves all", settings: TEN.replace("BATCH", "true"), bound: true
+            files: [idle.clone(), pe_script.GameFile { name: "walk", text: "${WALK}pub fn on_batch(mut all: Vec<pe.Own<State, pe.Plain>>, mut f: pe.Frame) {\n    for i in 0u64..all.len() {\n        f.speak_for(all[i].owner)\n        all[i].state.n += 1u32\n        let id = f.me()\n        let p = f.pose(id)\n        f.set_translation(id, [p.translation[0] + 0.01f32, p.translation[1], p.translation[2]])\n    }\n}\n" }]
+        }
+    ]
+}
+
+fn plan(c: Case, actors: u64, moved: u64) -> Result<world.ScriptPlan, str> {
+    let list: Vec<world.ScriptActor> = Vec.with_capacity(actors)
+    for i in 0u64..actors {
+        let a = world.ScriptActor.of("unit_${i}")
+        a.pose.translation = [i.to_f32(), 0.0f32, 0.0f32]
+        if c.bound && i < moved { let _ = a.bindings.insert("walk", world.ScriptBinding.of("walk")) }
+        list.push(move a)
+    }
+    let most = world.ResolvedSimulationBudgets { sdk_slots: world.UNLIMITED_COUNT, receiving_actors: world.UNLIMITED_COUNT, actor_changes: world.UNLIMITED_COUNT }
+    world.ScriptPlan.new("speed", world.ScriptConfig.parse(c.settings)?, list, most)
+}
+
+/// The median of what a tick takes in the scripts, from what they see to the checked changes.
+fn measure(c: Case, actors: u64, moved: u64) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, pe_script.GameDlRaw, std.Unsafe } {
+    let cache = std.sys.Env.var("PE_SCRIPT_TEST_CACHE") ?? "/tmp/pe-script-speed"
+    let made = pe_script.compile_game(pe_script.CompileOptions.default(cache, "speed ${c.name}", ""), pe_script.GameScripts.of(world.ScriptConfig.parse(c.settings)?, c.files))?
+    let library = pe_script.GameLibrary.load(made.path)?
+    let p = plan(c, actors, moved)?
+    let s = world.ScriptStage.start<pe_script.GameLibrary>(move p, move library, 7u32)?
+    if s.advance(30u32) is .Some(e) { return .Err(e.clone()) }
+    let steps: Vec<u64> = []
+    let stage = world.StageWorld.new()
+    let changed = 0u64
+    for _ in 0u32..400u32 {
+        s.seen.tick += 1u32
+        let world = std.mem.replace(mut stage, world.StageWorld.new())
+        let start = std.sys.Clock.now()
+        let (back, result) = s.run.step<pe_script.GameLibrary, world.StageWorld>(move world, mut s.seen)
+        steps.push(std.sys.Clock.now() - start)
+        stage = move back
+        match move result {
+            .Ok(r) => { changed = r.rows.len() }
+            .Err(e) => { return .Err(move e) }
+        }
+    }
+    steps.sort()
+    let start = std.sys.Clock.now()
+    let kept = s.run.keep()?
+    let keep = std.sys.Clock.now() - start
+    s.run.forget(move kept)
+    s.run.close()
+    .Ok("${c.name}: ${steps[200] / 1000u64} us a tick (fastest ${steps[0] / 1000u64}, 9 of 10 below ${steps[360] / 1000u64}), ${changed} changes; keeping a copy ${keep / 1000u64} us")
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let args = std.os.args()
+    let actors = if args.len() > 0u64 { (try std.num.parse_u64(args[0])).ok() ?? 5000u64 } else { 5000u64 }
+    let moved = if args.len() > 1u64 { (try std.num.parse_u64(args[1])).ok() ?? 1000u64 } else { 1000u64 }
+    std.sys.Stdio.eprintln("${actors} actors, ${moved} of them move")
+    provide { pe_script.GameDlRaw, std.Unsafe } {
+        for c in cases(moved) {
+            match measure(c, actors, moved) {
+                .Ok(t) => std.sys.Stdio.eprintln(t)
+                .Err(e) => std.sys.Stdio.eprintln("${c.name}: ${e}")
+            }
+        }
+    }
+}

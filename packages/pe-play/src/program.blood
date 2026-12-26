@@ -397,32 +397,40 @@ priv fn Cast.make<S: std.Json + std.Storable, P: std.Json + std.Storable>(mut c:
 /// Run the hooks of all owners of a call. Owners go in groups, and each group has its own steps.
 priv fn Cast.run<S: std.Storable, P: std.Storable>(mut c: Cast<S, P>, move l: Lent, h: Hooks<S, P>) -> i64 {
     let n = l.owners.len()
-    let own: Vec<Own<S, P>> = Vec.with_capacity(n)
+    let size = if l.call.batch == 0u32 { 1u64 } else { l.call.batch.to_u64() }
     let streams: Vec<Vec<Stream>> = Vec.with_capacity(n)
     for i in 0u64..n {
         let slot = l.owners[i].slot.to_u64()
-        let taken = if slot < c.slots.len() { std.mem.replace(mut c.slots[slot], .None) } else { Option<Slot<S, P>>.None }
-        let .Some(s) = move taken else { return refuse(l, "${l.text(l.owners[i].name)} has no state") }
-        let Slot { state, params, streams: mine } = move s
-        own.push(Own { owner: i, state: move state, params: move params })
-        streams.push(move mine)
+        let there = slot < c.slots.len() && c.slots[slot] is .Some(_)
+        if !there { return refuse(l, "${l.text(l.owners[i].name)} has no state") }
+        streams.push([])
     }
     let f = Frame.open(move l, move streams)
-    let size = if l.call.batch == 0u32 { 1u64 } else { l.call.batch.to_u64() }
     let from = 0u64
     let cost = 0u64
-    while from < n {
+    let own: Vec<Own<S, P>> = Vec.with_capacity(std.num.min(size, n))
+    while from < n && f.fault.len() == 0u64 {
         let to = std.num.min(from + size, n)
-        if !run_owners_for(mut own, from, to, mut f, h, l.call, mut cost) { f.fault = out_of_steps(l.call.steps) }
-        if f.fault.len() > 0u64 { break }
+        for i in from..to {
+            let slot = f.l.owners[i].slot.to_u64()
+            let taken = std.mem.replace(mut c.slots[slot], .None)
+            if move taken is .Some(s) {
+                let Slot { state, params, streams: mine } = move s
+                f.streams[i] = move mine
+                own.push(Own { owner: i, state: move state, params: move params })
+            }
+        }
+        let call = f.l.call
+        if !run_owners_for(mut own, from, to, mut f, h, call, mut cost) { f.fault = out_of_steps(call.steps) }
+        while own.len() > 0u64 {
+            let .Ok(o) = try own.pop() else { break }
+            let Own { owner, state, params } = move o
+            let slot = f.l.owners[owner].slot.to_u64()
+            c.slots[slot] = .Some(Slot { state: move state, params: move params, streams: std.mem.take(mut f.streams[owner]) })
+        }
         from = to
     }
     f.note_cost(cost)
-    for o in move own {
-        let Own { owner, state, params } = move o
-        let slot = l.owners[owner].slot.to_u64()
-        c.slots[slot] = .Some(Slot { state: move state, params: move params, streams: std.mem.take(mut f.streams[owner]) })
-    }
     c.sites = std.mem.take(mut f.sites)
     if f.fault.len() > 0u64 { return refuse(l, f.fault) }
     hand_over(f)
@@ -453,16 +461,16 @@ priv fn Frame.accepts(f: Frame, hook: u32) -> bool { f.l.call.flags & CALL_HOOKS
 
 priv fn run_owners<S: std.Storable, P: std.Storable>(mut own: Vec<Own<S, P>>, from: u64, to: u64, mut f: Frame, h: Hooks<S, P>) {
     if f.l.call.mode == MODE_RELOAD {
-        for i in from..to { f.simple(mut own[i], HOOK_RELOAD, h.on_reload) }
+        for i in from..to { f.simple(mut own[i - from], HOOK_RELOAD, h.on_reload) }
         return
     }
     if f.l.call.mode == MODE_DESTROY {
-        for i in from..to { if f.l.owners[i].flags & OWNER_ENABLED != 0u32 { f.simple(mut own[i], HOOK_DISABLE, h.on_disable) } }
-        for i in from..to { f.simple(mut own[i], HOOK_DESTROY, h.on_destroy) }
+        for i in from..to { if f.l.owners[i].flags & OWNER_ENABLED != 0u32 { f.simple(mut own[i - from], HOOK_DISABLE, h.on_disable) } }
+        for i in from..to { f.simple(mut own[i - from], HOOK_DESTROY, h.on_destroy) }
         return
     }
     if f.l.call.flags & CALL_BATCH == 0u32 || to - from < 2u64 || f.l.call.flags & CALL_POOLED == 0u32 {
-        run_group(mut own, from, to, mut f, h)
+        run_group(mut own, from, from, to, mut f, h)
         return
     }
     // A hook of a later owner that runs before the ticks must not get a free actor before the ticks of
@@ -470,11 +478,11 @@ priv fn run_owners<S: std.Storable, P: std.Storable>(mut own: Vec<Own<S, P>>, fr
     let start = from
     for i in from + 1u64..to {
         if f.goes_before(i, h) {
-            run_group(mut own, start, i, mut f, h)
+            run_group(mut own, from, start, i, mut f, h)
             start = i
         }
     }
-    run_group(mut own, start, to, mut f, h)
+    run_group(mut own, from, start, to, mut f, h)
 }
 
 priv fn Frame.goes_before<S: std.Storable, P: std.Storable>(f: Frame, i: u64, h: Hooks<S, P>) -> bool {
@@ -500,19 +508,20 @@ priv fn Frame.simple<S: std.Storable, P: std.Storable>(mut f: Frame, mut o: Own<
     go(mut o, mut f)
 }
 
-priv fn run_group<S: std.Storable, P: std.Storable>(mut own: Vec<Own<S, P>>, from: u64, to: u64, mut f: Frame, h: Hooks<S, P>) {
+/// Run the owners `from` to `to`. The list starts with the owner `base`.
+priv fn run_group<S: std.Storable, P: std.Storable>(mut own: Vec<Own<S, P>>, base: u64, from: u64, to: u64, mut f: Frame, h: Hooks<S, P>) {
     let births = false
     for i in from..to { if f.l.owners[i].flags & (OWNER_STARTED | OWNER_ACTIVE | OWNER_ENABLED) != OWNER_STARTED | OWNER_ACTIVE | OWNER_ENABLED { births = true } }
     if births {
-        for i in from..to { if f.l.owners[i].flags & OWNER_STARTED == 0u32 { f.simple(mut own[i], HOOK_SPAWN, h.on_spawn) } }
-        for i in from..to { if f.l.owners[i].flags & OWNER_STARTED == 0u32 { f.simple(mut own[i], HOOK_START, h.on_start) } }
+        for i in from..to { if f.l.owners[i].flags & OWNER_STARTED == 0u32 { f.simple(mut own[i - base], HOOK_SPAWN, h.on_spawn) } }
+        for i in from..to { if f.l.owners[i].flags & OWNER_STARTED == 0u32 { f.simple(mut own[i - base], HOOK_START, h.on_start) } }
         for i in from..to {
             let on = f.l.owners[i].flags & OWNER_ENABLED != 0u32
             if on == (f.l.owners[i].flags & OWNER_ACTIVE != 0u32) { continue }
-            if on { f.simple(mut own[i], HOOK_ENABLE, h.on_enable) } else { f.simple(mut own[i], HOOK_DISABLE, h.on_disable) }
+            if on { f.simple(mut own[i - base], HOOK_ENABLE, h.on_enable) } else { f.simple(mut own[i - base], HOOK_DISABLE, h.on_disable) }
         }
     }
-    for i in from..to { if f.l.owners[i].flags & OWNER_ENABLED != 0u32 { f.hear(mut own[i], h) } }
+    for i in from..to { if f.l.owners[i].flags & OWNER_ENABLED != 0u32 { f.hear(mut own[i - base], h) } }
     let thinking = 0u64
     let due = 0u64
     for i in from..to {
@@ -523,21 +532,29 @@ priv fn run_group<S: std.Storable, P: std.Storable>(mut own: Vec<Own<S, P>>, fro
     }
     let together = f.l.call.flags & CALL_BATCH != 0u32
     if thinking > 0u64 {
-        if together && h.on_decide_batch is .Some(go) && f.accepts(HOOK_DECIDE_BATCH) { f.together(mut own, from, to, OWNER_DECIDES, HOOK_DECIDE_BATCH, go) } else {
-            for i in from..to { if f.l.owners[i].flags & (OWNER_ENABLED | OWNER_DECIDES) == OWNER_ENABLED | OWNER_DECIDES { f.simple(mut own[i], HOOK_DECIDE, h.on_decide) } }
+        if together && h.on_decide_batch is .Some(go) && f.accepts(HOOK_DECIDE_BATCH) { f.together(mut own, base, from, to, OWNER_DECIDES, HOOK_DECIDE_BATCH, go) } else {
+            for i in from..to { if f.l.owners[i].flags & (OWNER_ENABLED | OWNER_DECIDES) == OWNER_ENABLED | OWNER_DECIDES { f.simple(mut own[i - base], HOOK_DECIDE, h.on_decide) } }
         }
     }
     if due == 0u64 { return }
     if together {
-        if h.on_batch is .Some(go) && f.accepts(HOOK_BATCH) { f.together(mut own, from, to, OWNER_SCHEDULED, HOOK_BATCH, go) }
+        if h.on_batch is .Some(go) && f.accepts(HOOK_BATCH) { f.together(mut own, base, from, to, OWNER_SCHEDULED, HOOK_BATCH, go) }
         return
     }
-    for i in from..to { if f.l.owners[i].flags & (OWNER_ENABLED | OWNER_SCHEDULED) == OWNER_ENABLED | OWNER_SCHEDULED { f.simple(mut own[i], HOOK_TICK, h.on_tick) } }
+    for i in from..to { if f.l.owners[i].flags & (OWNER_ENABLED | OWNER_SCHEDULED) == OWNER_ENABLED | OWNER_SCHEDULED { f.simple(mut own[i - base], HOOK_TICK, h.on_tick) } }
 }
 
 /// Give a hook all owners of a group that have a flag, in one list.
-priv fn Frame.together<S: std.Storable, P: std.Storable>(mut f: Frame, mut own: Vec<Own<S, P>>, from: u64, to: u64, flag: u32, hook: u32, go: fn(mut Vec<Own<S, P>>, mut Frame) -> ()) {
+priv fn Frame.together<S: std.Storable, P: std.Storable>(mut f: Frame, mut own: Vec<Own<S, P>>, base: u64, from: u64, to: u64, flag: u32, hook: u32, go: fn(mut Vec<Own<S, P>>, mut Frame) -> ()) {
     if f.fault.len() > 0u64 { return }
+    let all_of_them = from == base && to - from == own.len()
+    for i in from..to { if f.l.owners[i].flags & (OWNER_ENABLED | flag) != OWNER_ENABLED | flag { all_of_them = false } }
+    if all_of_them {
+        f.speak_for(from)
+        f.mark(hook)
+        go(mut own, mut f)
+        return
+    }
     let rest: Vec<Own<S, P>> = Vec.with_capacity(own.len())
     let list: Vec<Own<S, P>> = Vec.with_capacity(to - from)
     let whole = std.mem.take(mut own)
