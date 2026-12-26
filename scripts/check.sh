@@ -66,6 +66,11 @@ if errors:
     sys.exit(1)
 EOF
 
+  # The check and the tests also read the files of tests, so only this finds a program that needs one.
+  echo "==> [fast] venom build --release (pe, player-desktop)"
+  (cd "$ROOT" && "$VENOM_BIN" build pe.main --release --db "$VENOM_DB" -o "$ROOT/target/check-pe")
+  (cd "$ROOT" && "$VENOM_BIN" build pe_player_desktop.main --release --db "$VENOM_DB" -o "$ROOT/target/check-player")
+
   echo "==> [fast] library of recipes in the program"
   python3 -B "$ROOT/scripts/recipe_texts.py" --check
 
