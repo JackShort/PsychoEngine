@@ -24,7 +24,7 @@ PsychoEngine is built from the 51-package Venom workspace in `workspace.blood` (
   - `wgpu` 31.0.1 (MIT OR Apache-2.0, built from `ffi/wgpu/native`), with the crates in [`wgpu-crates.txt`](ffi/wgpu-crates.txt)
   - `OpenSSL` 3.x (Apache-2.0) or optional `BoringSSL` (ISC AND OpenSSL AND MIT), plus optional `MsQuic` (MIT) / `quiche` (BSD-2-Clause) (`ffi/net-tls`)
   - Optional author-only codecs (`ffi/codecs`): `libbrotli` (MIT), `meshoptimizer` (MIT), `ufbx` (MIT OR Unlicense), `miniaudio` (MIT-0 OR Unlicense)
-  - First-party MIT OS crash and dynamic-loader shims (`ffi/crash`, `ffi/sqlite`, `packages/pe-script`) over platform OS system libraries and frameworks. `ffi/sqlite` loads the SQLite of the operating system and ships none.
+  - First-party MIT OS crash and dynamic-loader shims (`ffi/crash`, `ffi/pipe`, `ffi/sqlite`, `packages/pe-script`) over platform OS system libraries and frameworks. `ffi/sqlite` loads the SQLite of the operating system and ships none.
   - Canonical native notice: [`licenses/native/NATIVE-THIRD-PARTY-NOTICES.txt`](native/NATIVE-THIRD-PARTY-NOTICES.txt).
 - **Direct3D 12 shader compiler (Windows only):** Microsoft's `dxcompiler.dll` is not stored in this repository. [`shader-compiler.json`](shader-compiler.json) pins reviewed copies by SHA-256, source, terms, and distribution status; `scripts/shader_compiler.py` appends the staged copy's terms to a Windows player's notice.
 - **Separately provisioned tooling:** Node.js, Playwright Core, and Chromium are provisioned separately and excluded from the engine runtime inventory.
