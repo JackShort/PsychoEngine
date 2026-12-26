@@ -69,6 +69,13 @@ const SLEEP_TICKS: u16 = 36;
 const MAX_SPEED: f32 = 10000.;
 const MAX_SPIN: f32 = 1000.;
 const MAX_POSITION: f32 = 100000.;
+/// A body that falls or flies this far stops there. That leaves room for a
+/// child or a camera beside it before their own limit at `MAX_POSITION`.
+const EDGE: f32 = MAX_POSITION - 1000.;
+/// Whether a body has come so far that it goes no farther.
+pub(crate) fn at_edge(translation: &[f32; 3]) -> bool {
+    translation.iter().any(|x| x.abs() >= EDGE)
+}
 const MAX_FORCE: f32 = 1.0e8;
 const IDENTITY: [f32; 4] = [0., 0., 0., 1.];
 pub(crate) const DEFAULT_CONTACT_HERTZ: f32 = 50.0;

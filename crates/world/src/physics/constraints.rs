@@ -614,7 +614,8 @@ fn propagate_wake(
 }
 
 /// Wake sleeping dynamic bodies under gravity that have neither a resting
-/// contact support nor an anchored joint chain holding them up.
+/// contact support nor an anchored joint chain holding them up, and that don't
+/// lie at the edge of the world.
 fn wake_unsupported_sleepers(
     scene: &Scene,
     bodies: &mut [Rigid],
@@ -655,6 +656,7 @@ fn wake_unsupported_sleepers(
             && r.body.gravity_scale != 0.0
             && !has_resting_support[i]
             && !held.as_ref().is_some_and(|h| h[i])
+            && !r.pulled_out(scene.gravity)
         {
             r.wake();
         }

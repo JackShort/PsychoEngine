@@ -970,6 +970,8 @@ pub struct BudgetTelemetry {
     pub bodies_active: usize,
     pub bodies_sleeping: usize,
     pub bodies_static: usize,
+    /// What fell or flew out of the world and stopped at its edge.
+    pub bodies_at_edge: Vec<String>,
 }
 
 impl PartialEq for BudgetTelemetry {
@@ -1054,6 +1056,10 @@ impl BudgetTelemetry {
             }
             json!(bodies_limit)
         };
+        if let [first, more @ ..] = &self.bodies_at_edge[..] {
+            let more = if more.is_empty() { String::new() } else { format!(" and {} more", more.len()) };
+            warnings.push(format!("physics.bodies: {first}{more} left the world and stopped 99 km from its origin"));
+        }
         json!({
             "target": budgets.target.as_str(),
             "limits": budgets,

@@ -2176,10 +2176,12 @@ impl State{
         if !game.native_states.is_empty()&&!locks.has("physics"){
             game.run_native_phase(stage,tick,self.seed,crate::plugin::NativePhase::PrePhysics)?;
         }
+        if !locks.has("physics"){game.telemetry.bodies_at_edge.clear()}
         if !game.physics.is_empty()&&!locks.has("physics"){
             game.step_bodies(stage,tick,&locks)?;
             let mut targets=game.poses.iter_mut().peekable();
-            for(id,body)in game.physics.poses(){
+            for(id,def,body)in game.physics.bodies(){
+                if physics::at_edge(&body.translation)&&def.kind!=BodyKind::Static{game.telemetry.bodies_at_edge.push(id.to_owned())}
                 while targets.next_if(|(key,_)|key.as_str()<id).is_some(){}
                 let Some((_,target))=targets.next_if(|(key,_)|*key==id)else{
                     if game.physics.cell_owner(id).is_some()||game.physics.piece_owner(id).is_some(){continue}
@@ -3224,5 +3226,43 @@ mod tests{
     assert!(qerr.contains("simulation.queries")&&qerr.contains("limit 64"),"{qerr}");
     let herr=query_project(60,web_cfg()).step().unwrap_err();
     assert!(herr.contains("512 hits"),"{herr}");
+ }
+ /// A crate falls into nothing for 160 s, with a lamp under it and a camera beside it.
+ #[test]fn an_actor_that_falls_out_of_the_world_never_stops_the_game(){
+    let src=r#"return {step(f){const [x,y,z]=f.actors.crate.translation;return {camera:{eye:[x,y+4,z+7],target:[x,y,z],fov:45}}}}"#;
+    let mut p=fixtures::example();
+    p.game.play=Some(serde_json::from_value(json!({"sdk":{"version":1,"sceneGraph":true}})).unwrap());
+    p.game.terrain=Some(Terrain::default());
+    p.kits.clear();p.game.requirements.clear();
+    p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":[
+        {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+        {"id":"crate","name":"Crate","components":{"Transform":{"translation":[0,2,0]},"Driver":{},
+            "Body":{"kind":"dynamic","terrain":false,"shape":{"type":"box","halfExtents":[0.5,0.5,0.5]}}}},
+        {"id":"lamp","name":"Lamp","parent":"crate","components":{"Transform":{"translation":[0,-2,0]}}}]})).unwrap();
+    p.scripts.insert(p.game.rules.clone(),src.into());
+    let code=cook_rules(&crate::sdk::link(&p,src).unwrap()).unwrap();
+    let start=||Run::new(&p,&code,20000,0).unwrap();
+    let mut r=start();
+    let mut digests=BTreeMap::new();
+    let warned=|r:&Run|r.budget_telemetry()["warnings"].to_string().contains("crate left the world");
+    while r.state.tick<160*crate::HZ{
+        r.advance(60).unwrap_or_else(|e|panic!("after tick {}: {e}",r.state.tick));
+        digests.insert(r.state.tick,r.state.digest());
+        assert!(r.state.tick>600||!warned(&r));
+    }
+    let game=r.state.play.as_ref().unwrap();
+    let (fallen,lamp)=(&game.poses["crate"],&game.poses["lamp"]);
+    assert!((-100_000.0..=-99_000.).contains(&fallen.translation[1]),"{:?}",fallen.translation);
+    assert!((fallen.translation[1]-2.-lamp.translation[1]).abs()<0.02);
+    assert!(game.physics.pose("crate").unwrap().sleeping&&warned(&r));
+    let (record,kept)=(r.recording(),r.keep().unwrap().pack("build"));
+    let mut other=start();
+    assert_eq!(other.open(&record,&kept,"build"),Ok(true));
+    r.advance(60).unwrap();other.advance(60).unwrap();
+    assert_eq!(r.state.digest(),other.state.digest());
+    for tick in [9000,9540,60]{
+        r.seek(tick).unwrap();
+        assert_eq!(r.state.digest(),digests[&tick],"tick {tick}");
+    }
  }
 }

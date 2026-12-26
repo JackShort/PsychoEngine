@@ -48,6 +48,11 @@ fn hold(v: &mut V, most: f32) {
         *v *= most / size;
     }
 }
+/// Whether a body at `origin` with speed `v` leaves the world.
+pub(super) fn leaves(origin: V, v: V) -> bool {
+    let edge = f64::from(EDGE);
+    (0..3).any(|k| origin[k].abs() >= edge && origin[k] * v[k] > 0.)
+}
 /// Contradicting joints or a hard press can fling a light body. It keeps the
 /// largest speed and spin then, for the game must not stop.
 fn check_state(id: &str, origin: V, q: Q, v: &mut V, w: &mut V) -> Result<()> {
@@ -114,6 +119,8 @@ impl<'a> Rigid<'a> {
                 (vec(dest) - p) * hz,
                 rotation_delta(q, quat(orientation)) * hz,
             )
+        } else if leaves(p, vec(pose.velocity)) {
+            (V::ZERO, V::ZERO)
         } else {
             (vec(pose.velocity), vec(pose.angular_velocity))
         };
@@ -281,7 +288,24 @@ impl<'a> Rigid<'a> {
             self.support = Some((index, y));
         }
     }
+    /// What falls or flies out of the world stays at its edge, where it can
+    /// fall asleep. What a script moves goes where the script says.
+    fn stop_at_edge(&self, origin: V, v: &mut V, w: &mut V) {
+        if self.dynamic() && leaves(origin, *v) {
+            (*v, *w) = (V::ZERO, V::ZERO);
+        }
+    }
+    /// Whether gravity holds a body at the edge of the world like a floor would.
+    pub(super) fn pulled_out(&self, gravity: V) -> bool {
+        leaves(self.origin(), gravity * f64::from(self.body.gravity_scale))
+    }
+    fn stop(&mut self) {
+        let (mut v, mut w) = (self.v, self.w);
+        self.stop_at_edge(self.origin(), &mut v, &mut w);
+        (self.v, self.w) = (v, w);
+    }
     fn check(&mut self) -> Result<()> {
+        self.stop();
         check_state(self.id, self.origin(), self.q, &mut self.v, &mut self.w)
     }
     fn kick(&mut self, gravity: V, terrain: &Terrain, water: f64, dt: f64) -> Result<()> {
@@ -378,12 +402,13 @@ impl<'a> Rigid<'a> {
             sb.w = (sb.w + (sb.inv_inertia * self.torque) * dt)
                 / (1. + dt * (f64::from(self.body.angular_damping) + fraction * 1.5));
         }
-        check_state(self.id, sb.origin(), sb.q, &mut sb.v, &mut sb.w)
+        self.check_solver_body(sb)
     }
     fn drift(&mut self, dt: f64) -> Result<()> {
         if !self.enabled || self.sleeping || self.body.kind == BodyKind::Static {
             return Ok(());
         }
+        self.stop();
         self.p += self.v * dt;
         if self.w != V::ZERO {
             (self.q, self.w) = self.body.drift_rotation(self.q, self.w, self.moments, dt);
@@ -428,6 +453,10 @@ impl<'a> Rigid<'a> {
         self.w = w1 + q1 * w_loc_next;
         self.check()
     }
+    fn check_solver_body(&self, sb: &mut SolverBody) -> Result<()> {
+        self.stop_at_edge(sb.origin(), &mut sb.v, &mut sb.w);
+        check_state(self.id, sb.origin(), sb.q, &mut sb.v, &mut sb.w)
+    }
     fn drift_solver_body(
         &self,
         sb: &mut SolverBody,
@@ -437,6 +466,7 @@ impl<'a> Rigid<'a> {
         if !self.enabled || !sb.dynamic {
             return Ok(());
         }
+        self.stop_at_edge(sb.origin(), &mut sb.v, &mut sb.w);
         if let Some(((p0, q0, v0, w0), (p1, q1, v1, w1))) = frame {
             let dq = (q1 * q0.conjugate()).normalize();
             sb.up = (q1 * V::Y).normalize();
@@ -448,7 +478,7 @@ impl<'a> Rigid<'a> {
                 sb.v = v1 + w1.cross(p_new - p1);
                 sb.w = w1;
                 sb.inv_inertia = self.inv_inertia_for(sb.q);
-                return check_state(self.id, sb.origin(), sb.q, &mut sb.v, &mut sb.w);
+                return self.check_solver_body(sb);
             }
             let p_loc = q0.conjugate() * (p_cur - p0);
             let q_loc = (q0.conjugate() * sb.q).normalize();
@@ -467,7 +497,7 @@ impl<'a> Rigid<'a> {
             sb.inv_inertia = self.inv_inertia_for(sb.q);
             sb.v = v1 + w1.cross(p_new - p1) + q1 * v_loc;
             sb.w = w1 + q1 * w_loc_next;
-            return check_state(self.id, sb.origin(), sb.q, &mut sb.v, &mut sb.w);
+            return self.check_solver_body(sb);
         }
         if sb.sleeping && !sb.woken {
             return Ok(());
@@ -478,7 +508,7 @@ impl<'a> Rigid<'a> {
             (sb.q, sb.w) = self.body.drift_rotation(sb.q, sb.w, self.moments, dt);
             sb.inv_inertia = self.inv_inertia_for(sb.q);
         }
-        check_state(self.id, sb.origin(), sb.q, &mut sb.v, &mut sb.w)
+        self.check_solver_body(sb)
     }
     /// The farthest a point of the collider lies from the body origin.
     fn reach(&self) -> f64 {
@@ -508,7 +538,7 @@ impl<'a> Rigid<'a> {
             && self.body.can_sleep
             && self.dynamic()
             && low_motion
-            && (!under_gravity || self.support.is_some() || self.supported_up || held)
+            && (!under_gravity || self.support.is_some() || self.supported_up || held || self.pulled_out(gravity))
             && self.force == V::ZERO
             && self.torque == V::ZERO
         {

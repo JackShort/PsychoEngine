@@ -1025,7 +1025,7 @@ fn ropes_that_contradict_each_other_never_stop_the_world() {
 }
 
 /// What drives a body past the largest speed or spin leaves it at that, with
-/// its direction. It still may not leave the world.
+/// its direction, also until it stops at the edge of the world.
 #[test]
 fn speed_and_spin_stay_within_their_bounds() {
     let mut w = free();
@@ -1036,6 +1036,58 @@ fn speed_and_spin_stay_within_their_bounds() {
     let pose = w.pose("a").unwrap();
     assert_eq!(pose.velocity, [0.75 * MAX_SPEED, -MAX_SPEED, 0.]);
     assert_eq!(pose.angular_velocity, [0., 0., MAX_SPIN]);
-    let error = (0..700).find_map(|_| w.step(&void(), 0.).err()).unwrap();
-    assert!(error.contains("outside position bounds"), "{error}");
+    for _ in 0..700 {
+        w.step(&void(), 0.).unwrap();
+    }
+    let pose = w.pose("a").unwrap();
+    assert!((-MAX_POSITION..=-EDGE).contains(&pose.translation[1]), "{:?}", pose.translation);
+    assert!(pose.sleeping && pose.velocity == [0.; 3] && pose.angular_velocity == [0.; 3]);
+}
+
+/// Whatever falls out of the world stops at its edge, alone, on a rope, on
+/// another body or on a moving one. A push brings it back.
+#[test]
+fn what_leaves_the_world_stays_at_its_edge() {
+    let mut w = Physics::default();
+    let start = -EDGE + 40.;
+    for (id, x) in [("alone", 0.), ("left", 10.), ("right", 11.), ("low", 20.), ("rider", 40.)] {
+        put(&mut w, id, body(cube(0.5, 0.5, 0.5)), [x, start, 0.]);
+    }
+    put(&mut w, "high", body(cube(0.5, 0.5, 0.5)), [20., start + 1.01, 0.]);
+    let lift = Body { kind: BodyKind::Kinematic, velocity: [0., -20., 0.], ..body(cube(2., 0.5, 2.)) };
+    put(&mut w, "lift", lift, [40., start - 1.01, 0.]);
+    w.apply("rider", BodyAction::Frame(Some("lift".into()))).unwrap();
+    w.add_joint(link("left", "right", [0.; 3], [0.; 3], JointKind::Rope { length: 2. })).unwrap();
+    put(&mut w, "walker", Body { kind: BodyKind::Kinematic, ..body(sphere(0.5)) }, [60., start, 0.]);
+    let fall = BodyAction::MoveAndSlide(CharacterMove { displacement: [0., -1., 0.], ..Default::default() });
+    let mut other = w.clone();
+    for tick in 1..=600 {
+        w.apply("walker", fall.clone()).unwrap();
+        w.step_at(&void(), 0., tick).unwrap_or_else(|e| panic!("tick {tick}: {e}"));
+        if tick % 100 == 0 {
+            let saved: Physics = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+            assert_eq!(saved, w, "tick {tick}");
+        }
+    }
+    for (id, pose) in w.poses() {
+        let y = pose.translation[1];
+        assert!(-y >= EDGE - 2. && -y < EDGE + 100., "{id} at {y}");
+        // One on top of another slides off it and stops later.
+        assert!(pose.sleeping || ["lift", "walker", "low", "high"].contains(&id), "{id} is awake");
+    }
+    // A save from the middle goes on in the same way.
+    for tick in 1..=600 {
+        if tick == 200 {
+            other = serde_json::from_str(&serde_json::to_string(&other).unwrap()).unwrap();
+        }
+        other.apply("walker", fall.clone()).unwrap();
+        other.step_at(&void(), 0., tick).unwrap();
+    }
+    assert_eq!(other, w);
+    let before = w.pose("alone").unwrap().translation[1];
+    w.apply("alone", BodyAction::Impulse([0., 30., 0.])).unwrap();
+    for tick in 601..=630 {
+        w.step_at(&void(), 0., tick).unwrap();
+    }
+    assert!(w.pose("alone").unwrap().translation[1] > before + 1.);
 }
