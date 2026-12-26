@@ -369,10 +369,10 @@ pub fn Wrecks.cache_load(mut w: Wrecks, name: str, move track: CacheTrack) fails
     let _ = w.caches.insert(name.clone(), move track)
 }
 
-pub fn Wrecks.cache_play(
+pub fn Wrecks.cache_play<B: WreckBodies>(
     mut w: Wrecks,
     models: WreckModels,
-    mut phys: PhysicsWorld,
+    mut bodies: B,
     target: str,
     name: str,
     tick: f32,
@@ -391,9 +391,9 @@ pub fn Wrecks.cache_play(
         let gone = Vec.new<str>()
         for gi in 0u64..wk.groups.len() {
             let b = wk.groups[gi].body(target)
-            if phys.piece_owner(b) is .Some(_) { gone.push(move b) }
+            if WreckBodies.owner_of(bodies, b) is .Some(_) { gone.push(move b) }
         }
-        if gone.len() > 0u64 { phys.remove_pieces(gone.view_of()) }
+        if gone.len() > 0u64 { WreckBodies.take_lumps(mut bodies, gone.view_of())? }
     }
     let _ = w.recorders.remove(target)
     let t = pe_math.f32_clamp(tick, 0.0f32, max_t)
@@ -436,16 +436,16 @@ pub fn Wrecks.cache_seek(mut w: Wrecks, target: str, tick: f32, paused: Option<b
     true
 }
 
-pub fn Wrecks.cache_stop(mut w: Wrecks, models: WreckModels, mut phys: PhysicsWorld, target: str) -> bool {
-    if w.playbacks.remove(target) is .None { return false }
-    if models.defs.get_view(target) is .Some(def_v) {
-        if phys.entity_pose(target) is .Some(ep) {
-            if def_v.traits.collision && phys.piece_owner(target) is .Some(_) {
-                phys.return_own(target, def_v.own_body(), ep.translation, ep.rotation)
-            }
-        }
+pub fn Wrecks.cache_stop<B: WreckBodies, P: WreckStands>(
+    mut w: Wrecks, models: WreckModels, mut bodies: B, stands: P, target: str,
+) -> Result<bool, str> {
+    if w.playbacks.remove(target) is .None { return .Ok(false) }
+    let .Some(def) = models.defs.get_view(target) else { return .Ok(true) }
+    let .Some(base) = WreckStands.stand(stands, target) else { return .Ok(true) }
+    if def.traits.collision && WreckBodies.owner_of(bodies, target) is .Some(_) {
+        WreckBodies.give_back_own(mut bodies, target, def.body, base)?
     }
-    true
+    .Ok(true)
 }
 
 pub fn Wrecks.cache_track_cloned(w: Wrecks, name: str) -> Option<CacheTrack> {
@@ -472,7 +472,7 @@ priv fn around_track(x: f32, span: f32) -> f32 {
     r + span
 }
 
-pub fn Wrecks.tick_caches(mut w: Wrecks, models: WreckModels, phys: PhysicsWorld, tick: u32) {
+pub fn Wrecks.tick_caches<P: WreckStands, G: WreckLand>(mut w: Wrecks, models: WreckModels, stands: P, land: G, tick: u32) {
     // 1. Sample active recorders
     if w.recorders.len() > 0u64 {
         let rkeys = w.recorders.keys_cloned()
@@ -505,10 +505,7 @@ pub fn Wrecks.tick_caches(mut w: Wrecks, models: WreckModels, phys: PhysicsWorld
             }
             rec.last_version = cur_ver
             rec.was_moving = moving
-            let base = match phys.entity_pose(target) {
-                .Some(ep) => Motion { t: ep.translation, q: ep.rotation }
-                .None => Motion.still()
-            }
+            let base = WreckStands.stand(stands, target) ?? Motion.still()
             for ri in 0u64..w.log.rows.len() {
                 let row = w.log.rows[ri]
                 if row.sequence > rec.last_log_seq && row.target == target {
@@ -571,10 +568,7 @@ pub fn Wrecks.tick_caches(mut w: Wrecks, models: WreckModels, phys: PhysicsWorld
             }
             if pb.emit_events && !pb.paused && pb.rate > 0.0f32 {
                 let cur_tick = std.f32.floor(pb.tick_f).to_u32()
-                let base = match phys.entity_pose(target) {
-                    .Some(ep) => Motion { t: ep.translation, q: ep.rotation }
-                    .None => Motion.still()
-                }
+                let base = WreckStands.stand(stands, target) ?? Motion.still()
                 let table_floor = match models.defs.get_view(target) { .Some(d) => d.table.floor, .None => 0.0f32 }
                 let from_tick = match pb.last_emitted { .Some(t) => t.saturating_add(1u32), .None => 0u32 }
                 if cur_tick >= from_tick {
@@ -583,7 +577,7 @@ pub fn Wrecks.tick_caches(mut w: Wrecks, models: WreckModels, phys: PhysicsWorld
                         if ev.tick >= from_tick && ev.tick <= cur_tick {
                             let wp = base.at(ev.point)
                             let wdir = base.out(pe_math.Vec3.from_array(ev.dir)).to_array()
-                            let floor = pe_math.f32_max(phys.terrain.height(wp[0u64], wp[2u64]), base.t[1u64] + table_floor)
+                            let floor = pe_math.f32_max(WreckLand.height_at(land, wp[0u64], wp[2u64]), base.t[1u64] + table_floor)
                             replay.push(BreakEvent {
                                 sequence: 0u32
                                 tick
@@ -1289,7 +1283,9 @@ priv fn parse_field_args(args: std.json.Value) -> Result<WreckField, u32> {
     .Ok(WreckField { shape, mode, falloff, point, to, extent, amount, impulse, direction, cause, delay, duration })
 }
 
-pub fn wreck_query(w: Wrecks, models: WreckModels, method: str, args: std.json.Value, phys: PhysicsWorld) -> Option<std.json.Value> {
+pub fn wreck_query<P: WreckStands>(
+    w: Wrecks, models: WreckModels, method: str, args: std.json.Value, stands: P,
+) -> Option<std.json.Value> {
     if method == "condition" {
         let tgt = jget_str(args, "target") ?? ""
         let o = JObj.new()
@@ -1411,7 +1407,7 @@ pub fn wreck_query(w: Wrecks, models: WreckModels, method: str, args: std.json.V
     }
     if method == "inspectBreakable" {
         let tgt = jget_str(args, "target") ?? ""
-        return .Some(w.inspect_json(models, tgt, args, phys))
+        return .Some(w.inspect_json(models, tgt, args, stands))
     }
     if method == "cacheExport" {
         let name = jget_str(args, "name") ?? ""
@@ -1469,14 +1465,18 @@ pub fn wreck_query(w: Wrecks, models: WreckModels, method: str, args: std.json.V
     .None
 }
 
-pub fn wreck_command(
+/// Does what a script asks for. `.None` is a method that breakable models don't have, and an error is
+/// one of the physics.
+pub fn wreck_command<B: WreckBodies, P: WreckStands, G: WreckLand>(
     mut w: Wrecks,
     models: WreckModels,
     method: str,
     args: std.json.Value,
-    mut phys: PhysicsWorld,
+    mut bodies: B,
+    stands: P,
+    land: G,
     tick: u32,
-) -> Option<std.json.Value> {
+) -> Result<Option<std.json.Value>, str> {
     let target: Option<str> = match jget_str(args, "target") {
         .Some(s) => if s.len() > 0u64 { .Some(s) } else { .None }
         .None => .None
@@ -1507,20 +1507,20 @@ pub fn wreck_command(
             }
             let blow = Strike { from, to, radius, damage, impulse, cause: arg_u32(args, "cause") }
             let tgt_c: Option<str> = match target { .Some(s) => .Some(s.clone()), .None => .None }
-            let hit_ids = w.strike(models, phys, tick, tgt_c, blow)
+            let hit_ids = w.strike(models, stands, land, tick, tgt_c, blow)
             Reply.ok(hit_ids.len().to_u32(), tick)
         }
     } else if method == "collapse" {
         match target {
             .Some(t) => if known {
-                Reply.ok(if w.collapse(models, phys, t, arg_u32(args, "cause")) { 1u32 } else { 0u32 }, tick)
+                Reply.ok(if w.collapse(models, stands, t, arg_u32(args, "cause")) { 1u32 } else { 0u32 }, tick)
             } else { Reply.fail(ABSENT) }
             .None => Reply.fail(ABSENT)
         }
     } else if method == "repair" {
         match target {
             .Some(t) => if known {
-                Reply.ok(if w.repair(models, mut phys, t) { 1u32 } else { 0u32 }, tick)
+                Reply.ok(if w.repair(models, mut bodies, stands, t)? { 1u32 } else { 0u32 }, tick)
             } else { Reply.fail(ABSENT) }
             .None => Reply.fail(ABSENT)
         }
@@ -1531,7 +1531,7 @@ pub fn wreck_command(
             match parse_field_args(args) {
                 .Ok(fld) => {
                     let tgt_c: Option<str> = match target { .Some(s) => .Some(s.clone()), .None => .None }
-                    match w.submit_field(models, mut phys, tick, move tgt_c, fld) {
+                    match w.submit_field(models, mut bodies, stands, land, tick, move tgt_c, fld) {
                         .Ok((cnt, eff)) => Reply.ok(cnt, eff)
                         .Err(_) => Reply.fail(BUSY)
                     }
@@ -1545,10 +1545,10 @@ pub fn wreck_command(
         else if w.cancel_field(id) { Reply.ok(1u32, tick) }
         else { Reply.fail(NO_MATCH) }
     } else if method == "union" {
-        let .Some(group) = jget_str(args, "group") else { return .Some(Reply.fail(MALFORMED).to_json()) }
-        if !pe_plugin.valid_id(group) { return .Some(Reply.fail(MALFORMED).to_json()) }
-        let .Some(tv) = jget(args, "targets") else { return .Some(Reply.fail(MALFORMED).to_json()) }
-        let .List { items } = tv else { return .Some(Reply.fail(MALFORMED).to_json()) }
+        let .Some(group) = jget_str(args, "group") else { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
+        if !pe_plugin.valid_id(group) { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
+        let .Some(tv) = jget(args, "targets") else { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
+        let .List { items } = tv else { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
         let ids = Vec.new<str>()
         for i in 0u64..items.len() {
             if items[i].as_str() is .Some(s) { ids.push(s.clone()) }
@@ -1572,8 +1572,8 @@ pub fn wreck_command(
                 if jget_bool(args, "stop") ?? false {
                     if w.cache_record_stop(t) is .Some(_) { Reply.ok(1u32, tick) } else { Reply.fail(NO_MATCH) }
                 } else {
-                    let .Some(name) = jget_str(args, "name") else { return .Some(Reply.fail(MALFORMED).to_json()) }
-                    if !pe_plugin.valid_id(name) { return .Some(Reply.fail(MALFORMED).to_json()) }
+                    let .Some(name) = jget_str(args, "name") else { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
+                    if !pe_plugin.valid_id(name) { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
                     match w.cache_record_start(models, tick, t, name) {
                         .Ok(true) => Reply.ok(1u32, tick)
                         .Ok(false) => Reply.fail(ABSENT)
@@ -1586,8 +1586,8 @@ pub fn wreck_command(
     } else if method == "cachePlay" {
         match target {
             .Some(t) => if known {
-                let .Some(name) = jget_str(args, "name") else { return .Some(Reply.fail(MALFORMED).to_json()) }
-                if name.len() == 0u64 { return .Some(Reply.fail(MALFORMED).to_json()) }
+                let .Some(name) = jget_str(args, "name") else { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
+                if name.len() == 0u64 { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
                 let tk = jget_f32(args, "tick") ?? 0.0f32
                 let rate = jget_f32(args, "rate") ?? 1.0f32
                 let looping = jget_bool(args, "loop") ?? false
@@ -1596,7 +1596,7 @@ pub fn wreck_command(
                 if !std.f32.is_finite(tk) || !std.f32.is_finite(rate) {
                     Reply.fail(MALFORMED)
                 } else {
-                    match w.cache_play(models, mut phys, t, name, tk, rate, looping, paused, emit_events) {
+                    match w.cache_play(models, mut bodies, t, name, tk, rate, looping, paused, emit_events) {
                         .Ok(true) => Reply.ok(1u32, tick)
                         .Ok(false) => Reply.fail(NO_MATCH)
                         .Err(_) => Reply.fail(MALFORMED)
@@ -1608,8 +1608,8 @@ pub fn wreck_command(
     } else if method == "cacheSeek" {
         match target {
             .Some(t) => if known {
-                let .Some(tk) = jget_f32(args, "tick") else { return .Some(Reply.fail(MALFORMED).to_json()) }
-                if !std.f32.is_finite(tk) { return .Some(Reply.fail(MALFORMED).to_json()) }
+                let .Some(tk) = jget_f32(args, "tick") else { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
+                if !std.f32.is_finite(tk) { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
                 let paused = jget_bool(args, "paused")
                 if w.cache_seek(t, tk, paused) { Reply.ok(1u32, tick) } else { Reply.fail(NO_MATCH) }
             } else { Reply.fail(ABSENT) }
@@ -1618,20 +1618,20 @@ pub fn wreck_command(
     } else if method == "cacheStop" {
         match target {
             .Some(t) => if known {
-                if w.cache_stop(models, mut phys, t) { Reply.ok(1u32, tick) } else { Reply.fail(NO_MATCH) }
+                if w.cache_stop(models, mut bodies, stands, t)? { Reply.ok(1u32, tick) } else { Reply.fail(NO_MATCH) }
             } else { Reply.fail(ABSENT) }
             .None => Reply.fail(ABSENT)
         }
     } else if method == "cacheLoad" {
-        let .Some(name) = jget_str(args, "name") else { return .Some(Reply.fail(MALFORMED).to_json()) }
-        if !pe_plugin.valid_id(name) { return .Some(Reply.fail(MALFORMED).to_json()) }
-        let .Some(raw) = jget(args, "track") else { return .Some(Reply.fail(MALFORMED).to_json()) }
+        let .Some(name) = jget_str(args, "name") else { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
+        if !pe_plugin.valid_id(name) { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
+        let .Some(raw) = jget(args, "track") else { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
         let ok = try_cache_load_json(mut w, name, raw)
         if ok { Reply.ok(1u32, tick) } else { Reply.fail(MALFORMED) }
     } else {
-        return .None
+        return .Ok(.None)
     }
-    .Some(reply.to_json())
+    .Ok(.Some(reply.to_json()))
 }
 
 priv fn try_cache_load_json(mut w: Wrecks, name: str, raw: std.json.Value) -> bool {

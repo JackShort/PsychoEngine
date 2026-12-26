@@ -1,0 +1,317 @@
+/// What the rules of breakable models need from the world around them: its bodies, where the models
+/// stand, and the ground. A game has all three (`world.Physics`, `world.Poses`, `world.Terrain`). The
+/// tests and the demo have the small ones of `physics_view.blood`, so both run the same rules.
+///
+/// The functions here have other names than those of the types they are for, so that no call can mean
+/// the wrong one.
+namespace pe_destruction
+
+/// Two bodies that touched in the last tick
+pub struct WreckTouch {
+    pub a: str
+    /// Another body, or `GROUND_ID`
+    pub b: str
+    pub point: [f32; 3]
+    /// From `b` to `a`
+    pub normal: [f32; 3]
+    pub impulse: f32
+    pub closing_speed: f32
+}
+
+/// The bodies. A change that fails has an effect on nothing else, since the tick is given up then.
+pub trait WreckBodies {
+    /// The gravity
+    fn pull(b: Self) -> [f32; 3]
+
+    /// What touched a model or something that came off one. Contacts that ended and those of sensors
+    /// don't count.
+    fn touches(b: Self, models: WreckModels) -> Vec<WreckTouch>
+
+    /// The entity that a body came off. One that shows what is left of a model owns itself.
+    fn owner_of(b: Self, id: str) -> Option<str>
+    fn has_body(b: Self, id: str) -> bool
+    fn pose_of(b: Self, id: str) -> Option<BodyPose>
+
+    /// The bodies other than `ignore` that reach more than a centimetre into a box, 16 at most. The ground
+    /// is not among them.
+    fn in_box(b: Self, half: [f32; 3], at: Motion, layer: u32, mask: u32, ignore: str) -> Vec<str>
+
+    fn put_lump(
+        mut b: Self, owner: str, id: str, move body: BodyDef, at: Motion, speed: [f32; 3], spin: [f32; 3],
+    ) -> Result<(), str>
+    fn take_lumps(mut b: Self, ids: [str]) -> Result<(), str>
+
+    /// From now on it touches the model that it came off, too.
+    fn free_lump(mut b: Self, id: str) -> Result<(), str>
+    fn push(mut b: Self, id: str, impulse: [f32; 3])
+
+    /// What is left of a model, or nothing, takes the place of its body.
+    fn leave_remains(mut b: Self, id: str, move body: Option<BodyDef>, at: Motion) -> Result<(), str>
+
+    /// The model is whole again and has the body that the scene gave it.
+    fn give_back_own(mut b: Self, id: str, body: Option<world.Body>, at: Motion) -> Result<(), str>
+}
+
+pub trait WreckStands {
+    /// Where an entity stands, without its scale
+    fn stand(p: Self, id: str) -> Option<Motion>
+}
+
+pub trait WreckLand {
+    fn height_at(l: Self, x: f32, z: f32) -> f32
+}
+
+/// Whether one of the two bodies matters to a model: it is one, or it came off one.
+priv fn touch_matters<B: WreckBodies>(bodies: B, models: WreckModels, a: str, b: str) -> bool {
+    for id in [a, b] {
+        if models.defs.contains(id) || WreckBodies.owner_of(bodies, id) is .Some(_) { return true }
+    }
+    false
+}
+
+// --- The world of a game
+
+impl WreckLand for world.Terrain {
+    fn height_at(l: world.Terrain, x: f32, z: f32) -> f32 { l.height(x, z) }
+}
+
+impl WreckStands for world.Poses {
+    fn stand(p: world.Poses, id: str) -> Option<Motion> {
+        match p.get_view(id) {
+            .Some(pose) => .Some(Motion { t: pose.at.translation, q: pose.at.rotation })
+            .None => .None
+        }
+    }
+}
+
+/// The body as the physics of a game takes it. That one has no solids of several parts yet, so a lump
+/// can't have a body there.
+priv fn body_in_game(move d: BodyDef) -> Result<world.Body, str> {
+    let out = world.Body.default()
+    out.kind = match d.kind { .Static => .Static, .Kinematic => .Kinematic, .Dynamic => .Dynamic }
+    out.mass = d.mass
+    out.friction = d.friction
+    out.restitution = d.restitution
+    out.linear_damping = d.linear_damping
+    out.angular_damping = d.angular_damping
+    out.layer = d.layer
+    out.mask = d.mask
+    out.group = d.group
+    out.sensor = d.sensor
+    out.center_of_mass = d.center_of_mass
+    out.surface = match d.surface { .Some(name) => .Some(name.clone()), .None => .None }
+    let shape = move d.shape
+    out.shape = match shape {
+        .Box { half_extents } => .Box { half_extents }
+        .Mesh { vertices, triangles } => .Mesh { vertices: move vertices, triangles: move triangles }
+        .Convex { .. } | .Compound { .. } => return .Err("the physics has no convex solids yet")
+    }
+    .Ok(move out)
+}
+
+impl WreckBodies for world.Physics {
+    fn pull(b: world.Physics) -> [f32; 3] { b.config.gravity }
+
+    fn touches(b: world.Physics, models: WreckModels) -> Vec<WreckTouch> {
+        let out = Vec.new<WreckTouch>()
+        let name = |id: str| -> str { if id == world.GROUND_ID { GROUND_ID.clone() } else { id.clone() } }
+        for i in 0u64..b.events.len() {
+            let e = b.events[i]
+            if e.sensor || (e.phase is .End) || !touch_matters(b, models, e.a, e.b) { continue }
+            out.push(WreckTouch {
+                a: name(e.a), b: name(e.b), point: e.point, normal: e.normal, impulse: e.impulse, closing_speed: e.closing_speed
+            })
+        }
+        out
+    }
+
+    fn owner_of(b: world.Physics, id: str) -> Option<str> { b.piece_owner(id) }
+
+    fn has_body(b: world.Physics, id: str) -> bool { b.body_ref(id) is .Some(_) }
+
+    fn pose_of(b: world.Physics, id: str) -> Option<BodyPose> {
+        let .Some(p) = b.pose(id) else { return .None }
+        .Some(BodyPose {
+            translation: p.translation
+            rotation: p.rotation
+            velocity: p.velocity
+            angular_velocity: p.angular_velocity
+            enabled: p.enabled
+            sleeping: p.sleeping
+        })
+    }
+
+    fn in_box(b: world.Physics, half: [f32; 3], at: Motion, layer: u32, mask: u32, ignore: str) -> Vec<str> {
+        let filter = world.QueryFilter.default()
+        filter.layer = layer
+        filter.mask = mask
+        filter.ignore = .Some(ignore.clone())
+        filter.terrain = false
+        filter.limit = 16u64
+        let asked = world.PhysicsQuery.Overlap { shape: .Box { half_extents: half }, translation: at.t, rotation: at.q, filter: move filter }
+        let out = Vec.new<str>()
+        // The ground is not asked, so any will do.
+        let .Ok(hits) = b.query(world.Terrain.default(), asked) else { return out }
+        for i in 0u64..hits.len() {
+            if hits[i].penetration > 0.01f32 && hits[i].id != ignore { out.push(hits[i].id.clone()) }
+        }
+        out
+    }
+
+    fn put_lump(
+        mut b: world.Physics, owner: str, id: str, move body: BodyDef, at: Motion, speed: [f32; 3], spin: [f32; 3],
+    ) -> Result<(), str> {
+        let given = body_in_game(move body)?
+        given.velocity = speed
+        given.angular_velocity = spin
+        b.insert_piece(owner, id, given, at.t, at.q)
+    }
+
+    fn take_lumps(mut b: world.Physics, ids: [str]) -> Result<(), str> { b.remove_pieces(ids) }
+
+    fn free_lump(mut b: world.Physics, id: str) -> Result<(), str> {
+        b.apply(id, .CollisionFilter { layer: .None, mask: .None, group: .Some(0u32) })
+    }
+
+    fn push(mut b: world.Physics, id: str, impulse: [f32; 3]) { let _ = b.apply(id, .Impulse { v: impulse }) }
+
+    fn leave_remains(mut b: world.Physics, id: str, move body: Option<BodyDef>, at: Motion) -> Result<(), str> {
+        let given: Option<world.Body> = match move body {
+            .Some(d) => .Some(body_in_game(move d)?)
+            .None => .None
+        }
+        // A model that a joint holds keeps its body.
+        let _ = b.replace_own(id, given, at.t, at.q)?
+        .Ok(())
+    }
+
+    fn give_back_own(mut b: world.Physics, id: str, body: Option<world.Body>, at: Motion) -> Result<(), str> {
+        b.return_own(id, body, at.t, at.q)
+    }
+}
+
+// --- The small one of the tests and the demo
+
+/// Where the entities stand and how the ground lies, apart from the bodies
+pub struct SmallScene {
+    pub poses: pe_codec.SortedMap<EntityPose>
+    pub terrain: TerrainSurface
+}
+
+/// A copy, so that the bodies can change meanwhile. There are a handful of entities.
+pub fn PhysicsWorld.scene(w: PhysicsWorld) -> SmallScene {
+    let poses = pe_codec.SortedMap.new<EntityPose>()
+    let ids = w.poses.keys_cloned()
+    for i in 0u64..ids.len() {
+        if w.poses.get_view(ids[i]) is .Some(pose) { let _ = poses.insert(ids[i].clone(), pose.to_owned()) }
+    }
+    SmallScene { poses: move poses, terrain: w.terrain }
+}
+
+impl WreckLand for SmallScene {
+    fn height_at(l: SmallScene, x: f32, z: f32) -> f32 { l.terrain.height(x, z) }
+}
+
+impl WreckStands for SmallScene {
+    fn stand(p: SmallScene, id: str) -> Option<Motion> {
+        match p.poses.get_view(id) {
+            .Some(pose) => .Some(Motion { t: pose.translation, q: pose.rotation })
+            .None => .None
+        }
+    }
+}
+
+priv fn PhysShape.of_scene(own: world.Shape) -> PhysShape {
+    match own {
+        .Sphere { radius } => .Box { half_extents: [radius, radius, radius] }
+        .Box { half_extents } => .Box { half_extents }
+        .Capsule { radius, half_height } => .Box { half_extents: [radius, half_height + radius, radius] }
+        .Mesh { vertices, triangles } => .Mesh { vertices: vertices.clone(), triangles: triangles.clone() }
+        .Convex { vertices, triangles } => .Convex { vertices: vertices.clone(), triangles: triangles.clone() }
+        .Compound { parts } => {
+            let all = Vec.with_capacity<PhysShape>(parts.len())
+            for i in 0u64..parts.len() { all.push(PhysShape.of_scene(parts[i])) }
+            .Compound { parts: move all }
+        }
+    }
+}
+
+/// The body of a scene as the small physics takes it, which has fewer shapes
+priv fn BodyDef.of_scene(own: world.Body) -> BodyDef {
+    let out = BodyDef.default()
+    out.kind = match own.kind { .Static => .Static, .Kinematic => .Kinematic, .Dynamic => .Dynamic }
+    out.shape = PhysShape.of_scene(own.shape)
+    out.mass = own.mass
+    out.friction = own.friction
+    out.restitution = own.restitution
+    out.linear_damping = own.linear_damping
+    out.angular_damping = own.angular_damping
+    out.layer = own.layer
+    out.mask = own.mask
+    out.group = own.group
+    out.sensor = own.sensor
+    out.center_of_mass = own.center_of_mass
+    out.surface = match own.surface { .Some(name) => .Some(name.clone()), .None => .None }
+    out
+}
+
+impl WreckBodies for PhysicsWorld {
+    fn pull(b: PhysicsWorld) -> [f32; 3] { b.gravity }
+
+    fn touches(b: PhysicsWorld, models: WreckModels) -> Vec<WreckTouch> {
+        let out = Vec.new<WreckTouch>()
+        for i in 0u64..b.events.len() {
+            let e = b.events[i]
+            if e.sensor || (e.phase is .End) || !touch_matters(b, models, e.a, e.b) { continue }
+            out.push(WreckTouch {
+                a: e.a.clone(), b: e.b.clone(), point: e.point, normal: e.normal, impulse: e.impulse, closing_speed: e.closing_speed
+            })
+        }
+        out
+    }
+
+    fn owner_of(b: PhysicsWorld, id: str) -> Option<str> { b.piece_owner(id) }
+
+    fn has_body(b: PhysicsWorld, id: str) -> bool { b.bodies.contains(id) }
+
+    fn pose_of(b: PhysicsWorld, id: str) -> Option<BodyPose> { b.pose(id) }
+
+    fn in_box(b: PhysicsWorld, half: [f32; 3], at: Motion, layer: u32, mask: u32, ignore: str) -> Vec<str> {
+        let hits = b.overlap_box(half, at.t, at.q, layer, mask, .Some(ignore.clone()), 16u64)
+        let out = Vec.new<str>()
+        for i in 0u64..hits.len() {
+            if hits[i].penetration > 0.01f32 && hits[i].id != ignore { out.push(hits[i].id.clone()) }
+        }
+        out
+    }
+
+    fn put_lump(
+        mut b: PhysicsWorld, owner: str, id: str, move body: BodyDef, at: Motion, speed: [f32; 3], spin: [f32; 3],
+    ) -> Result<(), str> {
+        b.insert_piece(owner, id, move body, at.t, at.q, speed, spin)
+        .Ok(())
+    }
+
+    fn take_lumps(mut b: PhysicsWorld, ids: [str]) -> Result<(), str> {
+        b.remove_pieces(ids)
+        .Ok(())
+    }
+
+    fn free_lump(mut b: PhysicsWorld, id: str) -> Result<(), str> {
+        let _ = b.set_collision_group(id, 0u32)
+        .Ok(())
+    }
+
+    fn push(mut b: PhysicsWorld, id: str, impulse: [f32; 3]) { let _ = b.apply_impulse(id, impulse) }
+
+    fn leave_remains(mut b: PhysicsWorld, id: str, move body: Option<BodyDef>, at: Motion) -> Result<(), str> {
+        b.replace_own(id, move body, at.t, at.q)
+        .Ok(())
+    }
+
+    fn give_back_own(mut b: PhysicsWorld, id: str, body: Option<world.Body>, at: Motion) -> Result<(), str> {
+        let own: Option<BodyDef> = match body { .Some(given) => .Some(BodyDef.of_scene(given)), .None => .None }
+        b.return_own(id, move own, at.t, at.q)
+        .Ok(())
+    }
+}
