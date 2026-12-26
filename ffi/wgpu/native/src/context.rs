@@ -6,7 +6,10 @@ use std::{
     pin::pin,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU32, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
     },
     task::{Context as Task, Poll, Waker},
     time::{Duration, Instant},
@@ -63,6 +66,10 @@ pub struct Context {
     pub lists: Mutex<HashMap<u64, w::CommandBuffer>>,
     pub next: AtomicU64,
     pub submissions: Mutex<HashMap<u64, w::SubmissionIndex>>,
+    /// The number of the last submission, and of the last one that is finished with
+    /// all before it.
+    sent: AtomicU64,
+    done: Arc<AtomicU64>,
     /// To ask for its memory.
     #[cfg_attr(target_vendor = "apple", allow(dead_code))]
     pub adapter: w::Adapter,
@@ -228,6 +235,8 @@ impl Context {
             lists: Mutex::default(),
             next: AtomicU64::new(1),
             submissions: Mutex::default(),
+            sent: AtomicU64::new(0),
+            done: Arc::default(),
             adapter,
             _instance: instance,
         })
@@ -344,9 +353,15 @@ impl Context {
     }
 
     pub fn submit(&self, lists: Vec<w::CommandBuffer>) -> u64 {
-        let index = self.queue.submit(lists);
-        let id = self.next.fetch_add(1, Relaxed);
+        // Held until the end, so that the numbers have the order of the work.
         let mut submissions = self.submissions.lock().unwrap();
+        let index = self.queue.submit(lists);
+        let id = self.sent.load(Relaxed) + 1;
+        self.sent.store(id, Release);
+        let done = self.done.clone();
+        self.queue.on_submitted_work_done(move || {
+            done.fetch_max(id, Release);
+        });
         if let Some(index) = index {
             submissions.insert(id, index);
         }
@@ -374,6 +389,17 @@ impl Context {
                 Err(_) => return 2,
             }
         }
+    }
+
+    /// The last submission and the last finished one, without a wait. Nothing is left
+    /// to wait for once the card is gone.
+    pub fn progress(&self) -> (u64, u64) {
+        // Runs what `submit` left with the queue.
+        let _ = self.device.poll(w::PollType::Poll);
+        // In this order, so that no more is done than was sent.
+        let done = self.done.load(Acquire);
+        let sent = self.sent.load(Acquire);
+        (sent, if self.is_lost() { sent } else { done })
     }
 
     /// Fetch part of a buffer into `readbacks`. Its answer comes with a later `poll`.

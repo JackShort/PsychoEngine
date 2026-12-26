@@ -63,7 +63,7 @@ impl Stream {
 
 fn on_every_card(test: impl Fn(&Card)) {
     for (backend, name) in INTERFACES {
-        match card::open(backend, Path::new("off")) {
+        match card::open(backend, false, Path::new("off")) {
             0 => println!("{name}: skipped, no card"),
             id => {
                 println!("{name}");
