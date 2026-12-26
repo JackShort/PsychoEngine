@@ -77,16 +77,17 @@ pub fn Run.start_scripted<G: pe.Program, S: PluginSet + PluginServices + std.Sto
         }
     }
     let GetReady { set, play, plan, texts } = move ready
+    // The scripts change the world when they start.
+    let identity = scripts_identity(project, script_source, drivers, play)
     match script_game<G, S>(project, move scripts, set, move plan, texts, seed, drivers.clone_map(), move play) {
         .Ok(made) => {
             let (game, arcade) = move made
             let s = without_scripts<G, S>(move set)
             s.scripts.push(move game)
-            match run_in(project, script_source, StillModule.new(), move s, move arcade, seed) {
+            match run_in(project, script_source, StillModule.new(), move s, move arcade, seed, identity) {
                 .Ok(started) => {
                     let run = move started
                     run.is_game = true
-                    run.simulation = scripts_identity(project, script_source)
                     .Ok(move run)
                 }
                 .Err(why) => .Err([Issue { path: "game", message: why }])
@@ -94,6 +95,21 @@ pub fn Run.start_scripted<G: pe.Program, S: PluginSet + PluginServices + std.Sto
         }
         .Err(why) => .Err([Issue { path: "game.play.sdk", message: why }])
     }
+}
+
+/// The version of a game with scripts, see `run_identity`. All scripts of the project count, not only the one
+/// with the rules. On `main` only those count that the game links, and nobody here can tell which these are.
+/// `start` is the world that `Arcade.from_project` made of the project.
+fn scripts_identity(project: Project, script_source: str, drivers: pe_codec.SortedMap<str>, start: Arcade) -> str {
+    let jb = JsonBuf.with_capacity(4096u64)
+    jb.push_byte(91u8)
+    jb.push_str(script_source)
+    jb.push_byte(44u8)
+    push_named_texts(mut jb, project.scripts)
+    jb.push_byte(44u8)
+    push_named_texts(mut jb, drivers)
+    jb.push_byte(93u8)
+    run_identity(project, jb.into_str(), start)
 }
 
 /// A branch of a game with scripts, as `Run.fork` makes one of any other. The states of scripts live in their

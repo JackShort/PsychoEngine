@@ -349,6 +349,47 @@ test "changed scripts go on with the game as in the Rust engine" {
     assert b.seek(100u32) is .Ok(again) && again == CHANGED_DIGESTS[0u64].1
 }
 
+/// The version of the yard, with another text for one of its scripts
+priv fn yard_version(script: str, text: str, drivers: pe_codec.SortedMap<str>) -> str needs { std.test.Asserts } {
+    let project = yard_game(("tickLimit", "tickLimit"))
+    let _ = project.scripts.insert(script, text.clone())
+    match Run.start_scripted<pe.BuiltIn<Toy<Yard, YardState, YardMotion>>, NoPlugins>(
+        project, "", toy<Yard, YardState, YardMotion>(Yard {}), NoPlugins {}, 7u32, drivers,
+    ) {
+        .Ok(r) => r.simulation.clone()
+        .Err(issues) => { std.test.assert_eq("${script} starts", all_reasons(issues), ""); "" }
+    }
+}
+
+test "every script of a game belongs to its version, not only the rules" {
+    let first = yard_version("motion", "", yard_drivers())
+    std.test.assert_eq("the same texts", yard_version("motion", "", yard_drivers()), first)
+    let versions: Vec<str> = [first.clone()]
+    let others = yard_drivers()
+    let _ = others.insert("lamp", r#"{"data":{"watts":40}}"#)
+    for now in [
+        yard_version("motion", "// Changed", yard_drivers()), yard_version("game", "// Changed", yard_drivers()),
+        yard_version("sparks", "", yard_drivers()), yard_version("motion", "", others),
+    ] {
+        assert !versions.contains(now)
+        versions.push(now.clone())
+    }
+}
+
+test "a game with changed scripts has the version of one that starts with them" {
+    let r = yard_run()?
+    assert digest_at(mut r, 95u32) == BEFORE_CHANGE
+    let next = yard_of(changed_game(), YARD_SCENE)
+    let _ = next.scripts.insert("motion", "// Changed")
+    std.test.assert_eq("the change", change_yard(mut r, next, 2u32), "")
+    match Run.start_scripted<pe.BuiltIn<Toy<Yard, YardState, YardMotion>>, NoPlugins>(
+        next, "changed", toy<Yard, YardState, YardMotion>(Yard { version: 2u32 }), NoPlugins {}, 7u32, yard_drivers(),
+    ) {
+        .Ok(fresh) => std.test.assert_eq("version", r.simulation, fresh.simulation)
+        .Err(issues) => fail script_fault(all_reasons(issues))
+    }
+}
+
 test "a change that does not fit leaves the game alone" {
     let r = yard_run()?
     assert digest_at(mut r, 95u32) == BEFORE_CHANGE

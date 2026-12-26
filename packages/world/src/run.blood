@@ -177,6 +177,17 @@ pub fn Run.new<M: GameplayModule>(move initial_state: SimState, move module: M, 
     Run.with_plugins(move initial_state, move module, NoPlugins {}, simulation_id)
 }
 
+/// The `Run.simulation` of a game with this identity (`run_identity`)
+fn simulation_of<M: GameplayModule>(identity: str, module: M) -> str {
+    let tag = module.abi_tag()
+    let jb = JsonBuf.with_capacity(128u64)
+    jb.push_str(identity)
+    jb.push_str(module.module_id())
+    jb.push_u64(tag.state_layout_hash)
+    jb.push_u64(tag.module_hash)
+    pe_codec.digest_str(jb.into_str())
+}
+
 /// A run with plugins that have started already
 pub fn Run.with_plugins<M: GameplayModule, P: PluginSet>(
     move initial_state: SimState,
@@ -184,15 +195,7 @@ pub fn Run.with_plugins<M: GameplayModule, P: PluginSet>(
     move plugins: P,
     simulation_id: str,
 ) -> Result<Run<M, P>, str> {
-    let tag = module.abi_tag()
-    let sim_hash_jb = JsonBuf.with_capacity(128u64)
-    sim_hash_jb.push_str(simulation_id)
-    sim_hash_jb.push_str(module.module_id())
-    sim_hash_jb.push_u64(tag.state_layout_hash)
-    sim_hash_jb.push_u64(tag.module_hash)
-    let sim_s = sim_hash_jb.into_str()
-    let sim_b: [u8] = sim_s
-    let sim_digest = pe_codec.digest(sim_b)
+    let sim_digest = simulation_of(simulation_id, module)
 
     let init_copy = initial_state.clone_state()
     let mod_copy = module.clone_module()
@@ -305,10 +308,12 @@ priv fn run_of<M: GameplayModule, P: PluginSet>(
     move plugins: P,
     seed: u32,
 ) -> Result<Run<M, P>, str> {
-    run_in(project, script_source, move module, move plugins, Arcade.from_project(project)?, seed)
+    let world = Arcade.from_project(project)?
+    let identity = run_identity(project, script_source, world)
+    run_in(project, script_source, move module, move plugins, move world, seed, identity)
 }
 
-/// The run in a world that was made of the project already
+/// The run in a world that was made of the project already. `identity` is that of the game.
 fn run_in<M: GameplayModule, P: PluginSet>(
     project: Project,
     script_source: str,
@@ -316,9 +321,9 @@ fn run_in<M: GameplayModule, P: PluginSet>(
     move plugins: P,
     move world: Arcade,
     seed: u32,
+    identity: str,
 ) -> Result<Run<M, P>, str> {
     let arc = move world
-    let identity = run_identity(project, script_source, arc)
     PluginSet.refresh(mut plugins, arc.terrain, arc.physics, arc.poses)?
     let walk = WalkGround.of_level(project, arc.terrain, arc.water_y, arc.physics, PluginSet.has_own_water(plugins))?
     if walk.is_there() { arc.walk_tick = .Some(0u32) }
