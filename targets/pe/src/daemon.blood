@@ -385,13 +385,20 @@ priv fn open_project_database(
 ) -> Result<engine.SqliteProjectStore, engine.EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
     let db = engine.SqliteProjectStore.open(folder, .None, svc.actor, .Full)?
     svc.store = db.store.clone_store()
+    svc.jobs.hold = engine.JobHold.take(folder)
     match db.load_jobs(mut svc.jobs) {
         .Ok(_) => .Ok(move db)
         .Err(f) => {
-            db.close()
+            close_project_database(db, mut svc)
             .Err(f)
         }
     }
+}
+
+/// After the last save. From here on another service may work on the jobs.
+priv fn close_project_database(db: engine.SqliteProjectStore, mut svc: engine.EngineService) needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    db.close()
+    svc.jobs.hold.give_back()
 }
 
 /// Handles one framed Unix-socket or `/api/rpc` request against the resident daemon.
@@ -1064,7 +1071,7 @@ needs {
     if sqlite_db is .Some(db) {
         has_wal = true
         let _ = db.wal_checkpoint()
-        db.close()
+        close_project_database(db, mut svc)
     }
     if unsaved is .Some(f) { return .Err(f) }
 
