@@ -171,6 +171,55 @@ test('objects are edited by hand like an agent edits them',{timeout:400_000},asy
       await press('Escape')
     })
 
+    await t.test('copying and deleting many objects are one step each to undo and redo',async()=>{
+      const ids=async()=>(await pe('scene.query',{limit:100},sid)).rows.map(r=>r.id).sort()
+      const total=async()=>(await pe('revision.list',{limit:1},sid)).total
+      const combo=async(...keys)=>{const k=keys.pop();await input(...keys.map(key=>({type:'down',key})),{type:'press',key:k},...keys.map(key=>({type:'up',key})));return settled()}
+      const start=await ids(),count=await total()
+      await choose('desk-1','desk-2')
+      const copies=(await combo('Control','d')).hand.objects
+      assert.deepEqual([...copies].sort(),['desk-4','desk-5'],'the copies are chosen')
+      assert.equal(await total(),count+1)
+      assert.match((await history())[0],/^Copied 2 × Desk by .*: desk-1 → desk-4, desk-2 → desk-5$/)
+      const now=await ids()
+      assert.equal(now.length,start.length+3,'the lamp on a desk is copied too')
+      const [a,b]=[(await stands('desk-1')).translation,(await stands('desk-4')).translation]
+      assert.ok(Math.hypot(a[0]-b[0],a[2]-b[2])>1,'they stand beside the objects')
+
+      await press('Delete');await settled()
+      assert.deepEqual(await ids(),start);assert.equal(await total(),count+2)
+      assert.equal((await history())[0],'Deleted 2 × Desk with 1 object on them: desk-4, desk-5')
+      await combo('Control','z');assert.deepEqual(await ids(),now)
+      assert.match((await history())[0],/^Undid: Deleted 2 × Desk/)
+      await combo('Control','z');assert.deepEqual(await ids(),start)
+      await combo('Control','y');assert.deepEqual(await ids(),now)
+      await combo('Control','y');assert.deepEqual(await ids(),start)
+      assert.match((await history())[0],/^Did again: Deleted 2 × Desk/)
+
+      // Pulled with Alt, the object stays and its copy goes.
+      await choose('desk-3');await press('g')
+      const from=await stands('desk-3'),after=await pull('Z',-25,25,'Alt')
+      assert.deepEqual((await stands('desk-3')).translation,from.translation)
+      assert.equal(after.hand.objects.length,1);assert.equal((await ids()).length,start.length+1)
+      assert.ok(Math.abs((await stands(after.hand.objects[0])).translation[2]-from.translation[2])>.05)
+      await combo('Control','z');assert.deepEqual(await ids(),start)
+    })
+
+    await t.test('an agent that writes meanwhile keeps its work',async()=>{
+      await choose('desk-1');await press('g')
+      const {revision}=await pe('session.attach',{},sid)
+      await pe('scene.patch',{base:revision,requestKey:key(),message:'An agent raises the lamp',ops:[{op:'set',entity:'lamp-1',component:'Transform',field:'translation',value:[.4,.9,0]}]},sid)
+      const before=(await stands('desk-1')).translation
+      await pull('X',-40,0,'Control')
+      assert.notDeepEqual((await stands('desk-1')).translation,before)
+      near((await stands('lamp-1')).translation,[.4,.9,0],1e-6,'the lamp')
+      // Undo takes back what the hand has done, not what the agent has.
+      await input({type:'down',key:'Control'},{type:'press',key:'z'},{type:'up',key:'Control'});await settled()
+      near((await stands('desk-1')).translation,before,1e-6,'back where it was')
+      near((await stands('lamp-1')).translation,[.4,.9,0],1e-6,'the lamp')
+      await press('Escape')
+    })
+
   }finally{
     if(instance)await pe('runtime.close',{instance,requestKey:key()},sid).catch(()=>{})
     if(sid)await pe('session.close',{requestKey:key()},sid).catch(()=>{})

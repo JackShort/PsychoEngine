@@ -2,7 +2,7 @@
 // Injected in memory by tools/live/host.mjs next to the studio, which calls it once.
 // All it changes goes through `callBroker`, so it becomes a revision like any other.
 export function installHandles() {
-  globalThis.__studioHands = ({ shadow, svg, edit, callBroker, notify, mkBtn }) => {
+  globalThis.__studioHands = ({ shadow, svg, edit, callBroker, notify, mkBtn, running }) => {
     const H = globalThis.__handMath?.()
     if (!H) return null
     const NAMES = ['X', 'Y', 'Z'], COLORS = ['#ff7a87', '#63e685', '#6db3ff'], AXES = [H.AXES.x, H.AXES.y, H.AXES.z]
@@ -118,7 +118,8 @@ export function installHandles() {
       const scene = changing ? at.preview(changing) : at
       const out = []
       if (changing || waiting) {
-        const d = outline(scene, ids, c)
+        const show = !changing && waiting?.show
+        const d = show ? outline(at.preview(show.changes), show.ids, c) : outline(scene, ids, c)
         out.push(node('path', { d, fill: 'none', stroke: '#05080f', 'stroke-width': 4, 'stroke-opacity': 0.75, 'stroke-linecap': 'round' }),
           node('path', { d, fill: 'none', stroke: '#ffd84d', 'stroke-width': 1.8, 'stroke-linecap': 'round', ...(waiting && !changing ? { 'stroke-dasharray': '5 4' } : {}) }))
       }
@@ -268,11 +269,13 @@ export function installHandles() {
       notify(told(drag.kind, by, drag.ids).split(': ')[0])
       return true
     }
-    globalThis.__studioEndGizmo = () => {
+    globalThis.__studioEndGizmo = e => {
       if (!drag) return false
       const d = drag
       drag = null
-      if (d.changes) commit(d.changes, told(d.kind, d.by, d.ids))
+      // With Alt the objects stay and copies of them go where they were pulled.
+      if (d.changes && d.kind === 'move' && e?.altKey) copy(d.ids, d.dirs.reduce((s, a, i) => H.add(s, H.mul(a, d.by[i])), [0, 0, 0]))
+      else if (d.changes) commit(d.changes, told(d.kind, d.by, d.ids))
       draw()
       return true
     }
@@ -292,11 +295,44 @@ export function installHandles() {
     async function commit(changes, message) {
       const ops = H.operations(at, changes)
       if (!ops.length) { render(); return null }
-      return send(ops, message, () => at.place(changes))
+      at.place(changes)
+      return send(ops, message)
     }
-    async function send(ops, message, meanwhile) {
-      meanwhile?.()
-      waiting = { n: ++commits }
+    async function copy(ids, by) {
+      const used = new Set(at.rows.keys()), names = new Set([...at.rows.values()].map(e => e.name))
+      const places = H.change(at, ids, { kind: 'move', by }), ops = [], fresh = []
+      for (const e of rowsOf(ids)) {
+        const id = H.nextName(e.id, used), to = places.get(e.id)
+        fresh.push(id)
+        ops.push({ op: 'duplicate', entity: e.id, id, name: H.nextName(e.name || e.id, names, ' '), at: to.translation, recursive: true })
+        if (to.rotation) ops.push({ op: 'set', entity: id, component: 'Transform', field: 'rotation', value: to.rotation })
+      }
+      // It is done when the copies are chosen.
+      choosing++
+      try {
+        const res = await send(ops, H.copied(rowsOf(ids), fresh, by), { ids, changes: places })
+        if (res?.ok) await choose(fresh, { quiet: true })
+      } finally { choosing-- }
+    }
+    /** Copies stand beside the objects, to the right as seen on the screen. */
+    function duplicate() {
+      finishSteps()
+      const ids = chosen()
+      if (!ids.length || waiting) return
+      const box = at.around(ids), [axis, sign] = onScreen(AXES, false), by = [0, 0, 0]
+      by[axis] = sign * (Math.ceil((box.hi[axis] - box.lo[axis]) * 100) / 100 || 0.5)
+      copy(ids, by)
+    }
+    function remove() {
+      stepping = null
+      const ids = chosen()
+      if (!ids.length || waiting) return
+      const below = ids.reduce((n, id) => n + at.tree(id).length - 1, 0)
+      send(ids.map(entity => ({ op: 'remove', entity, recursive: true })), H.deleted(rowsOf(ids), below))
+    }
+    /** `show` are changes to outline until the game has them. */
+    async function send(ops, message, show = null) {
+      waiting = { n: ++commits, show }
       notify(message.split(': ')[0] + ' …')
       render()
       const res = await callBroker({ op: 'patch', ops, message })
@@ -359,12 +395,13 @@ export function installHandles() {
       if (to) choose([to.id])
     }
     const diagonal = id => { const b = at.around([id]); return [b.lo, b.hi] }
-    async function choose(ids, { append = false } = {}) {
+    async function choose(ids, { append = false, quiet = false } = {}) {
       finishSteps()
       choosing++
       const res = await edit.requestScene(ids.slice(0, MOST), false).finally(() => choosing--)
       if (!res?.selection) return
       edit.setSelection(res.selection, { append })
+      if (quiet) return
       const rows = rowsOf(edit.selected().filter(id => at.rows.has(id)))
       notify(!rows.length ? 'Nothing chosen' : ids.length > MOST ? `Chose ${MOST} of ${ids.length} objects. More are not possible at once.`
         : `Chose ${H.naming(rows).split(': ')[0]}`)
@@ -400,6 +437,7 @@ export function installHandles() {
     globalThis.__studioHandKey = e => {
       if (e.ctrlKey || e.metaKey) {
         const c = camera()
+        if (e.code === 'KeyD') { duplicate(); return true }
         if (e.code !== 'KeyA' || !c) return false
         globalThis.__studioFrame.take({ x: c.x, y: c.y }, { x: c.x + c.w, y: c.y + c.h }, false)
         return true
@@ -415,6 +453,7 @@ export function installHandles() {
       if (e.code === 'KeyN') { finishSteps(); next(e.shiftKey); return true }
       if (e.code === 'Enter' && stepping) { finishSteps(); return true }
       if (!chosen().length) return false
+      if (e.code === 'Delete' || e.code === 'Backspace') { remove(); return true }
       const kind = kindOf(), dirs = directions(chosen(), kind)
       const amount = { move: e.altKey ? 0.01 : e.shiftKey ? 1 : 0.1, turn: e.altKey ? 1 : e.shiftKey ? 45 : 15, size: e.altKey ? 0.01 : e.shiftKey ? 0.5 : 0.1 }[kind]
       const level = { ArrowRight: 1, ArrowLeft: -1 }[e.code], deep = { ArrowUp: 1, ArrowDown: -1 }[e.code], high = { PageUp: 1, PageDown: -1 }[e.code]
@@ -458,7 +497,10 @@ export function installHandles() {
     search.dataset.hand = 'find'
     finder.appendChild(search)
     finder.onsubmit = e => { e.preventDefault(); find(search.value); search.blur() }
-    tools.append(...modeBtns.map(b => b[1]), ownBtn, finder)
+    const copyBtn = mkBtn('Copy (Ctrl+D)', duplicate), removeBtn = mkBtn('Delete (Del)', remove, 'pill danger')
+    copyBtn.dataset.hand = 'copy'; removeBtn.dataset.hand = 'delete'
+    copyBtn.title = 'Copies stand beside the objects. Or hold Alt while you pull a handle of Move.'
+    tools.append(...modeBtns.map(b => b[1]), ownBtn, copyBtn, removeBtn, finder)
     shadow.appendChild(tools)
 
     // The numbers of what is chosen. They stay in place while the rest of the panel is made anew.
@@ -545,6 +587,7 @@ export function installHandles() {
       ownBtn.classList.toggle('on', own)
       ownBtn.setAttribute('aria-pressed', String(own))
       panel.classList.toggle('hidden', !ids.length)
+      copyBtn.disabled = removeBtn.disabled = !ids.length
       if (ids.length) {
         title.textContent = ids.length === 1 ? 'Transform' : `Transform of ${ids.length} objects`
         const e = at.rows.get(ids[0])
@@ -580,7 +623,7 @@ export function installHandles() {
 
     /** For an agent that looks on: what is chosen and where on the page the handles are. */
     const state = () => ({ tool: { move: 'move', turn: 'rotate', size: 'scale' }[kindOf()], ownAxes: own, objects: chosen(),
-      busy: Boolean(waiting || reading || stepping || drag || choosing),
+      busy: Boolean(waiting || reading || stepping || drag || choosing || running()),
       handles: handles.map(h => ({ name: h.name, at: (h.tip ?? h.ring[8]).slice(0, 2).map(Math.round) })), numbers: chosen().length ? shown : null })
     /** A line for the history about another change of the same objects. */
     const say = (what, ids, to) => {

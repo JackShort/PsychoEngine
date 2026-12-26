@@ -289,6 +289,25 @@ export function handMath() {
     const ids = rows.slice(0, 8).map(e => e.id).join(', ') + (rows.length > 8 ? ` and ${rows.length - 8} more` : '')
     return `${rows.length} ${stems.size === 1 && [...stems][0] ? '× ' + [...stems][0] : 'objects'}: ${ids}`
   }
+  /** `desk-3` becomes `desk-4`, or the next number that is free. `used` gets the new one. */
+  const nextName = (name, used, gap = '-') => {
+    const [, stem, , digits] = /^(.*?)([\s_-]?)(\d*)$/.exec(name), sep = digits ? /^(.*?)([\s_-]?)(\d*)$/.exec(name)[2] : gap
+    for (let n = digits ? Number(digits) + 1 : 2; ; n++) {
+      const next = (digits ? stem : name) + sep + String(n).padStart(digits.length, '0')
+      if (!used.has(next)) { used.add(next); return next }
+    }
+  }
+  /** `Copied 2 × Desk by 2 m along X: desk-1 → desk-3, desk-2 → desk-4` */
+  const copied = (rows, ids, by) => {
+    const [head] = split(naming(rows)), s = spread(by, ' m')
+    const pairs = rows.slice(0, 8).map((e, i) => `${e.id} → ${ids[i]}`).join(', ') + (rows.length > 8 ? ` and ${rows.length - 8} more` : '')
+    return `Copied ${rows.length === 1 ? rows[0].name || rows[0].id : head}${s ? ` by ${s.amount}${s.axis ? ' along ' + s.axis : ''}` : ''}: ${pairs}`.slice(0, 300)
+  }
+  /** `below` is how many objects hang on these and go with them. */
+  const deleted = (rows, below) => {
+    const [head, list] = split(naming(rows))
+    return `Deleted ${head}${below ? ` with ${below} object${below === 1 ? '' : 's'} on ${rows.length === 1 ? 'it' : 'them'}` : ''}${list}`.slice(0, 300)
+  }
   const spread = (by, unit, digits) => {
     const parts = ['X', 'Y', 'Z'].map((a, i) => [a, plain(by[i], digits)]).filter(p => p[1] !== '0')
     if (!parts.length) return null
@@ -384,5 +403,5 @@ export function handMath() {
   const snap = (v, step) => step > 0 ? Math.round(v / step) * step : v
 
   return { AXES, within, add, sub, mul, dot, cross, norm, qmul, qinv, qnorm, qaxis, qrot, qbetween, toEuler, fromEuler, wrap, linear, apply,
-    scene, rowsOf, change, operations, naming, sentence, plain, tidy, project, edge, pixels, ray, along, across, snap }
+    scene, rowsOf, change, operations, naming, nextName, copied, deleted, sentence, plain, tidy, project, edge, pixels, ray, along, across, snap }
 }

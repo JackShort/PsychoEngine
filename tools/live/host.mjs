@@ -353,6 +353,32 @@ export function createStudioBroker({
       :`${name} live-swap failed (rollback error: ${failed.rollbackError}): ${message}`,
   })
 
+  // Undo starts with the edits made here. Without one left it goes back through the
+  // history of the branch, past what it has taken back already and what did that.
+  const passed=new Set()
+  const plainMessage=text=>(text||'a change').replace(/^((Undid|Did again): )+/,'')
+  async function newestLeft(){
+    const rows=(await runPe('revision.list',{limit:64}))?.rows||[]
+    const row=rows.find(r=>r.parent&&!passed.has(r.revision))
+    return row&&{toRev:row.revision,what:plainMessage(row.message)}
+  }
+  async function takeBack(revision,message){
+    const newest=async()=>(await runPe('session.attach',{})).revision
+    let reverted
+    for(let tries=0;!reverted;tries++){
+      const base=await newest()
+      try{reverted=await runPe('revision.revert',{base,revision,message:message.slice(0,300),requestKey:nextKey('revert')})}
+      catch(e){
+        // Somebody may have written in between. That is no conflict yet.
+        if(tries<3&&await newest()!==base)continue
+        return {refused:String(e?.message||e)}
+      }
+    }
+    if(reverted?.unchanged)return {unchanged:true}
+    const shown=await showOrTakeBack(reverted.revision,'preserve',{what:message.slice(0,120)})
+    return {...shown,revision:reverted.revision}
+  }
+
   // One change after the other. Each starts from the revision the last one left.
   const CHANGES=new Set(['patch','bakePose','undo','redo','revertRevision'])
   let changing=Promise.resolve()
@@ -538,7 +564,7 @@ export function createStudioBroker({
         }
         const {applied,failed}=await showOrTakeBack(reverted.revision,req.poseMode||'preserve',{what:target.slice(0,12),expectedTick:req.expectedTick??null})
         if(failed)return {...notShown(failed,'Revert'),previousHead:head}
-        undoStack.push({fromRev:head,toRev:reverted.revision})
+        undoStack.push({toRev:reverted.revision,what:plainMessage(revertArgs.message)})
         redoStack.length=0
         let postSnap=null
         try{postSnap=await captureSnapshot(reverted.revision)}catch{}
@@ -575,7 +601,7 @@ export function createStudioBroker({
         const patched=await runPe('scene.patch',{base:head,ops:req.ops||[],...(message&&{message}),requestKey:nextKey('patch')})
         const {applied,failed}=await showOrTakeBack(patched.revision,req.poseMode||'preserve',{what:message.slice(0,120)||patched.revision.slice(0,12)})
         if(failed)return notShown(failed,'Edit')
-        undoStack.push({fromRev:head,toRev:patched.revision})
+        undoStack.push({toRev:patched.revision,what:message||'a change'})
         redoStack.length=0
         if(req.captureSnapshots){
           try{await captureSnapshot(patched.revision)}catch{}
@@ -586,29 +612,40 @@ export function createStudioBroker({
         const ops=await settledPoseOps()
         if(!ops.length)return {ok:true,count:0}
         const head=(await runPe('session.attach',{})).revision
-        const patched=await runPe('scene.patch',{base:head,ops,requestKey:nextKey('bake')})
+        const message=`Baked the poses of ${ops.length} object${ops.length===1?'':'s'}`
+        const patched=await runPe('scene.patch',{base:head,ops,message,requestKey:nextKey('bake')})
         const applied=await buildAndSwapRevision(patched.revision,'bakeSettled')
-        undoStack.push({fromRev:head,toRev:patched.revision})
+        undoStack.push({toRev:patched.revision,what:message})
         redoStack.length=0
         return {...applied,count:ops.length}
       }
       if(op==='undo'){
-        const head=(await runPe('session.attach',{})).revision
-        const entry=undoStack.pop()
-        const target=entry?.toRev||head
-        const reverted=await runPe('revision.revert',{base:head,revision:target,requestKey:nextKey('undo')})
-        const applied=await buildAndSwapRevision(reverted.revision,'preserve')
-        redoStack.push({revertRev:reverted.revision})
-        return applied
+        for(let tries=0;tries<64;tries++){
+          const entry=undoStack.at(-1)??await newestLeft()
+          if(!entry)return {error:'Nothing to undo'}
+          const res=await takeBack(entry.toRev,`Undid: ${entry.what}`)
+          if(res.failed)return notShown(res.failed,'Undo')
+          // What cannot or need not be taken back makes way for what came before it.
+          if(undoStack.at(-1)===entry)undoStack.pop()
+          passed.add(entry.toRev)
+          if(res.refused)return {error:`${entry.what} can't be undone: ${res.refused}`}
+          if(res.unchanged)continue
+          passed.add(res.revision)
+          redoStack.push({revertRev:res.revision,what:entry.what})
+          return {...res.applied,did:`Undid: ${entry.what}`}
+        }
+        return {error:'Nothing to undo'}
       }
       if(op==='redo'){
-        const entry=redoStack.pop()
+        const entry=redoStack.at(-1)
         if(!entry)return {error:'Nothing to redo'}
-        const head=(await runPe('session.attach',{})).revision
-        const reapplied=await runPe('revision.revert',{base:head,revision:entry.revertRev,requestKey:nextKey('redo')})
-        const applied=await buildAndSwapRevision(reapplied.revision,'preserve')
-        undoStack.push({fromRev:head,toRev:reapplied.revision})
-        return applied
+        const res=await takeBack(entry.revertRev,`Did again: ${entry.what}`)
+        if(res.failed)return notShown(res.failed,'Redo')
+        redoStack.pop()
+        if(res.refused)return {error:`${entry.what} can't be done again: ${res.refused}`}
+        if(res.unchanged)return {error:'Nothing to redo'}
+        undoStack.push({toRev:res.revision,what:entry.what})
+        return {...res.applied,did:`Did again: ${entry.what}`}
       }
       return {error:'Unknown studio action'}
     }catch(e){

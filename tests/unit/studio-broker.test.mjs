@@ -20,7 +20,9 @@ function journal(){
     }
     if(op==='revision.revert'){
       if(args.base!==head())throw Error('revision_conflict')
-      if(refuse.revert)throw Error('revert refused')
+      if(refuse.meanwhile){refuse.meanwhile();refuse.meanwhile=null;throw Error('revision_conflict')}
+      if(refuse.revert===true||refuse.revert===args.revision)throw Error('revert refused')
+      if(rows.some(r=>r.ops[0]?.undoes===args.revision))return {unchanged:true,revision:head()}
       return {revision:commit(args.message??'Revert '+args.revision,[{undoes:args.revision}])}
     }
     if(op==='revision.list')return {rows:[...rows].reverse().slice(0,args.limit)}
@@ -63,4 +65,54 @@ test('the project gives back an edit that the running game cannot take',async()=
   j.refuse.revert=true
   const both=await j.act(move('Third'))
   assert.equal(both.rolledBack,false);assert.match(both.error,/rollback error/)
+})
+
+test('undo and redo walk through the edits, however many',async()=>{
+  const j=journal()
+  for(const n of [1,2,3])await j.act(move('Step '+n,n))
+  const undone=[]
+  for(let i=0;i<3;i++)undone.push((await j.act({op:'undo'})).did)
+  assert.deepEqual(undone,['Undid: Step 3','Undid: Step 2','Undid: Step 1'])
+  assert.deepEqual(j.rows.slice(4).map(r=>r.ops[0].undoes),['r3','r2','r1'])
+  assert.equal(j.rows.at(-1).message,'Undid: Step 1')
+  assert.equal((await j.act({op:'redo'})).did,'Did again: Step 1')
+  assert.equal((await j.act({op:'redo'})).did,'Did again: Step 2')
+  assert.equal((await j.act({op:'undo'})).did,'Undid: Step 2')
+  // A new edit ends what could be done again.
+  await j.act(move('Other'))
+  assert.match((await j.act({op:'redo'})).error,/Nothing to redo/)
+})
+
+test('without an edit of its own, undo goes back through what others did and never to and fro',async()=>{
+  const j=journal()
+  j.commit('An agent paints',[{}]);j.commit('An agent moves',[{}])
+  assert.equal((await j.act({op:'undo'})).did,'Undid: An agent moves')
+  assert.equal((await j.act({op:'undo'})).did,'Undid: An agent paints')
+  assert.match((await j.act({op:'undo'})).error,/Nothing to undo/)
+  assert.equal((await j.act({op:'redo'})).did,'Did again: An agent paints')
+  // An edit by hand comes first, also when an agent has written since.
+  await j.act(move('By hand'));j.commit('An agent again',[{}])
+  // and so does what was done again here.
+  assert.equal((await j.act({op:'undo'})).did,'Undid: By hand')
+  assert.equal((await j.act({op:'undo'})).did,'Undid: An agent paints')
+  assert.equal((await j.act({op:'undo'})).did,'Undid: An agent again')
+  assert.match((await j.act({op:'undo'})).error,/Nothing to undo/)
+})
+
+test('an undo that meets the change of an agent just then is tried again',async()=>{
+  const j=journal()
+  await j.act(move('By hand'))
+  j.refuse.meanwhile=()=>j.commit('An agent',[{}])
+  assert.equal((await j.act({op:'undo'})).did,'Undid: By hand')
+  assert.deepEqual(j.rows.slice(2).map(r=>r.message),['An agent','Undid: By hand'])
+})
+
+test('an undo that the game cannot show stays to be tried again, and one in conflict makes way',async()=>{
+  const j=journal()
+  await j.act(move('First'));await j.act(move('Second'))
+  j.refuse.apply=true
+  assert.match((await j.act({op:'undo'})).error,/rolled back cleanly/)
+  j.refuse.apply=false;j.refuse.revert='r2'
+  assert.match((await j.act({op:'undo'})).error,/^Second can't be undone: revert refused$/)
+  assert.equal((await j.act({op:'undo'})).did,'Undid: First')
 })

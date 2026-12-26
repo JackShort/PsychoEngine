@@ -146,6 +146,17 @@ test('a line of the history says what was done with what',()=>{
   assert.ok(H.sentence('move',[1,0,0],Array.from({length:40},(_,i)=>desk(i))).endsWith('and 32 more'))
 })
 
+test('copies get the next free name, and the history says from what',()=>{
+  const used=new Set(['desk-1','desk-2','desk-4','lamp','row_09'])
+  assert.deepEqual(['desk-1','desk-1','lamp','lamp','row_09'].map(n=>H.nextName(n,used)),['desk-3','desk-5','lamp-2','lamp-3','row_10'])
+  assert.equal(H.nextName('Desk',new Set(['Desk']),' '),'Desk 2')
+  const two=[{id:'desk-1',name:'Desk 1'},{id:'desk-2',name:'Desk 2'}]
+  assert.equal(H.copied(two,['desk-3','desk-4'],[2,0,0]),'Copied 2 × Desk by 2 m along X: desk-1 → desk-3, desk-2 → desk-4')
+  assert.equal(H.copied(two.slice(0,1),['desk-3'],[0,0,1.5]),'Copied Desk 1 by 1.5 m along Z: desk-1 → desk-3')
+  assert.equal(H.deleted(two,0),'Deleted 2 × Desk: desk-1, desk-2')
+  assert.equal(H.deleted(two.slice(0,1),1),'Deleted Desk 1 (desk-1) with 1 object on it')
+})
+
 test('a pixel, its ray and the place behind it agree',()=>{
   // A camera at [0, 2, 10] that looks along -Z, with depth running backwards as in the renderer.
   const f=1/Math.tan(.4),aspect=16/9,n=.05

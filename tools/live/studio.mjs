@@ -223,11 +223,15 @@ export function installStudio() {
       return `${Math.floor(deltaSec / 3600)}h ago`
     }
 
+    const CHANGES = ['patch', 'bakePose', 'undo', 'redo', 'revertRevision']
+    let running = 0
     const callBroker = async (payload, { silentError = false } = {}) => {
       if (typeof globalThis.__peStudioAction !== 'function') {
         if (!silentError) notify('Live broker edits unavailable in read-only mode', true)
         return null
       }
+      const changes = CHANGES.includes(payload?.op)
+      if (changes) running++
       try {
         const res = await globalThis.__peStudioAction(payload)
         if (res?.error) {
@@ -244,7 +248,7 @@ export function installStudio() {
         const msg = String(e?.message || e)
         if (!silentError) notify(msg, true)
         return { error: msg }
-      }
+      } finally { if (changes) running-- }
     }
 
     const refreshFeed = async () => {
@@ -337,12 +341,14 @@ export function installStudio() {
     }
 
     globalThis.__studioUndo = async () => {
+      notify('Undo …')
       const res = await callBroker({ op: 'undo' })
-      if (res?.ok) notify('Undo → ' + (res.revision || 'reverted'))
+      if (res?.ok) notify(res.did?.split(/: (?=\S+,)/)[0] ?? 'Undo → ' + (res.revision || 'reverted'))
     }
     globalThis.__studioRedo = async () => {
+      notify('Redo …')
       const res = await callBroker({ op: 'redo' })
-      if (res?.ok) notify('Redo → ' + (res.revision || 'reapplied'))
+      if (res?.ok) notify(res.did?.split(/: (?=\S+,)/)[0] ?? 'Redo → ' + (res.revision || 'reapplied'))
     }
     globalThis.__studioHistoryApi = {
       refreshFeed,
@@ -770,7 +776,7 @@ export function installStudio() {
     }).observe({type: 'mark', buffered: true})
 
     // The handles, their numbers and their keys live in handles.mjs.
-    const hands = globalThis.__studioHands?.({ shadow, svg: gizmoSvg, edit, callBroker, notify, mkBtn })
+    const hands = globalThis.__studioHands?.({ shadow, svg: gizmoSvg, edit, callBroker, notify, mkBtn, running: () => running > 0 })
     globalThis.__studioHandState = hands?.state
     inspectorBox.append(...(hands ? [hands.panel] : []), inspector)
 
