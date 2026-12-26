@@ -9,6 +9,8 @@ struct UnitsState {
     push: f32
     /// Water over the origin, seen in the last tick
     depth: f32
+    /// The numbers of its bodies, not in the bytes
+    bodies: Vec<BodyRef>
 }
 
 /// What a script gets of each unit
@@ -51,7 +53,7 @@ impl<O: PluginServices> WorldPlugin<UnitsState, O> for UnitsSim<O> {
     fn start(_p: UnitsSim<O>, _project: Project, config_json: str, _seed: u32, _terrain: Terrain) -> UnitsState fails { pe_plugin.PluginError } {
         let push = match config_json { "{\"push\":2}" => 2.0f32, "{}" => 1.0f32, _ => -1.0f32 }
         if push < 0.0f32 { fail pe_plugin.PluginError.ValidationFailed { reason: "push needs a number" } }
-        UnitsState { moved: 0u32, push, depth: 0.0f32 }
+        UnitsState { moved: 0u32, push, depth: 0.0f32, bodies: Vec.new<BodyRef>() }
     }
 
     fn pre_physics(
@@ -59,11 +61,21 @@ impl<O: PluginServices> WorldPlugin<UnitsState, O> for UnitsSim<O> {
         mut physics: Physics, mut _poses: pe_codec.SortedMap<ActorPose>,
     ) fails { pe_plugin.PluginError } {
         if PluginServices.water(others, pe_math.Vec3.zero(), at.tick.to_f32() * at.dt) is .Some(w) { state.depth = w.height }
+        let rows = Vec.with_capacity<BodyRow>(state.bodies.len())
+        for i in 0u64..state.bodies.len() {
+            rows.push(BodyRow.velocity(state.bodies[i], [state.push, 0.0f32, 0.0f32]))
+        }
+        if physics.apply_rows(rows.view_of()) is .Err(why) { fail pe_plugin.PluginError.ValidationFailed { reason: why } }
+        state.moved += rows.len().to_u32()
+    }
+
+    fn refresh(_p: UnitsSim<O>, mut state: UnitsState, _terrain: Terrain, physics: Physics) fails { pe_plugin.PluginError } {
+        state.bodies.clear()
         for id in ["left", "right"] {
-            if physics.apply(id, .Velocity { v: [state.push, 0.0f32, 0.0f32] }) is .Err(why) {
-                fail pe_plugin.PluginError.ValidationFailed { reason: why }
+            let .Some(body) = physics.body_ref(id) else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "there is no body ${id}" }
             }
-            state.moved += 1u32
+            state.bodies.push(body)
         }
     }
 
@@ -82,9 +94,9 @@ impl<O: PluginServices> WorldPlugin<UnitsState, O> for UnitsSim<O> {
     ) -> PluginRows fails { pe_plugin.PluginError } {
         if method != "places" { fail pe_plugin.PluginError.UnknownMethod { plugin: "units", method: method.clone() } }
         let rows = Vec.new<UnitRow>()
-        for id in ["left", "right"] {
-            if physics.pose(id) is .Some(p) {
-                rows.push(UnitRow { x: p.translation[0u64], push: state.push, moved: state.moved })
+        for i in 0u64..state.bodies.len() {
+            if physics.body_at(state.bodies[i]) is .Some(b) {
+                rows.push(UnitRow { x: b.pose.translation[0u64], push: state.push, moved: state.moved })
             }
         }
         PluginRows.of<UnitRow>(rows.view_of())
@@ -343,6 +355,7 @@ test "a plugin from outside moves bodies, sees the water of another and answers 
     let w = two_bodies()
     let poses = pe_codec.SortedMap.new<ActorPose>()
     let at = PluginTick.at(1u32, 1u32, -10.0f32)
+    assert PluginSet.refresh(mut set, ground, w) is .Ok(())
     assert PluginSet.run(mut set, .PrePhysics, at, ground, mut w, mut poses) is .Ok(())
     for id in ["left", "right"] {
         assert w.pose(id) is .Some(p) && p.velocity[0u64] == 2.0f32
@@ -363,6 +376,7 @@ test "a plugin answers with plain rows" {
     let w = two_bodies()
     let poses = pe_codec.SortedMap.new<ActorPose>()
     let at = PluginTick.at(1u32, 1u32, -10.0f32)
+    assert PluginSet.refresh(mut set, ground, w) is .Ok(())
     let .Ok(rows) = PluginSet.query_rows(set, "units", "places", "null", at, ground, w, poses) else { assert false; return }
     let bytes = rows.bytes_view()
     // Twelve bytes for a row, then x = -2, push = 2, moved = 0 and x = 2, push = 2, moved = 0
@@ -384,10 +398,11 @@ test "a plugin answers with plain rows" {
 test "a copy of the plugins is thrown away without a trace" {
     let ground = Terrain.flat(0.0f32)
     let .Ok(set) = PluginSet.start(Linked.new(), plugin_yard([("units", "{}"), ("tide", "{}")]), 1u32, ground) else { assert false; return }
+    assert PluginSet.refresh(mut set, ground, two_bodies()) is .Ok(())
     let before = PluginSet.states(set).to_base64_json()
     assert before == "{\"tide\":\"AA==\",\"units\":\"AA==\"}"
 
-    // No bodies are there, so the units fail after the tide has already risen
+    // The bodies of these numbers are gone, so the units fail after the tide has already risen
     let staged = PluginSet.duplicate(set)
     let w = Physics.default()
     let poses = pe_codec.SortedMap.new<ActorPose>()
@@ -396,6 +411,8 @@ test "a copy of the plugins is thrown away without a trace" {
     assert PluginSet.states(staged).to_base64_json() != before
     // The one that failed is still in its place
     assert staged.units is .Some(_)
+    let lost = PluginSet.refresh(mut staged, ground, w)
+    assert lost is .Err(what) && what.starts_with("plugin units.refresh: ")
     assert PluginSet.states(set).to_base64_json() == before
 }
 
