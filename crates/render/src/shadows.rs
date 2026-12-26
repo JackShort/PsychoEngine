@@ -516,10 +516,23 @@ fn face_axis(k: u32) -> Vec3 {
 // A box can touch a 90-degree cube face only if one of its corners lies on the
 // inner side of each of the four planes. That is conservative at edges shared
 // by two or three faces.
+#[cfg(test)]
 fn touches_face(q: Vec3, half: Vec3, face: usize) -> bool {
     let i = face / 2;
     let along = if face % 2 == 0 { q[i] } else { -q[i] } + half[i];
     along >= 0. && [(i + 1) % 3, (i + 2) % 3].iter().all(|&k| along + half[k] >= q[k].abs())
+}
+/// Test all six sides together. Keep the same additions as the individual
+/// plane tests so a box tangent to a seam belongs to both faces.
+fn cube_faces(q: Vec3, half: Vec3) -> u32 {
+    let a = q.abs();
+    let x = |d: f32| d >= 0. && d + half.y >= a.y && d + half.z >= a.z;
+    let y = |d: f32| d >= 0. && d + half.z >= a.z && d + half.x >= a.x;
+    let z = |d: f32| d >= 0. && d + half.x >= a.x && d + half.y >= a.y;
+    let pair = |positive, negative| u32::from(positive) | u32::from(negative) << 1;
+    pair(x(q.x + half.x), x(-q.x + half.x))
+        | pair(y(q.y + half.y), y(-q.y + half.y)) << 2
+        | pair(z(q.z + half.z), z(-q.z + half.z)) << 4
 }
 /// The square of the distance from the origin to a box.
 pub fn apart(center: Vec3, half: Vec3) -> f32 {
@@ -545,10 +558,6 @@ fn planes(clip: &Mat4) -> [Vec4; 6] {
 }
 fn inside(planes: &[Vec4; 6], center: Vec3, radius: f32) -> bool {
     planes.iter().all(|p| p.truncate().dot(center) + p.w >= -radius)
-}
-/// Whether a sphere touches the frustum of a WebGPU clip matrix.
-fn visible(clip: &Mat4, center: Vec3, radius: f32) -> bool {
-    inside(&planes(clip), center, radius)
 }
 /// Where in a list the entry of each lamp's face stands.
 #[derive(Default)]
@@ -800,15 +809,21 @@ impl Plan {
             return;
         }
         self.look = Look { turn: self.detail.turn, drawn: self.generation, eye: camera.eye, forward: camera.forward, focal: camera.focal };
-        let mut requests = self.requests(lamps, camera, casters, actors, wind);
+        // The same face directory serves priority, atlas sizing and tile
+        // allocation. Parked faces still own tiles but get no priority bonus.
+        let mut held = Faces::default();
+        for (i, e) in self.entries.iter().enumerate().rev() {
+            held.keep(&e.key, i);
+        }
+        let mut requests = self.requests(lamps, camera, casters, actors, wind, &held);
         requests.sort_by(|l, r| r.importance.total_cmp(&l.importance));
         // Size the atlas by the view even while maps are off for measurement.
-        self.size_for(&requests);
+        self.size_for(&requests, &held);
         if !maps {
             requests.clear();
         }
         self.requested = requests.len();
-        self.allocate(requests);
+        self.allocate(requests, held);
         self.regrow = false;
         self.schedule();
         if wind {
@@ -821,17 +836,18 @@ impl Plan {
     /// Ask for a larger atlas as soon as the wishes outgrow this one, and
     /// a smaller one once the tiles requested faces hold have fitted in it
     /// for a while.
-    fn size_for(&mut self, requests: &[Request]) {
+    fn size_for(&mut self, requests: &[Request], held: &Faces) {
         if self.faces == 0 {
             return;
         }
         let largest = self.budget.largest as u64;
         let area = |level: u8| (largest >> level).pow(2);
-        let held: std::collections::HashMap<_, _> =
-            self.entries.iter().filter_map(|e| Some(((e.key.lamp, e.key.face), e.tile?.level))).collect();
         let requests = &requests[..requests.len().min(VIEWS)];
         self.demand = requests.iter().map(|r| area(r.want)).sum();
-        let kept: u64 = requests.iter().map(|r| area(held.get(&(r.key.lamp, r.key.face)).map_or(r.want, |&l| (l + 1).min(r.want)))).sum();
+        let kept: u64 = requests.iter().map(|r| {
+            let tile = held.get(&r.key).and_then(|i| self.entries[i].tile);
+            area(tile.map_or(r.want, |t| (t.level + 1).min(r.want)))
+        }).sum();
         self.wanted = self.budget.atlas(self.demand, requests.len());
         self.shrink = self.budget.atlas(self.demand.max(kept), requests.len());
         if self.fixed {
@@ -905,54 +921,58 @@ impl Plan {
         let mapped = self.ids.iter().zip(lamps).take(MAX_LAMPS).filter(|((_, mode), light)| *mode == Shadow::Map && light.color_watts[3] > 0.);
         mapped.map(|(_, light)| (Vec3::from_slice(&light.pos_radius[..3]), light.pos_radius[3]))
     }
-    fn requests(&mut self, lamps: &[Radiance], camera: &Camera, casters: &[Caster], actors: &[Caster], wind: bool) -> Vec<Request> {
-        self.nearby.fill(casters.iter().map(|c| (c.center, c.half.length() + 0.001)));
-        // The entries of the last frame, by lamp and face.
-        let mut held = Faces::default();
-        for (i, e) in self.entries.iter().enumerate().rev().filter(|(_, e)| e.seen + 1 == self.generation) {
-            held.keep(&e.key, i);
-        }
-        let lamps: Vec<(usize, Shadow, &Radiance)> =
-            self.ids.iter().zip(lamps).take(MAX_LAMPS).enumerate().map(|(k, ((_, mode), light))| (k, *mode, light)).collect();
-        // No lamp needs anything of another, so they share the work.
-        let of = world::parallel::par_map_indexed(&lamps, 16, |_, &(k, mode, light)| match mode {
-            Shadow::Map if light.color_watts[3] > 0. => self.lamp_requests(k, light, camera, casters, actors, wind, &held),
-            _ => Default::default(),
-        });
-        for &(k, mode, light) in &lamps {
+    fn requests(&mut self, lamps: &[Radiance], camera: &Camera, casters: &[Caster], actors: &[Caster], wind: bool, held: &Faces) -> Vec<Request> {
+        let mut active = Vec::with_capacity(self.ids.len().min(lamps.len()).min(MAX_LAMPS));
+        for (k, ((_, mode), light)) in self.ids.iter().zip(lamps).take(MAX_LAMPS).enumerate() {
             match mode {
                 Shadow::None => self.modes[k] = 2,
-                Shadow::Map if light.color_watts[3] > 0. => self.modes[k] = 1,
+                Shadow::Map if light.color_watts[3] > 0. => {
+                    self.modes[k] = 1;
+                    active.push((k, light));
+                }
                 _ => {}
             }
         }
-        self.culled += of.iter().map(|(_, culled)| culled).sum::<usize>();
-        of.into_iter().flat_map(|(requests, _)| requests).flatten().collect()
+        if active.is_empty() {
+            return vec![];
+        }
+        self.nearby.fill(casters.iter().map(|c| (c.center, c.half.length() + 0.001)));
+        let frustum = planes(&camera.clip);
+        let ask = |_: usize, &(k, light): &(usize, &Radiance)| self.lamp_requests(k, light, camera, &frustum, casters, actors, wind, held);
+        let mut out = Vec::with_capacity(self.entries.len());
+        let mut culled = 0;
+        let mut collect = |(faces, skipped): ([Option<Request>; 6], usize)| {
+            culled += skipped;
+            for face in faces.into_iter().flatten() {
+                out.push(face);
+            }
+        };
+        // With one worker do not stage six full requests per lamp in a
+        // second buffer. Either way they come in the same lamp and face order.
+        if world::parallel::configured_threads() == 1 || active.len() < 16 {
+            for (i, lamp) in active.iter().enumerate() {
+                collect(ask(i, lamp));
+            }
+        } else {
+            world::parallel::par_map_indexed(&active, 16, ask).into_iter().for_each(collect);
+        }
+        self.culled += culled;
+        out
     }
     /// What one lamp asks for, per face, and how many of its faces the camera cannot see.
     #[allow(clippy::too_many_arguments)]
-    fn lamp_requests(&self, k: usize, light: &Radiance, camera: &Camera, casters: &[Caster], actors: &[Caster], wind: bool, held: &Faces) -> ([Option<Request>; 6], usize) {
+    fn lamp_requests(&self, k: usize, light: &Radiance, camera: &Camera, frustum: &[Vec4; 6], casters: &[Caster], actors: &[Caster], wind: bool, held: &Faces) -> ([Option<Request>; 6], usize) {
         let mut out = [const { None }; 6];
         let mut culled = 0;
         let tiles = self.budget.levels();
         let pos = Vec4::from_array(light.pos_radius);
         let range = pos.w;
         let origin = pos.truncate();
-        let delta = origin - camera.eye;
-        let distance = delta.length();
         let spot = light.cone[0] > 0.;
-        let power = (1. + light.color_watts[3]).ln();
-        let coverage = (range / (distance + range * 0.25)).min(2.);
-        let importance = power * coverage * coverage * (1.2 + delta.normalize_or_zero().dot(camera.forward));
-        // Texels a face needs to match the screen's detail near the light.
-        let pixels = camera.focal * range / distance.max(0.5 * range);
-        // From inside its range a shadow can lie right before the eye.
-        let scale = camera.focal / distance.max(range);
-        let texels = (self.budget.detail * pixels).max(1.);
-        let want = ((self.budget.largest as f32 / texels).log2().round().max(0.) as usize).min(tiles - 1) as u8;
         let rect = light.shape_kind() == SHAPE_RECT;
         let normal = Vec3::from_slice(&light.direction[..3]);
         let mut seen = [None; 6];
+        let mut visible = 0u32;
         for face in 0..if spot { 1 } else { 6 } {
             let (axis, half) = if spot {
                 let axis = Vec4::from_array(light.direction);
@@ -964,50 +984,72 @@ impl Plan {
                 continue;
             }
             let reach = range * (1.25 - half.max(0.9553).cos()).sqrt().max(0.5);
-            if !visible(&camera.clip, origin + axis * 0.5 * range, reach) {
+            if !inside(frustum, origin + axis * 0.5 * range, reach) {
                 culled += 1;
                 continue;
             }
             seen[face as usize] = Some((axis, half));
+            visible |= 1 << face;
         }
-        if seen == [None; 6] {
+        if visible == 0 {
             return (out, culled);
         }
-        const PAD: Vec3 = Vec3::splat(0.001);
-        let near = |c: &&Caster| apart(c.center - origin, c.half + PAD) <= range * range;
+        let delta = origin - camera.eye;
+        let distance = delta.length();
+        let power = (1. + light.color_watts[3]).ln();
+        let coverage = (range / (distance + range * 0.25)).min(2.);
+        let importance = power * coverage * coverage * (1.2 + delta.normalize_or_zero().dot(camera.forward));
+        // Texels a face needs to match the screen's detail near the light.
+        let pixels = camera.focal * range / distance.max(0.5 * range);
+        // From inside its range a shadow can lie right before the eye.
+        let scale = camera.focal / distance.max(range);
+        let texels = (self.budget.detail * pixels).max(1.);
+        let want = ((self.budget.largest as f32 / texels).log2().round().max(0.) as usize).min(tiles - 1) as u8;
         let cone = seen[0].filter(|_| spot).map(|(axis, half)| Volume::new(&projection(origin, axis, half, range), origin, range, half));
         let faces = |c: &Caster| {
-            let (center, half) = (c.center, c.half + PAD);
-            (0..if spot { 1 } else { 6 }).filter(move |&face| match cone {
-                Some(cone) => cone.touches(center, half),
-                None => touches_face(center - origin, half, face),
-            })
+            let (delta, half) = (c.center - origin, c.half + Vec3::splat(0.001));
+            if apart(delta, half) <= range * range {
+                match &cone {
+                    Some(cone) => u32::from(cone.touches(c.center, half)),
+                    None => cube_faces(delta, half) & visible,
+                }
+            } else {
+                0
+            }
         };
         // Sums, as the casters come in no particular order.
         let mut stamps = [0u64; 6];
         let mut sways = [if wind { self.generation } else { 0 }; 6];
         let mut cut = [false; 6];
-        for c in self.nearby.touching(origin, range).map(|i| &casters[i as usize]).filter(near) {
-            for face in faces(c) {
-                stamps[face] = stamps[face].wrapping_add(spread(c.stamp));
-                sways[face] = sways[face].wrapping_add(spread(c.sway));
+        self.nearby.touching(origin, range).for_each(|i| {
+            let c = &casters[i as usize];
+            let mut mask = faces(c);
+            let (stamp, sway) = (spread(c.stamp), spread(c.sway));
+            while mask != 0 {
+                let face = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                stamps[face] = stamps[face].wrapping_add(stamp);
+                sways[face] = sways[face].wrapping_add(sway);
                 cut[face] |= c.cut;
             }
-        }
+        });
         let mut moving = [0u64; 6];
         let mut steps = [0f32; 6];
-        for c in actors.iter().filter(near) {
-            for face in faces(c) {
+        for c in actors {
+            let mut mask = faces(c);
+            while mask != 0 {
+                let face = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
                 moving[face] = (moving[face].wrapping_mul(1099511628211) ^ c.stamp ^ c.sway).max(1);
                 steps[face] = steps[face].max(c.step);
                 cut[face] |= c.cut;
             }
         }
+        let face_direction = (camera.forward * (distance + range * 0.5) - delta).normalize_or_zero();
         for face in 0..6 {
             let Some((axis, half)) = seen[face as usize] else { continue };
             let key = Key { lamp: k, face, clip: projection(origin, axis, half, range), group: stamps[face as usize], sway: sways[face as usize] };
-            let prev = held.get(&key).map(|i| &self.entries[i]);
-            let face_direction = (camera.forward * (distance + range * 0.5) - delta).normalize_or_zero();
+            let prev = held.get(&key).map(|i| &self.entries[i]).filter(|e| e.seen + 1 == self.generation);
             let starved = prev.is_some_and(|e| !e.valid);
             let score = importance
                 * (1.3 + axis.dot(face_direction))
@@ -1017,11 +1059,9 @@ impl Plan {
         (out, culled)
     }
     /// Carry state over to this frame's requests and find each a tile.
-    fn allocate(&mut self, mut requests: Vec<Request>) {
+    fn allocate(&mut self, mut requests: Vec<Request>, mut held: Faces) {
         self.fit(&mut requests);
         let mut old = std::mem::take(&mut self.entries);
-        let mut held = Faces::default();
-        old.iter().enumerate().rev().for_each(|(i, e)| held.keep(&e.key, i));
         let mut next = Vec::with_capacity(requests.len());
         // Requests whose tile is too small and found no larger one free.
         let mut grow = vec![];
@@ -1199,7 +1239,7 @@ impl Plan {
         let (mut empty, mut due) = (0, vec![]);
         for (i, e) in self.entries[..requested].iter().enumerate().filter(|(_, e)| e.tile.is_some()).take(VIEWS) {
             let now = e.wanted(e.tile.unwrap());
-            let gap = (e.origin.distance(self.look.eye) - e.range).max(0.);
+            let gap = || (e.origin.distance(self.look.eye) - e.range).max(0.);
             let kept = e.kept(&now, self.cache, self.hold);
             let wait = self.generation - e.exact;
             let rank = |changed: bool| (i, false, changed, (wait >= LATE).then_some(wait), wait as f32 * e.scale);
@@ -1207,7 +1247,7 @@ impl Plan {
                 None if e.shows(&now, self.hold) => due.push(rank(true)),
                 None => empty += 1,
                 Some(k) if k != now => due.push(rank(k.group != now.group)),
-                Some(_) if round && e.cut && e.look.outdated(&self.look, self.detail.rests, gap) => {
+                Some(_) if round && e.cut && e.look.outdated(&self.look, self.detail.rests, gap()) => {
                     let wait = self.generation - e.look.drawn;
                     due.push((i, true, false, (wait >= Look::LONG).then_some(wait), 0.));
                 }
@@ -1288,7 +1328,6 @@ impl Plan {
                 self.waiting += 1;
                 continue;
             }
-            let draw = Draw { slot, tile, clip: e.key.clip, axis: e.axis, volume: Volume::new(&e.key.clip, e.origin, e.range, e.half) };
             let depth = if fresh {
                 Some(now)
             } else if behind {
@@ -1300,17 +1339,25 @@ impl Plan {
                 self.refreshed += 1;
                 self.refreshed_at = self.generation;
             }
-            if fresh {
-                self.updates.push(draw);
-                e.look = self.look;
-                if self.cache {
-                    e.drawn = depth;
+            if fresh || compose {
+                let draw = Draw { slot, tile, clip: e.key.clip, axis: e.axis, volume: Volume::new(&e.key.clip, e.origin, e.range, e.half) };
+                if fresh {
+                    self.updates.push(draw);
+                    e.look = self.look;
+                    if self.cache {
+                        e.drawn = depth;
+                    }
                 }
-            }
-            if compose {
-                self.compositions.push(draw);
-                e.shown_actors = e.actors;
-                (e.drift, e.composed) = (0., self.generation);
+                if compose {
+                    self.compositions.push(draw);
+                    e.shown_actors = e.actors;
+                    (e.drift, e.composed) = (0., self.generation);
+                }
+                e.shown = depth;
+                slot += 1;
+                e.age = 0;
+            } else {
+                e.age = e.age.saturating_add(1);
             }
             let late = behind || depth != Some(now);
             e.state = if fresh {
@@ -1327,13 +1374,6 @@ impl Plan {
             }
             self.hits += (e.state == State::Cached) as usize;
             self.held += late as usize;
-            if fresh || compose {
-                e.shown = depth;
-                slot += 1;
-                e.age = 0;
-            } else {
-                e.age = e.age.saturating_add(1);
-            }
             e.valid = true;
             let v = self.views;
             if e.key.lamp < UNIFORM_LAMPS {
@@ -1447,6 +1487,53 @@ mod tests {
     fn plan(ids: &[(&str, Shadow)], tier: Tier) -> Plan {
         Plan::new(ids.iter().map(|(a, b)| (a.to_string(), *b)).collect(), tier)
     }
+    /// A moving camera over streets of shadowed lamps. Include the cost
+    /// of gathering, sorting, allocating and updating the atlas directory.
+    #[test]
+    #[ignore = "timing comparison"]
+    fn city_lamp_planning() {
+        use std::{hash::{Hash, Hasher}, time::Instant};
+        let at = |i: usize| vec3((i % 25) as f32 * 60. - 720., 8., (i / 25) as f32 * 60. - 720.);
+        let lights: Vec<_> = (0..632).map(|i| Radiance {
+            pos_radius: at(i).extend([27., 27., 27., 14., 22., 30.][i % 6]).to_array(),
+            ..lamp(0.)
+        }).collect();
+        let mut p = Plan::new((0..lights.len()).map(|i| (i.to_string(), Shadow::Map)).collect(), Tier::Compact);
+        let mut casters: Vec<_> = (0..6000).map(|i| Caster {
+            center: at(i % lights.len()) + vec3((i * 23 % 31) as f32 - 15., -4., (i * 7 % 37) as f32 - 18.),
+            half: vec3(2., 4., 3.),
+            stamp: i as u64,
+            sway: 0,
+            cut: false,
+            step: 0.,
+        }).collect();
+        let mut actors = casters[200..320].to_vec();
+        let mut elapsed = std::time::Duration::ZERO;
+        let mut result = std::collections::hash_map::DefaultHasher::new();
+        world::parallel::with_threads(1, || {
+            for frame in 0..60 {
+                let eye = vec3(frame as f32 * 8. - 240., 420., 330.);
+                let forward = vec3(0., -0.8, -0.6);
+                let clip = Mat4::perspective_rh(0.9, 1.6, 0.1, 4000.) * Mat4::look_to_rh(eye, forward, Vec3::Y);
+                let camera = Camera { eye, forward, clip, focal: 980. };
+                casters[1000 + frame].stamp += frame as u64;
+                actors.iter_mut().for_each(|c| { c.center.x += 0.1; c.stamp += 1; c.step = 0.1; });
+                let start = Instant::now();
+                p.apply_resize();
+                p.plan(&lights, &camera, &casters, &actors, false, true, false, false, true, false);
+                elapsed += start.elapsed();
+                (p.requested, p.views, p.hits, p.held, p.waiting, p.culled, p.evicted).hash(&mut result);
+                for e in &p.entries {
+                    (e.key.lamp, e.key.face, e.key.group, e.key.sway, e.actors, e.valid, e.want, e.state as u8).hash(&mut result);
+                    e.tile.map(|t| (t.x, t.y, t.size)).hash(&mut result);
+                }
+                for view in (0..p.views).map(|i| p.view_at(i)) {
+                    result.write(bytemuck::bytes_of(&view));
+                }
+            }
+        });
+        eprintln!("60 lamp plans in {elapsed:?}, result {:016x}", result.finish());
+    }
     /// One frame: take up the edge the last frame asked for, as the
     /// renderer does before it records, then plan.
     fn run(p: &mut Plan, lights: &[Radiance], casters: &[Caster], actors: &[Caster]) {
@@ -1488,6 +1575,48 @@ mod tests {
             assert!(projected.truncate().length() < 1e-5 && (0.0..1.).contains(&projected.z));
         }
         assert_eq!(views, p.views);
+    }
+    #[test]
+    fn direct_and_parallel_requests_keep_the_same_face_history() {
+        let make = || Plan::new((0..40).map(|i| (i.to_string(), if i % 4 == 0 { Shadow::None } else { Shadow::Map })).collect(), Tier::Compact);
+        let (mut serial, mut parallel) = (make(), make());
+        let mut lights: Vec<_> = (0..40).map(|i| lamp((i % 5) as f32)).collect();
+        for frame in 0..4 {
+            for (i, lamp) in lights.iter_mut().enumerate() {
+                lamp.color_watts[3] = if frame == 1 || (frame == 2 && i % 3 == 0) { 0. } else { 20. };
+            }
+            lights[1].pos_radius[0] += 0.5;
+            for (workers, plan) in [(1, &mut serial), (4, &mut parallel)] {
+                world::parallel::with_threads(workers, || run(plan, &lights, &[], &[]));
+            }
+            assert_eq!(serial.modes, parallel.modes);
+            assert_eq!(serial.entries.len(), parallel.entries.len());
+            for (a, b) in serial.entries.iter().zip(&parallel.entries) {
+                assert_eq!((a.key, a.tile, a.state, a.importance), (b.key, b.tile, b.state, b.importance));
+            }
+        }
+    }
+    #[test]
+    fn cube_mask_matches_the_individual_face_planes_including_seams() {
+        let check = |q: Vec3, half: Vec3| {
+            let mut mask = 0;
+            for face in 0..6 {
+                if touches_face(q, half, face) {
+                    mask |= 1 << face;
+                }
+            }
+            assert_eq!(cube_faces(q, half), mask, "{q:?} {half:?}");
+        };
+        for x in -6..=6 {
+            for y in -6..=6 {
+                for z in -6..=6 {
+                    let q = vec3(x as f32, y as f32, z as f32);
+                    for half in [Vec3::ZERO, Vec3::ONE, vec3(3., 2., 1.), vec3(0.1, 0.2, 0.3)] {
+                        check(q, half);
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn tiles_split_and_merge_back_to_whole_roots() {
