@@ -1,0 +1,182 @@
+/// A player without a window that a service starts, to run a game which can be looked into while it
+/// runs: `player-desktop --live`.
+///
+/// The service writes one line to its input, `{"port":4178,"token":"..."}`. The token is not on the
+/// command line, where other programs could read it. The player connects to that port of this
+/// computer, sends `{"token":"..."}` and then answers one JSON line with another, see
+/// [[pe_project.LiveGame]]. It ends when the connection does, so none is ever left behind.
+namespace pe_player_desktop
+
+/// Where the service waits.
+struct LiveDoor {
+    port: u16
+    token: str
+}
+
+/// The connection to the service.
+struct LiveLink {
+    /// -1 once it has ended
+    raw: i32
+    rx: std.bytes.Bytes
+    /// How much of `rx` is known to hold no line end
+    looked: u64
+    tx: std.bytes.Bytes
+    sent: u64
+}
+
+/// The longest line that a player takes. The service has the same limit.
+priv const LONGEST_LINE: u64 = 67108864u64
+
+/// How soon a player tries again to send what the connection did not take at once.
+priv const SEND_AGAIN_NS: u64 = 2000000u64
+
+fn LiveDoor.of_line(line: str) -> Option<LiveDoor> {
+    let v = std.json.Value.parse(line) catch { _ => return .None }
+    let .Some(.Number { value: port }) = v.get_view("port") else { return .None }
+    let .Some(.Str { value: token }) = v.get_view("token") else { return .None }
+    let n = std.num.parse_u64(port.text) catch { _ => 0u64 }
+    if n == 0u64 || n > 65535u64 || token.is_empty() { return .None }
+    .Some(LiveDoor { port: n.to_u16(), token: token.clone() })
+}
+
+/// Connects to the service and has the token ready to send.
+fn LiveLink.dial(door: LiveDoor) -> Option<LiveLink> needs { std.sys.Net } {
+    let at = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, door.port)
+    let fd = std.sys.Net.connect(at, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 })) catch { _ => return .None }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_raw("{\"token\":")
+    jb.push_str(door.token)
+    jb.push_raw("}\n")
+    let tx = std.bytes.Bytes.with_capacity(4096u64)
+    tx.push_str(jb.into_str())
+    .Some(LiveLink {
+        raw: std.os.into_raw(move fd)
+        rx: std.bytes.Bytes.with_capacity(65536u64)
+        looked: 0u64
+        tx: move tx
+        sent: 0u64
+    })
+}
+
+fn LiveLink.is_open(l: LiveLink) -> bool { l.raw >= 0i32 }
+
+fn LiveLink.hang_up(mut l: LiveLink) needs { std.sys.Net } {
+    if l.raw < 0i32 { return }
+    let fd = std.os.from_raw(l.raw)
+    l.raw = -1i32
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Takes what has come, lets the game answer it and sends what the connection takes. Never waits.
+fn LiveLink.serve(mut l: LiveLink, mut g: pe_project.LiveGame) needs { std.sys.Net } {
+    l.hear()
+    while l.is_open() && l.next_line() is .Some(line) {
+        l.tx.push_str(g.answer(line))
+        l.tx.push_byte(10u8)
+    }
+    l.tell()
+}
+
+priv fn LiveLink.hear(mut l: LiveLink) needs { std.sys.Net } {
+    while l.is_open() {
+        let fd = std.os.from_raw(l.raw)
+        let got = try std.sys.Net.recv_upto(fd, mut l.rx, 65536u64)
+        let _ = std.os.into_raw(move fd)
+        match got {
+            .Ok(0u64) => l.hang_up()
+            .Ok(_) => { if l.rx.len() > LONGEST_LINE { l.hang_up() } }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
+            .Err(_) => l.hang_up()
+        }
+    }
+}
+
+priv fn LiveLink.next_line(mut l: LiveLink) -> Option<str> {
+    let .Some(end) = line_end(l.rx.view_of(), l.looked) else {
+        l.looked = l.rx.len()
+        return .None
+    }
+    let bytes = l.rx.view_of()
+    let line = std.text.from_utf8_lossy(bytes[0u64..end])
+    l.rx.consume(end + 1u64)
+    l.looked = 0u64
+    .Some(move line)
+}
+
+/// Where the first line ends that does not end before `from`.
+priv fn line_end(bytes: [u8], from: u64) -> Option<u64> {
+    for i in from..bytes.len() { if bytes[i] == 10u8 { return .Some(i) } }
+    .None
+}
+
+priv fn LiveLink.tell(mut l: LiveLink) needs { std.sys.Net } {
+    while l.is_open() && l.sent < l.tx.len() {
+        let fd = std.os.from_raw(l.raw)
+        let gone = try std.sys.Net.send_from(fd, l.tx, l.sent)
+        let _ = std.os.into_raw(move fd)
+        match gone {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                l.sent += n
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
+            .Err(_) => l.hang_up()
+        }
+    }
+    if l.sent >= l.tx.len() {
+        l.tx.clear()
+        l.sent = 0u64
+    }
+}
+
+/// The line that the service writes to the input of a player it starts.
+priv fn first_line() -> str needs { std.sys.Stdio } {
+    let got = std.bytes.Bytes.with_capacity(4096u64)
+    while got.len() < 4096u64 {
+        let n = std.sys.Stdio.read_in(mut got) catch { std.sys.IoError { .. } => break }
+        if n == 0u64 { break }
+        let bytes = got.view_of()
+        if line_end(bytes, 0u64) is .Some(end) { return std.text.from_utf8_lossy(bytes[0u64..end]) }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+/// Runs a game for a service until the connection ends.
+pub fn run_live() -> Result<(), str> needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    let .Some(door) = LiveDoor.of_line(first_line()) else {
+        return .Err("--live needs a line on its input: {\"port\":4178,\"token\":\"...\"}")
+    }
+    let .Some(link) = LiveLink.dial(door) else { return .Err("no service answers at port ${door.port}") }
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            link.hang_up()
+            return .Err("the system gave nothing to wait with")
+        }
+    }
+    if (try std.sys.Poll.register(mut poller, link.raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))).is_err() {
+        link.hang_up()
+        let _ = try std.sys.Poll.close(mut poller)
+        return .Err("the system cannot wait for the connection")
+    }
+    let events = Vec.new<std.sys.PollEvent>()
+    let game = pe_project.LiveGame.new()
+    let last = std.perf.now_ns()
+    while link.is_open() {
+        let now = std.perf.now_ns()
+        let _ = game.turn(now - last)
+        last = now
+        let ran = game.has_started()
+        link.serve(mut game)
+        // The time that the start took is none that the game has missed
+        if !ran && game.has_started() { last = std.perf.now_ns() }
+        if !link.is_open() { break }
+        let wait = if link.sent < link.tx.len() { SEND_AGAIN_NS } else { game.next_tick_ns() }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait)) catch { std.sys.IoError { .. } => 0u64 }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    .Ok(())
+}
