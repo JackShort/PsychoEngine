@@ -1,0 +1,157 @@
+/// What becomes of a job when its process has ended: done, failed with a reason, or once more.
+///
+/// Only a crash gets another attempt. A process that says what is wrong would say the same again.
+namespace engine
+
+/// How often the work on a job is begun before it counts as failed.
+pub const MAX_JOB_ATTEMPTS: u32 = 2u32
+
+/// How much of what a process writes to its error stream is kept.
+pub const JOB_LOG_LIMIT: u64 = 65536u64
+
+/// How much of it an error quotes.
+priv const TOLD_LINES: u64 = 20u64
+priv const TOLD_BYTES: u64 = 2000u64
+
+/// The end of what a process wrote to its error stream.
+pub struct LogTail {
+    priv kept: std.bytes.Bytes
+}
+
+pub fn LogTail.new() -> LogTail {
+    LogTail { kept: std.bytes.Bytes.new() }
+}
+
+/// Keeps up to twice the limit in between, so that the whole costs as much as its length.
+pub fn LogTail.feed(mut t: LogTail, bytes: [u8]) {
+    let from: u64 = 0u64
+    if bytes.len() >= JOB_LOG_LIMIT {
+        t.kept.clear()
+        from = bytes.len() - JOB_LOG_LIMIT
+    }
+    t.kept.push_bytes(bytes[from..bytes.len()])
+    if t.kept.len() >= JOB_LOG_LIMIT * 2u64 {
+        let extra = t.kept.len() - JOB_LOG_LIMIT
+        t.kept.consume(extra)
+    }
+}
+
+/// The last `JOB_LOG_LIMIT` bytes, or less.
+pub fn LogTail.view(t: LogTail) -> [u8] {
+    let len = t.kept.len()
+    let from = if len > JOB_LOG_LIMIT { len - JOB_LOG_LIMIT } else { 0u64 }
+    t.kept.view_range(from, len)
+}
+
+/// The last lines, from the start of a line or, if the last one is very long, of a letter.
+pub fn LogTail.last_lines(t: LogTail) -> str {
+    let all = std.bytes.trim_ascii(t.view())
+    let from = all.len()
+    let lines: u64 = 0u64
+    let at = all.len()
+    while at > 0u64 && lines < TOLD_LINES && all.len() - at < TOLD_BYTES {
+        at -= 1u64
+        if at == 0u64 {
+            from = 0u64
+        } else if all[at - 1u64] == 10u8 {
+            from = at
+            lines += 1u64
+        }
+    }
+    if from == all.len() {
+        from = at
+        while from < all.len() && all[from] >= 128u8 && all[from] < 192u8 { from += 1u64 }
+    }
+    std.text.from_utf8_lossy(all[from..all.len()])
+}
+
+pub enum JobEnd {
+    Done { result_json: str }
+    Failed { fault: EngineFault, recovery: str }
+    /// It crashed for the first time.
+    Again
+}
+
+/// Where the log of a job is, from the folder of the project.
+pub fn job_log_path(job_id: str) -> str {
+    ".engine/work/${job_id}.log"
+}
+
+/// Decides about a job in its attempt number `attempts`, of which `lines` has read everything.
+///
+/// A result counts only if the process also ended well. An error counts however it ended.
+pub fn job_end_of(job_id: str, attempts: u32, lines: JobLines, exit: std.sys.Exit, log: LogTail) -> JobEnd {
+    match lines.last {
+        .Some(.Error { fault, recovery }) => return .Failed { fault: fault.clone_fault(), recovery: recovery.clone() }
+        .Some(.Result { json }) => {
+            if lines.broken is .None && exit is .Code { code: 0u8 } { return .Done { result_json: json.clone() } }
+        }
+        .None => {}
+    }
+    let path = job_log_path(job_id)
+    if lines.broken is .Some(what) {
+        if !lines.cut {
+            return .Failed {
+                fault: EngineFault.with_detail("worker_output", "The process of this job ${what}", end_detail(exit, path))
+                recovery: "This is a fault of the engine, not of the project. The log of the job may say more: ${path}"
+            }
+        }
+    }
+    if attempts < MAX_JOB_ATTEMPTS { return .Again }
+    let said = log.last_lines()
+    let end = if said.len() > 0u64 { "The last it wrote:\n${said}" } else { "It wrote nothing about the reason." }
+    .Failed {
+        fault: EngineFault.with_detail(
+            "worker_crashed",
+            "The process of this job ended without a result ${attempts} times, the last time with ${exit_text(exit)}. ${end}",
+            end_detail(exit, path),
+        )
+        recovery: "Read the log of the job, then start it again: ${path}"
+    }
+}
+
+priv fn exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit code ${code}"
+        .Signal { number } => "signal ${number}"
+        .Unknown => "an unknown exit code"
+    }
+}
+
+priv fn end_detail(exit: std.sys.Exit, path: str) -> str {
+    let jb = JsonOut.with_capacity(128u64)
+    jb.push_raw("{\"exit\":")
+    jb.push_str(exit_text(exit))
+    jb.push_raw(",\"log\":")
+    jb.push_str(path)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Brings the job into the state that `end` says.
+pub fn JobQueue.end_job(mut q: JobQueue, job_id: str, end: JobEnd) -> Result<JobRecord, EngineFault> {
+    match end {
+        .Done { result_json } => q.complete_job(job_id, result_json)
+        .Failed { fault, recovery } => q.fail_job(job_id, fault, recovery)
+        .Again => q.requeue_job(job_id, true)
+    }
+}
+
+/// After a crash or an error the log stays, for whoever looks for the reason. After a success there
+/// is none, also not of an attempt before.
+pub fn keep_job_log(root: str, job_id: str, end: JobEnd, log: LogTail) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let path = "${root}/${job_log_path(job_id)}"
+    if end is .Done { .. } {
+        let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }
+        if there && (try std.sys.Fs.remove(path)).is_err() {
+            return .Err(EngineFault.new("io_error", "cannot delete '${path}'"))
+        }
+        return .Ok(())
+    }
+    let text = std.bytes.Bytes.with_capacity(log.view().len())
+    text.push_bytes(log.view())
+    if (try std.sys.Fs.make_dir_all("${root}/.engine/work")).is_err() || (try std.sys.Fs.write(path, text.into_vec())).is_err() {
+        return .Err(EngineFault.new("io_error", "cannot write '${path}'"))
+    }
+    .Ok(())
+}
