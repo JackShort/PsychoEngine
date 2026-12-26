@@ -1,0 +1,117 @@
+/// Every finished shader of the renderer as a file, for the test that translates them for all
+/// systems without a graphics card:
+///
+///     cargo test --locked --manifest-path ffi/wgpu/native/Cargo.toml --test every_shader
+///
+/// The files lie in `target/shader-texts`, or in the folder in `PSYCHOENGINE_SHADER_TEXTS`.
+namespace pe_render
+
+/// A name for a file on every system.
+priv fn file_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..name.len {
+        let c = name.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '+' || c == '-' || c == '_'
+        out.push_byte(if plain { c } else { '-' })
+    }
+    out.into_str_lossy()
+}
+
+priv struct ShaderFiles {
+    folder: str
+    names: Vec<str>
+}
+
+priv fn ShaderFiles.put(mut t: ShaderFiles, name: str, text: str) needs { std.sys.Fs, std.test.Asserts } {
+    let file = file_name(name)
+    for old in t.names { if old == file { std.test.assert_eq_str("two shaders of the name", file, ""); return } }
+    std.sys.Fs.write("${t.folder}/${file}.wgsl", std.bytes.of_str(text)) catch { std.sys.IoError { .. } => assert false }
+    t.names.push(move file)
+}
+
+/// The shaders that `d` was asked to make.
+priv fn ShaderFiles.take(mut t: ShaderFiles, d: pe_gpu_abi.GpuDevice, switches: str) needs { std.sys.Fs, std.test.Asserts } {
+    let (at, found) = (0u64, 0u32)
+    while at < d.stream.cmds.len() {
+        let head = d.stream.cmds[at]
+        if head & 0xffffu32 == pe_gpu_abi.OP_CREATE_SHADER_MODULE {
+            let part = |k: u64| -> str {
+                let first = d.stream.cmds[at + k].to_u64()
+                let bytes = d.stream.payload.items.slice(first, first + d.stream.cmds[at + k + 1u64].to_u64())
+                std.text.from_utf8_lossy(bytes)
+            }
+            t.put("${part(4u64)}${switches}", part(2u64))
+            found += 1u32
+        }
+        at += (head >> 16u32).to_u64()
+    }
+    assert found > 0u32
+}
+
+/// The part of a name that says which targets the shader fills.
+priv fn switches_of(s: Signals) -> str {
+    let out = std.bytes.Bytes.new()
+    for (on, name) in [
+        (s.normals, "normals"), (s.ids, "ids"), (s.material_ids, "materials"), (s.presentation_sim, "moved"), (s.scatter, "skin"),
+        (s.feedback, "tiles"), (s.indirect, "indirect"), (s.glossy, "glossy"), (s.baked, "baked"),
+    ] { if on { out.push_str("+${name}") } }
+    out.into_str_lossy()
+}
+
+test "every shader of the renderer goes to a file for the test of all systems" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let at_root = std.sys.Fs.exists("packages/render/shaders") catch { std.sys.IoError { .. } => false }
+        let folder = std.sys.Env.var("PSYCHOENGINE_SHADER_TEXTS") ?? (if at_root { "target/shader-texts" } else { "../../target/shader-texts" })
+        std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { .. } => { assert false; return } }
+        // What an earlier run wrote may not exist any more.
+        let old = Vec.new<str>()
+        collect_wgsl_files(folder, mut old, 0u32)
+        for path in old { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => assert false } }
+        let files = ShaderFiles { folder, names: [] }
+
+        let lens = Lens { eye: pe_math.Vec3.new(0.0f32, 6.0f32, 12.0f32), target: pe_math.Vec3.zero(), near: 0.1f32, far: 200.0f32, width: 64u32, height: 32u32 }
+        let (none, gray) = (pe_math.Vec4.zero(), pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32))
+        let p = Picture {
+            lens, scenery: art.Geometry.new(), models: Models.none(), absent: 0u32
+            sky: SkyLight {
+                sun: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 3.0f32), direct: gray, solar: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 1.0f32), lunar: none, aerial: none, ambient_gain: 1.0f32
+                ambient: pe_math.Vec3.one(), diffuse: [none; 9], table: Vec.filled<u8>(256u64, 0u8), table_size: [8u32, 4u32]
+            }
+            now: Conditions { exposure: 1.0f32, display: world.Grade.default().compile().params, weather: none, fog: 0.0f32, land: gray, trail: gray, lake: gray }
+        }
+        for tier in [QualityTier.Compact, QualityTier.Standard] {
+            p.tier = tier
+            let k = Keeper.new(lens.width, lens.height, 1u64 << 30u64)
+            let _ = match Painter.open(mut k, p, PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq_str("painter", why, ""); return } }
+            files.take(k.dev, if tier.is_compact() { "+compact" } else { "" })
+        }
+        for (kept, name) in [(Kept.Apart, "+apart"), (Kept.NoteInSkin, "+note-in-skin"), (Kept.LightInSkin, "+light-in-skin")] {
+            let d = pe_gpu_abi.GpuDevice.new(lens.width, lens.height, 1u64)
+            let _ = GlossyPrograms.new(mut d, kept) catch { _ => { assert false; return } }
+            files.take(d, name)
+        }
+
+        // What no constructor asks for yet: the targets of the lit pass, and more kinds of surfaces.
+        let lit = TextOptions { lighting: true }
+        let plain = forward_text(ForwardText {}) catch { _ => { assert false; return } }
+        let seen = Vec.new<Signals>()
+        for held in 0u32..64u32 {
+            let base = Signals { normals: held & 16u32 != 0u32, ids: held & 16u32 != 0u32, material_ids: held & 16u32 != 0u32, presentation_sim: held & 32u32 != 0u32, baked: held & 32u32 != 0u32 }
+            let s = base.with_skin(held & 1u32 != 0u32).with_feedback(held & 2u32 != 0u32).with_indirect(held & 4u32 != 0u32).with_glossy(held & 8u32 != 0u32)
+            let known = false
+            for old in seen { if old == s { known = true } }
+            if known { continue }
+            seen.push(s)
+            let of = ForwardText { tiles: s.feedback, detail: s.scatter, pictures: s.baked }
+            let text = linked_text(s.link(forward_text(of) catch { _ => { assert false; return } }) catch { _ => { assert false; return } }, lit) catch { _ => { assert false; return } }
+            files.put("lit${switches_of(s)}", text)
+        }
+        assert seen.len() > 12u64
+        let s = Signals {}.with_indirect(true)
+        let source = s.link(plain) catch { _ => { assert false; return } }
+        files.put("lit+half floats", linked_text(source, TextOptions { lighting: true, half_floats: true }) catch { _ => { assert false; return } })
+        files.put("lit+any uniformity", linked_text(source, TextOptions { lighting: true, any_uniformity: true }) catch { _ => { assert false; return } })
+        files.put("lit+ray queries", ray_query_text(source, lit) catch { _ => { assert false; return } })
+        files.put("probe traversal+ray queries", ray_query_text(WGSL_PROBES, lit) catch { _ => { assert false; return } })
+    }
+}
