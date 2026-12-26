@@ -163,11 +163,17 @@ The states live inside of the library. So a snapshot of the `Arcade` does not co
 | `run.reload(move plan, move program, move world, mut seen) -> (W, Option<str>)` | changed scripts between two ticks. On `Some(why)` the old ones go on. On `None` every `ScriptKept` from before is void: keep again, because old copies belong to the old library |
 | `run.close()` | at the end of a game. Dropping a `ScriptRun` does not unload the library |
 
-**A tick that fails** has changed the states inside of the library already. `main` drops its copy of the store then. Here the engine keeps a copy now and then (the stage does it every 60 ticks), and after an `Err` it calls `back` on the scripts, takes the copy of the `Arcade` from the same tick and runs the recorded inputs from there again, without the one that failed. So a normal tick pays for no copy.
+**A tick that fails** has changed the states inside of the library already. `main` drops its copy of the store then. A `Run` keeps the states before each tick (`ScriptGame.keep`) and forgets those of the tick before. If anything in the tick fails, also after the scripts, they go back as soon as somebody plays or asks for the tick again (`ScriptGame.stand_at`). The small stage for tests keeps a copy every 60 ticks and plays the recorded inputs again.
+
+**Going to another tick** uses texts. `PluginSet.write_scripts` writes the states down and `restore_scripts` reads them. A run does so at its start, for each snapshot of its own, and at the end of `seek`. Only a call into the library can tell the states, and that needs the run as `mut`. So before `digest()`, `snapshot_json()` or `recording()` call `run.write_down()`. Without it their digest or text is empty.
+
+**A branch** needs the library once more: `Run.fork_scripted(tick, program)` takes the same scripts, loaded again. `Run.fork` refuses a game with scripts and says so. `Run.close_scripts` lets go of them.
+
+**Changed scripts** in a running game are not connected yet: `Run.swap_scene` refuses.
 
 ## 7. Known differences from `main`
 
 - `on_batch` and all other hooks run in one pass before the physics, as in `main`. If the engine calls `run.step` after the physics, contacts and poses are one step newer and digests differ from `main`.
 - Contacts reach the scripts in the tick after they happened, as in `main`.
-- Changes of a part of another actor arrive as rows. The branch does not carry them out (`Arcade.change_actor` writes the world pose). It should refuse them or write `locals`.
+- Changes of a part of another actor arrive as rows. The branch does not carry them out: a changed place stops the tick, and with `sceneGraph` such a game does not start.
 - `play.sdk.actorView`, `preserveF32` and `stateSchema` are accepted and change nothing: rows are read in place, numbers have types, and the state is a type of the script.

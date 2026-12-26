@@ -234,15 +234,15 @@ pub fn ScriptStore.write(s: ScriptStore, plan: ScriptPlan, states: [(str, str)],
         if k > 0u64 { out.push_str(",") }
         out.push_str("${std.json.encode(plan.actors[i].id)}:${s.generations[i]}")
     }
-    out.push_str("},\"timers\":[")
-    for k in 0u64..s.timers.len() {
-        let t = s.timers[k]
-        if k > 0u64 { out.push_str(",") }
-        out.push_str("{\"owner\":${std.json.encode(plan.owner_name(t.owner))},\"key\":${std.json.encode(t.key)},\"due\":${t.due},\"interval\":${t.interval},\"data\":")
-        out.push_str(t.data)
-        out.push_str("}")
+    out.push_str("},\"timers\":")
+    let timers = pe_codec.SortedMap.new<str>()
+    for t in s.timers {
+        let owner = plan.owner_name(t.owner)
+        let text = "{\"owner\":${std.json.encode(owner)},\"key\":${std.json.encode(t.key)},\"due\":${t.due},\"interval\":${t.interval},\"data\":${t.data}}"
+        let _ = timers.insert("${owner}/${t.key}", move text)
     }
-    out.push_str("],\"queue\":[")
+    write_members(timers, mut out)
+    out.push_str(",\"queue\":[")
     for k in 0u64..s.queue.len() {
         let m = s.queue[k]
         if k > 0u64 { out.push_str(",") }
@@ -254,15 +254,32 @@ pub fn ScriptStore.write(s: ScriptStore, plan: ScriptPlan, states: [(str, str)],
     }
     out.push_str("],\"streams\":")
     out.push_str(streams)
-    out.push_str(",\"results\":[")
-    for k in 0u64..s.results.len() {
-        let r = s.results[k]
-        if k > 0u64 { out.push_str(",") }
-        out.push_str("{\"owner\":${std.json.encode(plan.owner_name(r.owner))},\"key\":${std.json.encode(r.key)},\"data\":")
-        out.push_str(r.data)
-        out.push_str("}")
+    out.push_str(",\"results\":")
+    let answers = pe_codec.SortedMap.new<pe_codec.SortedMap<str>>()
+    for r in s.results {
+        let owner = plan.owner_name(r.owner)
+        let own = answers.remove(owner) ?? pe_codec.SortedMap.new<str>()
+        let _ = own.insert(r.key.clone(), r.data.clone())
+        let _ = answers.insert(owner.clone(), move own)
     }
-    out.push_str("],\"serial\":${s.serial}}")
+    let results = pe_codec.SortedMap.new<str>()
+    for owner in answers.keys_cloned() {
+        let text = std.bytes.Bytes.new()
+        if answers.get_view(owner) is .Some(own) { write_members(own, mut text) }
+        let _ = results.insert(owner.clone(), std.text.from_utf8_lossy(text.view_of()))
+    }
+    write_members(results, mut out)
+    out.push_str(",\"serial\":${s.serial},\"reload\":null}")
+}
+
+/// An object of texts that are JSON already
+priv fn write_members(all: pe_codec.SortedMap<str>, mut out: std.bytes.Bytes) {
+    out.push_str("{")
+    for i in 0u64..all.len() {
+        if i > 0u64 { out.push_str(",") }
+        if all.key_at(i) is .Some(name) && all.val_at_view(i) is .Some(text) { out.push_str("${std.json.encode(name.to_owned())}:${text}") }
+    }
+    out.push_str("}")
 }
 
 /// An actor as the log and a save name it.
@@ -298,9 +315,10 @@ pub fn ScriptStore.read(plan: ScriptPlan, move v: std.json.Value) -> Result<Save
             s.live[i.to_u64()] = true
             if read_member(plan, i, m.1, mut s, mut states) is .Some(e) { wrong = move e }
         }
-        for t in f.list("timers") {
+        for entry in f.members("timers") {
+            let t = entry.1
             let .Some(owner) = plan.owner_named(text_in(t, "owner")) else { wrong = "a timer of an unknown owner"; continue }
-            s.timers.push(KeptTimer { owner, key: text_in(t, "key"), due: count_in(t, "due"), interval: count_in(t, "interval"), data: raw_in(t, "data") })
+            s.set_timer(KeptTimer { owner, key: text_in(t, "key"), due: count_in(t, "due"), interval: count_in(t, "interval"), data: raw_in(t, "data") })
         }
         for m in f.list("queue") {
             let source = plan.owner_named(text_in(m, "source")) ?? OWNER_WORLD
@@ -311,10 +329,11 @@ pub fn ScriptStore.read(plan: ScriptPlan, move v: std.json.Value) -> Result<Save
             }
             s.queue.push(KeptMessage { tick: count_in(m, "tick"), sequence: count_in(m, "sequence"), source, sender, target, name: text_in(m, "name"), data: raw_in(m, "data") })
         }
-        for r in f.list("results") {
-            let .Some(owner) = plan.owner_named(text_in(r, "owner")) else { wrong = "an answer for an unknown owner"; continue }
-            s.results.push(KeptResult { owner, key: text_in(r, "key"), data: raw_in(r, "data") })
+        for own in f.members("results") {
+            let .Some(owner) = plan.owner_named(own.0) else { wrong = "an answer for an unknown owner"; continue }
+            if json_entries(own.1.clone()) is .Some(list) { for r in list { s.results.push(KeptResult { owner, key: r.0.clone(), data: json_text(r.1) }) } }
         }
+        let _ = f.maybe("reload")
         if f.maybe("streams") is .Some(x) { streams = json_text(x) }
         f.end([], mut issues)
     }
