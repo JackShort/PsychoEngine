@@ -30,6 +30,13 @@ fn wanted(carry: f64, elapsed: f64, most: u32) -> u32 {
     ((carry + elapsed).max(0.) as u32).clamp(1, most)
 }
 
+/// Keep shader time on the same two committed ticks as the camera and poses. The
+/// backlog can include several ticks, and shrinks abruptly after a slow frame.
+pub(crate) fn presentation_clock(tick: u32, carry: f64, moving: bool) -> (f64, f64) {
+    let alpha = if moving { carry.clamp(0., 1.) } else { 1. };
+    (alpha, world::particles::trail_seconds(tick, alpha as f32))
+}
+
 /// What happened to the ticks in one frame.
 #[derive(Default)]
 pub struct Passed {
@@ -156,6 +163,18 @@ impl Play {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effects_follow_the_displayed_tick_when_play_falls_behind() {
+        assert_eq!(presentation_clock(0, 0.5, true), (0.5, 0.));
+        assert_eq!(presentation_clock(61, -2., true), (0., 1.));
+        assert_eq!(presentation_clock(61, 0.5, true), (0.5, 60.5 / 60.));
+        assert_eq!(presentation_clock(61, 0.5, false), (1., 61. / 60.));
+        // A 240 ms frame, then 17 ms. The cap in pass discards part of the
+        // backlog. Using tick + carry here made effects rewind by 142 ms.
+        assert_eq!(presentation_clock(411, 13.54, true), (1., 411. / 60.));
+        assert_eq!(presentation_clock(412, 4.02, true), (1., 412. / 60.));
+    }
 
     /// Milliseconds of a picture and ticks per second after a while, when a tick takes `tick` and
     /// all else in a picture `rest`. One picture in between took a quarter of a second.

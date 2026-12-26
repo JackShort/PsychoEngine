@@ -1074,7 +1074,8 @@ async function render(data) {
   configureTarget(data)
   const drawn = now()
   const sample=timeline?.sample
-  const alpha=sample?.alpha??(rate && !levelHeld && !g.ended() ? Math.min(1,carry) : 1)
+  // Poses interpolate between the previous tick and this one, also when play is catching up.
+  const alpha=sample?.alpha??(rate && !levelHeld && !g.ended() ? normal(carry,0,1) : 1)
   const lens = sample?.camera ?? data.camera ?? (source.game.play ? JSON.parse(g.game_camera(alpha)) : null)
   const missed=missedCuts()
   const fresh = lens?.cut && cutTick !== g.tick()
@@ -1086,7 +1087,7 @@ async function render(data) {
   }
   const shading=data.shading||sample?.lighting?.shading?{...data.shading,...sample?.lighting?.shading}:undefined
   const opts = {...lens, ...sample?.lighting, ...(shading&&{shading}), scale, alpha,
-     seconds:sample?.seconds??(data.menu?data.time:g.tick()/60+(rate?carry/60:0)),
+     seconds:sample?.seconds??(data.menu?data.time:Math.max(0,g.tick()-1+alpha)/60),
      cut:Boolean(data.cut || mustRefresh || cut), clearGi:data.rebuild || rebuildLevel, live:true}
   if(hold)opts.tilesOnly=true
   // Only renderer preferences. Never put cache state into the simulation.

@@ -42,6 +42,21 @@ const module=[
 ].join('\n')
 const create=name=>import('data:text/javascript;base64,'+Buffer.from('// '+name+'\n'+module).toString('base64'))
 
+test('the local effects clock follows the camera through interpolation, a tick limit and pause',async()=>{
+  const worker=await create('clock')
+  worker.setup(request)
+  const moving=await worker.frame({speed:1,elapsed:1/120})
+  assert.equal(moving.draw.alpha,.5)
+  assert.equal(moving.draw.seconds,41.5/60)
+  const limited=await worker.frame({speed:1,elapsed:.24,stopAtTick:42})
+  assert.equal(limited.draw.alpha,1)
+  assert.equal(limited.draw.seconds,42/60)
+  const paused=await worker.frame()
+  assert.equal(paused.draw.seconds,limited.draw.seconds)
+  const menu=await worker.frame({menu:true,time:3})
+  assert.equal(menu.draw.seconds,3)
+})
+
 test('unarmed and menu views never construct an index',async()=>{
   const worker=await create('off')
   worker.setup(request)

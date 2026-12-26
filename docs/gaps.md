@@ -18,14 +18,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-109 · Keep the effects clock on the displayed tick · Owner: Codex (Meridian Bastion test)
-
-*Confirmed on desktop, 0.2.2 at 2bef1633e.* Smoke can jump ahead, run backwards and lose its history as play catches up after a hitch. In Meridian's Washington test, march 50 Bastions under continuous fire. After seven 17 ms frames, give `Play::pass` one 240 ms frame and another 17 ms. At ticks 411 and 412 the backlog fell from 13.54 to 4.02 ticks. The camera showed the latest completed tick both times. Shader time went from 7.0757 to 6.9337 seconds, a 142 ms rewind.
-
-`crates/desktop/src/runtime.rs` adds the full backlog to the clock even where `crates/desktop/src/play.rs` limits it during catch-up. A rewind over 1.01 ticks resets stateful particles in `plugins/vfx/src/particles/emission.rs`. The browser also adds the full remainder in `web/runtime.mjs`. The hitch was measured on desktop. This is independent of the game's own missed smoke turns.
-
-Use the same interpolation fraction for effects and the camera, as the network player already does. Verify with a stalled frame, recovery, pause and consecutive game captures. Until then, a fixed-tick preview avoids the clock jump.
-
 ### Glossy reflections
 
 *What is left of the [pass for glossy surfaces](mesh-tracing.md#a-pass-for-glossy-surfaces), `glossy.rs`.*

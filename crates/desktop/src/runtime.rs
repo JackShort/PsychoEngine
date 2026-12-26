@@ -5,7 +5,7 @@
 use crate::bundle::{Bundle, Res, page_file};
 use crate::frame_time::FrameTimes;
 use crate::levels::{LevelBundle, Levels, Tick};
-use crate::play::{Passed, Play};
+use crate::play::{Passed, Play, presentation_clock};
 use render::{CameraController, Connecting, Game, Opening, Packet, PlanarRenderer, Renderer, Screen};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -3649,7 +3649,7 @@ impl Runtime {
         self.resize(size);
         let tick = self.game.tick();
         let ended = self.game.ended();
-        let alpha = if rate != 0. && !self.level_held && !ended { self.game.carry.clamp(0., 1.) } else { 1. };
+        let (alpha, displayed) = presentation_clock(tick, self.game.carry, rate != 0. && !self.level_held && !ended);
         let chosen = args.camera.as_ref().is_some_and(|c| !c.is_null());
         // Cameras that were cut in a tick since the last picture and that no picture has shown.
         let missed = parse(&self.game.missed_cuts(self.shown_tick as i32));
@@ -3669,11 +3669,7 @@ impl Runtime {
         let mut opts = lens.as_object().cloned().unwrap_or_default();
         opts.insert("scale".into(), json!(size.scale));
         opts.insert("alpha".into(), json!(alpha));
-        let seconds = if args.menu {
-            args.time
-        } else {
-            tick as f64 / 60. + if rate != 0. { self.game.carry / 60. } else { 0. }
-        };
+        let seconds = if args.menu { args.time } else { displayed };
         opts.insert("seconds".into(), json!(seconds));
         opts.insert("cut".into(), json!(args.cut || self.must_refresh || cut));
         opts.insert("clearGi".into(), json!(args.rebuild || self.rebuild_level));
