@@ -290,7 +290,7 @@ pub fn Rigid.drift_free(mut r: Rigid, entries: [BodyEntry], dt: f64) -> Result<(
 }
 
 @deterministic
-priv fn Rigid.drift_in_frame(mut r: Rigid, entries: [BodyEntry], fm: FrameStep, dt: f64) -> Result<(), str> {
+fn Rigid.drift_in_frame(mut r: Rigid, entries: [BodyEntry], fm: FrameStep, dt: f64) -> Result<(), str> {
     if !r.enabled || !r.is_dynamic() { return .Ok(()) }
     let dq = fm.to.q.mul_quat(fm.from.q.conjugate()).normalize()
     r.up = fm.to.up()
@@ -343,7 +343,7 @@ struct TouchItem {
 }
 
 @derive(Copy)
-priv struct ObsRec {
+struct ObsRec {
     pub pair: BodyPair
     pub contact: Contact
     pub feature: Feature
@@ -352,6 +352,16 @@ priv struct ObsRec {
     pub tangent_impulse: f64
     pub closing_speed: f64
     pub tangent_speed: f64
+}
+
+/// Adds another look at the same pair: the deepest contact, the highest speeds, the sum of the forces.
+@deterministic
+fn ObsRec.deepen(mut o: ObsRec, more: ObsRec) {
+    if more.contact.gap < o.contact.gap { o.contact = more.contact; o.feature = more.feature }
+    if more.closing_speed > o.closing_speed { o.closing_speed = more.closing_speed }
+    if more.tangent_speed > o.tangent_speed { o.tangent_speed = more.tangent_speed }
+    o.impulse += more.impulse
+    o.tangent_impulse += more.tangent_impulse
 }
 
 @derive(Copy)
@@ -370,7 +380,7 @@ struct IslandRange {
 }
 
 @derive(Copy)
-priv struct SupportMark {
+struct SupportMark {
     pub touch_idx: u32
     pub body_g: u32
     pub sup_g: u32
@@ -378,7 +388,7 @@ priv struct SupportMark {
 }
 
 @deterministic
-priv fn relative_speeds(a: Rigid, b: Rigid, c: Contact) -> (f64, f64) {
+fn relative_speeds(a: Rigid, b: Rigid, c: Contact) -> (f64, f64) {
     let va = a.v.add(a.w.cross(c.p.sub(a.p)))
     let vb = b.v.add(b.w.cross(c.p.sub(b.p)))
     let rel = va.sub(vb)
@@ -553,7 +563,7 @@ pub fn Rigid.kick_free_in(mut r: Rigid, entries: [BodyEntry], gravity: pe_math.D
 
 /// The same for a body that rides and touches nothing. Water does not lift it.
 @deterministic
-priv fn Rigid.kick_in_frame(mut r: Rigid, entries: [BodyEntry], f: FrameState, gravity: pe_math.DVec3, dt: f64) -> Result<(), str> {
+fn Rigid.kick_in_frame(mut r: Rigid, entries: [BodyEntry], f: FrameState, gravity: pe_math.DVec3, dt: f64) -> Result<(), str> {
     if !r.enabled || !r.is_dynamic() || r.sleeping { return .Ok(()) }
     let v_f = f.v.add(f.w.cross(r.p.sub(f.p)))
     let accel = f.q.mul_vec3(gravity).scale(r.gravity_scale.to_f64()).add(r.force.scale(r.mass_inv))
@@ -744,7 +754,7 @@ struct SmallIslandScratch {
     pub joint_states: Vec<JointState>
 }
 
-priv fn SmallIslandScratch.new() -> SmallIslandScratch {
+fn SmallIslandScratch.new() -> SmallIslandScratch {
     SmallIslandScratch {
         moving: Vec.with_capacity<SolverBody>(16u64)
         contacts: Vec.with_capacity<ContactConstraint>(16u64)
@@ -753,7 +763,7 @@ priv fn SmallIslandScratch.new() -> SmallIslandScratch {
 }
 
 @derive(Copy)
-priv struct SmallBodyOut {
+struct SmallBodyOut {
     pub global: u32
     pub p: pe_math.DVec3
     pub q: pe_math.DQuat
@@ -767,7 +777,7 @@ priv struct SmallBodyOut {
 }
 
 @derive(Copy)
-priv struct SmallJointOut {
+struct SmallJointOut {
     pub l_idx: u32
     pub push: pe_math.DVec3
     pub twist: pe_math.DVec3
@@ -776,13 +786,13 @@ priv struct SmallJointOut {
 }
 
 @derive(Copy)
-priv struct SmallDynSupport {
+struct SmallDynSupport {
     pub body_g: u32
     pub sup_g: u32
     pub y: f64
 }
 
-priv struct SmallBatchOut {
+struct SmallBatchOut {
     pub body_outs: Vec<SmallBodyOut>
     pub joint_outs: Vec<SmallJointOut>
     pub obs_outs: Vec<(u32, ObsRec)>
@@ -792,7 +802,7 @@ priv struct SmallBatchOut {
     pub err: Option<str>
 }
 
-priv fn SmallBatchOut.new() -> SmallBatchOut {
+fn SmallBatchOut.new() -> SmallBatchOut {
     SmallBatchOut {
         body_outs: Vec.new<SmallBodyOut>()
         joint_outs: Vec.new<SmallJointOut>()
@@ -1294,6 +1304,22 @@ priv fn export_small_island_batch(
             peak_push: st.peak_push, peak_twist: st.peak_twist,
         })
     }
+    export_small_contacts(sc, isl, entries, bodies, touches, cached_manifolds, island_touches, mut out)
+}
+
+/// What the contacts of a small group came to: what was seen, what holds whom, and the forces that the
+/// next solve begins with.
+@deterministic
+fn export_small_contacts(
+    sc: SmallIslandScratch,
+    isl: IslandRange,
+    entries: [BodyEntry],
+    bodies: [Rigid],
+    touches: [TouchItem],
+    cached_manifolds: [CachedManifold],
+    island_touches: [u32],
+    mut out: SmallBatchOut,
+) {
     for ci in 0u64..sc.contacts.len() {
         let c = sc.contacts[ci]
         if !c.any_touched() { continue }
@@ -1983,7 +2009,7 @@ priv fn sort_obs(mut xs: Vec<ObsRec>) {
     })
 }
 
-priv fn sort_manifolds(mut xs: Vec<CachedManifold>) {
+fn sort_manifolds(mut xs: Vec<CachedManifold>) {
     let n = xs.len()
     if n <= 1u64 { return }
     std.slice.sort_unstable_by(mut xs.slice_mut(0u64, n), |x, y| {
@@ -1991,7 +2017,7 @@ priv fn sort_manifolds(mut xs: Vec<CachedManifold>) {
     })
 }
 
-priv fn sort_supports(mut xs: Vec<SupportMark>) {
+fn sort_supports(mut xs: Vec<SupportMark>) {
     let n = xs.len()
     if n <= 1u64 { return }
     std.slice.sort_unstable_by(mut xs.slice_mut(0u64, n), |x, y| {
@@ -2181,9 +2207,10 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
     let _ = step_subset(mut w, terrain, water_y, false, mover_globals.view_of(), mover_results.view_of())?
     .Ok(())
 }
+
 /// What is the same for all bodies of a tick.
 @derive(Copy)
-priv struct TickRules {
+struct TickRules {
     pub gravity: pe_math.DVec3
     pub water_y: f64
     pub tick_dt: f64
@@ -2219,7 +2246,7 @@ priv fn TickRules.new(config: PhysicsConfig, water_y: f32) -> TickRules {
 /// The pairs of bodies that may touch, in order, with the ground as the last body: on their way
 /// through the whole tick (`swept`) or where they are now, `pad` larger on every side. False if one
 /// of them reaches bodies that were left out. Those take part now, and the tick has to start over.
-priv fn find_pairs(
+fn find_pairs(
     mut w: Physics,
     rules: TickRules,
     terrain: Terrain,
@@ -2319,7 +2346,7 @@ priv fn examine_pair(entries: [BodyEntry], bodies: [Rigid], rules: TickRules, te
 
 /// Where the bodies of each pair touch, or nearly do. Threads share the work if it is worth it
 /// (`WORKER_LOAD = 128`, `POLYHEDRAL = 16`).
-priv fn examine_pairs(
+fn examine_pairs(
     entries: [BodyEntry],
     bodies: [Rigid],
     rules: TickRules,
@@ -2364,7 +2391,7 @@ priv fn examine_pairs(
 }
 
 /// What the bodies of a tick, or of a part of it, have to do with each other.
-priv struct Touches {
+struct Touches {
     pub touches: Vec<TouchItem>
     /// Contacts that push nobody
     pub unseen: Vec<ObsRec>
@@ -2378,7 +2405,7 @@ priv struct Touches {
 /// begin with the forces of `cached_manifolds`, or only of `some` of them. With `later`, pairs that do
 /// not touch yet are kept for the end of the tick.
 @deterministic
-priv fn collect_touches(
+fn collect_touches(
     entries: [BodyEntry],
     mut bodies: [Rigid],
     patches: [WitnessedPatch],
@@ -2493,7 +2520,7 @@ priv fn collect_touches(
 
 /// Wakes sleepers that nothing holds any more, and all that a waking body or joint disturbs.
 @deterministic
-priv fn wake_sleepers(
+fn wake_sleepers(
     entries: [BodyEntry],
     joints: [Joint],
     links: [LinkItem],
@@ -2604,7 +2631,7 @@ priv fn wake_sleepers(
 
 /// The groups of awake bodies that touch or hang together, and what belongs to each. What only
 /// concerns sleepers comes last, in a group without bodies.
-priv struct Islands {
+struct Islands {
     pub islands: Vec<IslandRange>
     /// Of each body its place in its group
     pub slot: Vec<u32>
@@ -2615,7 +2642,7 @@ priv struct Islands {
 
 /// Joints whose bodies are not both there lose their forces.
 @deterministic
-priv fn build_islands(
+fn build_islands(
     links: [LinkItem],
     bodies: [Rigid],
     patches: [WitnessedPatch],
@@ -2760,7 +2787,7 @@ priv fn build_islands(
 
 /// Notes what sleepers lie on and returns their contacts as they were.
 @deterministic
-priv fn keep_dormant(
+fn keep_dormant(
     mut bodies: [Rigid],
     patches: [WitnessedPatch],
     touches: [TouchItem],
@@ -2801,7 +2828,7 @@ priv fn keep_dormant(
 
 /// One entry for each pair, in the order of the pairs.
 @deterministic
-priv fn merge_seen(mut unseen: Vec<ObsRec>) -> Vec<ObsRec> {
+fn merge_seen(mut unseen: Vec<ObsRec>) -> Vec<ObsRec> {
     sort_obs(mut unseen)
     let seen = Vec.with_capacity<ObsRec>(unseen.len())
     for i in 0u64..unseen.len() {
@@ -2809,11 +2836,7 @@ priv fn merge_seen(mut unseen: Vec<ObsRec>) -> Vec<ObsRec> {
         let n_seen = seen.len()
         if n_seen > 0u64 && seen[n_seen - 1u64].pair.a == o.pair.a && seen[n_seen - 1u64].pair.b == o.pair.b {
             let prev = seen[n_seen - 1u64]
-            if o.contact.gap < prev.contact.gap { prev.contact = o.contact; prev.feature = o.feature }
-            if o.closing_speed > prev.closing_speed { prev.closing_speed = o.closing_speed }
-            if o.tangent_speed > prev.tangent_speed { prev.tangent_speed = o.tangent_speed }
-            prev.impulse += o.impulse
-            prev.tangent_impulse += o.tangent_impulse
+            prev.deepen(o)
             seen[n_seen - 1u64] = prev
         } else {
             seen.push(o)
@@ -2823,7 +2846,7 @@ priv fn merge_seen(mut unseen: Vec<ObsRec>) -> Vec<ObsRec> {
 }
 
 /// What solving finds out besides where the bodies are.
-priv struct TickFinds {
+struct TickFinds {
     pub patches: Vec<WitnessedPatch>
     pub seen: Vec<ObsRec>
     pub next_manifolds: Vec<CachedManifold>
@@ -3489,10 +3512,21 @@ priv fn step_subset(
     let finds = TickFinds {
         patches: Vec.new<WitnessedPatch>(), seen: Vec.new<ObsRec>(), next_manifolds: Vec.new<CachedManifold>(),
     }
-    let all_here = solve_tick(
-        mut w, rules, terrain, is_partial, links.view_of(), excluded.view_of(), mut bodies,
-        mut impulses_push, mut impulses_twist, mut peak_push, mut peak_twist, mut finds,
-    )?
+    let deck_pushed = false
+    for i in 0u64..end {
+        if bodies[i].frame is .Some(fi) && bodies[fi].is_dynamic() { deck_pushed = true; break }
+    }
+    let all_here = if deck_pushed {
+        solve_substeps(
+            mut w, rules, terrain, is_partial, links.view_of(), excluded.view_of(), mut bodies,
+            mut impulses_push, mut impulses_twist, mut peak_push, mut peak_twist, mut finds,
+        )?
+    } else {
+        solve_tick(
+            mut w, rules, terrain, is_partial, links.view_of(), excluded.view_of(), mut bodies,
+            mut impulses_push, mut impulses_twist, mut peak_push, mut peak_twist, mut finds,
+        )?
+    }
     if !all_here { return .Ok(false) }
     let TickFinds { patches, seen, next_manifolds } = move finds
     let nb_all = bodies.len()
