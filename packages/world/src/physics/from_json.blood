@@ -168,15 +168,33 @@ pub fn Body.from_json(move v: std.json.Value, path: str, mut issues: Vec<Issue>)
         issues.push(Issue { path: path.clone(), message: why })
         return .None
     }
+    if (b.shape is .Convex { .. }) || (b.shape is .Compound { .. }) {
+        if b.validate() is .Err(why) {
+            issues.push(Issue { path: path.clone(), message: why })
+            return .None
+        }
+    }
     .Some(move b)
 }
 
 pub fn Shape.from_json(move v: std.json.Value, path: str, mut issues: Vec<Issue>) -> Option<Shape> {
     let before = issues.len()
+    let .Some(shape) = read_shape(move v, path, mut issues) else { return .None }
+    if issues.len() > before { return .None }
+    if shape.validate() is .Err(why) {
+        issues.push(Issue { path: path.clone(), message: why })
+        return .None
+    }
+    .Some(move shape)
+}
+
+/// A shape before its checks, for a part is checked with the others.
+priv fn read_shape(move v: std.json.Value, path: str, mut issues: Vec<Issue>) -> Option<Shape> {
+    let before = issues.len()
     let .Some(f) = Fields.of(move v, path, mut issues) else { return .None }
     f.needs(["type"])
     let which = f.choice("type", ["sphere", "box", "capsule", "mesh", "cylinder", "cone", "convex", "compound"], 0u64)
-    if which > 3u64 { f.issue("type", "this version cannot read it yet") }
+    if which == 4u64 || which == 5u64 { f.issue("type", "this version cannot read it yet") }
     if f.found.len() > 0u64 {
         f.leave(mut issues)
         return .None
@@ -194,6 +212,20 @@ pub fn Shape.from_json(move v: std.json.Value, path: str, mut issues: Vec<Issue>
             f.needs(["vertices", "triangles"])
             .Mesh { vertices: f.triples("vertices"), triangles: read_triangles(mut f) }
         }
+        6u64 => {
+            f.needs(["vertices", "triangles"])
+            .Convex { vertices: f.triples("vertices"), triangles: read_triangles(mut f) }
+        }
+        7u64 => {
+            f.needs(["parts"])
+            let items = f.list("parts")
+            let parts = Vec.with_capacity<Shape>(items.len())
+            for i in 0u64..items.len() {
+                let item = std.mem.replace(mut items[i], std.json.Value.Null)
+                if read_shape(move item, "${f.path}.parts[${i}]", mut f.found) is .Some(part) { parts.push(move part) }
+            }
+            .Compound { parts: move parts }
+        }
         _ => {
             f.needs(["radius"])
             .Sphere { radius: f.number("radius", 0.0f32) }
@@ -203,12 +235,7 @@ pub fn Shape.from_json(move v: std.json.Value, path: str, mut issues: Vec<Issue>
         f.issue("center", "A box, sphere or capsule has its middle at its entity. To hold one elsewhere, put the Body on a child entity with a translation")
     }
     f.end([], mut issues)
-    if issues.len() > before { return .None }
-    if shape.validate() is .Err(why) {
-        issues.push(Issue { path: path.clone(), message: why })
-        return .None
-    }
-    .Some(move shape)
+    if issues.len() > before { .None } else { .Some(move shape) }
 }
 
 /// Three numbers of corners for each triangle. The first one that is wrong is the issue.

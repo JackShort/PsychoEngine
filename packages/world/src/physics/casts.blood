@@ -38,7 +38,7 @@ fn CastKeep.takes(k: CastKeep, h: CastHit, travel: pe_math.DVec3) -> bool {
 
 /// The ground under one point of a solid, `r` around the point.
 @deterministic
-priv fn ground_at(t: Terrain, flat: bool, pt: pe_math.DVec3, r: f64) -> Contact {
+fn ground_at(t: Terrain, flat: bool, pt: pe_math.DVec3, r: f64) -> Contact {
     let h = t.elevation.to_f64()
     let n = pe_math.DVec3.unit_y()
     if !flat {
@@ -54,7 +54,7 @@ priv fn ground_at(t: Terrain, flat: bool, pt: pe_math.DVec3, r: f64) -> Contact 
 /// The point of a solid that is deepest in the ground or closest to it. The points are those of
 /// `surface_contacts`, and of two equal ones the first counts.
 @deterministic
-pub fn surface_closest(shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat, t: Terrain) -> Contact {
+pub fn surface_closest(shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math.DQuat, t: Terrain) -> Contact {
     let best = Contact { p: pe_math.DVec3.zero(), n: pe_math.DVec3.zero(), gap: 1.0e308 }
     let flat = t.is_flat_plane()
     match shape {
@@ -91,6 +91,9 @@ pub fn surface_closest(shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat, t: Terr
             }
         }
         .Mesh { .. } => {}
+        .Convex { .. } | .Compound { .. } => {
+            if built is .Hulls { set } { best = set.nearest_ground(p, q, t, flat) }
+        }
     }
     best
 }
@@ -100,6 +103,7 @@ pub fn surface_closest(shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat, t: Terr
 @deterministic
 pub fn surface_cast_linear(
     shape: Shape,
+    built: Built,
     p: pe_math.DVec3,
     q: pe_math.DQuat,
     travel: pe_math.DVec3,
@@ -108,9 +112,9 @@ pub fn surface_cast_linear(
 ) -> Option<CastHit> {
     if t.form is .Void { return .None }
     let none = pe_math.DVec3.zero()
-    if shape_swept_bounds(shape, .None, p, q, travel, none, none).min.y > t.max_height_bound() + CAST_EPS { return .None }
+    if shape_swept_bounds(shape, built, p, q, travel, none, none).min.y > t.max_height_bound() + CAST_EPS { return .None }
     let flat = t.is_flat_plane()
-    let initial = surface_closest(shape, p, q, t)
+    let initial = surface_closest(shape, built, p, q, t)
     let thresh: f64 = CAST_EPS
     if initial.gap <= thresh {
         let start = CastHit { fraction: 0.0, contact: initial, feature: Feature.none() }
@@ -123,7 +127,7 @@ pub fn surface_cast_linear(
         let dy = travel.y
         if dy >= 0.0 || initial.gap + dy > CAST_EPS { return .None }
         let fraction = pe_math.f64_min(initial.gap / (-dy), 1.0)
-        let hit = CastHit { fraction: fraction, contact: surface_closest(shape, p.add(travel.scale(fraction)), q, t), feature: Feature.none() }
+        let hit = CastHit { fraction: fraction, contact: surface_closest(shape, built, p.add(travel.scale(fraction)), q, t), feature: Feature.none() }
         return if keep.takes(hit, travel) { .Some(hit) } else { .None }
     }
     let level = std.f64.sqrt(travel.x * travel.x + travel.z * travel.z)
@@ -133,11 +137,11 @@ pub fn surface_cast_linear(
     for i in 1u64..(steps + 1u64) {
         let end = i.to_f64() / steps.to_f64()
         let hi = end
-        let contact = surface_closest(shape, p.add(travel.scale(hi)), q, t)
+        let contact = surface_closest(shape, built, p.add(travel.scale(hi)), q, t)
         if contact.gap <= thresh {
             for _ in 0u64..28u64 {
                 let mid = (hi + lo) * 0.5
-                let c = surface_closest(shape, p.add(travel.scale(mid)), q, t)
+                let c = surface_closest(shape, built, p.add(travel.scale(mid)), q, t)
                 if c.gap <= thresh {
                     hi = mid
                     contact = c
@@ -215,10 +219,12 @@ pub fn cast_prim_linear(
     .None
 }
 
-/// Conservative advancement between a linearly translating primitive `a` and a fixed world triangle.
+/// Conservative advancement between a linearly translating piece of a body and a fixed world triangle.
 @deterministic
-pub fn cast_prim_triangle_linear(
+fn cast_prim_triangle_linear(
     shape_a: Shape,
+    built: Built,
+    piece: u64,
     pa: pe_math.DVec3,
     qa: pe_math.DQuat,
     travel_a: pe_math.DVec3,
@@ -226,9 +232,14 @@ pub fn cast_prim_triangle_linear(
 ) -> Option<CastHit> {
     let prim_b = Prim.Poly { p: .Tri { verts: tri_world } }
     let frac: f64 = 0.0
+    let found = Vec.new<Contact>()
     for _ in 0u64..48u64 {
-        let prim_a = shape_primitive(shape_a, pa.add(travel_a.scale(frac)), qa)
-        let c = prim_separation(prim_a, prim_b)
+        let at = pa.add(travel_a.scale(frac))
+        found.clear()
+        let c = match built {
+            .Hulls { set } => set.against(piece, at, qa, prim_b, true, .None, mut found)
+            _ => prim_separation(shape_primitive(shape_a, at, qa), prim_b)
+        }
         if c.gap <= CAST_EPS {
             if frac > 0.0 && c.n.dot(travel_a) > 0.0 {
                 c.n = c.n.neg()
@@ -245,7 +256,7 @@ pub fn cast_prim_triangle_linear(
 }
 
 @deterministic
-priv fn cast_hit_better(hit: CastHit, best: Option<CastHit>) -> bool {
+fn cast_hit_better(hit: CastHit, best: Option<CastHit>) -> bool {
     match best {
         .None => true
         .Some(old) => hit.fraction < old.fraction
@@ -275,22 +286,22 @@ priv fn first_inside(origin: pe_math.DVec3, travel: pe_math.DVec3, lo: pe_math.D
     .Some(enter)
 }
 
-/// Where a solid first meets a mesh that stands still. Only the parts of the tree that its box
+/// Where a piece of a solid first meets a mesh that stands still. Only the parts of the tree that its box
 /// crosses on the way, and before the best hit so far, are looked at. So a long ray over a large
 /// mesh costs little. With `first` any triangle that it meets will do.
 @deterministic
 fn cast_onto_mesh(
-    shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3,
+    shape: Shape, built: Built, piece: u64, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3,
     vertices: [[f32; 3]], triangles: [[u16; 3]], tree: MeshTree, mp: pe_math.DVec3, mq: pe_math.DQuat,
-    keep: CastKeep, first: bool,
+    keep: CastKeep, first: bool, mut seams: Seams,
 ) -> Option<CastHit> {
     if tree.nodes.is_empty() { return .None }
-    let none = pe_math.DVec3.zero()
-    let filter = shape_swept_bounds(shape, .None, p, q, travel, none, none).grow(CAST_EPS)
+    let here = piece_bounds(shape, built, piece, p, q)
+    let filter = here.union_b(here.translated(travel)).grow(CAST_EPS)
     let into = mq.conjugate()
     let origin = into.mul_vec3(mp).neg()
     let local = filter.transform(into, origin).grow(CAST_EPS)
-    let start = shape_bounds(shape, .None, p, q).transform(into, origin)
+    let start = here.transform(into, origin)
     let way = into.mul_vec3(travel)
     // Far above rounding at any place that the world accepts, and above CAST_EPS
     let pad = 1.0e-6 + 1.0e-12 * (dvec3_max_elem(start.min.abs()) + dvec3_max_elem(start.max.abs()) + dvec3_max_elem(way.abs()))
@@ -323,10 +334,10 @@ fn cast_onto_mesh(
             let b = mp.add(mq.mul_vec3(vec3_d(vertices[t[1u64].to_u64()])))
             let c = mp.add(mq.mul_vec3(vec3_d(vertices[t[2u64].to_u64()])))
             if !Bounds.point(a).with_pt(b).with_pt(c).intersects(filter) { continue }
-            if cast_prim_triangle_linear(shape, p, q, travel, [a, b, c]) is .Some(found) {
+            if cast_prim_triangle_linear(shape, built, piece, p, q, travel, [a, b, c]) is .Some(found) {
                 let hit = found
                 hit.feature = hit.feature.with_triangle(index)
-                if !keep.takes(hit, travel) { continue }
+                if !keep.admits(hit, built, piece, p, q, travel, .None, 0u64, mp, mq, mut seams) { continue }
                 if first { return .Some(hit) }
                 if cast_hit_better(hit, best) {
                     best = .Some(hit)
@@ -352,9 +363,10 @@ pub fn cast_fixed_mesh(
     mq: pe_math.DQuat,
     flip: bool,
 ) -> Option<CastHit> {
-    let .Some(found) = cast_onto_mesh(shape_a, pa, qa, travel_a, mesh_verts, mesh_tris, tree, mp, mq, .Any, false) else {
-        return .None
-    }
+    let seams = Seams.new(shape_a)
+    let .Some(found) = cast_onto_mesh(
+        shape_a, .None, 0u64, pa, qa, travel_a, mesh_verts, mesh_tris, tree, mp, mq, .Any, false, mut seams,
+    ) else { return .None }
     let hit = found
     if flip {
         hit.contact = hit.contact.flipped()
@@ -408,13 +420,22 @@ fn BodyEntry.stand(e: BodyEntry, led: bool) -> (pe_math.DVec3, pe_math.DQuat) {
 
 /// Where a solid on its way first meets a body. A solid without a way is `overlap` instead.
 fn BodyEntry.cast(
-    e: BodyEntry, shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3, led: bool, keep: CastKeep, first: bool,
+    e: BodyEntry, shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3, led: bool, keep: CastKeep,
+    first: bool,
 ) -> Option<CastHit> {
     let (bp, bq) = e.stand(led)
+    if (built is .Hulls { .. }) || (e.built is .Hulls { .. }) {
+        return cast_hulls(shape, built, p, q, travel, e.body.shape, e.built, bp, bq, keep, first)
+    }
     match e.body.shape {
-        .Mesh { vertices, triangles } => match e.mesh_tree {
-            .Some(tree) => cast_onto_mesh(shape, p, q, travel, vertices.view_of(), triangles.view_of(), tree, bp, bq, keep, first)
-            .None => .None
+        .Mesh { vertices, triangles } => match e.built {
+            .Tree { tree } => {
+                let seams = Seams.new(shape)
+                cast_onto_mesh(
+                    shape, built, 0u64, p, q, travel, vertices.view_of(), triangles.view_of(), tree, bp, bq, keep, first, mut seams,
+                )
+            }
+            _ => .None
         }
         _ => match cast_prim_linear(shape, p, q, travel, e.body.shape, bp, bq) {
             .Some(hit) => if keep.takes(hit, travel) { .Some(hit) } else { .None }
@@ -424,9 +445,11 @@ fn BodyEntry.cast(
 }
 
 /// How deep a solid is inside a body, or that it touches it.
-fn BodyEntry.overlap(e: BodyEntry, shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat, led: bool, keep: CastKeep) -> Option<CastHit> {
+fn BodyEntry.overlap(
+    e: BodyEntry, shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math.DQuat, led: bool, keep: CastKeep,
+) -> Option<CastHit> {
     let (bp, bq) = e.stand(led)
-    let patch = pair_contacts(shape, .None, p, q, e.body.shape, e.mesh_tree, bp, bq, CAST_EPS)
+    let patch = pair_contacts(shape, built, p, q, e.body.shape, e.built, bp, bq, CAST_EPS)
     let .Some((contact, feature)) = patch.deepest_feature() else { return .None }
     let hit = CastHit { fraction: 0.0, contact: contact, feature: feature }
     if keep.takes(hit, pe_math.DVec3.zero()) { .Some(hit) } else { .None }

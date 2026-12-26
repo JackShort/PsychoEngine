@@ -1,0 +1,240 @@
+/// Convex solids and compounds with numbers that can be worked out by hand, and those that are
+/// refused. The scenes `shape-convex` and `solids-...` (`packages/engine/src/physics_scenes_tests.blood`)
+/// compare whole worlds with `main`.
+namespace world
+
+priv fn hull_block(h: [f32; 3], at: [f32; 3]) -> Shape {
+    let vs = Vec.new<[f32; 3]>()
+    let signs: [[f32; 3]; 8] = [
+        [-1.0f32, -1.0f32, -1.0f32], [1.0f32, -1.0f32, -1.0f32], [1.0f32, 1.0f32, -1.0f32], [-1.0f32, 1.0f32, -1.0f32],
+        [-1.0f32, -1.0f32, 1.0f32], [1.0f32, -1.0f32, 1.0f32], [1.0f32, 1.0f32, 1.0f32], [-1.0f32, 1.0f32, 1.0f32],
+    ]
+    for i in 0u64..8u64 {
+        let s = signs[i]
+        vs.push([s[0u64] * h[0u64] + at[0u64], s[1u64] * h[1u64] + at[1u64], s[2u64] * h[2u64] + at[2u64]])
+    }
+    let ts = Vec.new<[u16; 3]>()
+    let faces: [[u16; 3]; 12] = [
+        [0u16, 2u16, 1u16], [0u16, 3u16, 2u16], [4u16, 5u16, 6u16], [4u16, 6u16, 7u16],
+        [0u16, 1u16, 5u16], [0u16, 5u16, 4u16], [3u16, 7u16, 6u16], [3u16, 6u16, 2u16],
+        [0u16, 4u16, 7u16], [0u16, 7u16, 3u16], [1u16, 2u16, 6u16], [1u16, 6u16, 5u16],
+    ]
+    for i in 0u64..12u64 { ts.push(faces[i]) }
+    .Convex { vertices: move vs, triangles: move ts }
+}
+
+/// Three legs of 2, 3 and 4 metres that meet at the origin.
+priv fn hull_corner() -> Shape {
+    let vs = Vec.new<[f32; 3]>()
+    vs.push([0.0f32, 0.0f32, 0.0f32])
+    vs.push([2.0f32, 0.0f32, 0.0f32])
+    vs.push([0.0f32, 3.0f32, 0.0f32])
+    vs.push([0.0f32, 0.0f32, 4.0f32])
+    let ts = Vec.new<[u16; 3]>()
+    ts.push([0u16, 2u16, 1u16])
+    ts.push([0u16, 1u16, 3u16])
+    ts.push([0u16, 3u16, 2u16])
+    ts.push([1u16, 2u16, 3u16])
+    .Convex { vertices: move vs, triangles: move ts }
+}
+
+priv fn hull_pair(a: Shape, b: Shape) -> Shape {
+    let parts = Vec.new<Shape>()
+    parts.push(a.clone_shape())
+    parts.push(b.clone_shape())
+    .Compound { parts: move parts }
+}
+
+priv fn hull_body(shape: Shape, kind: BodyKind, mass: f32) -> Body {
+    let b = Body.default()
+    b.shape = shape.clone_shape()
+    b.kind = kind
+    b.mass = mass
+    b
+}
+
+priv fn hull_told(shape: Shape) -> str {
+    match shape.validate() { .Ok(_) => "ok".clone(), .Err(why) => move why }
+}
+
+priv fn hull_space() -> Physics {
+    let c = PhysicsConfig.default()
+    c.gravity = [0.0f32, 0.0f32, 0.0f32]
+    match Physics.new(move c) { .Ok(w) => move w, .Err(_) => Physics.default() }
+}
+
+priv fn hull_ask(shape: Shape, at: [f32; 3], way: [f32; 3]) -> PhysicsQuery {
+    let f = QueryFilter.default()
+    f.terrain = false
+    .Sweep { shape: shape.clone_shape(), translation: at, rotation: IDENTITY_QUAT, displacement: way, filter: f }
+}
+
+test "solids that are open, turned inside out or dented are refused" {
+    let one = [1.0f32, 1.0f32, 1.0f32]
+    let here = [0.0f32, 0.0f32, 0.0f32]
+    assert hull_told(hull_block(one, here)) == "ok" && hull_told(hull_corner()) == "ok"
+    let wanted: [str; 6] = [
+        "Convex requires 4–256 finite local vertices (±10000 m) and 4–508 triangles",
+        "Convex vertex 8 is duplicated",
+        "Convex triangle 0 must wind outward around a solid interior",
+        "Convex must be a closed triangulated surface with two faces per edge",
+        "Convex contains an unused vertex",
+        "Convex triangle 2 index outside vertices",
+    ]
+    for i in 0u64..6u64 {
+        let bad = hull_block(one, here)
+        if bad is .Convex { vertices, triangles } {
+            if i == 0u64 { vertices[1u64][2u64] = 0.0f32 / 0.0f32 }
+            if i == 1u64 { vertices.push([-1.0f32, -1.0f32, -1.0f32]) }
+            if i == 2u64 { triangles[0u64] = [0u16, 1u16, 2u16] }
+            if i == 3u64 { let _ = try triangles.pop() }
+            if i == 4u64 { vertices.push([0.0f32, 0.0f32, 0.0f32]) }
+            if i == 5u64 { triangles[2u64] = [4u16, 5u16, 8u16] }
+        }
+        assert hull_told(bad) == wanted[i]
+        let w = hull_space()
+        assert w.insert("bad", hull_body(bad, .Static, 1.0f32), here, IDENTITY_QUAT) is .Err(_)
+        assert w.query(Terrain.default(), hull_ask(bad, here, here)) is .Err(_)
+        assert w.len() == 0u64
+    }
+}
+
+test "parts of a compound touch but never overlap, and are solid" {
+    let one = [1.0f32, 1.0f32, 1.0f32]
+    let left = hull_block(one, [-1.0f32, 0.0f32, 0.0f32])
+    assert hull_told(hull_pair(left, hull_block(one, [1.0f32, 0.0f32, 0.0f32]))) == "ok"
+    assert hull_told(hull_pair(left, hull_block(one, [5.0f32, 0.0f32, 0.0f32]))) == "ok"
+    assert hull_told(hull_pair(left, hull_block(one, [0.75f32, 0.0f32, 0.0f32]))).starts_with(
+        "Compound parts[0] and parts[1] have overlapping interiors by 0.25 m",
+    )
+    assert hull_told(hull_pair(left, .Sphere { radius: 1.0f32 }))
+        == "Compound parts[1] must be a convex solid, cylinder or cone. Nesting is unsupported"
+    assert hull_told(.Compound { parts: Vec.new<Shape>() }) == "Compound requires 1–256 convex, cylinder or cone parts"
+}
+
+test "the moments of a solid follow from its form" {
+    let half = [0.5f32, 1.0f32, 2.0f32]
+    let here = [0.0f32, 0.0f32, 0.0f32]
+    let round = compute_inertia(hull_body(.Box { half_extents: half }, .Dynamic, 6.0f32))
+    let block = hull_body(hull_block(half, here), .Dynamic, 6.0f32)
+    let w = hull_space()
+    assert w.insert("block", block, here, IDENTITY_QUAT) is .Ok(_)
+    // The same block out of two halves
+    let quarter = [0.5f32, 1.0f32, 1.0f32]
+    let halves = hull_pair(hull_block(quarter, [0.0f32, 0.0f32, -1.0f32]), hull_block(quarter, [0.0f32, 0.0f32, 1.0f32]))
+    assert w.insert("halves", hull_body(halves, .Dynamic, 6.0f32), [9.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    for id in ["block", "halves"] {
+        let .Some(got) = w.principal_inertia(id) else { assert false; return }
+        // The axes come in an order of their own
+        let sum = got[0u64] + got[1u64] + got[2u64]
+        assert std.f32.abs(sum - (round.x + round.y + round.z).to_f32()) < 1.0e-4f32
+        let product = got[0u64] * got[1u64] * got[2u64]
+        assert std.f32.abs(product - (round.x * round.y * round.z).to_f32()) < 1.0e-2f32
+    }
+
+    // About its origin the tensor of the corner is 12.5, 10, 6.5 with -1.5, -2, -3 beside them
+    assert w.insert("corner", hull_body(hull_corner(), .Dynamic, 5.0f32), [0.0f32, 9.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    let push = [
+        12.5f32 * 0.1f32 - 1.5f32 * 0.2f32 - 2.0f32 * 0.3f32,
+        -1.5f32 * 0.1f32 + 10.0f32 * 0.2f32 - 3.0f32 * 0.3f32,
+        -2.0f32 * 0.1f32 - 3.0f32 * 0.2f32 + 6.5f32 * 0.3f32,
+    ]
+    assert w.apply("corner", .AngularImpulse { w: push }) is .Ok(_)
+    let .Some(p) = w.pose("corner") else { assert false; return }
+    assert std.f32.abs(p.angular_velocity[0u64] - 0.1f32) < 2.0e-6f32
+    assert std.f32.abs(p.angular_velocity[1u64] - 0.2f32) < 2.0e-6f32
+    assert std.f32.abs(p.angular_velocity[2u64] - 0.3f32) < 2.0e-6f32
+
+    // Axes that it states count instead, until its form counts again
+    let .Some(before) = w.principal_inertia("corner") else { assert false; return }
+    let m = MassProperties.default()
+    m.inertia = .Some([1.0f32, 2.0f32, 2.0f32])
+    m.inertia_orientation = .Some(IDENTITY_QUAT)
+    assert w.apply("corner", .MassProperties { patch: m }) is .Ok(_)
+    let .Some(stated) = w.principal_inertia("corner") else { assert false; return }
+    assert stated == [1.0f32, 2.0f32, 2.0f32]
+    let back = MassProperties.default()
+    back.auto_inertia = true
+    assert w.apply("corner", .MassProperties { patch: back }) is .Ok(_)
+    let .Some(after) = w.principal_inertia("corner") else { assert false; return }
+    assert after == before
+}
+
+test "how much of a solid lies under water, and where the middle of that is" {
+    let built = Built.of(hull_block([1.0f32, 1.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32]))
+    let .Hulls { set } = built else { assert false; return }
+    assert set.hulls.len() == 1u64 && set.hulls[0u64].facets.faces.len() == 6u64 && set.hulls[0u64].facets.edges.len() == 12u64
+    let up = pe_math.DVec3.unit_y()
+    let levels: [[f64; 3]; 5] = [
+        [-1.0, 0.0, 0.0], [-0.25, 0.375, -0.625], [0.0, 0.5, -0.5], [1.0, 1.0, 0.0], [4.0, 1.0, 0.0],
+    ]
+    for i in 0u64..5u64 {
+        let (part, middle) = set.hulls[0u64].submerged(up, levels[i][0u64])
+        assert std.f64.abs(part - levels[i][1u64]) < 1.0e-12
+        if part > 0.0 { assert middle.sub(up.scale(levels[i][2u64])).length() < 1.0e-12 }
+    }
+    let slant = up.add(pe_math.DVec3.unit_x())
+    let (part, middle) = set.hulls[0u64].submerged(slant.normalize(), 0.0)
+    assert std.f64.abs(part - 0.5) < 1.0e-12 && middle.add(slant.scale(1.0 / 3.0)).length() < 1.0e-12
+}
+
+test "rays and sweeps meet solids where they are" {
+    let one = [1.0f32, 1.0f32, 1.0f32]
+    let here = [0.0f32, 0.0f32, 0.0f32]
+    let w = hull_space()
+    let both = hull_pair(hull_block(one, [-1.0f32, 0.0f32, 0.0f32]), hull_block(one, [1.0f32, 0.0f32, 0.0f32]))
+    assert w.insert("both", hull_body(both, .Static, 1.0f32), here, IDENTITY_QUAT) is .Ok(_)
+    let point: Shape = .Sphere { radius: 0.0f32 }
+    // A ray along the seam goes in between the two parts
+    let from: [f32; 3] = [0.0f32, 5.0f32, 0.0f32]
+    let down: [f32; 3] = [0.0f32, -9.0f32, 0.0f32]
+    for shape in [point.clone_shape(), .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }, hull_block([0.5f32, 0.5f32, 0.5f32], here)] {
+        let half = if shape is .Sphere { .. } { 0.0f32 } else { 0.5f32 }
+        let .Ok(hits) = w.query(Terrain.default(), hull_ask(shape, from, down)) else { assert false; return }
+        assert hits.len() == 1u64
+        assert std.f32.abs(hits[0u64].distance - (4.0f32 - half)) < 1.0e-5f32
+        assert std.f32.abs(hits[0u64].normal[1u64] - 1.0f32) < 1.0e-6f32
+        assert hits[0u64].part is .Some(_)
+    }
+    // Beside it there is nothing
+    let .Ok(none) = w.query(Terrain.default(), hull_ask(point, [2.1f32, 5.0f32, 0.0f32], down)) else { assert false; return }
+    assert none.is_empty()
+}
+
+test "a block of flat faces rests on another at its four corners" {
+    let half = [0.5f32, 0.5f32, 0.5f32]
+    let none = pe_math.DVec3.zero()
+    let block = hull_block(half, [0.0f32, 0.0f32, 0.0f32])
+    let solid = Built.of(block)
+    let box: Shape = .Box { half_extents: half }
+    let level = pe_math.DQuat.identity()
+    let above = pe_math.DVec3.new(0.1, 0.99, 0.2)
+    let on_solid = pair_contacts(block, solid, above, level, block, solid, none, level, 0.01)
+    let on_box = pair_contacts(block, solid, above, level, box, .None, none, level, 0.01)
+    let under_box = pair_contacts(box, .None, above, level, block, solid, none, level, 0.01)
+    for patch in [on_solid, on_box, under_box] {
+        assert patch.count == 4u64
+        for i in 0u64..patch.count {
+            assert std.f64.abs(patch.data[i].gap + 0.01) < 1.0e-9
+            assert dvec3_eq(patch.data[i].n, pe_math.DVec3.unit_y())
+        }
+    }
+    // A capsule that lies on it touches it with both ends as well
+    let pill: Shape = .Capsule { radius: 0.1f32, half_height: 0.3f32 }
+    let lying = dquat_from_axis_angle(pe_math.DVec3.unit_z(), 1.5707963267948966)
+    let rests = pair_contacts(pill, .None, pe_math.DVec3.new(0.0, 0.595, 0.0), lying, block, solid, none, level, 0.01)
+    assert rests.count >= 2u64
+}
+
+test "a solid keeps its form on the way through a project and a state" {
+    let one = [1.0f32, 1.0f32, 1.0f32]
+    let both = hull_pair(hull_block(one, [-1.0f32, 0.0f32, 0.0f32]), hull_block(one, [1.0f32, 0.0f32, 0.0f32]))
+    let jb = JsonBuf.with_capacity(1024u64)
+    push_shape_json(mut jb, both)
+    let text = jb.into_str()
+    assert text.starts_with("{\"type\":\"compound\",\"parts\":[{\"type\":\"convex\",\"vertices\":[[-2")
+    let issues = Vec.new<Issue>()
+    let v = std.json.decode<std.json.Value>(text) catch { _ => { assert false; return } }
+    let .Some(read) = Shape.from_json(move v, "shape", mut issues) else { assert false; return }
+    assert issues.is_empty() && eq_shape(read, both) && !eq_shape(read, hull_corner())
+}

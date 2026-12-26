@@ -161,6 +161,19 @@ priv fn Vessel.hull<W: pe_plugin.WaterField>(mut v: Vessel, field: W, terrain: T
     .Ok(())
 }
 
+/// Each solid of a body asks for the surface above its own middle, so a wave can lift one end of a raft.
+priv fn Vessel.solids<W: pe_plugin.WaterField>(mut v: Vessel, field: W, terrain: Terrain, set: HullSet) -> Result<(), str> {
+    let into = v.q.conjugate()
+    for i in 0u64..set.hulls.len() {
+        let offset = v.q.mul_vec3(set.hulls[i].volume.middle)
+        let .Some(s) = v.waterline(field, terrain, offset)? else { continue }
+        let n = s.normal.as_dvec3()
+        let (part, middle) = set.hulls[i].submerged(into.mul_vec3(n), n.dot(offset) + v.depth(s, n, offset))
+        v.contribute(field, s, part * (set.hulls[i].volume.size / set.whole.size), v.q.mul_vec3(middle))
+    }
+    .Ok(())
+}
+
 /// The part of a disk across a capsule that is under water, and the middle of that part.
 priv fn Vessel.section<W: pe_plugin.WaterField>(
     mut v: Vessel, field: W, terrain: Terrain, axis: pe_math.DVec3, offset: pe_math.DVec3, r: f64, weight: f64,
@@ -258,6 +271,9 @@ fn Rigid.kick_in_water<W: pe_plugin.WaterField>(
         .Box { half_extents } => { v.hull(field, terrain, vec3_d(half_extents))? }
         .Capsule { radius, half_height } => { v.capsule(field, terrain, radius.to_f64(), half_height.to_f64())? }
         .Mesh { .. } => {}
+        .Convex { .. } | .Compound { .. } => {
+            if entries[i].built is .Hulls { set } { v.solids(field, terrain, set)? }
+        }
     }
 
     // A falling sheet pushes, but it lifts nothing

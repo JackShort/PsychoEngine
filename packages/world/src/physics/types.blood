@@ -38,7 +38,12 @@ pub enum Shape {
     Sphere { radius: f32 }
     Box { half_extents: [f32; 3] }
     Capsule { radius: f32, half_height: f32 }
+    /// A thin sheet with two sides, for bodies that no force moves
     Mesh { vertices: Vec<[f32; 3]>, triangles: Vec<[u16; 3]> }
+    /// A filled solid without dents. The triangles close it and face outwards
+    Convex { vertices: Vec<[f32; 3]>, triangles: Vec<[u16; 3]> }
+    /// Several filled solids that may touch but not overlap
+    Compound { parts: Vec<Shape> }
 }
 
 pub fn Shape.clone_shape(s: Shape) -> Shape {
@@ -53,6 +58,45 @@ pub fn Shape.clone_shape(s: Shape) -> Shape {
             for i in 0u64..triangles.len() { ts.push(triangles[i]) }
             .Mesh { vertices: move vs, triangles: move ts }
         }
+        .Convex { vertices, triangles } => {
+            let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
+            for i in 0u64..vertices.len() { vs.push(vertices[i]) }
+            let ts = Vec.with_capacity<[u16; 3]>(triangles.len())
+            for i in 0u64..triangles.len() { ts.push(triangles[i]) }
+            .Convex { vertices: move vs, triangles: move ts }
+        }
+        .Compound { parts } => {
+            let out = Vec.with_capacity<Shape>(parts.len())
+            for i in 0u64..parts.len() { out.push(parts[i].clone_shape()) }
+            .Compound { parts: move out }
+        }
+    }
+}
+
+/// The same shape without a negative zero, so that equal shapes have equal texts.
+priv fn Shape.canonical(s: Shape) -> Shape {
+    match s {
+        .Capsule { radius, half_height } => .Capsule { radius, half_height: zero_f32(half_height) }
+        .Mesh { vertices, triangles } => {
+            let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
+            for i in 0u64..vertices.len() { vs.push(zero3(vertices[i])) }
+            let ts = Vec.with_capacity<[u16; 3]>(triangles.len())
+            for i in 0u64..triangles.len() { ts.push(triangles[i]) }
+            .Mesh { vertices: move vs, triangles: move ts }
+        }
+        .Convex { vertices, triangles } => {
+            let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
+            for i in 0u64..vertices.len() { vs.push(zero3(vertices[i])) }
+            let ts = Vec.with_capacity<[u16; 3]>(triangles.len())
+            for i in 0u64..triangles.len() { ts.push(triangles[i]) }
+            .Convex { vertices: move vs, triangles: move ts }
+        }
+        .Compound { parts } => {
+            let out = Vec.with_capacity<Shape>(parts.len())
+            for i in 0u64..parts.len() { out.push(parts[i].canonical()) }
+            .Compound { parts: move out }
+        }
+        _ => s.clone_shape()
     }
 }
 
@@ -147,7 +191,7 @@ pub fn Body.clone_body(b: Body) -> Body {
 /// The principal axes of a body in one form: of `q` and `-q` the one whose last number other than 0
 /// is positive, and none if they turn nothing (`crates/world/src/physics/inertia_frame.rs::canonical`).
 @deterministic
-priv fn canonical_axes(value: Option<[f32; 4]>) -> Option<[f32; 4]> {
+fn canonical_axes(value: Option<[f32; 4]>) -> Option<[f32; 4]> {
     let .Some(q) = value else { return .None }
     let raw = pe_math.DQuat { x: q[0u64].to_f64(), y: q[1u64].to_f64(), z: q[2u64].to_f64(), w: q[3u64].to_f64() }
     // A little more than rounding, so that a saved rotation stays the same when it is read again
@@ -170,23 +214,8 @@ pub fn Body.canonicalize(mut b: Body) {
     b.linear_damping = zero_f32(b.linear_damping)
     b.angular_damping = zero_f32(b.angular_damping)
     b.buoyancy = zero_f32(b.buoyancy)
-    match b.shape {
-        .Capsule { radius, half_height } => {
-            b.shape = .Capsule { radius, half_height: zero_f32(half_height) }
-        }
-        .Mesh { vertices, triangles } => {
-            let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
-            for i in 0u64..vertices.len() {
-                vs.push(zero3(vertices[i]))
-            }
-            let ts = Vec.with_capacity<[u16; 3]>(triangles.len())
-            for i in 0u64..triangles.len() {
-                ts.push(triangles[i])
-            }
-            b.shape = .Mesh { vertices: move vs, triangles: move ts }
-        }
-        _ => {}
-    }
+    let shape = b.shape.canonical()
+    b.shape = move shape
 }
 
 @derive(Copy, Eq, Show)
@@ -627,7 +656,9 @@ pub struct BodyEntry {
     pub index: u32
     pub body: Body
     pub moments: pe_math.DVec3
-    pub mesh_tree: Option<MeshTree>
+    /// The axes that the moments belong to: those that the body states or those of its solids
+    pub principal: Option<[f32; 4]>
+    pub built: Built
     pub pose: Pose
     pub force: [f32; 3]
     pub torque: [f32; 3]
@@ -900,11 +931,8 @@ fn Physics.check_ccd_of(w: Physics, id: str, body: Body, besides: u64) -> Result
 fn body_entry(id: str, body_in: Body, translation: [f32; 3], rotation: [f32; 4], index: u32) -> BodyEntry {
     let body = body_in.clone_body()
     body.canonicalize()
-    let moments = compute_inertia(body)
-    let tree: Option<MeshTree> = match body.shape {
-        .Mesh { vertices, triangles } => .Some(MeshTree.build(vertices.view_of(), triangles.view_of()))
-        _ => .None
-    }
+    let built = Built.of(body.shape)
+    let (moments, principal) = body.mass_frame(built)
     let pose = Pose {
         translation: zero3(translation)
         rotation: unit_quat(rotation)
@@ -922,7 +950,8 @@ fn body_entry(id: str, body_in: Body, translation: [f32; 3], rotation: [f32; 4],
         index: index
         body: move body
         moments: moments
-        mesh_tree: move tree
+        principal: principal
+        built: move built
         pose: move pose
         force: [0.0f32, 0.0f32, 0.0f32]
         torque: [0.0f32, 0.0f32, 0.0f32]
@@ -1190,7 +1219,7 @@ priv fn push_joint_json(mut jb: JsonBuf, j: Joint) {
     jb.push_byte(125u8)
 }
 
-priv fn push_shape_json(mut jb: JsonBuf, s: Shape) {
+fn push_shape_json(mut jb: JsonBuf, s: Shape) {
     match s {
         .Sphere { radius } => {
             jb.push_raw("{\"type\":\"sphere\",\"radius\":")
@@ -1210,19 +1239,36 @@ priv fn push_shape_json(mut jb: JsonBuf, s: Shape) {
             jb.push_byte(125u8)
         }
         .Mesh { vertices, triangles } => {
-            jb.push_raw("{\"type\":\"mesh\",\"vertices\":[")
-            for i in 0u64..vertices.len() {
+            jb.push_raw("{\"type\":\"mesh\"")
+            push_surface_json(mut jb, vertices.view_of(), triangles.view_of())
+        }
+        .Convex { vertices, triangles } => {
+            jb.push_raw("{\"type\":\"convex\"")
+            push_surface_json(mut jb, vertices.view_of(), triangles.view_of())
+        }
+        .Compound { parts } => {
+            jb.push_raw("{\"type\":\"compound\",\"parts\":[")
+            for i in 0u64..parts.len() {
                 if i > 0u64 { jb.push_byte(44u8) }
-                jb.push_f32_3(vertices[i])
-            }
-            jb.push_raw("],\"triangles\":[")
-            for i in 0u64..triangles.len() {
-                if i > 0u64 { jb.push_byte(44u8) }
-                jb.push_u16_3(triangles[i])
+                push_shape_json(mut jb, parts[i])
             }
             jb.push_raw("]}")
         }
     }
+}
+
+priv fn push_surface_json(mut jb: JsonBuf, vertices: [[f32; 3]], triangles: [[u16; 3]]) {
+    jb.push_raw(",\"vertices\":[")
+    for i in 0u64..vertices.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_f32_3(vertices[i])
+    }
+    jb.push_raw("],\"triangles\":[")
+    for i in 0u64..triangles.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_u16_3(triangles[i])
+    }
+    jb.push_raw("]}")
 }
 
 priv fn push_body_json(mut jb: JsonBuf, b: Body) {
@@ -1682,10 +1728,6 @@ pub fn Physics.clone_physics(w: Physics) -> Physics {
     for i in 0u64..w.entries.len() {
         let e = w.entries[i]
         let bcopy = e.body.clone_body()
-        let tree: Option<MeshTree> = match bcopy.shape {
-            .Mesh { vertices, triangles } => .Some(MeshTree.build(vertices.view_of(), triangles.view_of()))
-            _ => .None
-        }
         entries.push(BodyEntry {
             id: e.id.clone()
             index: e.index
@@ -1699,7 +1741,8 @@ pub fn Physics.clone_physics(w: Physics) -> Physics {
             lift: e.lift
             frame_motion: e.frame_motion
             moments: e.moments
-            mesh_tree: move tree
+            principal: e.principal
+            built: e.built.duplicate()
             owner: match e.owner { .Some(owner) => .Some(owner.clone()), .None => .None }
         })
     }

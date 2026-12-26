@@ -49,8 +49,16 @@ fn BodyEntry.center(e: BodyEntry) -> pe_math.DVec3 {
 }
 
 /// The principal axes of a body that is turned by `q`.
-fn Body.axes(b: Body, q: pe_math.DQuat) -> pe_math.DQuat {
-    match b.inertia_orientation { .Some(o) => q.mul_quat(quat_d(o)), .None => q }
+fn turned_axes(principal: Option<[f32; 4]>, q: pe_math.DQuat) -> pe_math.DQuat {
+    match principal { .Some(o) => q.mul_quat(quat_d(o)), .None => q }
+}
+
+/// The moments of a body and the axes that they belong to: those that it states or those of its shape.
+fn Body.mass_frame(b: Body, built: Built) -> (pe_math.DVec3, Option<[f32; 4]>) {
+    if b.inertia is .None {
+        if built is .Hulls { set } { return set.mass_frame(b.mass, b.center_of_mass) }
+    }
+    (compute_inertia(b), b.inertia_orientation)
 }
 
 /// A vector times a tensor that is diagonal in these axes. `main` goes through the axes wherever a
@@ -71,6 +79,12 @@ pub fn Physics.principal_inertia(w: Physics, id: str) -> Option<[f32; 3]> {
     if found { .Some(arr_f32(w.entries[i].moments)) } else { .None }
 }
 
+/// The axes that the moments belong to, in the axes of the body.
+pub fn Physics.principal_orientation(w: Physics, id: str) -> Option<[f32; 4]> {
+    let (found, i) = w.find_body(id)
+    if found { .Some(w.entries[i].principal ?? IDENTITY_QUAT) } else { .None }
+}
+
 /// Gives a body other mass properties. Whether anything changed is the answer, and `Physics.touch`
 /// has to follow then.
 fn BodyEntry.change_mass(mut e: BodyEntry, edit: MassProperties) -> Result<bool, str> {
@@ -89,12 +103,13 @@ fn BodyEntry.change_mass(mut e: BodyEntry, edit: MassProperties) -> Result<bool,
     }
     next.check_mass()?
     next.check_around()?
+    next.check_solids(e.built)?
     next.canonicalize()
     let same = next.mass == e.body.mass && next.center_of_mass == e.body.center_of_mass
         && next.inertia == e.body.inertia && next.inertia_orientation == e.body.inertia_orientation
     if same { return .Ok(false) }
 
-    let moments = compute_inertia(next)
+    let (moments, principal) = next.mass_frame(e.built)
     let q = quat_d(e.pose.rotation)
     let shift = q.mul_vec3(vec3_d(next.center_of_mass).sub(vec3_d(e.body.center_of_mass)))
     let v = vec3_d(e.pose.velocity)
@@ -103,8 +118,8 @@ fn BodyEntry.change_mass(mut e: BodyEntry, edit: MassProperties) -> Result<bool,
         .Velocity => { v = v.add(spin.cross(shift)) }
         .Momentum => {
             let p = v.scale(e.body.mass.to_f64())
-            let around = turn_tensor(e.body.axes(q), e.moments, spin).sub(shift.cross(p))
-            spin = turn_tensor(next.axes(q), dvec3_recip(moments), around)
+            let around = turn_tensor(turned_axes(e.principal, q), e.moments, spin).sub(shift.cross(p))
+            spin = turn_tensor(turned_axes(principal, q), dvec3_recip(moments), around)
             if next.lock_rotation && !dvec3_is_zero(spin) {
                 return .Err("Cannot conserve angular momentum about the new center while rotation is locked")
             }
@@ -122,6 +137,7 @@ fn BodyEntry.change_mass(mut e: BodyEntry, edit: MassProperties) -> Result<bool,
 
     e.body = move next
     e.moments = moments
+    e.principal = principal
     e.pose.velocity = velocity
     e.pose.angular_velocity = angular_velocity
     e.torque = torque
