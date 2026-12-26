@@ -1,0 +1,238 @@
+/// Scripts inside of a run (`scripted.blood`, `script_wishes.blood`, `tick_world.blood`). The game is a yard with
+/// a crate that jumps, a ball that waits in a pool, a slab and a lamp. The events are those of the Rust engine,
+/// commit e99f63c4, for the same project and the same scripts.
+namespace world
+
+priv const YARD_GAME: str = r#"{"schema":1,"id":"yard","name":"Yard","scene":"main","seed":7,"tickLimit":600,"rules":"game","environment":{"waterY":-10,"rain":0.25},"terrain":{"form":"flat"},"play":{"state":{"gone":false,"hit":"","touches":0},"controls":{"move":false,"actions":[{"id":"jump","key":"Space"}]},"sdk":{"version":1,"components":{"counter":{"type":"object","properties":{"n":{"type":"integer","default":0,"maximum":1000}}}},"events":{"touched":{"type":"string"}},"behaviors":{"motion":{"script":"motion","read":["Transform","Body","counter"],"write":["Body","counter"],"publish":["touched"],"state":{"type":"object","properties":{"hits":{"type":"integer","default":0},"rest":{"type":"integer","default":0}}}}}}}}"#
+
+priv const YARD_SCENE: str = r#"{"schema":1,"scene":"main","entities":[
+{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}},
+{"id":"slab","name":"slab","components":{"Transform":{"translation":[0,0.25,0]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[3,0.25,3]},"surface":"stone"}}},
+{"id":"crate","name":"crate","components":{"Transform":{"translation":[0,3,0]},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[0.5,0.5,0.5]}},"Driver":{"components":{"counter":{}},"bindings":{"move":{"module":"motion"}}}}},
+{"id":"ball","name":"ball","components":{"Transform":{"translation":[5,5,0]},"Body":{"kind":"dynamic","shape":{"type":"sphere","radius":0.5}},"Driver":{"pool":"copy","components":{"counter":{}},"bindings":{"move":{"module":"motion"}}}}},
+{"id":"lamp","name":"lamp","components":{"Transform":{"translation":[0,1,4]},"Driver":{"data":{"watts":60}}}}
+]}"#
+
+/// The events of the first 200 ticks
+priv const YARD_EVENTS: str = r#"0 match.started 7
+2 entity.spawn {"owner":"world","handle":{"world":"yard","id":"ball","generation":1},"prefab":"copy"}
+4 game.opened {"ticks":4,"rain":0.25,"watts":60}
+20 game.jumped {"tick":20,"y":14008}
+30 game.at {"id":"ball","y":12008,"fall":-18752,"grounded":false}
+30 game.at {"id":"crate","y":15064,"fall":2990,"grounded":false}
+48 contact.begin ["ball","slab"]
+49 message.sent {"to":"world","from":"ball/move","name":"touched","sequence":1}
+49 game.touch {"by":"ball","y":4096,"speed":30805,"stone":"stone"}
+50 entity.destroy {"handle":{"world":"yard","id":"ball","generation":1}}
+50 contact.end ["ball","slab"]
+55 entity.spawn {"owner":"world","handle":{"world":"yard","id":"ball","generation":2},"prefab":"copy"}
+60 game.at {"id":"ball","y":20340,"fall":-3349,"grounded":false}
+60 game.at {"id":"crate","y":11537,"fall":-17101,"grounded":false}
+90 game.at {"id":"ball","y":13643,"fall":-23440,"grounded":false}
+90 game.at {"id":"crate","y":11358,"fall":2990,"grounded":false}
+112 contact.begin ["ball","@terrain"]
+113 message.sent {"to":"world","from":"ball/move","name":"touched","sequence":2}
+113 game.touch {"by":"ball","y":4096,"speed":38172,"stone":""}
+120 game.at {"id":"ball","y":2047,"fall":0,"grounded":true}
+120 game.at {"id":"crate","y":7830,"fall":-17101,"grounded":false}
+150 game.at {"id":"ball","y":2047,"fall":0,"grounded":true}
+150 game.at {"id":"crate","y":7651,"fall":2990,"grounded":false}
+180 game.at {"id":"ball","y":2047,"fall":0,"grounded":true}
+180 game.at {"id":"crate","y":4122,"fall":-17101,"grounded":false}
+180 contact.begin ["crate","slab"]
+181 message.sent {"to":"world","from":"crate/move","name":"touched","sequence":3}
+181 game.touch {"by":"crate","y":4096,"speed":17100,"stone":"stone"}
+191 contact.end ["crate","slab"]
+200 match.ended done
+"#
+
+@derive(std.Json)
+struct YardState { gone: bool = false, hit: str = "", touches: i64 = 0i64 }
+@derive(std.Json)
+struct YardLens { eye: [f32; 3], target: [f32; 3], fov: f32 }
+@derive(std.Json)
+struct YardTitle { title: str }
+@derive(std.Json)
+struct YardOpened { ticks: u32, rain: f64, watts: i64 }
+@derive(std.Json)
+struct YardWeather { rain: f64 }
+@derive(std.Json)
+struct YardWatts { watts: i64 }
+@derive(std.Json)
+struct YardLamp { data: YardWatts }
+@derive(std.Json)
+struct YardJump { tick: u32, y: i64 }
+@derive(std.Json)
+struct YardTouch { by: str, y: i64, speed: i64, stone: str }
+@derive(std.Json)
+struct YardPlace { id: str, y: i64, fall: i64, grounded: bool }
+@derive(std.Json)
+struct YardMotion { hits: i64 = 0i64, rest: i64 = 0i64 }
+
+/// The parts of 4096 below a number
+priv fn parts_of(x: f32) -> i64 { std.f64.floor(x.to_f64() * 4096.0).to_i64() }
+
+priv fn yard_step(mut s: YardState, mut f: pe.Frame) {
+    let t = f.tick
+    for m in f.messages() { if f.is(m.name, "touched") { s.touches += 1i64 } }
+    if t == 2u32 { let _ = f.spawn_with("copy", Place { translation: [2.0f32, 4.0f32, 0.0f32] }, CounterPatch { counter: Counter { n: 3i64 } }) }
+    if t == 3u32 {
+        let hits = f.ray(pe.Ray { origin: [0.0f32, 9.0f32, 0.0f32], direction: [0.0f32, -1.0f32, 0.0f32], distance: 20.0f32 })
+        s.hit = "${f.name(hits[0u64].id())} ${f.name(hits[1u64].id())} ${f.text(hits[1u64].surface)}"
+    }
+    if t == 4u32 {
+        f.camera(YardLens { eye: [1.0f32, 2.0f32, 3.0f32], target: [0.0f32, 0.0f32, 0.0f32], fov: 40.0f32 })
+        f.ui(YardTitle { title: "Yard" })
+        let rain = match f.weather<YardWeather>() { .Some(w) => w.rain, .None => -1.0 }
+        let watts = match f.read<str, YardLamp>("lamp", "Driver") { .Some(d) => d.data.watts, .None => -1i64 }
+        f.event("opened", YardOpened { ticks: t, rain, watts })
+    }
+    if t == 5u32 {
+        f.set_translation("lamp", [0.0f32, 2.0f32, 4.0f32])
+        f.set_tint("lamp", [0.5f32, 0.25f32, 1.0f32])
+        f.set_roughness("lamp", .Some(0.5f32))
+        f.set_clip("lamp", "on")
+    }
+    if t == 8u32 {
+        f.set_roughness("lamp", .None)
+        f.set_clip("lamp", "")
+        f.set_visible("lamp", false)
+    }
+    if f.pressed("jump") {
+        let y = parts_of(f.translation("crate")[1u64])
+        f.event("jumped", YardJump { tick: t, y })
+    }
+    if t == 50u32 { f.destroy("ball") }
+    if t == 55u32 {
+        s.gone = f.find("ball") is .None
+        let _ = f.spawn("copy")
+    }
+    if t == 200u32 { f.finish(true, "done") }
+}
+
+struct Yard {}
+impl ToyScripts<YardState, YardMotion> for Yard {
+    fn root(_k: Yard) -> pe.WorldHooks<YardState> { pe.WorldHooks.of<YardState>({ => YardState {} }, yard_step) }
+    fn motion(_k: Yard) -> pe.Hooks<YardMotion, Choice> {
+        let h = pe.Hooks.none<YardMotion, Choice>()
+        h.on_contact = .Some({ mut o: pe.Own<YardMotion, Choice>, mut f: pe.Frame, move c: pe.Contact =>
+            if c.phase == pe.PHASE_BEGIN {
+                o.state.hits += 1i64
+                let other = if c.other.index == pe.NONE { "none" } else { f.name(c.other) }
+                f.emit("touched", other)
+                let stone = if c.surface_other == 0u32 { "" } else { f.text(c.surface_other) }
+                let by = f.id()
+                f.event("touch", YardTouch { by, y: parts_of(c.normal[1u64]), speed: parts_of(c.closing_speed), stone })
+            }
+        })
+        h.on_tick = .Some({ mut o: pe.Own<YardMotion, Choice>, mut f: pe.Frame =>
+            let me = f.me()
+            f.write(me, "counter", Counter { n: o.state.hits })
+            if f.id() == "crate" && f.tick % 60u32 == 10u32 { f.set_velocity(me, [0.0f32, 4.0f32, 0.0f32]) }
+            if f.tick % 30u32 == 0u32 {
+                let b = f.body(me)
+                let y = parts_of(f.translation(me)[1u64])
+                let id = f.id()
+                f.event("at", YardPlace { id, y, fall: parts_of(b.velocity[1u64]), grounded: b.grounded })
+            }
+        })
+        h
+    }
+}
+
+priv fn yard_game(change: (str, str)) -> Project {
+    let texts = ProjectTexts.new(YARD_GAME.replace(change.0, change.1))
+    let _ = texts.scenes.insert("main", YARD_SCENE.clone())
+    let _ = texts.scripts.insert("game", "")
+    let _ = texts.scripts.insert("motion", "")
+    let r = read_project(texts)
+    r.project.clone_project()
+}
+
+/// What the scene says of the actors that scripts drive. The reader of projects does not keep all of it.
+priv fn yard_drivers() -> pe_codec.SortedMap<str> {
+    let all = pe_codec.SortedMap.new<str>()
+    let _ = all.insert("crate", r#"{"components":{"counter":{}},"bindings":{"move":{"module":"motion"}}}"#)
+    let _ = all.insert("ball", r#"{"pool":"copy","components":{"counter":{}},"bindings":{"move":{"module":"motion"}}}"#)
+    let _ = all.insert("lamp", r#"{"data":{"watts":60}}"#)
+    all
+}
+
+priv fn start_yard(project: Project) -> Result<Run<StillModule, Scripted<pe.BuiltIn<Toy<Yard, YardState, YardMotion>>, NoPlugins>>, Vec<Issue>> {
+    Run.start_scripted<pe.BuiltIn<Toy<Yard, YardState, YardMotion>>, NoPlugins>(project, "", toy<Yard, YardState, YardMotion>(Yard {}), NoPlugins {}, 7u32, yard_drivers())
+}
+
+priv fn toy_yard() -> Run<StillModule, Scripted<pe.BuiltIn<Toy<Yard, YardState, YardMotion>>, NoPlugins>> fails { ScriptFault } {
+    match start_yard(yard_game(("tickLimit", "tickLimit"))) {
+        .Ok(started) => {
+            let r = move started
+            let .Ok(_) = r.input(Command.input("a", 20u32, 0u8, "{\"jump\":1}")) else { fail script_fault("no such control") }
+            move r
+        }
+        .Err(issues) => fail script_fault(all_reasons(issues))
+    }
+}
+
+/// Goes on for a number of ticks. The answer is why it stopped, or an empty text.
+priv fn play_on<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, ticks: u32) -> str {
+    match r.step_n(ticks) { .Ok(_) => "", .Err(why) => why }
+}
+
+priv fn log_of<M, P>(r: Run<M, P>) -> str {
+    let out = JsonBuf.with_capacity(4096u64)
+    for i in 0u64..r.events.len() { out.push_raw("${r.events[i].tick} ${r.events[i].kind} ${r.events[i].detail}\n") }
+    out.into_str()
+}
+
+test "scripts play their game in a run" {
+    let r = toy_yard()?
+    // The ball waits out of the world.
+    assert r.state.play.physics.pose("ball") is .Some(b) && !b.enabled
+    assert r.state.play.poses.get_view("ball") is .Some(p) && !p.visible
+    assert play_on(mut r, 200u32) == ""
+    assert log_of(r) == YARD_EVENTS
+    assert r.state.result is .Some(end) && end.winner == .Some(0u8) && end.reason == "done" && end.tick == 200u32
+    assert r.state.orders == 1u32
+    let a = r.state.play
+    assert a.ui_json == "{\"title\":\"Yard\"}"
+    assert a.camera.eye == [1.0f32, 2.0f32, 3.0f32] && a.camera.fov == 40.0f32
+    assert a.poses.get_view("lamp") is .Some(lamp)
+        && lamp.at.translation == [0.0f32, 2.0f32, 4.0f32] && lamp.tint == [0.5f32, 0.25f32, 1.0f32]
+        && !lamp.visible && lamp.roughness is .None && lamp.clip is .None
+}
+
+test "an actor from a pool comes where the script wants it and leaves again" {
+    let r = toy_yard()?
+    assert play_on(mut r, 2u32) == ""
+    assert r.state.play.physics.pose("ball") is .Some(b) && b.enabled && b.translation[0u64] == 2.0f32
+    // No picture shows it on its way.
+    assert r.state.play.poses.ref_of("ball") is .Some(who) && who.generation == 1u32
+    assert r.state.play.poses.place_of(who) is .Some(place)
+        && r.state.play.poses.before_at(place) is .Some(old) && old.at.translation[0u64] == 2.0f32
+    assert play_on(mut r, 48u32) == ""
+    assert r.state.play.physics.pose("ball") is .Some(away) && !away.enabled
+    assert play_on(mut r, 5u32) == ""
+    // The next one begins where the project put it, not where the last one was.
+    assert r.state.play.physics.pose("ball") is .Some(again) && again.enabled && again.translation[0u64] == 5.0f32
+    assert r.state.play.poses.id_of("ball") is .Some(next) && next.generation == 2u32
+}
+
+test "a tick that its scripts cannot finish leaves the world as it was" {
+    // The crate, the slab and the lamp are more than two, and the ball waits.
+    let few = yard_game(("\"play\"", "\"budgets\":{\"simulation\":{\"receivingActors\":1}},\"play\""))
+    let r = match start_yard(few) {
+        .Ok(started) => move started
+        .Err(issues) => fail script_fault(all_reasons(issues))
+    }
+    let before = r.state.play.physics.clone_physics()
+    let why = play_on(mut r, 1u32)
+    assert why.contains("simulation.receivingActors budget exceeded: observed 2 active actors, limit 1")
+    assert r.state.tick == 0u32 && r.state.play.physics == before
+}
+
+test "a game with scripts names what keeps it from starting" {
+    // A run without the scripts would play another game.
+    assert Run.start(yard_game(("tickLimit", "tickLimit")), "", StillModule.new(), 7u32) is .Err(why) && why.contains("game.play.sdk")
+    let other = yard_game(("\"motion\":{\"script\":\"motion\"", "\"motion\":{\"script\":\"motion\",\"plugins\":[\"tide\"]"))
+    assert start_yard(other) is .Err(issues) && all_reasons(issues).contains("tide")
+}

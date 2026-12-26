@@ -284,8 +284,8 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
         let wp = authored_world_pose(project, terrain, i)
         if e.has_pose() {
             let pose = ActorPose.new(wp)
-            let hidden = match e.driver { .Some(d) => d.hidden, .None => false }
-            pose.visible = !hidden && (match e.visual { .Some(v) => v.visible, .None => true })
+            pose.visible = e.starts_visible()
+            pose.section_mask = match e.visual { .Some(v) => v.section_mask, .None => ALL_SECTIONS }
             pose.clip = match e.visual { .Some(v) => v.clip.clone(), .None => .None }
             pose.light = match e.light { .Some(l) => .Some(l.in_game()), .None => .None }
             poses.push(.Some(move pose))
@@ -722,41 +722,11 @@ priv fn arcade_tell_contacts(a: Arcade, tick: u32, mut events: Vec<SimEvent>) {
     }
 }
 
-/// Executes one complete deterministic 60 Hz scripted tick via pure-Venom `GameplayModule`
-/// (timers -> inbox -> `onTrigger` of the sensors of the tick before -> behavior `onTick` -> game
-/// `step` -> commands to plugins -> changes of actors -> plugins before the physics -> physics ->
-/// plugins in the animation and after the physics -> batched `onBatch` -> inbox flush).
-pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
-    mut a: Arcade,
-    mut module: M,
-    mut plugins: P,
-    tick: u32,
-    seat: u8,
-    seed: u32,
-    commands: [Command],
-    max_steps: u64,
-    mut events: Vec<SimEvent>,
-    mut receipts: Vec<Receipt>,
-) -> Result<Option<MatchEnd>, str> {
-    let finish_out: Option<MatchEnd> = .None
-    let budget = StepBudget.new(max_steps)
-
-    // 1. Apply commands scheduled for this tick and compute button edges.
-    a.controls.begin_tick()
-    a.progress.handed = .None
-    for i in 0u64..commands.len() {
-        let cmd = commands[i]
-        let own = cmd.seat == seat
-        if own {
-            let document = a.controls.apply(cmd.input_json)?
-            if document is .Some(text) { a.progress.handed = .Some(text.clone()) }
-        }
-        receipts.push(Receipt { tick, id: cmd.id.clone(), accepted: own, reason: if own { "accept" } else { "foreign" } })
-    }
-
-    // The named sounds have gone on when a script looks at them.
-    a.named_sounds.advance(tick, false, mut events)?
-
+/// The rules of a module before the world goes on: its timers, letters, triggers and steps
+priv fn arcade_run_module<M: GameplayModule>(
+    mut a: Arcade, mut module: M, tick: u32, seat: u8, seed: u32, mut budget: StepBudget, mut events: Vec<SimEvent>,
+    mut finish_out: Option<MatchEnd>,
+) -> Result<(), str> {
     // 2. Fire due timers (world + active behaviors).
     let due = Vec.new<SdkTimer>()
     let kept = Vec.with_capacity<SdkTimer>(a.sdk.timers.len())
@@ -871,52 +841,14 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
     if arcade_drain_inbox(mut a, mut module, tick, seat, seed, mut budget, mut events, mut finish_out) is .Err(e) {
         return .Err(e.message())
     }
+    .Ok(())
+}
 
-    let at = PluginTick.at(tick, seed, a.water_y)
-    at.weather = a.weather
-    a.carry_out_plugin_calls(mut plugins, at)?
-
-    a.carry_out_camera()
-
-    // What the scripts want heard and told stands in the log before anything the physics does.
-    a.effects.tell(tick, a.sound_sources, mut a.named_sounds, mut events)?
-
-    if a.walk_tick is .Some(_) { a.walk_tick = .Some(tick) }
-
-    // The clocks go first, so a clip that begins in this tick stands at its start.
-    a.poses.begin_tick()
-    a.carry_out_actors()?
-
-    PluginSet.run(mut plugins, .PrePhysics, at, a.terrain, mut a.physics, mut a.poses)?
-
-    // 6. Deterministic 60 Hz physics step (generates exact sensor ContactEvents).
-    a.telemetry.bodies_at_edge.clear()
-    PluginSet.step_physics(plugins, mut a.physics, a.terrain, a.water_y, tick)?
-    let (tb, ta, ts, tst) = a.physics.body_counts()
-    a.telemetry.bodies = tb
-    a.telemetry.bodies_active = ta
-    a.telemetry.bodies_sleeping = ts
-    a.telemetry.bodies_static = tst
-    for pi in 0u64..a.physics.entries.len() {
-        let pe = a.physics.entries[pi]
-        if !(pe.body.kind is .Static) && physics_at_edge(pe.pose.translation) {
-            a.telemetry.bodies_at_edge.push(pe.id.clone())
-        }
-    }
-
-    a.poses.follow(a.physics)
-    for i in 0u64..a.physics.entries.len() {
-        let body = a.physics.entries[i]
-        if body.body.kind is .Static || !body.pose.enabled { continue }
-        let .Some(ai) = a.poses.actor_of_body(i) else { continue }
-        a.sdk.actors[ai].translation = body.pose.translation
-        a.sdk.actors[ai].rotation = body.pose.rotation
-    }
-    arcade_tell_contacts(a, tick, mut events)
-
-    PluginSet.run(mut plugins, .Animation, at, a.terrain, mut a.physics, mut a.poses)?
-    PluginSet.run(mut plugins, .PostPhysics, at, a.terrain, mut a.physics, mut a.poses)?
-
+/// What a module does after the physics: behaviors that take many actors at once
+priv fn arcade_run_batches<M: GameplayModule>(
+    mut a: Arcade, mut module: M, tick: u32, seat: u8, seed: u32, mut budget: StepBudget, mut events: Vec<SimEvent>,
+    mut finish_out: Option<MatchEnd>,
+) -> Result<(), str> {
     // 7. Dispatch batched behaviors (`onBatch`, e.g. `pads`).
     let nb_def = a.sdk.behaviors.len()
     for bdi in 0u64..nb_def {
@@ -963,6 +895,95 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
     if arcade_drain_inbox(mut a, mut module, tick, seat, seed, mut budget, mut events, mut finish_out) is .Err(e) {
         return .Err(e.message())
     }
+    .Ok(())
+}
+
+/// Executes one complete deterministic 60 Hz scripted tick via pure-Venom `GameplayModule`
+/// (timers -> inbox -> `onTrigger` of the sensors of the tick before -> behavior `onTick` -> game
+/// `step` -> commands to plugins -> changes of actors -> plugins before the physics -> physics ->
+/// plugins in the animation and after the physics -> batched `onBatch` -> inbox flush).
+pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
+    mut a: Arcade,
+    mut module: M,
+    mut plugins: P,
+    tick: u32,
+    seat: u8,
+    seed: u32,
+    commands: [Command],
+    max_steps: u64,
+    mut events: Vec<SimEvent>,
+    mut receipts: Vec<Receipt>,
+) -> Result<Option<MatchEnd>, str> {
+    let finish_out: Option<MatchEnd> = .None
+    let budget = StepBudget.new(max_steps)
+
+    // 1. Apply commands scheduled for this tick and compute button edges.
+    a.controls.begin_tick()
+    a.progress.handed = .None
+    for i in 0u64..commands.len() {
+        let cmd = commands[i]
+        let own = cmd.seat == seat
+        if own {
+            let document = a.controls.apply(cmd.input_json)?
+            if document is .Some(text) { a.progress.handed = .Some(text.clone()) }
+        }
+        receipts.push(Receipt { tick, id: cmd.id.clone(), accepted: own, reason: if own { "accept" } else { "foreign" } })
+    }
+
+    // The named sounds have gone on when a script looks at them.
+    a.named_sounds.advance(tick, false, mut events)?
+
+    // 2. to 5. The rules. Those of a game with scripts follow below, once the tick is made up.
+    let scripted = PluginSet.has_scripts(plugins)
+    if !scripted { arcade_run_module(mut a, mut module, tick, seat, seed, mut budget, mut events, mut finish_out)? }
+
+    let at = PluginTick.at(tick, seed, a.water_y)
+    at.weather = a.weather
+    if scripted { finish_out = PluginSet.run_scripts(mut plugins, mut a, at, seat, mut events)? }
+    a.carry_out_plugin_calls(mut plugins, at)?
+
+    a.carry_out_camera()
+
+    // What the scripts want heard and told stands in the log before anything the physics does.
+    a.effects.tell(tick, a.sound_sources, mut a.named_sounds, mut events)?
+
+    if a.walk_tick is .Some(_) { a.walk_tick = .Some(tick) }
+
+    // The clocks go first, so a clip that begins in this tick stands at its start.
+    a.poses.begin_tick()
+    a.carry_out_actors()?
+
+    PluginSet.run(mut plugins, .PrePhysics, at, a.terrain, mut a.physics, mut a.poses)?
+
+    // 6. Deterministic 60 Hz physics step (generates exact sensor ContactEvents).
+    a.telemetry.bodies_at_edge.clear()
+    PluginSet.step_physics(plugins, mut a.physics, a.terrain, a.water_y, tick)?
+    let (tb, ta, ts, tst) = a.physics.body_counts()
+    a.telemetry.bodies = tb
+    a.telemetry.bodies_active = ta
+    a.telemetry.bodies_sleeping = ts
+    a.telemetry.bodies_static = tst
+    for pi in 0u64..a.physics.entries.len() {
+        let pe = a.physics.entries[pi]
+        if !(pe.body.kind is .Static) && physics_at_edge(pe.pose.translation) {
+            a.telemetry.bodies_at_edge.push(pe.id.clone())
+        }
+    }
+
+    a.poses.follow(a.physics)
+    for i in 0u64..a.physics.entries.len() {
+        let body = a.physics.entries[i]
+        if body.body.kind is .Static || !body.pose.enabled { continue }
+        let .Some(ai) = a.poses.actor_of_body(i) else { continue }
+        a.sdk.actors[ai].translation = body.pose.translation
+        a.sdk.actors[ai].rotation = body.pose.rotation
+    }
+    arcade_tell_contacts(a, tick, mut events)
+
+    PluginSet.run(mut plugins, .Animation, at, a.terrain, mut a.physics, mut a.poses)?
+    PluginSet.run(mut plugins, .PostPhysics, at, a.terrain, mut a.physics, mut a.poses)?
+
+    if !scripted { arcade_run_batches(mut a, mut module, tick, seat, seed, mut budget, mut events, mut finish_out)? }
 
     a.effects.tell(tick, a.sound_sources, mut a.named_sounds, mut events)?
     a.effects.end_tick()

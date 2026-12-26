@@ -1,0 +1,165 @@
+/// What the scripts of a tick want, carried out in the world (`crates/world/src/sdk/commit.rs`,
+/// `arcade.rs::Run::step`). The rows passed all checks of rights and names, see `ScriptChanges`. What this
+/// version cannot carry out stops the tick, so that no script waits for it.
+namespace world
+
+/// The most bytes of `ui` for each part of the budget of the scripts
+priv const UI_KIB: u64 = 32u64
+
+fn ScriptGame.carry_out<G>(mut g: ScriptGame<G>, mut a: Arcade, changes: ScriptChanges, tick: u32, mut events: Vec<SimEvent>) -> Result<Option<MatchEnd>, str> {
+    let finish: Option<MatchEnd> = .None
+    for e in changes.log { events.push(SimEvent.new(e.tick, e.kind, e.detail)) }
+    let changed = 0u64
+    let i = 0u64
+    while i < changes.rows.len() {
+        let r = changes.rows[i]
+        if r.op == pe.OP_SET {
+            // All rows of an actor stand together.
+            let c = ActorChange.none()
+            while i < changes.rows.len() && changes.rows[i].op == pe.OP_SET && changes.rows[i].target.index == r.target.index {
+                take_field(mut c, changes.rows[i], changes)?
+                i += 1u64
+            }
+            changed += 1u64
+            let own = g.run.plan.actors[r.target.index.to_u64()]
+            if !own.parent.is_empty() && (c.translation is .Some(_) || c.rotation is .Some(_) || c.scale is .Some(_)) {
+                return .Err("this version cannot move ${own.id} yet, which belongs to ${own.parent}")
+            }
+            a.wish_actor(g.actors[r.target.index.to_u64()].to_u64(), move c)?
+            continue
+        }
+        i += 1u64
+        if r.op == pe.OP_SPAWN {
+            g.bring(mut a, r.target)?
+        } else if r.op == pe.OP_DESTROY {
+            a.sdk.actors[g.actors[r.target.index.to_u64()].to_u64()].active = false
+        } else if r.op == pe.OP_PUT {
+            g.put(mut a, r.field, changes.text(r.data))?
+        } else if r.op == pe.OP_EVENT {
+            a.effects.signals.push(ScriptSignal { kind: changes.text(r.key), detail_json: changes.text(r.data) })
+        } else if r.op == pe.OP_SOUND {
+            a.effects.order(changes.text(r.data))
+        } else if r.op == pe.OP_FINISH {
+            finish = .Some(read_finish(changes.text(r.data), tick)?)
+        } else {
+            return .Err("this version cannot carry out ${pe.op_name(r.op)} yet")
+        }
+    }
+    let most = g.run.plan.limits.actor_changes
+    if changed > most {
+        return .Err("simulation.actorChanges budget exceeded: observed ${changed} distinct actors, limit ${most} (raise game.budgets.simulation.actorChanges)")
+    }
+    .Ok(move finish)
+}
+
+/// An actor comes out of its pool as the project made it. This is before the clocks of the tick go on, so
+/// the tick before was the same and no picture shows it on the way.
+priv fn ScriptGame.bring<G>(mut g: ScriptGame<G>, mut a: Arcade, who: pe.Id) -> Result<(), str> {
+    let n = who.index.to_u64()
+    let actor = g.actors[n].to_u64()
+    let id = a.sdk.actors[actor].id.clone()
+    let .Some(birth) = g.births[n] else { return .Err("${id} waits in no pool") }
+    a.sdk.actors[actor].active = true
+    a.sdk.actors[actor].generation = who.generation
+    a.poses.begin_life(actor, who.generation)
+    a.poses.set(id, birth.pose.clone_pose())
+    if birth.mass is .Some(mass) { a.physics.apply(id, .MassProperties { patch: mass })? }
+    .Ok(())
+}
+
+/// The value of a whole area
+priv fn ScriptGame.put<G>(mut g: ScriptGame<G>, mut a: Arcade, area: u32, text: str) -> Result<(), str> {
+    if area == pe.PUT_CAMERA {
+        let lens = Lens.from_json(text)?
+        return a.wish_camera(lens)
+    }
+    if area == pe.PUT_PROGRESS { return a.wish_progress(text) }
+    if area != pe.PUT_UI { return .Err("this version cannot carry out ${pe.put_name(area)} yet") }
+    if !text.starts_with("{") { return .Err("ui must be an object") }
+    let limits = g.run.plan.limits
+    let kib = UI_KIB * limits.vm_scale().to_u64()
+    if !limits.is_unconstrained() && text.len() > kib * 1024u64 { return .Err("ui must be an object up to ${kib} KiB") }
+    a.ui_json = text.clone()
+    .Ok(())
+}
+
+/// `{"win":true,"reason":"…"}`
+priv fn read_finish(text: str, tick: u32) -> Result<MatchEnd, str> {
+    let v = json_parse(text)?
+    let reason = text_in(v, "reason")
+    if std.text.trim_matches(reason, " \t\r\n").is_empty() || reason.len() > 256u64 { return .Err("finish needs a reason of 1–256 bytes") }
+    let winner: Option<u8> = if flag_in(v, "win") { .Some(0u8) } else { .None }
+    .Ok(MatchEnd { winner, reason: move reason, tick, active: [1u64] })
+}
+
+/// A text that stands as JSON in a row
+priv fn row_text(changes: ScriptChanges, r: pe.CommandRow) -> Result<str, str> {
+    let v = json_parse(changes.text(r.data))?
+    match v.as_str() { .Some(t) => .Ok(t), .None => .Err("${pe.field_name(r.field)} expects a text") }
+}
+
+/// Puts one field into the change of its actor. Without a value it goes back to what the project says.
+priv fn take_field(mut c: ActorChange, r: pe.CommandRow, changes: ScriptChanges) -> Result<(), str> {
+    let none = r.flags & pe.ROW_NULL != 0u32
+    let first = r.at[0u64]
+    let three = [first, r.at[1u64], r.at[2u64]]
+    let on = first != 0.0f32
+    let share: Option<f32> = if none { .None } else { .Some(first) }
+    let f = r.field
+    if f == pe.FIELD_ROUGHNESS {
+        c.roughness = .Some(share)
+    } else if f == pe.FIELD_METALLIC {
+        c.metallic = .Some(share)
+    } else if f == pe.FIELD_WETNESS {
+        c.wetness = .Some(share)
+    } else if f == pe.FIELD_LAYER_BLEND {
+        c.layer_blend = .Some(share)
+    } else if f == pe.FIELD_LAYER_BLEND_OFFSET {
+        c.layer_blend_offset = .Some(share)
+    } else if f == pe.FIELD_WETNESS_DIRECT {
+        c.wetness_direct = .Some(if none { Option<bool>.None } else { .Some(on) })
+    } else if f == pe.FIELD_FRAME {
+        c.frame = .Some(if none { Option<str>.None } else { .Some(row_text(changes, r)?) })
+    } else if none {
+        return .Err("${pe.field_name(f)} needs a value")
+    } else if f == pe.FIELD_TRANSLATION {
+        c.translation = .Some(three)
+    } else if f == pe.FIELD_ROTATION {
+        c.rotation = .Some(r.at)
+    } else if f == pe.FIELD_SCALE {
+        c.scale = .Some(three)
+    } else if f == pe.FIELD_SNAP {
+        c.snap = on
+    } else if f == pe.FIELD_VISIBLE {
+        c.visible = .Some(on)
+    } else if f == pe.FIELD_SECTION_MASK {
+        c.section_mask = .Some(r.number)
+    } else if f == pe.FIELD_TINT {
+        c.tint = .Some(three)
+    } else if f == pe.FIELD_EMISSION {
+        c.emission = .Some(first)
+    } else if f == pe.FIELD_OPACITY {
+        c.opacity = .Some(first)
+    } else if f == pe.FIELD_SORT_OFFSET {
+        c.sort_offset = .Some(first)
+    } else if f == pe.FIELD_CLIP {
+        c.clip = .Some(row_text(changes, r)?)
+    } else if f == pe.FIELD_SECONDS {
+        c.seconds = .Some(first)
+    } else if f == pe.FIELD_ENABLED {
+        c.enabled = .Some(on)
+    } else if f == pe.FIELD_VELOCITY {
+        c.velocity = .Some(three)
+    } else if f == pe.FIELD_ANGULAR_VELOCITY {
+        c.angular_velocity = .Some(three)
+    } else if f == pe.FIELD_IMPULSE {
+        c.impulse = .Some(three)
+    } else if f == pe.FIELD_FORCE {
+        c.force = .Some(three)
+    } else if f == pe.FIELD_TORQUE {
+        c.torque = .Some(three)
+    } else {
+        return .Err("this version cannot change ${pe.field_name(f)} yet")
+    }
+    .Ok(())
+}
