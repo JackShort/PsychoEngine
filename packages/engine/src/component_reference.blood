@@ -1,0 +1,143 @@
+/// What a client asks before it writes a component: which there are, and what each takes
+/// (`schema.list`, `schema.describe`, `describe component.NAME`). Those of the plugins that this host
+/// has are among them.
+namespace engine
+
+fn component_list(host: EnginePluginHost) -> str {
+    let jb = JsonOut.with_capacity(1024u64)
+    jb.push_raw("{\"components\":")
+    jb.push_str_list(component_names(host).view_of())
+    jb.push_raw(",\"settings\":[\"terrain\",\"play.controls\"],\"ops\":")
+    jb.push_raw(describe_patch_ops_json())
+    jb.push_raw(",\"schema\":${ENGINE_API}}")
+    jb.into_str()
+}
+
+/// Those of the engine first
+fn component_names(host: EnginePluginHost) -> Vec<str> {
+    let out = Vec.with_capacity<str>(COMPONENT_TEXTS.len())
+    for i in 0u64..COMPONENT_TEXTS.len() { out.push(COMPONENT_TEXTS[i].0.clone()) }
+    let more = host.schemas.names()
+    for i in 0u64..more.len() { out.push(more[i].clone()) }
+    out
+}
+
+/// A component, or `terrain`, one of its fields such as `terrain.paths`, or `play.controls`.
+fn describe_component(host: EnginePluginHost, name: str) -> Result<str, EngineFault> {
+    if name == "play.controls" || name == "controls" { return written(CONTROLS_TEXT) }
+    if name == "terrain" { return written(GROUND_TEXT) }
+    if after(name, "terrain.") is .Some(field) {
+        let ground = parse_json_obj(GROUND_TEXT)?
+        if ground.get_view("schema") is .Some(schema) && schema.get_view("properties") is .Some(fields) && fields.get_view(field) is .Some(one) {
+            let out = empty_object()
+            set_member(mut out, "name", text_value(name))
+            set_member(mut out, "class", text_value("source"))
+            let how = empty_object()
+            set_member(mut how, "set", text_value("game.set"))
+            set_member(mut how, "field", text_value(name))
+            set_member(mut out, "fields", move how)
+            set_member(mut out, "schema", one.clone())
+            return .Ok(std.json.encode<std.json.Value>(out))
+        }
+    }
+    if component_value(host, name)? is .Some(told) { return .Ok(std.json.encode<std.json.Value>(told)) }
+    let known = std.text.join(component_names(host), ", ")
+    .Err(EngineFault.new(
+        "unknown_component",
+        "no component has the name ${name}. The components are ${known}. The ground is `terrain`, or one field such as terrain.paths, and the controls are `play.controls`. For what a kit brings, use kit.describe",
+    ))
+}
+
+/// The text of a constant, in one line
+priv fn written(text: str) -> Result<str, EngineFault> {
+    let v = parse_json_obj(text)?
+    .Ok(std.json.encode<std.json.Value>(v))
+}
+
+/// What comes after `start`, or none if the name begins otherwise.
+fn after(name: str, start: str) -> Option<str> {
+    if !name.starts_with(start) { return .None }
+    .Some(name[start.len()..name.len()].to_owned())
+}
+
+priv fn component_value(host: EnginePluginHost, name: str) -> Result<Option<std.json.Value>, EngineFault> {
+    for i in 0u64..COMPONENT_TEXTS.len() {
+        if COMPONENT_TEXTS[i].0 == name { return .Ok(.Some(parse_json_obj(COMPONENT_TEXTS[i].1)?)) }
+    }
+    let .Some(def) = host.schemas.get_view(name) else { return .Ok(.None) }
+    let out = empty_object()
+    set_member(mut out, "name", text_value(def.name))
+    set_member(mut out, "version", version_one())
+    set_member(mut out, "class", text_value("plugin"))
+    set_member(mut out, "plugin", text_value(def.plugin.raw))
+    set_member(mut out, "grant", text_value("stage"))
+    set_member(mut out, "summary", text_value(def.summary))
+    set_member(mut out, "schema", parse_json_obj(def.schema_json)?)
+    .Ok(.Some(move out))
+}
+
+priv fn version_one() -> std.json.Value { std.json.Value.Number { value: std.json.Number { text: "1" } } }
+
+/// `component.NAME`, `gameplay.terrain`, `gameplay.controls` or `rule.NAME`, for `describe`. None if
+/// it is something else.
+fn component_topic(host: EnginePluginHost, name: str) -> Result<Option<str>, EngineFault> {
+    if after(name, "rule.") is .Some(rule) { return .Ok(if knows_rule(rule) { .Some(explain_rule(rule)) } else { .None }) }
+    let of_game = name == "gameplay.terrain" || name == "gameplay.controls"
+    let told = if name == "gameplay.terrain" {
+        parse_json_obj(GROUND_TEXT)?
+    } else if name == "gameplay.controls" {
+        parse_json_obj(CONTROLS_TEXT)?
+    } else {
+        let .Some(bare) = after(name, "component.") else { return .Ok(.None) }
+        let .Some(found) = component_value(host, bare)? else { return .Ok(.None) }
+        found
+    }
+    let out = empty_object()
+    set_member(mut out, "name", text_value(name))
+    set_member(mut out, "kind", text_value(if of_game { "gameplay" } else { "component" }))
+    set_member(mut out, "summary", text_value(j_opt_str(told, "summary") ?? topic_summary(name)))
+    set_member(mut out, "version", version_one())
+    set_member(mut out, "targets", texts_value(["cli", "mcp"]))
+    if take_member(mut told, "schema") is .Some(schema) { set_member(mut out, "inputSchema", move schema) }
+    if of_game {
+        for key in ["example", "script"] {
+            if take_member(mut told, key) is .Some(v) { set_member(mut out, key, move v) }
+        }
+    } else {
+        for key in ["class", "plugin"] {
+            if take_member(mut told, key) is .Some(v) { set_member(mut out, key, move v) }
+        }
+        set_member(mut out, "defaults", match usual_of(name) { .Some(text) => parse_json_obj(text)?, .None => std.json.Value.Null })
+        set_member(mut out, "rules", texts_value(rules_about(name).view_of()))
+    }
+    set_member(mut out, "schemaDigest", text_value(registry_schema_digest()))
+    .Ok(.Some(std.json.encode<std.json.Value>(out)))
+}
+
+fn topic_summary(topic: str) -> str {
+    if topic == "gameplay.terrain" { return "The simple ground of a scene: the fields of game.terrain, with hills, colours, trodden paths and brushes that raise or level it." }
+    if topic == "gameplay.controls" { return "Keys, buttons, mouse and touch for a game: the fields of play.controls, its actions and axes." }
+    let name = after(topic, "component.") ?? topic.clone()
+    "Author ${name} fields on an entity. Use component.set for the whole value or set for one property."
+}
+
+/// What an entity has if a component is there and names nothing
+priv fn usual_of(topic: str) -> Option<str> {
+    if topic == "component.Transform" { return .Some(TRANSFORM_DEFAULTS.clone()) }
+    if topic == "component.Driver" { return .Some(DRIVER_DEFAULTS.clone()) }
+    if topic == "component.Body" { return .Some(BODY_DEFAULTS.clone()) }
+    .None
+}
+
+/// Every topic of this file with its summary, for `search`.
+fn component_topics(host: EnginePluginHost) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let names = component_names(host)
+    for i in 0u64..names.len() {
+        let topic = "component.${names[i]}"
+        let summary = match host.schemas.get_view(names[i]) { .Some(def) => def.summary.clone(), .None => topic_summary(topic) }
+        out.push((move topic, move summary))
+    }
+    for topic in ["gameplay.controls", "gameplay.terrain"] { out.push((topic.clone(), topic_summary(topic))) }
+    out
+}

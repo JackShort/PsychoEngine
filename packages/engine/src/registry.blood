@@ -363,7 +363,8 @@ pub fn describe_topic_json(name: str) -> Result<str, EngineFault> {
     .Err(EngineFault.new("unknown_operation", "unknown command or topic '${name}'"))
 }
 
-pub fn search_registry_json(query: str, limit: u64) -> str {
+/// Commands first, then components and rules.
+pub fn search_registry_json(host: EnginePluginHost, query: str, limit: u64) -> str {
     let q = ascii_lower(query)
     let cmds = builtin_commands()
     let jb = JsonOut.with_capacity(512u64)
@@ -387,6 +388,21 @@ pub fn search_registry_json(query: str, limit: u64) -> str {
             jb.push_byte(125u8)
             count += 1u64
         }
+    }
+    let (components, rules) = (component_topics(host), rule_topics())
+    for i in 0u64..components.len() + rules.len() {
+        if count >= cap { break }
+        let of_rule = i >= components.len()
+        let name = if of_rule { rules[i - components.len()].0.clone() } else { components[i].0.clone() }
+        let summary = if of_rule { rules[i - components.len()].1.clone() } else { components[i].1.clone() }
+        if q.len() > 0u64 && !ascii_lower("${name} ${summary}").contains(q) { continue }
+        if count > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"name\":")
+        jb.push_str(name)
+        jb.push_raw(if of_rule { ",\"domain\":\"rule\",\"summary\":" } else { ",\"domain\":\"component\",\"summary\":" })
+        jb.push_str(summary)
+        jb.push_byte(125u8)
+        count += 1u64
     }
     jb.push_raw("],\"total\":")
     jb.push_u64(count)
