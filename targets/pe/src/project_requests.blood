@@ -7,6 +7,8 @@ enum Wanted {
     /// Nothing. The project that the service was started with answers.
     Any
     Folder { path: str }
+    /// A file over HTTP, with its path in the address.
+    Page { path: str }
     Session { id: str }
     /// MCP lists tools and resources for the session that was opened last. Without it there is a
     /// shorter list, and no error.
@@ -45,6 +47,7 @@ priv fn same_wish(a: Wanted, b: Wanted) -> bool {
     match a {
         .Any => b is .Any
         .Folder { path } => match b { .Folder { path: other } => path == other, _ => false }
+        .Page { path } => match b { .Page { path: other } => path == other, _ => false }
         .Session { id } | .Latest { id } => match b { .Session { id: other } | .Latest { id: other } => id == other, _ => false }
     }
 }
@@ -94,8 +97,9 @@ fn DaemonClient.wants(c: DaemonClient, port: Option<u16>, web_token: str, latest
         .Http => match engine.try_parse_complete_http_request(c.rx.view_of()) {
             .Ok(.Some(req)) => {
                 let way = engine.strip_http_query(req.path)
-                if req.method != "POST" || (way != "/api/rpc" && way != "/api/mcp") { return .Ok(.Any) }
                 if engine.refuse_web_request(req, port ?? 0u16, web_token) is .Some(_) { return .Ok(.Any) }
+                if req.method != "POST" { return .Ok(if way.starts_with("/api/") { .Any } else { .Page { path: way } }) }
+                if way != "/api/rpc" && way != "/api/mcp" { return .Ok(.Any) }
                 wanted_by(req.body, latest)
             }
             _ => .Ok(.Any)

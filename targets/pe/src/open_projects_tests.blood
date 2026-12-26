@@ -28,7 +28,7 @@ priv fn many_projects(root: str) -> Option<ManyProjects> needs { std.sys.Fs, std
     let _ = match register_stock_plugins(mut svc.plugins, room.bundle.filter) { .Ok(r) => move r, .Err(_) => return .None }
     svc.jobs.seed = "a"
     tell_time(mut svc)
-    let all = OpenProjects.begin(OpenProject.begin(1u64, "", move svc, .None, room.opts))
+    let all = OpenProjects.begin(OpenProject.begin(1u64, "", move svc, .None, room.opts), root)
     .Some(ManyProjects { all: move all, room: move room })
 }
 
@@ -137,11 +137,91 @@ test "a project that is gone keeps no other from its work" {
     }
 }
 
+test "a project that nobody uses closes, and one that is in use does not" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw,
+        pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, engine.Errands.Folder(script_libraries()),
+    } {
+        let root = two_projects("unused")
+        let .Some(m) = many_projects(root) else { assert false; return }
+        let .Some(v) = visitor(mut m.room, .Unix, 1u64) else { assert false; return }
+        let a = told_text(told_op(mut m, mut v, "session.open", "{\"project\":${json_path(folder_in(root, ONE))}}"), "session")
+        let b = told_text(told_op(mut m, mut v, "session.open", "{\"project\":${json_path(folder_in(root, TWO))}}"), "session")
+        // From here on the test says how late it is
+        let now = std.perf.now_ns()
+        m.all.close_unused(mut m.room.poller, now + UNUSED_PROJECT_NS - 60_000_000_000u64)
+        assert m.all.list.len() == 3u64
+
+        // A build that waits for its turn is work, and a page is use
+        m.all.list[2u64].svc.jobs.has_worker = true
+        assert told_op(mut m, mut v, "build.create", "{\"session\":\"${b}\",\"requestKey\":\"k\"}").contains("\"queued\"")
+        m.all.list[1u64].used_ns = 0u64
+        assert m.all.place_for(.Page { path: "/one/index.html" }, mut m.room.poller, m.room.opts, m.room.bundle) is .Ok(0u64)
+        assert m.all.list[1u64].used_ns >= now
+        let later = std.perf.now_ns() + UNUSED_PROJECT_NS + UNUSED_LOOK_NS
+        m.all.close_unused(mut m.room.poller, later)
+        assert m.all.list.len() == 2u64 && m.all.list[1u64].svc.store.sessions.contains(b) && m.all.list[1u64].used_ns == later
+
+        // What was saved is there again
+        assert told_text(told_op(mut m, mut v, "project.inspect", args_with(a)), "id") == "one" && m.all.list.len() == 3u64
+        // A run is only in memory, so its project stays for longer
+        assert told_op(mut m, mut v, "run.start", "{\"session\":\"${a}\",\"requestKey\":\"r\"}").contains("\"result\":")
+        let much_later = std.perf.now_ns() + UNUSED_PROJECT_NS + 10_000_000_000u64
+        m.all.close_unused(mut m.room.poller, much_later)
+        assert m.all.list.len() == 3u64
+        m.all.close_unused(mut m.room.poller, much_later + UNSAVED_PROJECT_NS)
+        assert m.all.list.len() == 2u64
+        close_all(move m, mut v)
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+const ONE: str = "one"
+const TWO: str = "two"
+
+test "the project that nobody has used for longest makes room for another one" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw,
+        pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, engine.Errands.Folder(script_libraries()),
+    } {
+        let root = two_projects("room")
+        let .Some(m) = many_projects(root) else { assert false; return }
+        let .Some(v) = visitor(mut m.room, .Unix, 1u64) else { assert false; return }
+        for i in 0u64..MOST_OPEN_PROJECTS {
+            let id = "p${i}"
+            assert (try std.sys.Fs.make_dir_all("${root}/${id}")).is_ok()
+            assert engine.write_project_dir("${root}/${id}", engine.Project.blank(id, id)) is .Ok(_)
+            let session = told_text(told_op(mut m, mut v, "session.open", "{\"project\":${json_path(folder_in(root, id))}}"), "session")
+            assert session.len() > 0u64
+        }
+        // The one that the service was started with is open too, so the last one took the place of the first
+        assert m.all.list.len() == MOST_OPEN_PROJECTS
+        let folders = Vec.new<str>()
+        for i in 0u64..m.all.list.len() { folders.push(m.all.list[i].folder.clone()) }
+        let (first, last) = (folder_in(root, "p0"), folder_in(root, "p15"))
+        assert folders[0u64] == "" && !has_text(folders.view_of(), first) && has_text(folders.view_of(), last)
+
+        // With something unsaved everywhere, none may go
+        for i in 1u64..m.all.list.len() { m.all.list[i].svc.jobs.unsaved_jobs.push("j") }
+        let ask = "{\"project\":${json_path(folder_in(root, ONE))}}"
+        assert told_op(mut m, mut v, "session.open", ask).contains("\"too_many_projects\"") && m.all.list.len() == MOST_OPEN_PROJECTS
+        for i in 1u64..m.all.list.len() { m.all.list[i].svc.jobs.unsaved_jobs.clear() }
+        close_all(move m, mut v)
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+priv fn has_text(texts: [str], wanted: str) -> bool {
+    for i in 0u64..texts.len() { if texts[i] == wanted { return true } }
+    false
+}
+
 /// `any`, or what the request wants, in short.
 priv fn wish(text: str, latest: Option<str>) -> str {
     match wanted_by(text, latest) {
         .Ok(.Any) => "any"
         .Ok(.Folder { path }) => "folder ${path}"
+        .Ok(.Page { path }) => "page ${path}"
         .Ok(.Session { id }) => "session ${id}"
         .Ok(.Latest { id }) => "latest ${id}"
         .Err(f) => f.code.clone()

@@ -74,8 +74,19 @@ fn ServiceJobs.may_sleep_ns(w: ServiceJobs) -> u64 {
     if w.runner.is_busy() || !w.publishing.is_empty() { BUSY_WAIT_NS } else { IDLE_WAIT_NS }
 }
 
-/// One look at all jobs. It never waits for one.
-fn ServiceJobs.turn(mut w: ServiceJobs, mut svc: engine.EngineService, db: Option<engine.SqliteProjectStore>)
+/// Whether there is something to do for this project: a job that has not ended, or a change that is not
+/// saved. What another service works on is that one's matter.
+fn ServiceJobs.has_work(w: ServiceJobs, q: engine.JobQueue) -> bool {
+    if w.runner.count() > 0u64 || !w.publishing.is_empty() || !q.unsaved_jobs.is_empty() { return true }
+    if !q.hold.ours || !q.has_worker { return false }
+    for i in 0u64..q.order.len() {
+        if q.jobs.get_view(q.order[i]) is .Some(j) && !j.has_ended() { return true }
+    }
+    false
+}
+
+/// One look at all jobs. It never waits for one. No more than `room` begin.
+fn ServiceJobs.turn(mut w: ServiceJobs, mut svc: engine.EngineService, db: Option<engine.SqliteProjectStore>, room: u64)
 needs { std.sys.Process, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
     if !svc.jobs.hold.ours {
         // Once a second is enough, as nobody loses anything meanwhile.
@@ -106,7 +117,8 @@ needs { std.sys.Process, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
     // full for a moment.
     if !w.save(mut svc, db) { return }
     if w.worker is .Some(worker) {
-        while w.runner.next_start(svc.jobs) is .Some(id) {
+        for _ in 0u64..room {
+            let .Some(id) = w.runner.next_start(svc.jobs) else { break }
             let start = start_of_job(svc, worker, w.root, id)
             w.runner.start(mut svc.jobs, db, id, move start)
         }
