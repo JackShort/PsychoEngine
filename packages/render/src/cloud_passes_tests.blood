@@ -1,0 +1,117 @@
+namespace pe_render
+
+test "clouds go into the frame as in the Rust renderer" {
+    let s = 0xc10d5u32
+    let all = WordHash {}
+    let (shaded, bare) = (0u64, 0u64)
+    for case in 0u32..400u32 {
+        let some = |mut s: u32, lo: f32, hi: f32| -> f32 { if dice(mut s) % 5u32 == 0u32 { 0.0f32 } else { drawn_between(mut s, lo, hi) } }
+        let base_altitude = drawn_between(mut s, 50.0f32, 9000.0f32)
+        let thickness = drawn_between(mut s, 100.0f32, 9000.0f32)
+        let planet_radius = drawn_between(mut s, 20000.0f32, 7000000.0f32)
+        let sea_level = drawn_between(mut s, -40.0f32, 40.0f32)
+        let coverage = some(mut s, 0.0f32, 1.0f32)
+        let cloud_type = drawn_between(mut s, 0.0f32, 1.0f32)
+        let density = some(mut s, 0.0f32, 4.0f32)
+        let detail = drawn_between(mut s, 0.0f32, 1.0f32)
+        let erosion = drawn_between(mut s, 0.0f32, 1.0f32)
+        let curl = drawn_between(mut s, 0.0f32, 2.0f32)
+        let anvil = drawn_between(mut s, 0.0f32, 1.0f32)
+        let cirrus = some(mut s, 0.0f32, 1.0f32)
+        let cirrus_altitude = drawn_between(mut s, 1000.0f32, 20000.0f32)
+        let multi_scatter = drawn_between(mut s, 0.0f32, 2.0f32)
+        let silver_lining = drawn_between(mut s, 0.0f32, 2.0f32)
+        let across = drawn_between(mut s, -90.0f32, 90.0f32)
+        let along = drawn_between(mut s, -90.0f32, 90.0f32)
+        let evolution = drawn_between(mut s, 0.0f32, 9.0f32)
+        let seed = dice(mut s)
+        let shadow_strength = some(mut s, 0.0f32, 1.0f32)
+        let shadow_reach = drawn_between(mut s, 128.0f32, 9000.0f32)
+        // As `ResolvedClouds.resolve` has it for a scene with a sky that is worked out.
+        let heaps = coverage > 0.0001f32 && density > 0.0001f32
+        let cirrus_active = cirrus > 0.0001f32
+        let active = heaps || cirrus_active
+        let shadow_active = active && heaps && shadow_strength > 0.0001f32
+        let clouds = PlanetClouds {
+            active, shadow_active, cirrus_active, sky_coupled: active, sea_level, planet_radius, base_altitude, thickness, coverage, cloud_type, density
+            detail, erosion, curl, anvil, cirrus, cirrus_altitude, multi_scatter, silver_lining, wind: [across, along], evolution, seed, shadow_strength, shadow_reach
+        }
+        let f = FrameBlock.new()
+        f.row(OFF_FRAME_ORIGIN, pe_math.Vec3.from_array(drawn_three(mut s, -50.0f32, 50.0f32)).extend(0.0f32))
+        f.words(OFF_FRAME_SETTINGS, [0u32, 0u32, dice(mut s) % 2u32, 0u32])
+        let focus = pe_math.Vec3.from_array(drawn_three(mut s, -900.0f32, 900.0f32))
+        let a = drawn_three(mut s, -1.0f32, 1.0f32)
+        let tall = if case % 9u32 == 0u32 { 40.0f32 } else { 1.0f32 }
+        let sun = pe_math.vec3(a[0u64], (std.f32.abs(a[1u64]) + 0.05f32) * tall, a[2u64])
+        let count = dice(mut s)
+        let offline = dice(mut s) % 4u32 == 0u32
+        let side = [128u32, 256u32][(dice(mut s) % 2u32).to_u64()]
+        f.fill_clouds(clouds, focus, sun, count, offline, side)
+        let h = WordHash {}
+        h.mix_frame(f, OFF_FRAME_CLOUD_SHELL, 32u64)
+        all.mix_wide(h.of)
+        if shadow_active { shaded += 1u64 }
+        if !active { bare += 1u64 }
+    }
+    // From Rust at commit 01d63e8e.
+    assert shaded == 212u64 && bare == 31u64
+    assert all.of == 5194567233774992340u64
+}
+
+test "the shadow of the clouds lies along the rays of the sun" {
+    let sun = pe_math.vec3(-0.55f32, 0.65f32, -0.52f32).normalize()
+    let focus = pe_math.vec3(123.4f32, 20.0f32, -456.7f32)
+    let (u, v) = cloud_shadow_rows(focus, 1500.0f32, sun, 2400.0f32, 256u32)
+    let middle = pe_math.vec3(focus.x, 1500.0f32, focus.z)
+    let at = |p: pe_math.Vec3| -> [f32; 2] { [p.extend(1.0f32).dot(u), p.extend(1.0f32).dot(v)] }
+    let first = at(middle)
+    for x in first { assert std.f32.abs(x - 0.5f32) <= 1.0f32 / 256.0f32 + 1e-4f32 }
+    for k in [-1500.0f32, 0.0f32, 800.0f32, 3200.0f32] {
+        let moved = at(middle.add(sun.scale(k)))
+        for i in 0u64..2u64 { assert std.f32.abs(moved[i] - first[i]) < 1e-4f32 }
+    }
+}
+
+test "a scene without clouds asks for no image of them" {
+    let store = CloudStore.new(false)
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    assert store.images is .None && store.seen_sky() is .None && !store.rest()
+    let e = pe_gpu_abi.CommandEncoder.new()
+    let programs = CloudPrograms.new(mut k.dev)?
+    store.record(mut e, programs, FrameBlock.new())
+    assert k.total() == 0u64
+}
+
+test "clouds are baked once and their weather again for a new seed" {
+    let store = CloudStore.new(true)
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let programs = CloudPrograms.new(mut k.dev)?
+    let frame = k.buffer(.Rest, "frame", GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+    let (_, clear) = k.seen(.Rest, "sky", pe_gpu_abi.ImageDesc { width: 8u32, height: 4u32, format: HDR, usage: gpu.TEX_SAMPLED }, pe_gpu_abi.VIEW_2D)?
+    let tile = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide {})?
+    let of = CloudInputs { frame, clear, tile }
+    let before = k.total()
+    let e = pe_gpu_abi.CommandEncoder.new()
+    assert store.wake(mut k, mut e, programs, of, 42u32, false)?
+    // Four bytes a texel of the noise and eight of the shadow, and three small buffers.
+    let noise = (64u64 * 64u64 * 64u64 + 32u64 * 32u64 * 32u64 + 128u64 * 128u64) * 4u64 + 128u64 * 128u64 * 8u64
+    assert k.total() - before == noise + 48u64
+    assert !store.wake(mut k, mut e, programs, of, 42u32, false)?
+    let kept: u32 = if store.images is .Some(i) { i.shape.id } else { 0u32 }
+    assert !store.wake(mut k, mut e, programs, of, 43u32, false)?
+    if store.images is .Some(i) { assert i.seed == 43u32 && i.shape.id == kept }
+    // The sky joins later, and leaves without losing its image.
+    assert store.wake(mut k, mut e, programs, of, 43u32, true)?
+    assert store.seen_sky() is .Some(_)
+    assert store.rest() && store.seen_sky() is .None && !store.rest()
+    assert store.wake(mut k, mut e, programs, of, 43u32, true)?
+    assert k.total() - before == noise + 64u64 + 64u64 * 32u64 * 8u64
+}
+
+test "the clouds draw with the shader of the plugin" {
+    provide { std.sys.SystemFs } {
+        let at_root = std.sys.Fs.exists("packages/render/shaders") catch { std.sys.IoError { .. } => false }
+        let file = std.sys.Fs.read_text("${if at_root { "" } else { "../../" }}plugins/atmosphere/shaders/clouds.wgsl")?
+        assert wgsl_bare(file) == WGSL_CLOUDS
+    }
+}

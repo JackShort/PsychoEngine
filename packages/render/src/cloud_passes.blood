@@ -1,0 +1,338 @@
+/// Clouds over the whole planet: noise that is worked out once on the card, the shadow they throw
+/// on the ground, a small picture of the sky with them in it for reflections and bounced light,
+/// and the clouds themselves, walked at half the size of the picture and held together over time.
+///
+/// Nothing is made and no pass runs until clouds show for the first time.
+///
+/// Port of `plugins/atmosphere/src/clouds.rs`. What a scene and its weather make of the clouds
+/// comes from `pe_atmosphere.ResolvedClouds`.
+namespace pe_render
+
+/// The clouds of a frame, from the scene and its weather.
+@derive(Copy)
+pub struct PlanetClouds {
+    pub active: bool
+    pub shadow_active: bool
+    pub cirrus_active: bool
+    /// Whether the sky that reflections see has them in it
+    pub sky_coupled: bool
+    pub sea_level: f32
+    pub planet_radius: f32
+    pub base_altitude: f32
+    pub thickness: f32
+    pub coverage: f32
+    pub cloud_type: f32
+    pub density: f32
+    pub detail: f32
+    pub erosion: f32
+    pub curl: f32
+    pub anvil: f32
+    pub cirrus: f32
+    pub cirrus_altitude: f32
+    pub multi_scatter: f32
+    pub silver_lining: f32
+    pub wind: [f32; 2]
+    pub evolution: f32
+    pub seed: u32
+    pub shadow_strength: f32
+    pub shadow_reach: f32
+}
+
+priv fn unit_or(v: pe_math.Vec3, other: pe_math.Vec3) -> pe_math.Vec3 {
+    let share = 1.0f32 / v.length()
+    if std.f32.is_finite(share) && share > 0.0f32 { v.scale(share) } else { other }
+}
+
+/// Two rows that put a place into the shadow map, 0 to 1 across it, along the rays of the sun.
+/// `base` is the height of the underside, `side` the width of the map in texels.
+pub fn cloud_shadow_rows(focus: pe_math.Vec3, base: f32, sun: pe_math.Vec3, reach: f32, side: u32) -> (pe_math.Vec4, pe_math.Vec4) {
+    let l = unit_or(sun, pe_math.Vec3.unit_y())
+    let up = if std.f32.abs(l.y) > 0.96f32 { pe_math.Vec3.unit_z() } else { pe_math.Vec3.unit_y() }
+    let r = unit_or(up.cross(l), pe_math.Vec3.unit_x())
+    let u = unit_or(l.cross(r), pe_math.Vec3.unit_z())
+    let span = pe_math.f32_max(reach * 2.0f32, 256.0f32)
+    let share = 1.0f32 / span
+    // The middle moves by whole texels, so that the shadows stand still while the camera moves.
+    let texel = span / std.num.max(side, 1u32).to_f32()
+    let middle = pe_math.vec3(focus.x, base, focus.z)
+    let cr = std.f32.round(middle.dot(r) / texel) * texel
+    let cu = std.f32.round(middle.dot(u) / texel) * texel
+    (r.scale(share).extend(0.5f32 - cr * share), u.scale(share).extend(0.5f32 - cu * share))
+}
+
+/// Puts the clouds into the frame. `count` counts the frames, `offline` is for a picture that is
+/// taken alone, and `side` is `CloudStore.side`. The origin and the settings have to be in the
+/// frame.
+pub fn FrameBlock.fill_clouds(mut f: FrameBlock, c: PlanetClouds, focus: pe_math.Vec3, sun: pe_math.Vec3, count: u32, offline: bool, side: u32) {
+    let sea = c.sea_level + f.row_at(OFF_FRAME_ORIGIN).y
+    let base = sea + c.base_altitude
+    let kept = c.active && !offline && frame_word_at(f, OFF_FRAME_SETTINGS + 8u64) == 0u32
+    let flags = (if kept { 1u32 } else { 0u32 }) | (if c.sky_coupled { 2u32 } else { 0u32 }) | (if c.cirrus_active { 4u32 } else { 0u32 })
+    let at = OFF_FRAME_CLOUD_SHELL
+    f.row(at, pe_math.vec4(c.planet_radius, base, c.thickness, sea + c.cirrus_altitude))
+    f.row(at + 16u64, pe_math.vec4(c.coverage, c.cloud_type, c.density, c.anvil))
+    f.row(at + 32u64, pe_math.vec4(c.detail, c.erosion, c.curl, c.cirrus))
+    f.row(at + 48u64, pe_math.vec4(c.multi_scatter, c.silver_lining, c.shadow_strength, c.shadow_reach))
+    f.row(at + 64u64, pe_math.vec4(c.wind[0u64], c.wind[1u64], c.evolution, (count & 0xffffu32).to_f32()))
+    f.words(at + 80u64, [if c.active { 1u32 } else { 0u32 }, if c.shadow_active { 1u32 } else { 0u32 }, c.seed, flags])
+    let (u, v) = if c.shadow_active { cloud_shadow_rows(focus, base, sun, c.shadow_reach, side) } else { (pe_math.Vec4.zero(), pe_math.Vec4.zero()) }
+    f.row(at + 96u64, u)
+    f.row(at + 112u64, v)
+}
+
+pub struct CloudPrograms {
+    shape: pe_gpu_abi.ComputePipeline
+    detail: pe_gpu_abi.ComputePipeline
+    weather: pe_gpu_abi.ComputePipeline
+    shadow: pe_gpu_abi.ComputePipeline
+    sky: pe_gpu_abi.ComputePipeline
+    trace: pe_gpu_abi.ComputePipeline
+    resolve: pe_gpu_abi.ComputePipeline
+    /// Shows the clouds alone, for the diagnostic views
+    pub diagnostic: pe_gpu_abi.ComputePipeline
+}
+
+pub fn CloudPrograms.new(mut d: pe_gpu_abi.GpuDevice) -> CloudPrograms fails { pe_gpu_abi.AbiError, ShaderError } {
+    let module = d.create_shader_module("volumetric clouds", linked_text(WGSL_CLOUDS, TextOptions {})?)?
+    CloudPrograms {
+        shape: d.create_compute_pipeline(0u32, module, "cloud_bake_shape", false)?
+        detail: d.create_compute_pipeline(0u32, module, "cloud_bake_detail", false)?
+        weather: d.create_compute_pipeline(0u32, module, "cloud_bake_weather", false)?
+        shadow: d.create_compute_pipeline(0u32, module, "cloud_shadow_bake", false)?
+        sky: d.create_compute_pipeline(0u32, module, "cloud_sky_bake", false)?
+        trace: d.create_compute_pipeline(0u32, module, "cloud_trace", false)?
+        resolve: d.create_compute_pipeline(0u32, module, "cloud_resolve", false)?
+        diagnostic: d.create_compute_pipeline(0u32, module, "cloud_diagnostic", false)?
+    }
+}
+
+priv const NOISE_USE: u32 = gpu.TEX_STORAGE | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC
+priv const CLOUD_USE: u32 = gpu.TEX_SAMPLED | gpu.TEX_STORAGE | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
+
+/// What the passes read besides the images of the clouds.
+@derive(Copy)
+pub struct CloudInputs {
+    pub frame: pe_gpu_abi.Buffer
+    /// The sky without clouds
+    pub clear: pe_gpu_abi.ImageView
+    /// Between texels and around the edge
+    pub tile: pe_gpu_abi.Sampler
+}
+
+/// The images that are there once clouds have shown.
+pub struct CloudImages {
+    pub shape: pe_gpu_abi.ImageView
+    pub detail: pe_gpu_abi.ImageView
+    pub weather: pe_gpu_abi.ImageView
+    /// For binding 47, and the image for `HazeShadow.take_clouds`
+    pub shadow: (pe_gpu_abi.Image, pe_gpu_abi.ImageView)
+    shadow_group: pe_gpu_abi.BindGroup
+    seed: u32
+}
+
+/// The noise, the shadow map and the sky of the clouds, which all views share.
+pub struct CloudStore {
+    compact: bool
+    /// Width of the shadow map in texels
+    pub side: u32
+    /// None until clouds have shown
+    pub images: Option<CloudImages>
+    /// The sky with the clouds in it
+    sky: Option<(pe_gpu_abi.ImageView, pe_gpu_abi.BindGroup)>
+    coupled: bool
+}
+
+pub fn CloudStore.new(compact: bool) -> CloudStore {
+    CloudStore { compact, side: if compact { 128u32 } else { 256u32 }, images: .None, sky: .None, coupled: false }
+}
+
+/// Texels of the shapes, of the detail and of the weather, on each side.
+priv fn CloudStore.sizes(c: CloudStore) -> [u32; 3] { if c.compact { [64u32, 32u32, 128u32] } else { [128u32, 32u32, 256u32] } }
+
+/// Texels across and down the sky with the clouds.
+priv fn CloudStore.sky_size(c: CloudStore) -> [u32; 2] { if c.compact { [64u32, 32u32] } else { [128u32, 64u32] } }
+
+/// The sky that reflections and bounced light see, if the clouds are in it.
+pub fn CloudStore.seen_sky(c: CloudStore) -> Option<pe_gpu_abi.ImageView> {
+    if c.coupled { if c.sky is .Some(s) { return .Some(s.0) } }
+    .None
+}
+
+/// For a frame without clouds. Returns whether the groups that read `seen_sky` have to be made
+/// again.
+pub fn CloudStore.rest(mut c: CloudStore) -> bool {
+    let changed = c.coupled
+    c.coupled = false
+    changed
+}
+
+priv fn bake_noise(
+    mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, name: str, program: pe_gpu_abi.ComputePipeline, out: pe_gpu_abi.BindGroupEntry, words: [u32; 4], deep: bool,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    let settings = k.buffer(.Rest, name, 16u64, gpu.BUF_UNIFORM)?
+    let bytes = Vec.with_capacity<u8>(16u64)
+    for w in words { push_word(mut bytes, w) }
+    k.dev.queue_write_buffer(settings, 0u32, bytes.view_of())?
+    let group = k.dev.create_bind_group(program.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [out, whole(14u32, settings)])?
+    let n = if deep { (words[2u64] + 3u32) / 4u32 } else { (words[2u64] + 7u32) / 8u32 }
+    e.begin_compute_pass(name)
+    e.set_compute_pipeline(program)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, [])
+    e.dispatch_workgroups(n, n, if deep { n } else { 1u32 })
+    e.end_compute_pass()
+}
+
+priv fn CloudStore.shadow_group(
+    mut k: Keeper, p: CloudPrograms, of: CloudInputs, noise: [pe_gpu_abi.ImageView; 3], shadow: pe_gpu_abi.ImageView,
+) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
+    k.dev.create_bind_group(p.shadow.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, of.frame), view(1u32, noise[0u64]), view(2u32, noise[1u64]), view(3u32, noise[2u64]), sampler(23u32, of.tile), view(10u32, shadow)
+    ])?
+}
+
+/// For a frame with clouds, before anything of it is drawn. The first time it makes the images
+/// and works out the noise, which goes into `e` ahead of the frame. Returns whether the groups that
+/// read `shadow` or `seen_sky` have to be made again.
+pub fn CloudStore.wake(
+    mut c: CloudStore, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: CloudPrograms, of: CloudInputs, seed: u32, coupled: bool,
+) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    let changed = false
+    let (wide, fine, weather_side) = { let s = c.sizes(); (s[0u64], s[1u64], s[2u64]) }
+    if c.images is .Some(i) {
+        // The shapes keep the seed that they were made with, as in the Rust renderer.
+        if i.seed != seed {
+            bake_noise(mut k, mut e, "cloud weather LUT", p.weather, view(13u32, i.weather), [seed, 2u32, weather_side, 0u32], false)?
+            let next = i
+            next.seed = seed
+            c.images = .Some(next)
+        }
+    } else {
+        let noise = pe_gpu_abi.ImageDesc { width: wide, height: wide, layers: wide, format: pe_gpu_abi.FMT_RGBA8UNORM, usage: NOISE_USE, dimension: pe_gpu_abi.TEX_3D }
+        let (_, shape) = k.seen(.Rest, "cloud base shape 3D", noise, pe_gpu_abi.VIEW_3D)?
+        let small = noise
+        small.width = fine
+        small.height = fine
+        small.layers = fine
+        let (_, detail) = k.seen(.Rest, "cloud detail curl 3D", small, pe_gpu_abi.VIEW_3D)?
+        let flat = pe_gpu_abi.ImageDesc { width: weather_side, height: weather_side, format: pe_gpu_abi.FMT_RGBA8UNORM, usage: NOISE_USE }
+        let (_, weather) = k.seen(.Rest, "cloud weather 2D", flat, pe_gpu_abi.VIEW_2D)?
+        let shadow = k.seen(.Rest, "cloud shadow", pe_gpu_abi.ImageDesc { width: c.side, height: c.side, format: HDR, usage: CLOUD_USE }, pe_gpu_abi.VIEW_2D)?
+        bake_noise(mut k, mut e, "cloud base shape LUT", p.shape, view(12u32, shape), [seed, 0u32, wide, 0u32], true)?
+        bake_noise(mut k, mut e, "cloud detail curl LUT", p.detail, view(12u32, detail), [seed, 1u32, fine, 0u32], true)?
+        bake_noise(mut k, mut e, "cloud weather LUT", p.weather, view(13u32, weather), [seed, 2u32, weather_side, 0u32], false)?
+        let shadow_group = CloudStore.shadow_group(mut k, p, of, [shape, detail, weather], shadow.1)?
+        c.images = .Some(CloudImages { shape, detail, weather, shadow, shadow_group, seed })
+        changed = true
+    }
+    if coupled && c.sky is .None {
+        c.couple(mut k, p, of)?
+        changed = true
+    }
+    if c.coupled != coupled {
+        c.coupled = coupled
+        changed = true
+    }
+    changed
+}
+
+/// Makes the sky with the clouds and the group that fills it.
+priv fn CloudStore.couple(mut c: CloudStore, mut k: Keeper, p: CloudPrograms, of: CloudInputs) fails { KeepError, pe_gpu_abi.AbiError } {
+    let .Some(i) = c.images else { return }
+    let size = c.sky_size()
+    let seen = if c.sky is .Some(s) { s.0 } else { k.seen(.Rest, "cloud sky", pe_gpu_abi.ImageDesc { width: size[0u64], height: size[1u64], format: HDR, usage: CLOUD_USE }, pe_gpu_abi.VIEW_2D)?.1 }
+    let group = k.dev.create_bind_group(p.sky.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, of.frame), view(1u32, i.shape), view(2u32, i.detail), view(3u32, i.weather), view(22u32, of.clear), sampler(23u32, of.tile), view(10u32, seen)
+    ])?
+    c.sky = .Some((seen, group))
+}
+
+/// After the sky or the buffer of the frame was made anew.
+pub fn CloudStore.rebind(mut c: CloudStore, mut k: Keeper, p: CloudPrograms, of: CloudInputs) fails { KeepError, pe_gpu_abi.AbiError } {
+    let .Some(i) = c.images else { return }
+    let next = i
+    next.shadow_group = CloudStore.shadow_group(mut k, p, of, [i.shape, i.detail, i.weather], i.shadow.1)?
+    c.images = .Some(next)
+    if c.sky is .Some(_) { c.couple(mut k, p, of)? }
+}
+
+/// The shadow and the sky, once a frame, before the light that bounces is worked out.
+pub fn CloudStore.record(c: CloudStore, mut e: pe_gpu_abi.CommandEncoder, p: CloudPrograms, f: FrameBlock) {
+    let .Some(i) = c.images else { return }
+    let word = |n: u64| -> u32 { frame_word_at(f, OFF_FRAME_CLOUD_SHELL + 80u64 + n * 4u64) }
+    let shadow = word(1u64) != 0u32
+    let sky = word(3u64) & 2u32 != 0u32 && c.sky is .Some(_)
+    if word(0u64) == 0u32 || !(shadow || sky) { return }
+    e.begin_compute_pass("volumetric cloud shadows and sky dome")
+    if shadow {
+        e.set_compute_pipeline(p.shadow)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, i.shadow_group, [])
+        e.dispatch_workgroups(c.side / 8u32, c.side / 8u32, 1u32)
+    }
+    if sky {
+        if c.sky is .Some(s) {
+            let size = c.sky_size()
+            e.set_compute_pipeline(p.sky)
+            e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.1, [])
+            e.dispatch_workgroups(size[0u64] / 8u32, size[1u64] / 8u32, 1u32)
+        }
+    }
+    e.end_compute_pass()
+}
+
+/// The clouds of one view, at half its size.
+pub struct CloudView {
+    /// Light and share that passes, for binding 48 of the last pass. The two take turns.
+    pub history: [pe_gpu_abi.ImageView; 2]
+    /// How far they are and how sure that is, for binding 49
+    pub meta: [pe_gpu_abi.ImageView; 2]
+    raw: pe_gpu_abi.ImageView
+    raw_meta: pe_gpu_abi.ImageView
+    trace: Vec<pe_gpu_abi.BindGroup>
+    resolve: Vec<pe_gpu_abi.BindGroup>
+    /// Groups of eight texels across and down
+    tiles: [u32; 2]
+}
+
+/// For a view of `width` by `height` pixels, from the first frame with clouds on.
+pub fn CloudView.new(mut k: Keeper, width: u32, height: u32) -> CloudView fails { KeepError, pe_gpu_abi.AbiError } {
+    let half = |n: u32| -> u32 { std.num.max((n + 1u32) / 2u32, 1u32) }
+    let (w, h) = (half(width), half(height))
+    let desc = pe_gpu_abi.ImageDesc { width: w, height: h, format: HDR, usage: CLOUD_USE }
+    let made = Vec.new<pe_gpu_abi.ImageView>()
+    for name in ["cloud raw", "cloud raw meta", "cloud history A", "cloud history B", "cloud meta A", "cloud meta B"] {
+        made.push(k.seen(.Rest, name, desc, pe_gpu_abi.VIEW_2D)?.1)
+    }
+    CloudView {
+        raw: made[0u64], raw_meta: made[1u64], history: [made[2u64], made[3u64]], meta: [made[4u64], made[5u64]], trace: Vec.new(), resolve: Vec.new()
+        tiles: [(w + 7u32) / 8u32, (h + 7u32) / 8u32]
+    }
+}
+
+/// Binds what the passes read. The history stays, so this is also for a sky that was made anew.
+/// `depth` is that of the picture, `smooth` samples between texels up to the edge.
+pub fn CloudView.bind(
+    mut v: CloudView, mut k: Keeper, p: CloudPrograms, store: CloudStore, of: CloudInputs, depth: pe_gpu_abi.ImageView, smooth: pe_gpu_abi.Sampler,
+) fails { pe_gpu_abi.AbiError } {
+    let .Some(n) = store.images else { return }
+    v.trace.clear()
+    v.resolve.clear()
+    for i in 0u64..2u64 {
+        let last = 1u64 - i
+        v.trace.push(k.dev.create_bind_group(p.trace.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, of.frame), view(1u32, n.shape), view(2u32, n.detail), view(3u32, n.weather), sampler(4u32, smooth), view(5u32, depth)
+            view(9u32, v.meta[last]), view(10u32, v.raw), view(11u32, v.raw_meta), view(22u32, of.clear), sampler(23u32, of.tile)
+        ])?)
+        v.resolve.push(k.dev.create_bind_group(p.resolve.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, of.frame), sampler(4u32, smooth), view(5u32, depth), view(6u32, v.raw), view(7u32, v.raw_meta), view(8u32, v.history[last])
+            view(9u32, v.meta[last]), view(10u32, v.history[i]), view(11u32, v.meta[i])
+        ])?)
+    }
+}
+
+/// Walks the clouds and joins them with those of the picture before. For a frame whose clouds are
+/// active, once its depth is done. `turn` changes between 0 and 1 from picture to picture.
+pub fn CloudView.record(v: CloudView, mut e: pe_gpu_abi.CommandEncoder, p: CloudPrograms, turn: u64) {
+    if v.trace.is_empty() { return }
+    run_over(mut e, "volumetric clouds raymarch", p.trace, v.trace[turn], v.tiles[0u64], v.tiles[1u64])
+    run_over(mut e, "volumetric clouds resolve", p.resolve, v.resolve[turn], v.tiles[0u64], v.tiles[1u64])
+}
