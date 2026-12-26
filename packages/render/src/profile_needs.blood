@@ -1,0 +1,131 @@
+/// Which light profiles a scene needs, out of the assets of its project, and in which layer of the
+/// image each of them lies.
+///
+/// Port of `crates/render/src/light_profiles.rs`, where it reads the project.
+namespace pe_render
+
+/// Where a lamp finds its profile.
+@derive(Copy, Eq, Show)
+pub struct ProfileSlot {
+    pub layer: u32
+    pub projected: bool
+}
+
+/// A light that names a profile.
+pub struct ProfileUse {
+    pub asset: str
+    pub lumens: f32
+    pub radius: f32
+    /// How often the cells of a streamed world place it. Zero for a light of the scene itself
+    pub copies: u64 = 0u64
+}
+
+/// The profiles of a scene by the names of their assets, in the order of their layers.
+pub struct ProfileSet {
+    pub names: Vec<str>
+    pub profiles: Vec<LightProfile>
+}
+
+pub fn ProfileSet.none() -> ProfileSet { ProfileSet { names: [], profiles: [] } }
+
+/// The names are sorted.
+pub fn ProfileSet.slot(s: ProfileSet, asset: str) -> Option<ProfileSlot> {
+    let (low, high) = (0u64, s.names.len())
+    while low < high {
+        let middle = (low + high) / 2u64
+        match s.names[middle].cmp(asset) {
+            .Less => low = middle + 1u64
+            .Greater => high = middle
+            .Equal => return .Some(ProfileSlot { layer: middle.to_u32(), projected: s.profiles[middle].projected })
+        }
+    }
+    .None
+}
+
+/// The settings of a profile asset as the importer wrote them: how it maps, 128 texels a side, and
+/// these as base64.
+pub fn LightProfile.from_settings(settings: str) -> LightProfile fails { ProfileError } {
+    let all = std.json.Value.parse(settings) catch { _ => fail ProfileError { why: "the settings of a profile are no JSON" } }
+    let .Some(v) = all.get_view("profile") else { fail ProfileError { why: "profile mapping must be photometric or projected" } }
+    let mapping = profile_word(v, "mapping")
+    if mapping != "photometric" && mapping != "projected" { fail ProfileError { why: "profile mapping must be photometric or projected" } }
+    let texels = pe_codec.base64_decode(profile_word(v, "data")) catch { _ => fail ProfileError { why: "profile data must be base64" } }
+    let side = if v.get_view("size") is .Some(n) { n.as_u64() ?? 0u64 } else { 0u64 }
+    let out = LightProfile {
+        projected: mapping == "projected"
+        channels: if v.get_view("channels") is .Some(n) { n.as_u64() ?? 0u64 } else { 0u64 }
+        texels: move texels
+        solid_angle: if v.get_view("solidAngle") is .Some(n) { (n.as_f64() ?? 0.0).to_f32() } else { 0.0f32 }
+    }
+    if side != PROFILE_SIDE || !out.sound() { fail ProfileError { why: "a profile holds 128 × 128 texels of one or three channels, and a photometric one a solid angle in (0, 4π]" } }
+    move out
+}
+
+priv fn profile_word(v: std.json.Value, key: str) -> str {
+    let .Some(found) = v.get_view(key) else { return "" }
+    found.as_str() ?? ""
+}
+
+/// How much a scene wants one profile.
+priv struct Demand {
+    asset: str
+    profile: LightProfile
+    /// Lights of the scene itself that shine
+    here: u64 = 0u64
+    /// The same with those of the cells
+    active: u64 = 0u64
+    lumens: f64 = 0.0
+    /// All that name it, also dark ones that a script may turn on
+    named: u64 = 0u64
+}
+
+/// Whether `a` stays before `b` when there is no room for both.
+priv fn Demand.before(a: Demand, b: Demand) -> Ordering {
+    if (a.here > 0u64) != (b.here > 0u64) { return if a.here > 0u64 { .Less } else { .Greater } }
+    if a.active != b.active { return b.active.cmp(a.active) }
+    let brighter = b.lumens.cmp(a.lumens)
+    if brighter != .Equal { return brighter }
+    if a.named != b.named { return b.named.cmp(a.named) }
+    a.asset.cmp(b.asset)
+}
+
+/// The profiles that these lights name, at most `limit`: first those that shine most, then in the
+/// order of their names. An asset that is broken or missing is left out, and its lights stay plain.
+pub fn profiles_needed(assets: pe_codec.SortedMap<world.Asset>, uses: [ProfileUse], limit: u64) -> ProfileSet {
+    let wanted = pe_codec.SortedMap.new<u64>()
+    let all: Vec<Demand> = []
+    // Those of the scene come first in every sum, as do the lights in the order they are given.
+    for u in uses {
+        let at = if wanted.get_view(u.asset) is .Some(i) { i.to_owned() } else {
+            let _ = wanted.insert(u.asset.clone(), all.len())
+            all.push(Demand { asset: u.asset.clone(), profile: LightProfile { projected: false, channels: 0u64, texels: [] } })
+            all.len() - 1u64
+        }
+        let n = std.num.max(u.copies, 1u64)
+        all[at].named = std.u64.saturating_add(all[at].named, n)
+        if !(u.lumens > 0.0f32 && u.radius > 0.0f32) { continue }
+        if u.copies == 0u64 { all[at].here += 1u64 }
+        all[at].active = std.u64.saturating_add(all[at].active, n)
+        all[at].lumens += u.lumens.to_f64() * n.to_f64()
+    }
+    let sound: Vec<Demand> = []
+    for d in move all {
+        let .Some(a) = assets.get_view(d.asset) else { continue }
+        if a.format != "profile" { continue }
+        let profile = LightProfile.from_settings(a.settings) catch { _ => continue }
+        d.profile = move profile
+        sound.push(move d)
+    }
+    if sound.len() > limit {
+        sound.sort_by({ a: Demand, b: Demand => a.before(b) })
+        sound.truncate(limit)
+    }
+    sound.sort_by({ a: Demand, b: Demand => a.asset.cmp(b.asset) })
+    let out = ProfileSet.none()
+    for d in move sound {
+        let Demand { asset, profile, .. } = move d
+        out.names.push(move asset)
+        out.profiles.push(move profile)
+    }
+    move out
+}
