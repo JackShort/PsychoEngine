@@ -1,0 +1,89 @@
+/// One running copy of a game for each folder of saves. Two would write over each other's.
+///
+/// The first copy holds a lock that the system lets go of however the program ends. A second one asks it to
+/// come to the front, by a file that the first looks for, and ends. While the first writes its last saves it
+/// no longer looks, and the second starts as soon as it is done. The files are those of the player on
+/// `main`, so the two know of each other as well.
+///
+/// Not compiled yet.
+namespace pe_player_desktop
+
+/// The first copy may still open its level, or write its saves, which can take ten seconds.
+priv const COPY_WAIT_NS: u64 = 15_000_000_000u64
+/// How often the first copy looks whether it is wanted
+priv const COPY_LOOK_NS: u64 = 250_000_000u64
+
+pub struct OnlyCopy {
+    /// The open file with the lock, or -1 where files cannot be locked
+    raw: i32
+    request: str
+    looked: u64
+}
+
+pub enum CopyClaim {
+    /// This copy may write.
+    First { only: OnlyCopy }
+    /// The other one has come to the front.
+    Shown
+    /// The other one may still do so, or end.
+    Waits
+}
+
+/// For a run that keeps nothing
+pub fn OnlyCopy.none() -> OnlyCopy { OnlyCopy { raw: -1i32, request: "", looked: 0u64 } }
+
+/// Whether another copy was started since the last call
+pub fn OnlyCopy.asked(mut o: OnlyCopy, now: u64) -> bool needs { std.sys.Fs } {
+    if o.request.is_empty() || now < o.looked + COPY_LOOK_NS { return false }
+    o.looked = now
+    is_wanted(o.request) && (try std.sys.Fs.remove(o.request)).is_ok()
+}
+
+/// After the last save. The next copy may start.
+pub fn OnlyCopy.give_back(mut o: OnlyCopy) needs { std.sys.Fs } {
+    if o.raw >= 0i32 { std.sys.Fs.close_quiet(std.os.from_raw(o.raw)) }
+    o.raw = -1i32
+    o.request = ""
+}
+
+priv fn is_wanted(request: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(request) catch { _ => false } }
+
+/// The file with the lock, if nobody has it.
+priv fn take_copy_lock(data: str) -> Option<i32> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open("${data}/running.lock", std.sys.OpenHow.ReadWriteCreateNoFollow) catch { _ => return .Some(-1i32) }
+    match try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking) {
+        .Ok(_) => .Some(std.os.into_raw(move fd))
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            if e.kind is .WouldBlock { .None } else { .Some(-1i32) }
+        }
+    }
+}
+
+/// One look at the folder. `asked` is whether the other copy was asked already.
+fn look_at_copy(data: str, mut asked: bool, now: u64) -> CopyClaim needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
+    let request = "${data}/show.request"
+    if take_copy_lock(data) is .Some(raw) {
+        // Left behind by a copy that nobody answered
+        let _ = try std.sys.Fs.remove(request)
+        return .First { only: OnlyCopy { raw, request, looked: now } }
+    }
+    if asked { return if is_wanted(request) { .Waits } else { .Shown } }
+    pe.ffi.sdl3.Sdl3Raw.let_front()
+    asked = (try std.sys.Fs.write(request, std.bytes.of_str(""))).is_ok()
+    .Waits
+}
+
+/// Waits until this copy may write in `data` or the other one has come to the front.
+pub fn claim_folder(data: str) -> Result<CopyClaim, str> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sdl3.Sdl3Raw } {
+    let _ = try std.sys.Fs.make_dir_all(data)
+    let start = std.perf.now_ns()
+    let asked = false
+    while std.perf.now_ns() - start < COPY_WAIT_NS {
+        let claim = look_at_copy(data, mut asked, std.perf.now_ns())
+        if !(claim is .Waits) { return .Ok(move claim) }
+        std.sys.Clock.sleep(std.time.millis(50i64))
+    }
+    let _ = try std.sys.Fs.remove("${data}/show.request")
+    .Err("This game is already running. Close it first.")
+}

@@ -107,6 +107,8 @@ void pe_sdl_win_attach_console(void) {
     }
 }
 
+void pe_sdl_let_front(void) { AllowSetForegroundWindow(ASFW_ANY); }
+
 uint32_t pe_sdl_win_station_visible(void) {
     HWINSTA ws = GetProcessWindowStation();
     if (!ws) return 0u;

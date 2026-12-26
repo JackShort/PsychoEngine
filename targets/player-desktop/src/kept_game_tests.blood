@@ -1,0 +1,104 @@
+/// What a game leaves behind and finds again, without a window.
+///
+/// Not compiled yet.
+namespace pe_player_desktop
+
+priv fn new_first_game() -> pe_project.LiveGame needs { std.sys.Fs, std.test.Asserts } {
+    let g = pe_project.LiveGame.new()
+    assert g.start_read(read_folder("tests/fixtures/first-game"), .None) is .Ok(_)
+    g
+}
+
+priv fn kept_in(data: str, game: pe_project.LiveGame, on: bool) -> KeptGame { KeptGame.new(data, "first", game.simulation(), OnlyCopy.none(), on) }
+
+/// The whole way at once
+priv fn arrives(mut game: pe_project.LiveGame) -> bool { match game.catch_up(1000u32) { .Ok(there) => there, .Err(_) => false } }
+
+test "a game goes on after an error, and once more after the next" {
+    provide { std.sys.SystemFs } {
+        let data = fresh_saves("kept")
+        let first = new_first_game()
+        let k = kept_in(data, first, true)
+        assert !k.take_up(mut first) && k.begin(mut first, 0u64) is .None
+        for _ in 0u32..30u32 { assert first.step() }
+        assert k.fail(first, "the card is gone") is .None && first.tick() == 30u32
+        k.close(mut first, false, 9u64)
+        let told = std.sys.Fs.read_text("${data}/last-error.txt") catch { _ => "" }
+        assert told.starts_with("the card is gone\n")
+
+        // Whoever does not wait finds it at the next start.
+        let second = new_first_game()
+        let waits = kept_in(data, second, true)
+        assert waits.take_up(mut second) && second.tick() == 0u32
+        waits.turned_back()
+        waits.close(mut second, true, 0u64)
+
+        let third = new_first_game()
+        let carries = kept_in(data, third, true)
+        assert carries.take_up(mut third) && arrives(mut third)
+        assert third.tick() == 30u32 && third.digest() == first.digest() && carries.begin(mut third, 0u64) is .None
+        // It fails again at once. What failed twice is offered no more.
+        assert third.step() && carries.fail(third, "again") is .None
+        carries.close(mut third, false, 9u64)
+        let fourth = new_first_game()
+        let last = kept_in(data, fourth, true)
+        assert !last.take_up(mut fourth)
+        let _ = try std.sys.Fs.remove_tree(data)
+    }
+}
+
+test "a game that closes in order leaves nothing to go on from" {
+    provide { std.sys.SystemFs } {
+        let data = fresh_saves("kept-closed")
+        let first = new_first_game()
+        let k = kept_in(data, first, true)
+        // Before the first tick there is nothing to keep.
+        assert k.fail(first, "at once") is .None
+        k.close(mut first, false, 0u64)
+        let second = new_first_game()
+        let plays = kept_in(data, second, true)
+        assert !plays.take_up(mut second) && second.step() && plays.fail(second, "later") is .None
+
+        let third = new_first_game()
+        let closes = kept_in(data, third, true)
+        assert closes.take_up(mut third) && arrives(mut third) && third.step()
+        closes.close(mut third, false, 0u64)
+        let fourth = new_first_game()
+        let last = kept_in(data, fourth, true)
+        assert !last.take_up(mut fourth)
+        let _ = try std.sys.Fs.remove_tree(data)
+    }
+}
+
+test "what does not fit is tried once, and a run for a test keeps nothing" {
+    provide { std.sys.SystemFs } {
+        let data = fresh_saves("kept-misfit")
+        let first = new_first_game()
+        assert first.step()
+        let quiet = kept_in(data, first, false)
+        assert quiet.fail(first, "nobody notes it") is .None && !quiet.take_up(mut first)
+        quiet.close(mut first, false, 0u64)
+        assert !(std.sys.Fs.exists(data) catch { _ => true })
+
+        let k = kept_in(data, first, true)
+        assert k.fail(first, "an error") is .None
+        let second = new_first_game()
+        let tries = kept_in(data, second, true)
+        assert tries.take_up(mut second)
+        tries.misfits()
+        let third = new_first_game()
+        let last = kept_in(data, third, true)
+        assert !last.take_up(mut third)
+        let _ = try std.sys.Fs.remove_tree(data)
+    }
+}
+
+test "on its way a game hears only that somebody leaves or begins anew" {
+    let escape = key_event(pe.ffi.sdl3.EV_KEY_DOWN, 41i64)
+    assert heard_on_the_way(escape) is .TurnedBack
+    escape.id_b = 1i64
+    assert heard_on_the_way(escape) is .There
+    assert heard_on_the_way(key_event(pe.ffi.sdl3.EV_KEY_DOWN, 40i64)) is .There
+    assert heard_on_the_way(key_event(pe.ffi.sdl3.EV_WIN_CLOSE, 0i64)) is .Leaves
+    std.test.assert_eq("title", going_on_title("First", 0.756), "${play_title("First", [])} - going on where it stopped, 75%: Escape begins anew")
+}

@@ -220,6 +220,8 @@ int32_t  pe_sdl_window_set_title(uint64_t win_id, const uint8_t *title, size_t t
 int32_t  pe_sdl_window_set_visible(uint64_t win_id, uint32_t visible);
 int32_t  pe_sdl_window_set_icon_rgba(uint64_t win_id, const uint8_t *rgba, size_t rgba_len, uint32_t w, uint32_t h);
 void     pe_sdl_window_minimize(uint64_t win_id);
+/* Brings the window back and to the front. A system that lets no program do so points to it instead. */
+void     pe_sdl_window_front(uint64_t win_id);
 
 /* Event Pump & System Termination */
 /* A text of more than 64 bytes comes in several events of its kind. All but the last have id_b 1.
@@ -270,6 +272,8 @@ void     pe_sdl_audio_close(uint64_t handle);
 void     pe_sdl_win_attach_console(void);
 uint32_t pe_sdl_win_station_visible(void);
 void     pe_sdl_win_black_backdrop(uint64_t hwnd);
+/* Lets another program come to the front, which only the one that was just started may allow. Needs no SDL. */
+void     pe_sdl_let_front(void);
 
 #ifdef __cplusplus
 }
