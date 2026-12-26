@@ -52,6 +52,7 @@ import * as observedPlayerTypes from './player.js'
      interfacePack=bytes
      return {...result,tick:g.tick(),afterFrame:ordinal}
   }
+  globalThis.__describeParams=()=>JSON.parse(typeof g?.describe_params==='function'?g.describe_params():'{}')
   globalThis.__applyParams=plan=>{
      const {values={},preview=false,clearPreview=[]}=plan||{}
      if(typeof g.set_param!=='function'||typeof g.describe_params!=='function')

@@ -104,6 +104,7 @@ test('objects are edited by hand like an agent edits them',{timeout:400_000},asy
 
     await t.test('one object is moved, turned and scaled at its handles',async()=>{
       const start=await choose('desk-1')
+      assert.ok(!start.hand.notice?.error,'the editor opens without an error: '+start.hand.notice?.message)
       assert.deepEqual(start.hand.objects,['desk-1']);assert.equal(start.hand.tool,'move')
       assert.deepEqual(start.hand.handles.map(h=>h.name),['all','X','Y','Z'])
       const after=await pull('X',80,3,'Control')

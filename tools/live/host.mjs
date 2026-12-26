@@ -1062,7 +1062,7 @@ async function swapDirect({fromBuild,fromRevision,nextBuild,nextRev,poseMode}){
 const studioBroker=createStudioBroker({
   config,
   runPe,
-  describeParams:()=>worker.evaluate(()=>JSON.parse(typeof g?.describe_params==='function'?g.describe_params():'{}')),
+  describeParams:()=>worker.evaluate(()=>globalThis.__describeParams()),
   paramPreview:plan=>worker.evaluate(p=>globalThis.__applyParams(p),plan),
   settledPoseOps:()=>worker.evaluate(()=>JSON.parse(typeof g?.settledPoseOps==='function'?g.settledPoseOps():'[]')),
   inspectFrame:(args,cap)=>inspect(args,cap),

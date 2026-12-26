@@ -124,7 +124,7 @@ In a large scene it takes seconds until a change is in the picture. The outline 
 
 If physics or a script has moved an object, its handles stand where the picture shows it, and a change stores that place too. A body that physics drives keeps its place in the running game until the game starts again.
 
-`runtime.selection` tells an agent about the hand as well. `hand.objects` are the ones chosen, `hand.handles` says where on the page each handle is, and `hand.busy` stays true until the last change is in the picture.
+`runtime.selection` tells an agent about the hand as well. `hand.objects` are the ones chosen, `hand.handles` says where on the page each handle is, `hand.busy` stays true until the last change is in the picture, and `hand.notice` is the last line the editor has shown, with `error` if something went wrong.
 
 The arithmetic is in `tools/live/hand.mjs`, the handles and keys are in `tools/live/handles.mjs`, and the list is in `tools/live/place.mjs`. Verified by [the arithmetic](../tests/unit/hand.test.mjs), [the broker](../tests/unit/studio-broker.test.mjs) and [a mouse and a keyboard in a live game](../tests/e2e/hand-editing.test.mjs).
 

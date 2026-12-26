@@ -761,7 +761,7 @@ export function installHandles() {
     /** For an agent that looks on: what is chosen and where on the page the handles are. */
     const state = () => ({ tool: { move: 'move', turn: 'rotate', size: 'scale' }[kindOf()], ownAxes: own, objects: chosen(),
       busy: Boolean(waiting || late.length || reading || stepping || drag || choosing || running() || placing?.waits()),
-      placing: placing?.state() ?? null, grid, edges: edgy, meets: drag ? meeting.map(m => m.id) : [],
+      placing: placing?.state() ?? null, notice: globalThis.__studioHistoryApi?.state().lastToast ?? null, grid, edges: edgy, meets: drag ? meeting.map(m => m.id) : [],
       handles: handles.map(h => ({ name: h.name, at: (h.tip ?? h.ring[8]).slice(0, 2).map(Math.round) })), numbers: chosen().length ? shown : null })
     /** A line for the history about another change of the same objects. */
     const say = (what, ids, to) => {
