@@ -9,7 +9,7 @@
 /// |---|---|
 /// | `ship`, `water-level`, `shape-cylinder`, `shape-cone`, `shape-convex`, `shape-compound`, `pile-of-shapes`, `water` | shapes other than sphere, box, capsule and mesh |
 /// | `joints-edited` | joints that change while the game runs |
-/// | `mass`, `actions` | changes of a body that scripts can ask for in `main` |
+/// | `actions` | a cylinder. `actions-boxes` is the same without it |
 /// | `fast` | `ccd` |
 /// | `queries` | rays and sweeps |
 /// | `removed` | bodies that leave |
@@ -22,9 +22,10 @@ priv const PHYSICS_SCENES: str = "tests/fixtures/physics-scenes"
 
 /// In the two walks a few contacts have another point than in `main`, since `ccd` does nothing yet.
 /// So they are compared by their bodies alone.
-priv const PLAYED_SCENES: [str; 20] = [
+priv const PLAYED_SCENES: [str; 23] = [
     "settings-gravity", "settings-no-gravity", "settings-one-substep",
     "joints", "joints-wide-angles",
+    "actions-boxes", "changes", "mass",
     "hills", "water-dry", "water-dug", "water-sleep",
     "water-fault", "water-load", "water-lying", "water-falls",
     "ship-fault", "ship-rest", "ship-doze", "ship-crowd", "ship-dynamic",
@@ -131,55 +132,6 @@ priv fn read_scene_ground(v: std.json.Value, mut issues: Vec<world.Issue>) -> wo
     }
 }
 
-priv fn read_scene_move(mut f: world.Fields) -> world.CharacterMove {
-    let m = world.CharacterMove.default()
-    m.displacement = f.triple("displacement", m.displacement)
-    m.step_height = f.number("stepHeight", m.step_height)
-    m.snap_distance = f.number("snapDistance", m.snap_distance)
-    m.max_slope_degrees = f.number("maxSlopeDegrees", m.max_slope_degrees)
-    m.carry = f.flag("carry", m.carry)
-    m.carry_rotation = f.flag("carryRotation", m.carry_rotation)
-    m.local_space = f.flag("localSpace", m.local_space)
-    m.max_slides = f.whole("maxSlides", m.max_slides.to_i64(), 0i64, 255i64).to_u8()
-    m
-}
-
-/// The change of one body as scripts write it, or none if this version cannot do it.
-priv fn read_scene_action(mut f: world.Fields, mut issues: Vec<world.Issue>) -> Option<world.BodyAction> {
-    let zero = [0.0f32, 0.0f32, 0.0f32]
-    let kind = f.text("type", "")
-    if kind == "wake" { return .Some(.Wake) }
-    if kind == "velocity" { return .Some(.Velocity { v: f.triple("value", zero) }) }
-    if kind == "angularVelocity" { return .Some(.AngularVelocity { w: f.triple("value", zero) }) }
-    if kind == "impulse" { return .Some(.Impulse { v: f.triple("value", zero) }) }
-    if kind == "angularImpulse" { return .Some(.AngularImpulse { w: f.triple("value", zero) }) }
-    if kind == "force" { return .Some(.Force { v: f.triple("value", zero) }) }
-    if kind == "torque" { return .Some(.Torque { w: f.triple("value", zero) }) }
-    if kind == "enabled" { return .Some(.Enabled { enabled: f.flag("value", true) }) }
-    if kind == "frame" { return .Some(.Frame { frame: f.maybe_text("value") }) }
-    if kind == "moveAndSlide" {
-        let request = world.CharacterMove.default()
-        if f.object("value") is .Some(inner) {
-            request = read_scene_move(mut inner)
-            inner.end([], mut issues)
-        }
-        return .Some(.MoveAndSlide { request: request })
-    }
-    if kind == "kinematicTarget" || kind == "teleport" {
-        let translation = zero
-        let rotation = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
-        if f.object("value") is .Some(inner) {
-            translation = inner.triple("translation", translation)
-            rotation = inner.quad("rotation", rotation)
-            inner.end([], mut issues)
-        }
-        if kind == "teleport" { return .Some(.Teleport { translation: translation, rotation: rotation }) }
-        return .Some(.KinematicTarget { translation: translation, rotation: rotation })
-    }
-    f.issue("type", "this version cannot do '${kind}' yet")
-    .None
-}
-
 priv fn read_scene_area(mut f: world.Fields, name: str) -> Option<SceneArea> {
     let sides = f.numbers(name)
     if sides.is_empty() { return .None }
@@ -257,11 +209,10 @@ priv fn read_physics_scene(name: str, mut issues: Vec<world.Issue>) -> Option<Ph
                 steps.push(SceneStep { from: from, to: to, act: .WaterLevel { y: act.number("y", 0.0f32) } })
             } else if op == "body" {
                 let id = act.text("id", "")
-                if act.object("action") is .Some(inner) {
-                    if read_scene_action(mut inner, mut issues) is .Some(action) {
+                if act.take("action") is .Some(v) {
+                    if world.BodyAction.from_json(move v, "${name}.steps.${id}", mut issues) is .Some(action) {
                         steps.push(SceneStep { from: from, to: to, act: .OnBody { id: move id, action: move action } })
                     }
-                    inner.end([], mut issues)
                 }
             } else {
                 act.issue("op", "this version cannot do '${op}' yet")
@@ -418,7 +369,7 @@ test "small worlds move as in main, to the last bit" {
     provide { std.sys.SystemFs } {
         // All of them in one text, so that one run tells everything
         let told = ""
-        for i in 0u64..20u64 {
+        for i in 0u64..PLAYED_SCENES.len() {
             let one = scene_difference(PLAYED_SCENES[i])
             told = "${told}${one}"
         }

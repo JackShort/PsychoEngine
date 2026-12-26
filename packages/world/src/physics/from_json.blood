@@ -235,3 +235,95 @@ priv fn read_triangles(mut f: Fields) -> Vec<[u16; 3]> {
     }
     out
 }
+
+/// One change of a body as the `actions` of a script hold it: `{"type": .., "value": ..}`. None if
+/// anything is wrong with it. What the body says to it shows only in `Physics.apply`.
+pub fn BodyAction.from_json(move v: std.json.Value, path: str, mut issues: Vec<Issue>) -> Option<BodyAction> {
+    let before = issues.len()
+    let .Some(f) = Fields.of(move v, path, mut issues) else { return .None }
+    f.needs(["type"])
+    let which = f.choice("type", [
+        "wake", "enabled", "velocity", "angularVelocity", "impulse", "angularImpulse", "force", "torque", "rotation", "frame",
+        "impulseAt", "forceAt", "teleport", "kinematicTarget", "collisionFilter", "moveAndSlide", "massProperties", "wheel",
+    ], 0u64)
+    if which == 17u64 { f.issue("type", "this version cannot do wheels yet") }
+    if f.found.len() > 0u64 {
+        f.leave(mut issues)
+        return .None
+    }
+    let none: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    if which > 0u64 { f.needs(["value"]) }
+    let action: BodyAction = match which {
+        0u64 => .Wake
+        1u64 => .Enabled { enabled: f.flag("value", true) }
+        2u64 => .Velocity { v: f.triple("value", none) }
+        3u64 => .AngularVelocity { w: f.triple("value", none) }
+        4u64 => .Impulse { v: f.triple("value", none) }
+        5u64 => .AngularImpulse { w: f.triple("value", none) }
+        6u64 => .Force { v: f.triple("value", none) }
+        7u64 => .Torque { w: f.triple("value", none) }
+        8u64 => .Rotation { rotation: f.quad("value", IDENTITY_QUAT) }
+        9u64 => .Frame { frame: f.maybe_text("value") }
+        _ => match f.object("value") {
+            .Some(inner) => read_long_action(which, move inner, mut f.found)
+            .None => .Wake
+        }
+    }
+    f.end([], mut issues)
+    if issues.len() > before { .None } else { .Some(move action) }
+}
+
+/// An action whose value has names of its own.
+priv fn read_long_action(which: u64, move f: Fields, mut issues: Vec<Issue>) -> BodyAction {
+    let none: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let action: BodyAction = match which {
+        10u64 => {
+            f.needs(["impulse", "point"])
+            .ImpulseAt { impulse: f.triple("impulse", none), point: f.triple("point", none) }
+        }
+        11u64 => {
+            f.needs(["force", "point"])
+            .ForceAt { force: f.triple("force", none), point: f.triple("point", none) }
+        }
+        12u64 => {
+            f.needs(["translation", "rotation"])
+            .Teleport { translation: f.triple("translation", none), rotation: f.quad("rotation", IDENTITY_QUAT) }
+        }
+        13u64 => {
+            f.needs(["translation", "rotation"])
+            .KinematicTarget { translation: f.triple("translation", none), rotation: f.quad("rotation", IDENTITY_QUAT) }
+        }
+        14u64 => .CollisionFilter {
+            layer: f.maybe_count_u32("layer"), mask: f.maybe_count_u32("mask"), group: f.maybe_count_u32("group")
+        }
+        15u64 => .MoveAndSlide { request: read_move(mut f) }
+        _ => .MassProperties { patch: read_mass(mut f) }
+    }
+    f.end([], mut issues)
+    action
+}
+
+priv fn read_move(mut f: Fields) -> CharacterMove {
+    let m = CharacterMove.default()
+    m.displacement = f.triple("displacement", m.displacement)
+    m.step_height = f.number("stepHeight", m.step_height)
+    m.snap_distance = f.number("snapDistance", m.snap_distance)
+    m.max_slope_degrees = f.number("maxSlopeDegrees", m.max_slope_degrees)
+    m.carry = f.flag("carry", m.carry)
+    m.carry_rotation = f.flag("carryRotation", m.carry_rotation)
+    m.local_space = f.flag("localSpace", m.local_space)
+    m.max_slides = f.whole("maxSlides", m.max_slides.to_i64(), 0i64, 255i64).to_u8()
+    m
+}
+
+priv fn read_mass(mut f: Fields) -> MassProperties {
+    let keeps: [MassKeep; 2] = [.Velocity, .Momentum]
+    MassProperties {
+        mass: f.maybe_number("mass")
+        inertia: f.maybe_triple("inertia")
+        inertia_orientation: f.maybe_quad("inertiaOrientation")
+        center_of_mass: f.maybe_triple("centerOfMass")
+        auto_inertia: f.flag("autoInertia", false)
+        keep: keeps[f.choice("keep", ["velocity", "momentum"], 0u64)]
+    }
+}
