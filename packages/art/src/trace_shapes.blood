@@ -1,0 +1,840 @@
+/// The triangles that rays see of a model and of the scenery, and the shapes of trees that a
+/// package brings for them. Port of `crates/art/src/trace/cook.rs` and of `solids` in
+/// `crates/art/src/trace.rs`.
+///
+/// The player takes the same triangles at load as the cooker did and fits a cooked shape to them in
+/// one pass. Without a shape, or if the pieces of a placement differ from the cooked ones, it builds
+/// the tree at load.
+///
+/// `cook` and `cook_with` are not here: they walk a project and its catalog of models, and the
+/// coarser triangles they make come from the simplifier of the cooker.
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, `@deterministic`).
+namespace art
+
+/// Rows that the standard profile may spend on fixed scenery.
+pub const RAY_SCENERY_ROWS: u64 = 262_144u64
+/// A model with more triangles is thinned out to `RAY_COARSE_TRIANGLES`.
+pub const RAY_MODEL_TRIANGLES: u64 = RAY_PLAN_TRIANGLES
+pub const RAY_COARSE_TRIANGLES: u64 = 65_536u64
+/// Rows that the standard profile may spend on parts of models.
+pub const RAY_MODEL_ROWS: u64 = 1_572_864u64
+/// Rows that an instance adds to the tree of instances: a node above it, its leaf, and two rows for
+/// its matrix and its look.
+pub const RAY_INSTANCE_ROWS: u64 = 4u64
+
+// Which triangles are solid
+
+@derive(Copy, Eq, Hash)
+priv struct GridPoint { x: i32, y: i32, z: i32 }
+
+@inline priv fn grid_point(p: pe_math.Vec3, lo: pe_math.Vec3, cell: f32) -> GridPoint {
+    let q = p.sub(lo)
+    GridPoint { x: std.f32.round(q.x / cell).to_i32(), y: std.f32.round(q.y / cell).to_i32(), z: std.f32.round(q.z / cell).to_i32() }
+}
+
+/// The points of triangles as numbers, equal for those closer than a millionth of the extent.
+priv struct WeldedPoints {
+    /// Three for each triangle
+    of: Vec<u32>
+    /// The height of each point on the grid
+    heights: Vec<i32>
+    bounds: RayBox
+    cell: f32
+}
+
+priv fn weld_points(triangles: [[pe_math.Vec3; 3]]) -> WeldedPoints {
+    let bounds = RayBox.empty()
+    for t in triangles { bounds = bounds.union(RayBox.of(t)) }
+    let cell = pe_math.f32_max(bounds.hi.sub(bounds.lo).max_element() * 1e-6f32, 1e-9f32)
+    let known: std.Map<GridPoint, u32> = std.Map.with_capacity<GridPoint, u32>(triangles.len())
+    let of = Vec.with_capacity<u32>(3u64 * triangles.len())
+    let heights: Vec<i32> = []
+    for t in triangles {
+        for p in t {
+            let key = grid_point(p, bounds.lo, cell)
+            let at = known.ensure(key, heights.len().to_u32())
+            let n = known.values_view()[at]
+            if n.to_u64() == heights.len() { heights.push(key.y) }
+            of.push(n)
+        }
+    }
+    WeldedPoints { of, heights, bounds, cell }
+}
+
+/// An edge as one number, the same from both sides, and the side it is crossed from.
+@inline priv fn edge_between(a: u32, b: u32) -> (u64, u64) {
+    if a < b { (a.to_u64() << 32u64 | b.to_u64(), 0u64) } else { (b.to_u64() << 32u64 | a.to_u64(), 1u64) }
+}
+
+/// Whether triangles bound a solid: every edge joins exactly two of them that cross it in opposite
+/// directions.
+pub fn ray_closed(triangles: [[pe_math.Vec3; 3]]) -> bool {
+    if triangles.len() < 4u64 { return false }
+    let w = weld_points(triangles)
+    let edges: std.Map<u64, [u32; 2]> = std.Map.with_capacity<u64, [u32; 2]>(3u64 * triangles.len() / 2u64)
+    for i in 0u64..triangles.len() {
+        let k = [w.of[3u64 * i], w.of[3u64 * i + 1u64], w.of[3u64 * i + 2u64]]
+        if k[0u64] == k[1u64] || k[1u64] == k[2u64] || k[2u64] == k[0u64] { continue }
+        for c in 0u64..3u64 {
+            let (edge, way) = edge_between(k[c], k[(c + 1u64) % 3u64])
+            let at = edges.ensure(edge, [0u32; 2])
+            let uses = edges.values_view_mut()
+            uses[at][way] += 1u32
+        }
+    }
+    let uses = edges.values_view()
+    for u in uses { if u != [1u32, 1u32] { return false } }
+    uses.len() > 0u64
+}
+
+priv const NO_TRIANGLE: u32 = 0xffff_ffffu32
+
+/// The triangles that cross an edge either way, and whether there are more than one.
+@derive(Copy)
+priv struct EdgeUse { ways: [u32; 2], torn: bool }
+
+/// What triangles joined by edges have in common.
+@derive(Copy)
+priv struct SheetPart {
+    count: u32
+    foot: f32
+    rim: [f32; 2]
+    free: bool
+    torn: bool
+    volume: f32
+    area: f32
+    vector: pe_math.Vec3
+    out: f32
+}
+
+priv fn root_of(mut up: Vec<u32>, from: u32) -> u32 {
+    let i = from
+    while up[i.to_u64()] != i {
+        let over = up[up[i.to_u64()].to_u64()]
+        up[i.to_u64()] = over
+        i = over
+    }
+    i
+}
+
+/// Which triangles bound a solid, so that their backs face its inside. Those joined by edges are
+/// judged together. They bound a solid if every edge joins two of them that cross it in opposite
+/// directions. Walls often have no underside, as the floor closes it. Such a mesh counts too if its
+/// free edges all lie at its foot, the opening is small for its surface and it is thinner than a
+/// metre on average. The rest are sheets: a canopy, a basin or a house without thickness holds air.
+/// `normals` face out.
+pub fn ray_solids(triangles: [[pe_math.Vec3; 3]], normals: [pe_math.Vec3]) -> Vec<bool> {
+    let n = triangles.len()
+    let w = weld_points(triangles)
+    let edges: std.Map<u64, EdgeUse> = std.Map.with_capacity<u64, EdgeUse>(3u64 * n / 2u64)
+    let up: Vec<u32> = [i.to_u32() for i in 0u64..n]
+    for i in 0u64..n {
+        let k = [w.of[3u64 * i], w.of[3u64 * i + 1u64], w.of[3u64 * i + 2u64]]
+        if k[0u64] == k[1u64] || k[1u64] == k[2u64] || k[2u64] == k[0u64] { continue }
+        for c in 0u64..3u64 {
+            let (edge, way) = edge_between(k[c], k[(c + 1u64) % 3u64])
+            let at = edges.ensure(edge, EdgeUse { ways: [NO_TRIANGLE; 2], torn: false })
+            let e = edges.values_view()[at]
+            let other = if e.ways[0u64] != NO_TRIANGLE { e.ways[0u64] } else { e.ways[1u64] }
+            if other != NO_TRIANGLE {
+                let p = root_of(mut up, other)
+                let q = root_of(mut up, i.to_u32())
+                up[std.num.max(p, q).to_u64()] = std.num.min(p, q)
+            }
+            if e.ways[way] == NO_TRIANGLE { e.ways[way] = i.to_u32() } else { e.torn = true }
+            let uses = edges.values_view_mut()
+            uses[at] = e
+        }
+    }
+    let parts = Vec.filled<SheetPart>(n, SheetPart {
+        count: 0u32, foot: std.f32.MAX, rim: [std.f32.MAX, std.f32.MIN], free: false, torn: false
+        volume: 0.0f32, area: 0.0f32, vector: pe_math.Vec3.zero(), out: 0.0f32
+    })
+    let (keys, uses) = (edges.keys_view(), edges.values_view())
+    for at in 0u64..uses.len() {
+        let e = uses[at]
+        let p = root_of(mut up, std.num.min(e.ways[0u64], e.ways[1u64])).to_u64()
+        if e.torn { parts[p].torn = true }
+        if e.ways[0u64] != NO_TRIANGLE && e.ways[1u64] != NO_TRIANGLE { continue }
+        parts[p].free = true
+        for point in [keys[at] >> 32u64, keys[at] & 0xffff_ffffu64] {
+            let y = w.bounds.lo.y + w.heights[point].to_f32() * w.cell
+            parts[p].rim = [pe_math.f32_min(parts[p].rim[0u64], y), pe_math.f32_max(parts[p].rim[1u64], y)]
+        }
+    }
+    let of: Vec<u32> = []
+    of.reserve(n)
+    for i in 0u64..n {
+        let p = root_of(mut up, i.to_u32())
+        of.push(p)
+        let t = triangles[i]
+        let foot = pe_math.f32_min(parts[p.to_u64()].foot, t[0u64].y)
+        parts[p.to_u64()].count += 1u32
+        parts[p.to_u64()].foot = pe_math.f32_min(pe_math.f32_min(foot, t[1u64].y), t[2u64].y)
+    }
+    let middle = w.bounds.center()
+    for i in 0u64..n {
+        let part = parts[of[i].to_u64()]
+        // Seen from a point of the opening, the opening adds no volume.
+        let from = pe_math.vec3(middle.x, part.foot, middle.z)
+        let (a, b, c) = (triangles[i][0u64].sub(from), triangles[i][1u64].sub(from), triangles[i][2u64].sub(from))
+        let face = b.sub(a).cross(c.sub(a)).scale(0.5f32)
+        part.volume += a.dot(b.cross(c)) / 6.0f32
+        part.area += face.length()
+        part.vector = part.vector.add(face)
+        part.out += std.f32.signum(face.dot(normals[i])) * face.length()
+        parts[of[i].to_u64()] = part
+    }
+    let out = Vec.with_capacity<bool>(n)
+    for i in 0u64..n { out.push(parts[of[i].to_u64()].solid(w.cell)) }
+    out
+}
+
+priv fn SheetPart.solid(p: SheetPart, cell: f32) -> bool {
+    if p.torn || p.count < 4u32 { return false }
+    if !p.free { return true }
+    let thick = 2.0f32 * p.volume * std.f32.signum(p.out) / pe_math.f32_max(p.area, 1e-12f32)
+    p.rim[1u64] - p.foot <= 1e3f32 * cell && p.vector.length() <= 0.25f32 * p.area && thick > 1e-3f32 && thick < 1.0f32
+}
+
+// Thinning out
+
+/// Fewer triangles that stand for many, and for each the number of the one it comes from.
+pub struct ThinnedRays {
+    pub triangles: Vec<RayTriangle>
+    pub from: Vec<u32>
+}
+
+/// The whole order of floats as numbers, in which even those that are no number have a place.
+@inline(always) pub fn total_order(x: f32) -> u32 {
+    let b = std.f32.to_bits(x)
+    if b & 0x8000_0000u32 != 0u32 { b ^ 0xffff_ffffu32 } else { b | 0x8000_0000u32 }
+}
+
+priv fn area_of(t: RayTriangle) -> f32 { t.points[1u64].sub(t.points[0u64]).cross(t.points[2u64].sub(t.points[0u64])).length() * 0.5f32 }
+
+/// The numbers of the `target` largest triangles, in order. Each comes with its area.
+priv fn largest_of(mut found: Vec<u64>, target: u64) -> Vec<u32> {
+    found.sort_u64()
+    found.truncate(target)
+    let out: Vec<u32> = [(found[i] & 0xffff_ffffu64).to_u32() for i in 0u64..found.len()]
+    out.sort_unstable()
+    out
+}
+
+/// Sorts large areas first, and equal ones by their number.
+@inline priv fn by_area(area: f32, index: u64) -> u64 { (total_order(area) ^ 0xffff_ffffu32).to_u64() << 32u64 | index }
+
+/// The cell of a point in a grid of up to 128 cells along each side, a byte for each axis.
+@inline priv fn thin_cell(p: pe_math.Vec3, lo: pe_math.Vec3, inv: f32, res: f32) -> u32 {
+    let q = p.sub(lo).scale(inv)
+    let x = pe_math.f32_min(pe_math.f32_max(std.f32.floor(q.x), 0.0f32), res).to_u32()
+    let y = pe_math.f32_min(pe_math.f32_max(std.f32.floor(q.y), 0.0f32), res).to_u32()
+    let z = pe_math.f32_min(pe_math.f32_max(std.f32.floor(q.z), 0.0f32), res).to_u32()
+    x << 16u32 | y << 8u32 | z
+}
+
+@inline priv fn thin_cells(t: RayTriangle, lo: pe_math.Vec3, inv: f32, res: f32) -> [u32; 3] {
+    [thin_cell(t.points[0u64], lo, inv, res), thin_cell(t.points[1u64], lo, inv, res), thin_cell(t.points[2u64], lo, inv, res)]
+}
+
+@derive(Copy)
+priv struct CellPoints { sum: pe_math.Vec3, count: u32 }
+
+/// The three cells that a triangle lies between, whatever its first point is.
+@derive(Copy, Eq, Hash)
+priv struct CellTriple { low: u32, middle: u32, high: u32 }
+
+@derive(Copy)
+priv struct KeptTriangle { index: u32, area: f32 }
+
+/// At most `target` triangles that stand for all of them, the same ones in every run. Points of one
+/// cell of a grid become one, and of the triangles between the same cells the largest stays. The
+/// grid gets coarser until they fit.
+pub fn thin_rays(triangles: [RayTriangle], target: u64) -> ThinnedRays {
+    let n = triangles.len()
+    if n == 0u64 || target == 0u64 { return ThinnedRays { triangles: [], from: [] } }
+    if n <= target {
+        let all = Vec.with_capacity<RayTriangle>(n)
+        for i in 0u64..n { all.push(triangles[i]) }
+        return ThinnedRays { triangles: all, from: [i.to_u32() for i in 0u64..n] }
+    }
+    let bounds = RayBox.empty()
+    for i in 0u64..n { bounds = bounds.union(triangles[i].bounds()) }
+    let most = bounds.hi.sub(bounds.lo).max(pe_math.Vec3.splat(1e-6f32)).max_element()
+    if bounds.valid() && bounds.lo.is_finite() && bounds.hi.is_finite() && std.f32.is_finite(most) && most > 0.0f32 {
+        for res in [128.0f32, 64.0f32, 32.0f32, 16.0f32, 8.0f32] {
+            if thinned_by(triangles, target, bounds.lo, 1.0f32 / pe_math.f32_max(most / res, 1e-6f32), res) is .Some(found) { return found }
+        }
+    }
+    let ranked = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { ranked.push(by_area(area_of(triangles[i]), i)) }
+    let from = largest_of(mut ranked, target)
+    let out = Vec.with_capacity<RayTriangle>(from.len())
+    for i in from { out.push(triangles[i.to_u64()]) }
+    ThinnedRays { triangles: out, from }
+}
+
+/// With a grid of `res` cells along the longest side. None if it leaves too many or none at all.
+priv fn thinned_by(triangles: [RayTriangle], target: u64, lo: pe_math.Vec3, inv: f32, res: f32) -> Option<ThinnedRays> {
+    let cells: std.Map<u32, CellPoints> = std.Map.new<u32, CellPoints>()
+    let seen: std.Map<CellTriple, KeptTriangle> = std.Map.new<CellTriple, KeptTriangle>()
+    for i in 0u64..triangles.len() {
+        let t = triangles[i]
+        if !(t.points[0u64].is_finite() && t.points[1u64].is_finite() && t.points[2u64].is_finite()) { continue }
+        let q = thin_cells(t, lo, inv, res)
+        for k in 0u64..3u64 {
+            let at = cells.ensure(q[k], CellPoints { sum: pe_math.Vec3.zero(), count: 0u32 })
+            let c = cells.values_view()[at]
+            let sums = cells.values_view_mut()
+            sums[at] = CellPoints { sum: c.sum.add(t.points[k]), count: c.count + 1u32 }
+        }
+        if q[0u64] == q[1u64] || q[1u64] == q[2u64] || q[2u64] == q[0u64] { continue }
+        let low = std.num.min(std.num.min(q[0u64], q[1u64]), q[2u64])
+        let high = std.num.max(std.num.max(q[0u64], q[1u64]), q[2u64])
+        let key = CellTriple { low, middle: q[0u64] ^ q[1u64] ^ q[2u64] ^ low ^ high, high }
+        let found = KeptTriangle { index: i.to_u32(), area: area_of(t) }
+        let at = seen.ensure(key, found)
+        let kept = seen.values_view_mut()
+        if found.area > kept[at].area { kept[at] = found }
+    }
+    if seen.is_empty() || seen.len() > target && res > 8.0f32 { return .None }
+    let ranked = Vec.with_capacity<u64>(seen.len())
+    for k in seen.values_view() { ranked.push(by_area(k.area, k.index.to_u64())) }
+    let kept = largest_of(mut ranked, target)
+    let out = ThinnedRays { triangles: Vec.with_capacity<RayTriangle>(kept.len()), from: Vec.with_capacity<u32>(kept.len()) }
+    for index in kept {
+        let t = triangles[index.to_u64()]
+        let q = thin_cells(t, lo, inv, res)
+        let moved = t
+        for k in 0u64..3u64 {
+            let c = cells.values_view()[cells.index_of_opt(q[k]) ?? 0u64]
+            moved.points[k] = c.sum.div(pe_math.Vec3.splat(std.num.max(c.count, 1u32).to_f32()))
+        }
+        let normal = moved.points[1u64].sub(moved.points[0u64]).cross(moved.points[2u64].sub(moved.points[0u64]))
+        if !normal.is_finite() || normal.length_squared() <= 1e-12f32 { continue }
+        out.triangles.push(moved.facing(t.points[1u64].sub(t.points[0u64]).cross(t.points[2u64].sub(t.points[0u64]))))
+        out.from.push(index)
+    }
+    if out.triangles.is_empty() { .None } else { .Some(out) }
+}
+
+// What rays read of a model
+
+/// What rays read of the finish of a piece. All factors are linear.
+@derive(Copy, Eq, Show)
+pub struct RayFinish {
+    pub color: [f32; 4]
+    pub metallic: f32
+    pub shading: Option<world.Shading>
+    pub glow: [f32; 3]
+    pub texture: Option<u32>
+    pub emissive_map: Option<u32>
+    /// The mean of the emissive map
+    pub emissive_average: Option<[f32; 3]>
+    pub cutoff: f32
+    pub blend: bool
+    pub repeat: f32
+    /// The mean of the texture
+    pub average: [f32; 3]
+    /// Whether the wind moves it
+    pub wind: bool
+    /// Where vertex colours weigh four layers: the mean colour of each. The fourth gets what the
+    /// others leave.
+    pub vertex_layers: Option<[[f32; 3]; 4]>
+}
+
+pub fn RayFinish.plain() -> RayFinish {
+    RayFinish {
+        color: [1.0f32; 4], metallic: 0.0f32, shading: .None, glow: [0.0f32; 3], texture: .None, emissive_map: .None
+        emissive_average: .None, cutoff: 0.0f32, blend: false, repeat: 1.0f32, average: [1.0f32; 3], wind: false, vertex_layers: .None
+    }
+}
+
+/// A vertex colour as the light it reflects.
+@inline pub fn ray_vertex_color(c: [u8; 4]) -> pe_math.Vec3 {
+    let v = pe_math.vec3(c[0u64].to_f32() / 255.0f32, c[1u64].to_f32() / 255.0f32, c[2u64].to_f32() / 255.0f32)
+    v.mul(v)
+}
+
+/// The mean colour of the surface at a vertex, without `color`.
+@inline pub fn RayFinish.at_vertex(f: RayFinish, c: [u8; 4]) -> pe_math.Vec3 {
+    let v = ray_vertex_color(c)
+    let .Some(l) = f.vertex_layers else { return v.mul(pe_math.Vec3.from_array(f.average)) }
+    let rest = pe_math.f32_max(1.0f32 - (v.x + v.y + v.z), 0.0f32)
+    pe_math.Vec3.from_array(l[0u64]).scale(v.x)
+        .add(pe_math.Vec3.from_array(l[1u64]).scale(v.y))
+        .add(pe_math.Vec3.from_array(l[2u64]).scale(v.z))
+        .add(pe_math.Vec3.from_array(l[3u64]).scale(rest))
+}
+
+/// How much light passes through a surface: what glass lets in and out again.
+pub fn ray_transmission(s: world.Shading) -> f32 {
+    if s.family != .Glass { return 0.0f32 }
+    let k = (s.ior - 1.0f32) / (s.ior + 1.0f32)
+    s.weight * (1.0f32 - k * k) * 0.91f32
+}
+
+/// Whether a material stops light like an opaque solid.
+pub fn RayFinish.opaque(f: RayFinish, shading: world.Shading) -> bool {
+    !f.blend && f.cutoff <= 0.0f32 && ray_transmission(shading) <= 0.0f32
+}
+
+/// What rays read of a piece of a model.
+@derive(Copy, Eq, Show)
+pub struct RayPiece {
+    pub first: u32
+    pub count: u32
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    pub node: Option<u32>
+    pub skinned: bool
+    pub morphed: bool
+    /// Cards or strands of hair
+    pub hair: bool
+    pub material: RayFinish
+    /// What it wears in the stream that is always there, if that is not `material`
+    pub coarse: Option<RayFinish>
+}
+
+pub fn RayPiece.new(first: u32, count: u32) -> RayPiece {
+    RayPiece {
+        first, count, min: [0.0f32; 3], max: [0.0f32; 3], node: .None, skinned: false, morphed: false, hair: false
+        material: RayFinish.plain(), coarse: .None
+    }
+}
+
+pub fn RayPiece.coarse_material(p: RayPiece) -> RayFinish { p.coarse ?? p.material }
+
+/// Whether a piece can be traced at all: it does not deform and is no hair and no plant in the
+/// wind. One on a node moves with it as a whole.
+pub fn RayPiece.rigid(p: RayPiece) -> bool { !p.skinned && !p.morphed && !p.hair && !p.material.wind }
+
+/// What rays read of a model.
+pub struct RaySource {
+    pub pieces: Vec<RayPiece>
+    /// Where each node stands without any clip
+    pub rest: Vec<pe_math.Mat4>
+    /// The nodes that a clip takes away from there, with all below them
+    pub moved: Vec<bool>
+    /// Whether it has nodes, skins or clips
+    pub rigged: bool
+    pub skinned: bool
+}
+
+/// Where the triangles for rays of a large model lie in `VisualStream.traced`, if the cooker made
+/// coarser ones.
+@derive(Eq, Show)
+pub struct RayCoarse {
+    pub slot: u32
+    /// The largest distance from the drawn surface, in metres of the model
+    pub error: f32
+    /// First index, number of indices and whether the drawn piece is closed. A piece without
+    /// indices is traced as it is drawn.
+    pub pieces: Vec<[u32; 3]>
+}
+
+/// The shape of the tree of one model over the pieces that a placement traces as they are.
+@derive(Eq, Show)
+pub struct RayCookedModel {
+    pub slot: u32
+    pub imported: bool
+    pub pieces: Vec<bool>
+    pub plan: RayPlan
+}
+
+/// The shapes of trees in the manifest of a package.
+@derive(Eq, Show)
+pub struct RayCooked {
+    pub coarse: Vec<RayCoarse>
+    pub models: Vec<RayCookedModel>
+    pub scenery: Option<RayPlan>
+}
+
+pub fn RayCooked.none() -> RayCooked { RayCooked { coarse: [], models: [], scenery: .None } }
+
+pub fn RayCooked.is_empty(c: RayCooked) -> bool { c.models.is_empty() && c.scenery is .None && c.coarse.is_empty() }
+
+/// The place in `coarse` of the model in a slot.
+pub fn RayCooked.coarse_of(c: RayCooked, slot: u64) -> Option<u64> { c.coarse.find_index(|m| m.slot.to_u64() == slot) }
+
+/// The place in `models` of the shape for these pieces.
+pub fn RayCooked.model_of(c: RayCooked, slot: u64, imported: bool, pieces: [bool]) -> Option<u64> {
+    for i in 0u64..c.models.len() {
+        if c.models[i].slot.to_u64() == slot && c.models[i].imported == imported && c.models[i].pieces == pieces { return .Some(i) }
+    }
+    .None
+}
+
+/// As a manifest holds it. What is empty is left out.
+pub fn RayCooked.to_json(c: RayCooked) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_byte(123u8)
+    if !c.coarse.is_empty() {
+        b.push_str("\"coarse\":[")
+        for i in 0u64..c.coarse.len() {
+            if i > 0u64 { b.push_byte(44u8) }
+            b.push_str("{\"slot\":${c.coarse[i].slot},\"error\":${std.json.encode<f32>(c.coarse[i].error)},\"pieces\":[")
+            for k in 0u64..c.coarse[i].pieces.len() {
+                if k > 0u64 { b.push_byte(44u8) }
+                let p = c.coarse[i].pieces[k]
+                b.push_str("[${p[0u64]},${p[1u64]},${p[2u64]}]")
+            }
+            b.push_str("]}")
+        }
+        b.push_byte(93u8)
+    }
+    if !c.models.is_empty() {
+        if b.len() > 1u64 { b.push_byte(44u8) }
+        b.push_str("\"models\":[")
+        for i in 0u64..c.models.len() {
+            if i > 0u64 { b.push_byte(44u8) }
+            b.push_str("{\"slot\":${c.models[i].slot},\"imported\":${c.models[i].imported},\"pieces\":[")
+            for k in 0u64..c.models[i].pieces.len() {
+                if k > 0u64 { b.push_byte(44u8) }
+                b.push_str(if c.models[i].pieces[k] { "true" } else { "false" })
+            }
+            b.push_str("],\"plan\":")
+            b.push_str(c.models[i].plan.to_json())
+            b.push_byte(125u8)
+        }
+        b.push_byte(93u8)
+    }
+    if c.scenery is .Some(plan) {
+        if b.len() > 1u64 { b.push_byte(44u8) }
+        b.push_str("\"scenery\":")
+        b.push_str(plan.to_json())
+    }
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn json_u32(v: std.json.Value) -> Option<u32> {
+    let n = v.as_u64()?
+    if n > 0xffff_ffffu64 { .None } else { .Some(n.to_u32()) }
+}
+
+/// None for text that is not what `to_json` writes. A part that is missing is empty.
+pub fn RayCooked.from_json(v: std.json.Value) -> Option<RayCooked> {
+    if !v.is_object() { return .None }
+    let out = RayCooked.none()
+    if v.get_view("coarse") is .Some(list) {
+        let .List { items } = list else { return .None }
+        for m in items.view_of() {
+            let pieces: Vec<[u32; 3]> = []
+            let .Some(.List { items: rows }) = m.get_view("pieces") else { return .None }
+            for r in rows.view_of() {
+                if r.len() != 3u64 { return .None }
+                pieces.push([json_u32(r.at_view(0u64)?)?, json_u32(r.at_view(1u64)?)?, json_u32(r.at_view(2u64)?)?])
+            }
+            out.coarse.push(RayCoarse { slot: json_u32(m.get_view("slot")?)?, error: m.get_view("error")?.as_f64()?.to_f32(), pieces })
+        }
+    }
+    if v.get_view("models") is .Some(list) {
+        let .List { items } = list else { return .None }
+        for m in items.view_of() {
+            let pieces: Vec<bool> = []
+            let .Some(.List { items: on }) = m.get_view("pieces") else { return .None }
+            for p in on.view_of() { pieces.push(p.as_bool()?) }
+            out.models.push(RayCookedModel {
+                slot: json_u32(m.get_view("slot")?)?, imported: m.get_view("imported")?.as_bool()?, pieces
+                plan: RayPlan.from_json(m.get_view("plan")?)?
+            })
+        }
+    }
+    if v.get_view("scenery") is .Some(plan) { if !plan.is_null() { out.scenery = .Some(RayPlan.from_json(plan)?) } }
+    .Some(out)
+}
+
+/// The indices that rays see of a piece: `traced` or `indices` of the stream from `first` up to
+/// `end`, and whether the piece is closed if the cooker found out.
+@derive(Copy, Eq, Show)
+pub struct RayRun {
+    pub traced: bool
+    pub first: u64
+    pub end: u64
+    pub solid: Option<bool>
+}
+
+/// None if the piece reaches beyond the stream.
+pub fn RaySource.run(m: RaySource, piece: u64, stream: VisualStream, coarse: Option<view RayCoarse>) -> Option<RayRun> {
+    if coarse is .Some(c) {
+        if piece < c.pieces.len() {
+            let p = c.pieces[piece]
+            let first = p[0u64].to_u64()
+            let end = first + p[1u64].to_u64()
+            if end <= stream.traced.len() && end > first && p[1u64] % 3u32 == 0u32 {
+                return .Some(RayRun { traced: true, first, end, solid: .Some(p[2u64] != 0u32) })
+            }
+        }
+    }
+    let p = m.pieces[piece]
+    let end = p.first.to_u64() + p.count.to_u64()
+    if end > stream.indices.len() { return .None }
+    .Some(RayRun { traced: false, first: p.first.to_u64(), end, solid: .None })
+}
+
+/// How many whole triangles the run has.
+@inline pub fn RayRun.triangles(r: RayRun) -> u64 { (r.end - r.first) / 3u64 }
+
+/// The three vertices of a triangle of the run.
+@inline pub fn RayRun.corners(r: RayRun, stream: VisualStream, triangle: u64) -> [u64; 3] {
+    let at = r.first + 3u64 * triangle
+    if r.traced {
+        [stream.traced[at].to_u64(), stream.traced[at + 1u64].to_u64(), stream.traced[at + 2u64].to_u64()]
+    } else {
+        [stream.indices[at].to_u64(), stream.indices[at + 1u64].to_u64(), stream.indices[at + 2u64].to_u64()]
+    }
+}
+
+/// How the chosen pieces of a model share trees. A list with pieces of several nodes is one tree
+/// with all of them where the rest pose has them. Any other tree lies in the space of its node and
+/// is placed with it.
+@derive(Eq, Show)
+pub struct RayShares {
+    /// Every piece that shows, for as long as all nodes are at rest. A ray that crosses a house then
+    /// walks one tree instead of one for each beam.
+    pub whole: Option<Vec<bool>>
+    /// The pieces of all nodes that no clip moves, for while one does
+    pub still: Option<Vec<bool>>
+    /// The pieces of each other node
+    pub own: Vec<Vec<bool>>
+    /// The pieces of each node in `still`, for a game that poses one of them
+    pub spare: Vec<Vec<bool>>
+}
+
+priv struct NodePieces { node: Option<u32>, on: Vec<bool>, shows: bool }
+
+/// One list for several nodes. One alone has its own.
+priv fn join_nodes(groups: [NodePieces], pieces: u64, take: |NodePieces| -> bool) -> Option<Vec<bool>> {
+    let all = Vec.filled<bool>(pieces, false)
+    let n = 0u64
+    for g in groups {
+        if !take(g) { continue }
+        n += 1u64
+        for i in 0u64..pieces { if g.on[i] { all[i] = true } }
+    }
+    if n > 1u64 { .Some(all) } else { .None }
+}
+
+/// `shown` tells the first 32 pieces that the placement shows. What it hides may be drawn by another
+/// that moves it.
+pub fn RayShares.new(model: RaySource, pieces: [bool], shown: u32) -> RayShares {
+    let groups: Vec<NodePieces> = []
+    for i in 0u64..model.pieces.len() {
+        if !pieces[i] { continue }
+        let node = model.pieces[i].node
+        let at = groups.find_index(|g| g.node == node) ?? groups.len()
+        if at == groups.len() { groups.push(NodePieces { node, on: Vec.filled<bool>(pieces.len(), false), shows: true }) }
+        groups[at].on[i] = true
+        if i < 32u64 && shown & (1u32 << i.to_u32()) == 0u32 { groups[at].shows = false }
+    }
+    // Those without a node come first.
+    groups.sort_by(|a, b| node_rank(a.node).cmp(node_rank(b.node)))
+    let still_of = |g: NodePieces| -> bool { g.shows && (if g.node is .Some(n) { !model.moved[n.to_u64()] } else { true }) }
+    let whole = join_nodes(groups, pieces.len(), |g| g.shows)
+    let still = join_nodes(groups, pieces.len(), |g| still_of(g))
+    let own: Vec<Vec<bool>> = []
+    let spare: Vec<Vec<bool>> = []
+    for g in groups { if still_of(g) { spare.push(g.on.clone()) } else { own.push(g.on.clone()) } }
+    if still is .None {
+        own.append_move(spare)
+        return RayShares { whole, still, own, spare: [] }
+    }
+    RayShares { whole: if whole == still { .None } else { whole }, still, own, spare }
+}
+
+@inline priv fn node_rank(node: Option<u32>) -> u64 { if node is .Some(n) { n.to_u64() + 1u64 } else { 0u64 } }
+
+/// The transposed inverse of a matrix as it turns normals. Every step is that of the renderer in
+/// Rust, as the last bit of a normal can decide which way a face turns.
+priv fn normal_turn(m: pe_math.Mat4) -> pe_math.Mat3 {
+    let (m00, m01, m02, m03) = (m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w)
+    let (m10, m11, m12, m13) = (m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w)
+    let (m20, m21, m22, m23) = (m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w)
+    let (m30, m31, m32, m33) = (m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w)
+    let (c00, c02, c03) = (m22 * m33 - m32 * m23, m12 * m33 - m32 * m13, m12 * m23 - m22 * m13)
+    let (c04, c06, c07) = (m21 * m33 - m31 * m23, m11 * m33 - m31 * m13, m11 * m23 - m21 * m13)
+    let (c08, c10, c11) = (m21 * m32 - m31 * m22, m11 * m32 - m31 * m12, m11 * m22 - m21 * m12)
+    let (c12, c14, c15) = (m20 * m33 - m30 * m23, m10 * m33 - m30 * m13, m10 * m23 - m20 * m13)
+    let (c16, c18, c19) = (m20 * m32 - m30 * m22, m10 * m32 - m30 * m12, m10 * m22 - m20 * m12)
+    let (c20, c22, c23) = (m20 * m31 - m30 * m21, m10 * m31 - m30 * m11, m10 * m21 - m20 * m11)
+    let x = pe_math.vec3(m11 * c00 - m12 * c04 + m13 * c08, -(m01 * c00 - m02 * c04 + m03 * c08), m01 * c02 - m02 * c06 + m03 * c10)
+    let y = pe_math.vec3(-(m10 * c00 - m12 * c12 + m13 * c16), m00 * c00 - m02 * c12 + m03 * c16, -(m00 * c02 - m02 * c14 + m03 * c18))
+    let z = pe_math.vec3(m10 * c04 - m11 * c12 + m13 * c20, -(m00 * c04 - m01 * c12 + m03 * c20), m00 * c06 - m01 * c14 + m03 * c22)
+    let wx = -(m10 * c08 - m11 * c16 + m12 * c20)
+    let r = 1.0f32 / (m00 * x.x + m01 * y.x + m02 * z.x + m03 * wx)
+    pe_math.Mat3.from_cols(pe_math.vec3(x.x * r, y.x * r, z.x * r), pe_math.vec3(x.y * r, y.y * r, z.y * r), pe_math.vec3(x.z * r, y.z * r, z.z * r))
+}
+
+@inline priv fn normal_of(n: [i8; 4]) -> pe_math.Vec3 { pe_math.vec3(n[0u64].to_f32(), n[1u64].to_f32(), n[2u64].to_f32()) }
+
+/// The glow of a surface as a multiple of its albedo.
+@inline pub fn ray_emission(glow: pe_math.Vec3, albedo: pe_math.Vec3) -> f32 {
+    let most = glow.max_element()
+    if most > 0.0f32 { most / pe_math.f32_max(albedo.max_element(), 0.02f32) } else { 0.0f32 }
+}
+
+/// Whether the chosen pieces lie on several nodes, so that they have to stand as at rest.
+priv fn RaySource.on_several_nodes(m: RaySource, pieces: [bool]) -> bool {
+    let first: Option<Option<u32>> = .None
+    for i in 0u64..m.pieces.len() {
+        if !pieces[i] { continue }
+        let node = m.pieces[i].node
+        if first is .Some(f) { if f != node { return true } } else { first = .Some(node) }
+    }
+    false
+}
+
+/// The triangles of the chosen pieces in the space of the model, from the stream that holds its
+/// coarse geometry. An imported piece brings its own material. The albedo of a shape is its vertex
+/// colour, which the placement tints. `coarse` replaces the drawn triangles of the pieces that it
+/// covers. Pieces of one node stay in its space, see `RayShares`.
+pub fn model_rays(model: RaySource, stream: VisualStream, pieces: [bool], imported: bool, coarse: Option<view RayCoarse>) -> Vec<RayTriangle> {
+    let out: Vec<RayTriangle> = []
+    let at_rest = model.on_several_nodes(pieces)
+    let points: Vec<[pe_math.Vec3; 3]> = []
+    let normals: Vec<pe_math.Vec3> = []
+    for k in 0u64..model.pieces.len() {
+        if !pieces[k] { continue }
+        let .Some(run) = model.run(k, stream, coarse) else { continue }
+        let n = run.triangles()
+        points.clear()
+        points.reserve(n)
+        normals.clear()
+        normals.reserve(n)
+        for t in 0u64..n {
+            let v = run.corners(stream, t)
+            points.push([
+                pe_math.Vec3.from_array(stream.vertices[v[0u64]].pos)
+                pe_math.Vec3.from_array(stream.vertices[v[1u64]].pos)
+                pe_math.Vec3.from_array(stream.vertices[v[2u64]].pos)
+            ])
+            normals.push(
+                pe_math.Vec3.zero().add(normal_of(stream.vertices[v[0u64]].normal))
+                    .add(normal_of(stream.vertices[v[1u64]].normal))
+                    .add(normal_of(stream.vertices[v[2u64]].normal)),
+            )
+        }
+        if at_rest {
+            if model.pieces[k].node is .Some(node) {
+                let place = model.rest[node.to_u64()]
+                let turn = normal_turn(place)
+                for t in 0u64..n {
+                    let p = points[t]
+                    points[t] = [place.transform_point3(p[0u64]), place.transform_point3(p[1u64]), place.transform_point3(p[2u64])]
+                    normals[t] = turn.mul_vec3(normals[t])
+                }
+            }
+        }
+        let m = model.pieces[k].coarse_material()
+        // Ground made of meshes is a sheet with solid ground below it.
+        let whole = !(m.vertex_layers is .None) || run.solid == .Some(true)
+        let solid = if whole { [] } else { ray_solids(points, normals) }
+        let base = pe_math.vec3(m.color[0u64], m.color[1u64], m.color[2u64]).scale(1.0f32 - m.metallic * 0.25f32)
+        let glow = pe_math.Vec3.from_array(m.glow).mul(pe_math.Vec3.from_array(m.emissive_average ?? [1.0f32; 3]))
+        out.reserve(n)
+        for t in 0u64..n {
+            let v = run.corners(stream, t)
+            let sum = pe_math.Vec3.zero()
+            for i in v {
+                let c = stream.vertices[i].color
+                sum = sum.add(if imported { m.at_vertex(c) } else { ray_vertex_color(c) })
+            }
+            let mean = sum.div(pe_math.Vec3.splat(3.0f32))
+            let albedo = if imported { mean.mul(base) } else { mean }
+            let emission = if imported { ray_emission(glow, albedo) } else { 0.0f32 }
+            out.push(RayTriangle { points: points[t], albedo, emission, two_sided: !whole && !solid[t] }.facing(normals[t]))
+        }
+    }
+    out
+}
+
+/// Classes of fixed scenery that hold still and stop light. Foliage, cloth that waves, glass, team
+/// colours and decals do not.
+priv fn solid_class(class: u8) -> bool {
+    match class {
+        MAT_BASE | MAT_GROUND | MAT_ROCK | MAT_WOOD | MAT_METAL | MAT_FABRIC | MAT_BADGE | MAT_GLOW | MAT_SHINGLE | MAT_CLIFF | MAT_STANDARD | MAT_IMPORTED => true
+        _ => false
+    }
+}
+
+/// Fixed scenery that rays can see instead of its boxes, in the world.
+pub struct RayScenery {
+    pub triangles: Vec<RayTriangle>
+    /// Entities whose boxes the triangles replace
+    pub tags: Vec<u32>
+    /// Triangles left to the boxes for lack of room
+    pub refused: u64
+}
+
+priv struct SceneryEntity { id: u32, solid: bool, corners: Vec<[u32; 3]> }
+
+/// Every entity of the page that is always there whose coarse triangles are all solid, as long as
+/// they fit in `budget` rows with one instance.
+pub fn scenery_rays(g: Geometry, budget: u64) -> RayScenery {
+    let entities: Vec<SceneryEntity> = []
+    let known: std.Map<u32, u64> = std.Map.new<u32, u64>()
+    for c in g.clusters {
+        let id = c.coarse[2u64]
+        if id < 2000u32 || c.fine[2u64] & (SCENE_INSTANCE | SCENE_MOVEMENT) != 0u32 { continue }
+        let place = known.ensure(id, entities.len())
+        let at = known.values_view()[place]
+        if at == entities.len() { entities.push(SceneryEntity { id, solid: true, corners: [] }) }
+        if !entities[at].solid { continue }
+        let first = c.coarse[0u64].to_u64()
+        let end = first + c.coarse[1u64].to_u64()
+        if end > g.mesh.indices.len() {
+            entities[at].solid = false
+            continue
+        }
+        let i = first
+        while i + 3u64 <= end {
+            let k = [g.mesh.indices[i], g.mesh.indices[i + 1u64], g.mesh.indices[i + 2u64]]
+            for v in k { if v.to_u64() >= g.mesh.verts.len() || !solid_class(g.mesh.verts[v.to_u64()].finish[2u64]) { entities[at].solid = false } }
+            if !entities[at].solid { break }
+            entities[at].corners.push(k)
+            i += 3u64
+        }
+    }
+    entities.sort_unstable_by(|a, b| a.id.cmp(b.id))
+    let out = RayScenery { triangles: [], tags: [], refused: 0u64 }
+    for e in entities {
+        if !e.solid || e.corners.is_empty() { continue }
+        let points = Vec.with_capacity<[pe_math.Vec3; 3]>(e.corners.len())
+        let normals = Vec.with_capacity<pe_math.Vec3>(e.corners.len())
+        for k in e.corners {
+            let (a, b, c) = (k[0u64].to_u64(), k[1u64].to_u64(), k[2u64].to_u64())
+            points.push([
+                pe_math.Vec3.from_array(g.mesh.verts[a].pos)
+                pe_math.Vec3.from_array(g.mesh.verts[b].pos)
+                pe_math.Vec3.from_array(g.mesh.verts[c].pos)
+            ])
+            normals.push(
+                pe_math.Vec3.zero().add(normal_of(g.mesh.verts[a].normal)).add(normal_of(g.mesh.verts[b].normal)).add(normal_of(g.mesh.verts[c].normal)),
+            )
+        }
+        let solid = ray_solids(points, normals)
+        let before = out.triangles.len()
+        for t in 0u64..e.corners.len() {
+            let sum = pe_math.Vec3.zero()
+            for v in e.corners[t] { sum = sum.add(ray_vertex_color(g.mesh.verts[v.to_u64()].color)) }
+            let glow = g.mesh.verts[e.corners[t][0u64].to_u64()].finish[2u64] == MAT_GLOW
+            out.triangles.push(
+                RayTriangle {
+                    points: points[t], albedo: sum.div(pe_math.Vec3.splat(3.0f32))
+                    emission: if glow { 3.61f32 } else { 0.0f32 }, two_sided: !solid[t]
+                }.facing(normals[t]),
+            )
+        }
+        let rows = out.triangles.len()
+        if rows + 2u64 * rows / 3u64 + RAY_INSTANCE_ROWS > budget {
+            out.refused += rows - before
+            out.triangles.truncate(before)
+            continue
+        }
+        out.tags.push(e.id)
+    }
+    out
+}

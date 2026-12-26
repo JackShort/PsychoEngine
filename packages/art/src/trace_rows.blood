@@ -1,0 +1,639 @@
+/// Triangle trees for the rays of bounce light, reflections and lamp shadows.
+/// Port of `crates/art/src/trace.rs`.
+///
+/// The still and the rigid geometry of a level becomes two levels of boxes: a tree of triangles for
+/// each model, in the space of the model, and one tree of the placed models in the world. Both are
+/// read without a stack, depth first: every node holds the row that follows all it contains. A ray
+/// that misses a node jumps there, and one that enters it reads the next row. The rows have the 48
+/// bytes of the box proxies, so both lie in one buffer. `trace_walk.wgsl` reads them.
+///
+/// The boxes over the proxies themselves are not here, see `crates/art/src/trace/boxes.rs`.
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, `@deterministic`).
+namespace art
+
+/// The `OESceneNode` of the shaders. A node has its lowest corner and the row after it in `lo`, and
+/// its highest corner and its kind in `hi`. A triangle has a point and two edges, with the colour
+/// in the last numbers.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct RayRow {
+    pub lo: [f32; 4]
+    pub hi: [f32; 4]
+    pub last: [f32; 4]
+}
+
+pub const RAY_ROW_BYTES: u64 = 48u64
+/// Triangles that a tree keeps in one leaf.
+pub const RAY_LEAF_TRIANGLES: u64 = 4u64
+/// Deepest tree the builder makes. Deeper splits become leaves.
+priv const RAY_DEPTH: u32 = 48u32
+priv const RAY_BINS: u64 = 12u64
+
+pub fn RayRow.zero() -> RayRow { RayRow { lo: [0.0f32; 4], hi: [0.0f32; 4], last: [0.0f32; 4] } }
+
+@derive(Copy, Eq, Show)
+pub struct RayBox {
+    pub lo: pe_math.Vec3
+    pub hi: pe_math.Vec3
+}
+
+/// The box that holds nothing.
+@inline pub fn RayBox.empty() -> RayBox {
+    RayBox { lo: pe_math.Vec3.splat(std.f32.INFINITY), hi: pe_math.Vec3.splat(std.f32.NEG_INFINITY) }
+}
+
+pub fn RayBox.of(points: [pe_math.Vec3]) -> RayBox {
+    let b = RayBox.empty()
+    for p in points { b = b.with(p) }
+    b
+}
+
+@inline pub fn RayBox.with(b: RayBox, p: pe_math.Vec3) -> RayBox { RayBox { lo: b.lo.min(p), hi: b.hi.max(p) } }
+@inline pub fn RayBox.union(a: RayBox, b: RayBox) -> RayBox { RayBox { lo: a.lo.min(b.lo), hi: a.hi.max(b.hi) } }
+@inline pub fn RayBox.valid(b: RayBox) -> bool { b.lo.x <= b.hi.x && b.lo.y <= b.hi.y && b.lo.z <= b.hi.z }
+@inline pub fn RayBox.center(b: RayBox) -> pe_math.Vec3 { b.lo.add(b.hi).scale(0.5f32) }
+
+/// Half the surface, by which rays meet a box.
+@inline pub fn RayBox.area(b: RayBox) -> f32 {
+    if !b.valid() { return 0.0f32 }
+    let d = b.hi.sub(b.lo)
+    d.x * d.y + d.y * d.z + d.z * d.x
+}
+
+/// The box in the world around this one in the space of a model.
+@inline pub fn RayBox.transform(b: RayBox, m: pe_math.Mat4) -> RayBox {
+    let c = m.transform_point3(b.center())
+    let h = b.hi.sub(b.lo).scale(0.5f32)
+    let r = pe_math.vec3(
+        std.f32.abs(m.x_axis.x) * h.x + std.f32.abs(m.y_axis.x) * h.y + std.f32.abs(m.z_axis.x) * h.z,
+        std.f32.abs(m.x_axis.y) * h.x + std.f32.abs(m.y_axis.y) * h.y + std.f32.abs(m.z_axis.y) * h.z,
+        std.f32.abs(m.x_axis.z) * h.x + std.f32.abs(m.y_axis.z) * h.y + std.f32.abs(m.z_axis.z) * h.z,
+    )
+    RayBox { lo: c.sub(r), hi: c.add(r) }
+}
+
+/// A triangle whose points turn so that the cross product of its first two edges leads out.
+@derive(Copy, Eq, Show)
+pub struct RayTriangle {
+    pub points: [pe_math.Vec3; 3]
+    /// Linear, kept below one
+    pub albedo: pe_math.Vec3
+    /// Light that it gives, as a multiple of the albedo
+    pub emission: f32
+    /// An open surface, such as a plane, that has no inside. A ray that meets its back has not
+    /// entered a solid.
+    pub two_sided: bool
+}
+
+@inline pub fn RayTriangle.bounds(t: RayTriangle) -> RayBox { RayBox.empty().with(t.points[0u64]).with(t.points[1u64]).with(t.points[2u64]) }
+
+/// Turns the points so that the face agrees with a normal.
+pub fn RayTriangle.facing(t: RayTriangle, normal: pe_math.Vec3) -> RayTriangle {
+    let (a, b, c) = (t.points[0u64], t.points[1u64], t.points[2u64])
+    let turned = t
+    if b.sub(a).cross(c.sub(a)).dot(normal) < 0.0f32 { turned.points = [a, c, b] }
+    turned
+}
+
+/// Its row without the place: the glow in sixteenths with the red behind the point, the green and
+/// two for an open surface, and the blue.
+@inline pub fn RayRow.paint(mut row: RayRow, albedo: pe_math.Vec3, emission: f32, two_sided: bool) {
+    let k = albedo.max(pe_math.Vec3.zero()).min(pe_math.Vec3.splat(0.999f32))
+    let glow = pe_math.f32_min(std.f32.round(std.f32.max(emission, 0.0f32) * 16.0f32), 16383.0f32)
+    row.lo[3u64] = glow + k.x
+    row.hi[3u64] = k.y + (if two_sided { 1.0f32 } else { 0.0f32 })
+    row.last[3u64] = k.z
+}
+
+pub fn RayTriangle.row(t: RayTriangle) -> RayRow {
+    let a = t.points[0u64]
+    let e1 = t.points[1u64].sub(a)
+    let e2 = t.points[2u64].sub(a)
+    let row = RayRow {
+        lo: [a.x, a.y, a.z, 0.0f32]
+        hi: [e1.x, e1.y, e1.z, 0.0f32]
+        last: [e2.x, e2.y, e2.z, 0.0f32]
+    }
+    row.paint(t.albedo, t.emission, t.two_sided)
+    row
+}
+
+/// A node of a depth-first tree. A leaf, whose count is not zero, owns `order[first..first+count]`.
+/// `escape` is the node after all that it contains.
+@derive(Copy, Eq, Show)
+pub struct RayNode {
+    pub bounds: RayBox
+    pub first: u32
+    pub count: u32
+    pub escape: u32
+}
+
+/// A tree over boxes, and the order of the boxes that its leaves refer to.
+pub struct RayHierarchy {
+    pub nodes: Vec<RayNode>
+    pub order: Vec<u32>
+    /// Boxes looked at while it was made, which tells the work without a clock.
+    pub read: u64
+    priv centers: Vec<[f32; 3]>
+}
+
+pub fn RayHierarchy.new() -> RayHierarchy { RayHierarchy { nodes: [], order: [], read: 0u64, centers: [] } }
+
+/// Makes the tree over `items` with up to `leaf` of them in a leaf. It cuts where the surface of
+/// both halves times what they hold is the least, among eleven planes along each axis.
+pub fn RayHierarchy.build(mut h: RayHierarchy, items: [RayBox], leaf: u64) {
+    let n = items.len()
+    h.nodes.clear()
+    h.order.clear()
+    h.centers.clear()
+    h.read = 0u64
+    h.nodes.reserve(std.num.max(n, 1u64) * 2u64)
+    h.order.reserve(n)
+    h.centers.reserve(n)
+    for i in 0u64..n {
+        h.order.push(i.to_u32())
+        let c = items[i].center()
+        h.centers.push([c.x, c.y, c.z])
+    }
+    if n > 0u64 { split_rays(mut h, items, 0u64, n, std.num.max(leaf, 1u64), 0u32) }
+}
+
+priv fn split_rays(mut h: RayHierarchy, items: [RayBox], from: u64, to: u64, leaf: u64, depth: u32) {
+    let bounds = RayBox.empty()
+    for i in h.order[from..to] { bounds = bounds.union(items[i.to_u64()]) }
+    let n = to - from
+    h.read += n
+    let at = h.nodes.len()
+    h.nodes.push(RayNode { bounds, first: from.to_u32(), count: 0u32, escape: 0u32 })
+    let cut = if n <= 1u64 || depth >= RAY_DEPTH { 0u64 } else { partition_rays(mut h, items, from, to, bounds, leaf) }
+    if cut == 0u64 {
+        h.nodes[at].count = n.to_u32()
+    } else {
+        split_rays(mut h, items, from, from + cut, leaf, depth + 1u32)
+        split_rays(mut h, items, from + cut, to, leaf, depth + 1u32)
+    }
+    h.nodes[at].escape = h.nodes.len().to_u32()
+}
+
+@derive(Copy)
+priv struct RayBin { bounds: RayBox, count: u64 }
+
+@inline priv fn ray_bin(center: f32, lo: f32, scale: f32) -> u64 { std.num.min(((center - lo) * scale).to_u64(), RAY_BINS - 1u64) }
+
+/// How many items go to the left after they are sorted in place, or zero for a leaf.
+priv fn partition_rays(mut h: RayHierarchy, items: [RayBox], from: u64, to: u64, bounds: RayBox, leaf: u64) -> u64 {
+    let n = to - from
+    let spread = RayBox.empty()
+    for i in h.order[from..to] {
+        let c = h.centers[i.to_u64()]
+        spread = spread.with(pe_math.vec3(c[0u64], c[1u64], c[2u64]))
+    }
+    h.read += n
+    let low = spread.lo.to_array()
+    let extent = spread.hi.sub(spread.lo).to_array()
+    let (best, best_axis, best_plane) = (std.f32.INFINITY, 0u64, 0u64)
+    for axis in 0u64..3u64 {
+        if extent[axis] <= 1e-9f32 { continue }
+        let none = RayBin { bounds: RayBox.empty(), count: 0u64 }
+        let bins = [none; 12]
+        let scale = RAY_BINS.to_f32() / extent[axis]
+        for i in h.order[from..to] {
+            let k = ray_bin(h.centers[i.to_u64()][axis], low[axis], scale)
+            bins[k].bounds = bins[k].bounds.union(items[i.to_u64()])
+            bins[k].count += 1u64
+        }
+        h.read += n
+        // Sweep from the right, then weigh each plane from the left.
+        let areas = [0.0f32; 12]
+        let counts = [0u64; 12]
+        let sum = none
+        for back in 1u64..RAY_BINS {
+            let k = RAY_BINS - back
+            sum = RayBin { bounds: sum.bounds.union(bins[k].bounds), count: sum.count + bins[k].count }
+            areas[k] = sum.bounds.area()
+            counts[k] = sum.count
+        }
+        let left = none
+        for k in 1u64..RAY_BINS {
+            left = RayBin { bounds: left.bounds.union(bins[k - 1u64].bounds), count: left.count + bins[k - 1u64].count }
+            if left.count == 0u64 || counts[k] == 0u64 { continue }
+            let cost = left.bounds.area() * left.count.to_f32() + areas[k] * counts[k].to_f32()
+            if cost < best {
+                best = cost
+                best_axis = axis
+                best_plane = k
+            }
+        }
+    }
+    // A node costs as much as two triangles. Leaves fill up, which keeps the rows near 1.5 for each
+    // triangle.
+    let cost = 2.0f32 + best / pe_math.f32_max(bounds.area(), 1e-12f32)
+    if n <= leaf && cost >= n.to_f32() { return 0u64 }
+    if std.f32.is_finite(best) {
+        let scale = RAY_BINS.to_f32() / extent[best_axis]
+        let a = from
+        for j in from..to {
+            let i = h.order[j]
+            if ray_bin(h.centers[i.to_u64()][best_axis], low[best_axis], scale) < best_plane {
+                h.order[j] = h.order[a]
+                h.order[a] = i
+                a += 1u64
+            }
+        }
+        if a > from && a < to { return a - from }
+    }
+    // All centres coincide. Cut the list in two if it must be cut.
+    if n > leaf { n / 2u64 } else { 0u64 }
+}
+
+/// The row of each node and behind them the number of all rows, where a leaf has `each` rows for
+/// each item after its own.
+priv fn number_rows(nodes: [RayNode], each: u32, mut start: Vec<u32>) {
+    start.clear()
+    start.reserve(nodes.len() + 1u64)
+    let at = 0u32
+    for i in 0u64..nodes.len() {
+        start.push(at)
+        at += 1u32 + nodes[i].count * each
+    }
+    start.push(at)
+}
+
+@inline priv fn node_row(b: RayBox, escape: u32, kind: f32) -> RayRow {
+    RayRow { lo: [b.lo.x, b.lo.y, b.lo.z, escape.to_f32()], hi: [b.hi.x, b.hi.y, b.hi.z, kind], last: [0.0f32; 4] }
+}
+
+/// The tree of one model. Its rows count from its own first one.
+pub struct RayModel {
+    pub rows: Vec<RayRow>
+    pub triangles: u64
+}
+
+priv fn boxes_of(triangles: [RayTriangle]) -> Vec<RayBox> {
+    let out = Vec.with_capacity<RayBox>(triangles.len())
+    for i in 0u64..triangles.len() { out.push(triangles[i].bounds()) }
+    out
+}
+
+pub fn RayModel.build(triangles: [RayTriangle]) -> RayModel {
+    let items = boxes_of(triangles)
+    let h = RayHierarchy.new()
+    h.build(items, RAY_LEAF_TRIANGLES)
+    rows_of_model(triangles, h.nodes, h.order)
+}
+
+/// The shape of the tree that `build` makes, to ship in a package. None for no triangles, for more
+/// than `RAY_PLAN_TRIANGLES` and for a leaf of more than 255.
+pub fn RayModel.plan(triangles: [RayTriangle]) -> Option<RayPlan> {
+    if triangles.is_empty() || triangles.len() > RAY_PLAN_TRIANGLES { return .None }
+    let items = boxes_of(triangles)
+    let h = RayHierarchy.new()
+    h.build(items, RAY_LEAF_TRIANGLES)
+    let shape = Vec.with_capacity<u8>(h.nodes.len())
+    for i in 0u64..h.nodes.len() {
+        if h.nodes[i].count > 255u32 { return .None }
+        shape.push(h.nodes[i].count.to_u8())
+    }
+    .Some(RayPlan { shape, order: std.mem.take(mut h.order) })
+}
+
+/// The tree of a cooked shape over these triangles, made in one pass. The boxes come from the
+/// triangles, so it is the tree of `build` for those that it was cooked from, and still right for
+/// any others. None if the plan does not describe them.
+pub fn RayModel.with_plan(triangles: [RayTriangle], plan: RayPlan) -> Option<RayModel> {
+    let n = triangles.len()
+    if n == 0u64 || plan.order.len() != n { return .None }
+    let seen = Vec.filled<bool>(n, false)
+    for i in plan.order {
+        if i.to_u64() >= n || seen[i.to_u64()] { return .None }
+        seen[i.to_u64()] = true
+    }
+    let fit = ray_fitting(plan.shape.len())
+    let _ = fit_ray_node(mut fit, plan, triangles, 0u32)?
+    if fit.at != plan.shape.len() || fit.first != n { return .None }
+    .Some(rows_of_model(triangles, fit.nodes, plan.order))
+}
+
+/// The nodes of a cooked shape as they get their boxes again.
+priv struct RayFitting { nodes: Vec<RayNode>, at: u64, first: u64, read: u64 }
+
+priv fn ray_fitting(nodes: u64) -> RayFitting {
+    RayFitting { nodes: Vec.with_capacity<RayNode>(nodes), at: 0u64, first: 0u64, read: 0u64 }
+}
+
+/// Reads the next node with all it contains. The box of a leaf comes from its triangles and that
+/// of any other from the two below it.
+priv fn fit_ray_node(mut f: RayFitting, plan: RayPlan, triangles: [RayTriangle], depth: u32) -> Option<RayBox> {
+    if depth > RAY_DEPTH || f.at >= plan.shape.len() { return .None }
+    let count = plan.shape[f.at].to_u64()
+    f.at += 1u64
+    let index = f.nodes.len()
+    let bounds = RayBox.empty()
+    f.nodes.push(RayNode { bounds, first: f.first.to_u32(), count: count.to_u32(), escape: 0u32 })
+    if count > 0u64 {
+        let end = f.first + count
+        if end > plan.order.len() { return .None }
+        for i in plan.order[f.first..end] { bounds = bounds.union(triangles[i.to_u64()].bounds()) }
+        f.read += count
+        f.first = end
+    } else {
+        let left = fit_ray_node(mut f, plan, triangles, depth + 1u32)?
+        bounds = left.union(fit_ray_node(mut f, plan, triangles, depth + 1u32)?)
+    }
+    f.nodes[index].bounds = bounds
+    f.nodes[index].escape = f.nodes.len().to_u32()
+    .Some(bounds)
+}
+
+/// A node has kind zero, and a leaf the number of its triangles.
+priv fn rows_of_model(triangles: [RayTriangle], nodes: [RayNode], order: [u32]) -> RayModel {
+    let start: Vec<u32> = []
+    number_rows(nodes, 1u32, mut start)
+    let rows = Vec.with_capacity<RayRow>(start[nodes.len()].to_u64())
+    for k in 0u64..nodes.len() {
+        let n = nodes[k]
+        rows.push(node_row(n.bounds, start[n.escape.to_u64()], n.count.to_f32()))
+        for i in order[n.first.to_u64()..(n.first + n.count).to_u64()] { rows.push(triangles[i.to_u64()].row()) }
+    }
+    RayModel { rows, triangles: triangles.len() }
+}
+
+pub fn RayModel.bounds(m: RayModel) -> RayBox {
+    if m.rows.is_empty() { return RayBox.empty() }
+    let r = m.rows[0u64]
+    RayBox { lo: pe_math.vec3(r.lo[0u64], r.lo[1u64], r.lo[2u64]), hi: pe_math.vec3(r.hi[0u64], r.hi[1u64], r.hi[2u64]) }
+}
+
+/// Moves the tree of a model whose rows go from `first` to the end by `offset` rows.
+pub fn rebase_rays(mut rows: Vec<RayRow>, first: u64, offset: u32) {
+    let i = first
+    while i < rows.len() {
+        rows[i].lo[3u64] += offset.to_f32()
+        i += 1u64 + rows[i].hi[3u64].to_u64()
+    }
+}
+
+/// Most triangles of a model whose shape a package holds.
+pub const RAY_PLAN_TRIANGLES: u64 = 524_288u64
+
+/// The shape of a tree without its boxes: for each node depth first, zero or the count of a leaf,
+/// and the triangles in the order of the leaves.
+@derive(Eq, Show)
+pub struct RayPlan {
+    pub shape: Vec<u8>
+    pub order: Vec<u32>
+}
+
+/// As a manifest holds it, with the bytes as text. Numbers of triangles have two bytes in models of
+/// up to 65,536 of them and else four.
+pub fn RayPlan.to_json(p: RayPlan) -> str {
+    let wide = p.order.len() > 65536u64
+    for i in p.order { wide = wide || i > 65535u32 }
+    let bytes = Vec.with_capacity<u8>(p.shape.len() + p.order.len() * (if wide { 4u64 } else { 2u64 }))
+    bytes.append_copy(p.shape)
+    for i in p.order { if wide { bytes.push_u32_le(i) } else { bytes.push_u16_le(i.to_u16()) } }
+    "{\"nodes\":${p.shape.len()},\"triangles\":${p.order.len()},\"tree\":\"${std.enc.base64_str(bytes, .Standard)}\"}"
+}
+
+/// None for text that disagrees with its sizes.
+pub fn RayPlan.from_json(v: std.json.Value) -> Option<RayPlan> {
+    let nodes = v.get_view("nodes")?.as_u64()?
+    let n = v.get_view("triangles")?.as_u64()?
+    // With a triangle in every leaf there are fewer than twice as many nodes.
+    if n == 0u64 || n > RAY_PLAN_TRIANGLES || nodes >= 2u64 * n { return .None }
+    let .Some(.Str { value }) = v.get_view("tree") else { return .None }
+    let bytes = std.enc.base64_decode_vec(value, .Standard) catch { std.Malformed { .. } => return .None }
+    let narrow = n <= 65536u64 && bytes.len() == nodes + 2u64 * n
+    if !narrow && bytes.len() != nodes + 4u64 * n { return .None }
+    let shape = Vec.with_capacity<u8>(nodes)
+    shape.push_bytes(bytes[0u64..nodes])
+    let order = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        order.push(if narrow { std.bytes.load_u16_le(bytes, nodes + 2u64 * i).to_u32() } else { std.bytes.load_u32_le(bytes, nodes + 4u64 * i) })
+    }
+    .Some(RayPlan { shape, order })
+}
+
+/// A placed model, whose tree goes from the row `model` up to `end`.
+@derive(Copy, Eq, Show)
+pub struct RayPlacement {
+    pub world: pe_math.Mat4
+    pub bounds: RayBox
+    pub model: u32
+    pub end: u32
+    pub tint: pe_math.Vec3
+    pub emission: f32
+    pub tag: u32
+}
+
+/// The tree of all placed models. Placements can move in it without a new one.
+pub struct RayInstances {
+    /// A leaf has kind one. Its placement follows it in two rows: the inverse of its matrix, and
+    /// its tint, its glow and where its tree lies.
+    pub rows: Vec<RayRow>
+    /// The row where they begin
+    pub base: u32
+    priv tree: RayHierarchy
+    priv items: Vec<RayBox>
+    /// The first row of each node
+    priv start: Vec<u32>
+    /// The node of each placement
+    priv leaf: Vec<u32>
+    /// The surface of all boxes when the tree was built
+    priv built: f32
+}
+
+/// How much more surface the boxes may get before a new tree pays.
+priv const RAY_LOOSE: f32 = 1.3f32
+
+pub fn RayInstances.new() -> RayInstances {
+    RayInstances { rows: [], base: 0u32, tree: RayHierarchy.new(), items: [], start: [], leaf: [], built: 0.0f32 }
+}
+
+/// Builds the tree anew in the same memory.
+pub fn RayInstances.plant(mut t: RayInstances, placements: [RayPlacement], base: u32) {
+    let n = placements.len()
+    t.base = base
+    t.items.clear()
+    t.items.reserve(n)
+    t.leaf.clear()
+    t.leaf.reserve(n)
+    for i in 0u64..n {
+        t.items.push(placements[i].bounds)
+        t.leaf.push(0u32)
+    }
+    t.tree.build(t.items, 1u64)
+    number_rows(t.tree.nodes, 2u32, mut t.start)
+    t.rows.clear()
+    t.rows.reserve(t.start[t.tree.nodes.len()].to_u64())
+    t.built = 0.0f32
+    for i in 0u64..t.tree.nodes.len() {
+        let node = t.tree.nodes[i]
+        t.built += node.bounds.area()
+        let escape = base + t.start[node.escape.to_u64()]
+        t.rows.push(node_row(node.bounds, escape, if node.count == 0u32 { 0.0f32 } else { 1.0f32 }))
+        if node.count == 0u32 { continue }
+        let item = t.tree.order[node.first.to_u64()].to_u64()
+        t.leaf[item] = i.to_u32()
+        t.rows.push(inverse_row(placements[item].world))
+        t.rows.push(placements[item].look_row())
+    }
+}
+
+/// Says where a placement is. `fit` has to follow.
+@inline pub fn RayInstances.put(mut t: RayInstances, item: u64, p: RayPlacement) {
+    let node = t.leaf[item].to_u64()
+    t.tree.nodes[node].bounds = p.bounds
+    let at = t.start[node].to_u64()
+    t.rows[at + 1u64] = inverse_row(p.world)
+    t.rows[at + 2u64] = p.look_row()
+}
+
+/// Fits all boxes to what they hold. False if placements went so far that large boxes make the tree
+/// a bad one.
+pub fn RayInstances.fit(mut t: RayInstances) -> bool {
+    let all = 0.0f32
+    // What a node contains comes after it.
+    let i = t.tree.nodes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let node = t.tree.nodes[i]
+        let b = node.bounds
+        if node.count == 0u32 {
+            let left = t.tree.nodes[i + 1u64]
+            b = left.bounds.union(t.tree.nodes[left.escape.to_u64()].bounds)
+            t.tree.nodes[i].bounds = b
+        }
+        let at = t.start[i].to_u64()
+        let (escape, kind) = (t.rows[at].lo[3u64], t.rows[at].hi[3u64])
+        t.rows[at].lo = [b.lo.x, b.lo.y, b.lo.z, escape]
+        t.rows[at].hi = [b.hi.x, b.hi.y, b.hi.z, kind]
+        all += b.area()
+    }
+    all <= t.built * RAY_LOOSE
+}
+
+/// Three rows of the matrix that leads from the world into the model.
+@inline priv fn inverse_row(world: pe_math.Mat4) -> RayRow {
+    let v = pe_math.Mat3.from_cols(
+        pe_math.vec3(world.x_axis.x, world.x_axis.y, world.x_axis.z),
+        pe_math.vec3(world.y_axis.x, world.y_axis.y, world.y_axis.z),
+        pe_math.vec3(world.z_axis.x, world.z_axis.y, world.z_axis.z),
+    ).inverse()
+    let t = v.mul_vec3(pe_math.vec3(world.w_axis.x, world.w_axis.y, world.w_axis.z)).neg()
+    RayRow {
+        lo: [v.x_axis.x, v.y_axis.x, v.z_axis.x, t.x]
+        hi: [v.x_axis.y, v.y_axis.y, v.z_axis.y, t.y]
+        last: [v.x_axis.z, v.y_axis.z, v.z_axis.z, t.z]
+    }
+}
+
+@inline priv fn RayPlacement.look_row(p: RayPlacement) -> RayRow {
+    RayRow {
+        lo: [p.tint.x, p.tint.y, p.tint.z, p.emission]
+        hi: [p.model.to_f32(), p.end.to_f32(), 0.0f32, p.tag.to_f32()]
+        last: [0.0f32; 4]
+    }
+}
+
+/// What a ray meets first. It mirrors `mesh_trace` in the shaders.
+@derive(Copy, Eq, Show)
+pub struct RayHit {
+    pub t: f32
+    /// In the world, towards the ray
+    pub normal: pe_math.Vec3
+    pub albedo: pe_math.Vec3
+    pub emission: f32
+    /// Whether the ray met the outside of a closed surface, or any open one
+    pub front: bool
+    pub tag: u32
+}
+
+@inline priv fn ray_slab(r: RayRow, o: pe_math.Vec3, inv: pe_math.Vec3) -> (f32, f32) {
+    let a = pe_math.vec3(r.lo[0u64], r.lo[1u64], r.lo[2u64]).sub(o).mul(inv)
+    let b = pe_math.vec3(r.hi[0u64], r.hi[1u64], r.hi[2u64]).sub(o).mul(inv)
+    (a.min(b).max_element(), a.max(b).min_element())
+}
+
+@inline priv fn ray_inverse(d: pe_math.Vec3) -> pe_math.Vec3 {
+    let least = 1e-12f32
+    pe_math.vec3(
+        1.0f32 / (if std.f32.abs(d.x) > least { d.x } else { least }),
+        1.0f32 / (if std.f32.abs(d.y) > least { d.y } else { least }),
+        1.0f32 / (if std.f32.abs(d.z) > least { d.z } else { least }),
+    )
+}
+
+/// The nearest hit along `o + t d` with `t` between `tmin` and `tmax`. The tree of the placements
+/// goes from the row `first` up to `end`. The tests have the order of the shader.
+pub fn trace_rays(rows: [RayRow], first: u64, end: u64, o: pe_math.Vec3, d: pe_math.Vec3, tmin: f32, tmax: f32) -> Option<RayHit> {
+    let inv = ray_inverse(d)
+    let best: Option<RayHit> = .None
+    let reach = tmax
+    let i = first
+    while i < end {
+        let node = rows[i]
+        let (near, far) = ray_slab(node, o, inv)
+        if near > reach || far < pe_math.f32_max(near, 0.0f32) {
+            i = node.lo[3u64].to_u64()
+            continue
+        }
+        if node.hi[3u64] == 0.0f32 {
+            i += 1u64
+            continue
+        }
+        let m = rows[i + 1u64]
+        let info = rows[i + 2u64]
+        let r0 = pe_math.vec3(m.lo[0u64], m.lo[1u64], m.lo[2u64])
+        let r1 = pe_math.vec3(m.hi[0u64], m.hi[1u64], m.hi[2u64])
+        let r2 = pe_math.vec3(m.last[0u64], m.last[1u64], m.last[2u64])
+        let lo = pe_math.vec3(r0.dot(o) + m.lo[3u64], r1.dot(o) + m.hi[3u64], r2.dot(o) + m.last[3u64])
+        let ld = pe_math.vec3(r0.dot(d), r1.dot(d), r2.dot(d))
+        let linv = ray_inverse(ld)
+        let j = info.hi[0u64].to_u64()
+        let stop = info.hi[1u64].to_u64()
+        while j < stop {
+            let n = rows[j]
+            let (near, far) = ray_slab(n, lo, linv)
+            if near > reach || far < pe_math.f32_max(near, 0.0f32) {
+                j = n.lo[3u64].to_u64()
+                continue
+            }
+            let count = n.hi[3u64].to_u64()
+            for k in j + 1u64..j + 1u64 + count {
+                let t = rows[k]
+                let e1 = pe_math.vec3(t.hi[0u64], t.hi[1u64], t.hi[2u64])
+                let e2 = pe_math.vec3(t.last[0u64], t.last[1u64], t.last[2u64])
+                let pv = ld.cross(e2)
+                let det = e1.dot(pv)
+                if std.f32.abs(det) < 1e-14f32 { continue }
+                let id = 1.0f32 / det
+                let tv = lo.sub(pe_math.vec3(t.lo[0u64], t.lo[1u64], t.lo[2u64]))
+                let u = tv.dot(pv) * id
+                if !(u >= 0.0f32 && u <= 1.0f32) { continue }
+                let qv = tv.cross(e1)
+                let v = ld.dot(qv) * id
+                if v < 0.0f32 || u + v > 1.0f32 { continue }
+                let hit = e2.dot(qv) * id
+                if hit <= tmin || hit >= reach { continue }
+                reach = hit
+                let local = e1.cross(e2)
+                let world = r0.scale(local.x).add(r1.scale(local.y)).add(r2.scale(local.z)).normalize_or_zero()
+                best = .Some(RayHit {
+                    t: hit
+                    normal: if det > 0.0f32 { world } else { world.neg() }
+                    albedo: pe_math.vec3(std.f32.fract(t.lo[3u64]), std.f32.fract(t.hi[3u64]), t.last[3u64])
+                        .mul(pe_math.vec3(info.lo[0u64], info.lo[1u64], info.lo[2u64]))
+                    emission: std.f32.floor(t.lo[3u64]) / 16.0f32 + info.lo[3u64]
+                    front: det > 0.0f32 || t.hi[3u64] >= 1.0f32
+                    tag: info.hi[3u64].to_u32()
+                })
+            }
+            j = if count == 0u64 { j + 1u64 } else { n.lo[3u64].to_u64() }
+        }
+        i = node.lo[3u64].to_u64()
+    }
+    best
+}

@@ -1,0 +1,317 @@
+/// The tests of `crates/art/src/trace.rs`. `trace_shapes_tests.blood` compares rows with those of Rust.
+namespace art
+
+priv fn v3(x: f32, y: f32, z: f32) -> pe_math.Vec3 { pe_math.vec3(x, y, z) }
+
+priv fn ray_cube(center: pe_math.Vec3, half: f32, albedo: pe_math.Vec3) -> Vec<RayTriangle> {
+    let out: Vec<RayTriangle> = []
+    for axis in 0u64..3u64 {
+        for sign in [-1.0f32, 1.0f32] {
+            let (to, along) = ([0.0f32; 3], [0.0f32; 3])
+            to[axis] = sign
+            along[(axis + 1u64) % 3u64] = 1.0f32
+            let n = pe_math.Vec3.from_array(to)
+            let u = pe_math.Vec3.from_array(along)
+            let v = n.cross(u).scale(half)
+            let u = u.scale(half)
+            let c = center.add(n.scale(half))
+            let q = [c.sub(u).sub(v), c.add(u).sub(v), c.add(u).add(v), c.sub(u).add(v)]
+            for points in [[q[0u64], q[1u64], q[2u64]], [q[0u64], q[2u64], q[3u64]]] {
+                out.push(RayTriangle { points, albedo, emission: 0.0f32, two_sided: false }.facing(n))
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct SetDown { world: pe_math.Mat4, tint: pe_math.Vec3 }
+
+/// The rows of one model placed several times, with the tree of the placements first and its rows.
+priv fn set_down(m: RayModel, places: [SetDown]) -> (Vec<RayRow>, u64) {
+    let gap = 4u64 * places.len() - 1u64 + 64u64
+    let end = gap + m.rows.len()
+    let placements: Vec<RayPlacement> = [
+        RayPlacement {
+            world: places[i].world, bounds: m.bounds().transform(places[i].world)
+            model: gap.to_u32(), end: end.to_u32(), tint: places[i].tint, emission: 0.0f32, tag: 7u32
+        }
+        for i in 0u64..places.len()
+    ]
+    let top = RayInstances.new()
+    top.plant(placements, 0u32)
+    let tree = top.rows.len()
+    let rows = std.mem.take(mut top.rows)
+    while rows.len() < gap { rows.push(RayRow.zero()) }
+    rows.append_copy(m.rows)
+    rebase_rays(mut rows, gap, gap.to_u32())
+    (rows, tree)
+}
+
+priv fn stands(world: pe_math.Mat4) -> SetDown { SetDown { world, tint: pe_math.Vec3.one() } }
+
+priv fn any_way(mut d: pe_math.Dice) -> pe_math.Vec3 {
+    vec3_normalize_or(v3(d.f(-1.0f32, 1.0f32), d.f(-1.0f32, 1.0f32), d.f(-1.0f32, 1.0f32)), pe_math.Vec3.unit_x())
+}
+
+test "escapes close every subtree" {
+    let d = pe_math.Dice.new(9u32)
+    let items: Vec<RayBox> = []
+    for _ in 0u64..500u64 {
+        let lo = v3(d.f(-20.0f32, 20.0f32), d.f(-3.0f32, 3.0f32), d.f(-20.0f32, 20.0f32))
+        items.push(RayBox { lo, hi: lo.add(v3(d.f(0.0f32, 1.0f32), d.f(0.0f32, 1.0f32), d.f(0.0f32, 1.0f32))) })
+    }
+    let h = RayHierarchy.new()
+    h.build(items, 4u64)
+    let seen = Vec.filled<bool>(items.len(), false)
+    for i in 0u64..h.nodes.len() {
+        let n = h.nodes[i]
+        assert n.escape.to_u64() > i && n.escape.to_u64() <= h.nodes.len()
+        if n.count == 0u32 { continue }
+        assert n.count <= 4u32 && n.escape.to_u64() == i + 1u64
+        for k in h.order[n.first.to_u64()..(n.first + n.count).to_u64()] {
+            assert !seen[k.to_u64()]
+            seen[k.to_u64()] = true
+            assert n.bounds.union(items[k.to_u64()]) == n.bounds
+        }
+    }
+    assert !seen.contains(false)
+    assert h.nodes[0u64].escape.to_u64() == h.nodes.len()
+}
+
+/// The nearest hit of all triangles in the world, without any tree.
+priv fn nearest_of_all(soup: [RayTriangle], worlds: [pe_math.Mat4], o: pe_math.Vec3, d: pe_math.Vec3) -> Option<f32> {
+    let best: Option<f32> = .None
+    for w in worlds {
+        for t in soup {
+            let a = w.transform_point3(t.points[0u64])
+            let e1 = w.transform_point3(t.points[1u64]).sub(a)
+            let e2 = w.transform_point3(t.points[2u64]).sub(a)
+            let pv = d.cross(e2)
+            let det = e1.dot(pv)
+            if std.f32.abs(det) < 1e-12f32 { continue }
+            let tv = o.sub(a)
+            let u = tv.dot(pv) / det
+            let qv = tv.cross(e1)
+            let v = d.dot(qv) / det
+            let h = e2.dot(qv) / det
+            if u >= 0.0f32 && v >= 0.0f32 && u + v <= 1.0f32 && h > 1e-4f32 && h < (best ?? 100.0f32) { best = .Some(h) }
+        }
+    }
+    best
+}
+
+test "rays find what all triangles of placed models have nearest" {
+    let d = pe_math.Dice.new(3u32)
+    let soup: Vec<RayTriangle> = []
+    for _ in 0u64..400u64 {
+        let a = v3(d.f(-2.0f32, 2.0f32), d.f(-2.0f32, 2.0f32), d.f(-2.0f32, 2.0f32))
+        let b = a.add(v3(d.f(-0.6f32, 0.6f32), d.f(-0.6f32, 0.6f32), d.f(-0.6f32, 0.6f32)))
+        let c = a.add(v3(d.f(-0.6f32, 0.6f32), d.f(-0.6f32, 0.6f32), d.f(-0.6f32, 0.6f32)))
+        soup.push(RayTriangle { points: [a, b, c], albedo: v3(d.unit(), d.unit(), d.unit()), emission: 0.0f32, two_sided: true })
+    }
+    let model = RayModel.build(soup)
+    assert model.rows.len() < soup.len() * 2u64
+    let worlds = [
+        pe_math.Mat4.identity(),
+        pe_math.Mat4.from_scale_rotation_translation(v3(1.5f32, 0.5f32, -2.0f32), pe_math.Quat.from_rotation_y(0.7f32), v3(9.0f32, 1.0f32, 0.0f32)),
+    ]
+    let (rows, top) = set_down(model, [stands(worlds[0u64]), SetDown { world: worlds[1u64], tint: v3(0.5f32, 1.0f32, 1.0f32) }])
+    let met = 0u64
+    for _ in 0u64..600u64 {
+        let o = v3(d.f(-4.0f32, 14.0f32), d.f(-4.0f32, 4.0f32), d.f(-4.0f32, 4.0f32))
+        let dir = any_way(mut d)
+        let got = trace_rays(rows, 0u64, top, o, dir, 1e-4f32, 100.0f32)
+        let want = nearest_of_all(soup, worlds, o, dir)
+        if got is .Some(g) {
+            let .Some(w) = want else { assert false; return }
+            assert std.f32.abs(g.t - w) < 1e-3f32 * pe_math.f32_max(w, 1.0f32)
+            assert g.normal.dot(dir) <= 1e-4f32
+            met += 1u64
+        } else {
+            assert want is .None
+        }
+    }
+    assert met > 50u64
+}
+
+priv fn points_of(triangles: [RayTriangle]) -> Vec<[pe_math.Vec3; 3]> { [triangles[i].points for i in 0u64..triangles.len()] }
+
+/// Whether the parts of a cube that `keep` leaves are solid, all of them or none.
+priv fn judged(cube: [RayTriangle], scale: pe_math.Vec3, left: u64, keep: |[pe_math.Vec3; 3]| -> bool) -> Option<bool> {
+    let points: Vec<[pe_math.Vec3; 3]> = []
+    let normals: Vec<pe_math.Vec3> = []
+    for t in cube {
+        let p = [t.points[0u64].mul(scale), t.points[1u64].mul(scale), t.points[2u64].mul(scale)]
+        if !keep(p) { continue }
+        points.push(p)
+        normals.push(p[1u64].sub(p[0u64]).cross(p[2u64].sub(p[0u64])))
+    }
+    let found = ray_solids(points, normals)
+    if found.len() != left { return .None }
+    for f in found { if f != found[0u64] { return .None } }
+    .Some(found[0u64])
+}
+
+test "closed surfaces report their inside" {
+    let red = v3(0.8f32, 0.1f32, 0.1f32)
+    let one = pe_math.Vec3.one()
+    let zero = pe_math.Vec3.zero()
+    let solid = ray_cube(zero, 1.0f32, red)
+    let points = points_of(solid)
+    assert ray_closed(points)
+    assert !ray_closed(points[0u64..10u64])
+    assert judged(solid, one, 12u64, |_t| true) == .Some(true)
+    // A wall that stands on the floor has no underside, yet it is solid.
+    assert judged(solid, v3(4.0f32, 2.0f32, 0.15f32), 10u64, |t| t[0u64].y > 0.0f32 || t[1u64].y > 0.0f32 || t[2u64].y > 0.0f32) == .Some(true)
+    // Without a side, as a canopy and as a house without thickness it holds air.
+    assert judged(solid, v3(4.0f32, 2.0f32, 0.15f32), 10u64, |t| t[0u64].z > 0.0f32 || t[1u64].z > 0.0f32 || t[2u64].z > 0.0f32) == .Some(false)
+    assert judged(solid, v3(2.0f32, 0.2f32, 2.0f32), 10u64, |t| t[0u64].y > 0.0f32 || t[1u64].y > 0.0f32 || t[2u64].y > 0.0f32) == .Some(false)
+    assert judged(solid, v3(3.0f32, 6.0f32, 3.0f32), 10u64, |t| t[0u64].y > 0.0f32 || t[1u64].y > 0.0f32 || t[2u64].y > 0.0f32) == .Some(false)
+    let away = pe_math.Mat4.from_translation(v3(0.0f32, 0.0f32, -5.0f32))
+    let ahead = v3(0.0f32, 0.0f32, -1.0f32)
+    let model = RayModel.build(solid)
+    let (rows, top) = set_down(model, [stands(away)])
+    let outside = trace_rays(rows, 0u64, top, zero, ahead, 1e-4f32, 50.0f32).get()?
+    assert std.f32.abs(outside.t - 4.0f32) < 1e-4f32 && outside.front
+    assert outside.normal.add(ahead).length() < 1e-4f32
+    assert outside.albedo.sub(red).abs().max_element() < 2e-3f32
+    let inside = trace_rays(rows, 0u64, top, v3(0.0f32, 0.0f32, -5.0f32), ahead, 1e-4f32, 50.0f32).get()?
+    assert std.f32.abs(inside.t - 1.0f32) < 1e-4f32 && !inside.front
+    // A mirrored placement keeps the outside outside.
+    let (rows, top) = set_down(model, [stands(pe_math.Mat4.from_scale(v3(-1.0f32, 1.0f32, 1.0f32)).mul_mat4(away))])
+    let mirrored = trace_rays(rows, 0u64, top, zero, ahead, 1e-4f32, 50.0f32).get()?
+    assert mirrored.front && std.f32.abs(mirrored.t - 4.0f32) < 1e-4f32
+}
+
+test "packing keeps colour, emission and sides" {
+    let t = RayTriangle {
+        points: [pe_math.Vec3.zero(), pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y()]
+        albedo: v3(1.0f32, 0.25f32, 0.0f32), emission: 2.5f32, two_sided: true
+    }
+    let r = t.row()
+    assert std.f32.floor(r.lo[3u64]) / 16.0f32 == 2.5f32
+    assert std.f32.abs(std.f32.fract(r.lo[3u64]) - 0.999f32) < 1e-3f32
+    assert std.f32.abs(std.f32.fract(r.hi[3u64]) - 0.25f32) < 1e-6f32 && r.hi[3u64] >= 1.0f32
+    let m = RayModel.build([t, t])
+    let before = m.rows[0u64].lo[3u64]
+    rebase_rays(mut m.rows, 0u64, 100u32)
+    assert m.rows[0u64].lo[3u64] == before + 100.0f32
+}
+
+test "building a large model reads each triangle a few times a level" {
+    let d = pe_math.Dice.new(5u32)
+    let soup: Vec<RayTriangle> = []
+    for _ in 0u64..60_000u64 {
+        let a = v3(d.f(-50.0f32, 50.0f32), d.f(0.0f32, 10.0f32), d.f(-50.0f32, 50.0f32))
+        soup.push(RayTriangle {
+            points: [a, a.add(v3(0.3f32, 0.0f32, 0.0f32)), a.add(v3(0.0f32, 0.3f32, 0.0f32))]
+            albedo: pe_math.Vec3.splat(0.5f32), emission: 0.0f32, two_sided: false
+        })
+    }
+    let h = RayHierarchy.new()
+    h.build(boxes_of(soup), RAY_LEAF_TRIANGLES)
+    let built = RayModel.build(soup)
+    // Scattered triangles share few leaves. Meshes pack tighter.
+    assert built.rows.len() < 5u64 * soup.len() / 2u64
+    // Five passes a level: the bounds, the centres and three axes. An even tree has log2(n) levels,
+    // and this one may be half as deep again.
+    assert h.read.to_f64() < 5.0 * 1.5 * std.f64.log2(soup.len().to_f64()) * soup.len().to_f64()
+    // Fitting the cooked shape reads each triangle once and gives the same rows.
+    let plan = RayModel.plan(soup).get()?
+    assert RayModel.with_plan(soup, plan).get()?.rows == built.rows
+    let fit = ray_fitting(plan.shape.len())
+    let _ = fit_ray_node(mut fit, plan, soup, 0u32).get()?
+    std.test.assert_eq("reads", fit.read, soup.len())
+}
+
+test "cooked shapes survive text and fit only what they describe" {
+    let d = pe_math.Dice.new(11u32)
+    let soup: Vec<RayTriangle> = []
+    for _ in 0u64..900u64 {
+        let a = v3(d.f(-8.0f32, 8.0f32), d.f(0.0f32, 4.0f32), d.f(-8.0f32, 8.0f32))
+        let b = a.add(v3(d.f(0.0f32, 1.0f32), 0.0f32, 0.0f32))
+        let c = a.add(v3(0.0f32, d.f(0.0f32, 1.0f32), 0.2f32))
+        soup.push(RayTriangle { points: [a, b, c], albedo: pe_math.Vec3.splat(0.4f32), emission: 0.0f32, two_sided: true })
+    }
+    let plan = RayModel.plan(soup).get()?
+    assert plan.shape.len() < 2u64 * soup.len() && plan.order.len() == soup.len()
+    let text = plan.to_json()
+    assert text.contains("\"triangles\":900") && text.len() < 4u64 * soup.len() + 60u64
+    let back = RayPlan.from_json(std.json.Value.parse(text)?).get()?
+    assert back == plan
+    assert RayModel.with_plan(soup, back).get()?.rows == RayModel.build(soup).rows
+    // Text that disagrees with its sizes is refused when read.
+    let bad = text.replace("\"nodes\":${plan.shape.len()}", "\"nodes\":${plan.shape.len() + 1u64}")
+    assert RayPlan.from_json(std.json.Value.parse(bad)?) is .None
+    assert RayPlan.from_json(std.json.Value.parse("{\"nodes\":${plan.shape.len()},\"triangles\":900,\"tree\":\"not base64!\"}")?) is .None
+    // A plan for other triangles of the same count still makes a right tree.
+    let other: Vec<RayTriangle> = []
+    for t in soup {
+        let turned = t
+        for k in 0u64..3u64 { turned.points[k] = v3(-t.points[k].z, t.points[k].y + 1.0f32, t.points[k].x) }
+        other.push(turned)
+    }
+    let here = [stands(pe_math.Mat4.identity())]
+    let (rows, top) = set_down(RayModel.with_plan(other, plan).get()?, here)
+    let (exact, top2) = set_down(RayModel.build(other), here)
+    for _ in 0u64..300u64 {
+        let o = v3(d.f(-10.0f32, 10.0f32), d.f(-1.0f32, 6.0f32), d.f(-10.0f32, 10.0f32))
+        let dir = any_way(mut d)
+        let a = trace_rays(rows, 0u64, top, o, dir, 1e-4f32, 100.0f32)
+        let b = trace_rays(exact, 0u64, top2, o, dir, 1e-4f32, 100.0f32)
+        assert (a is .None) == (b is .None)
+        if a is .Some(x) { if b is .Some(y) { assert std.f32.abs(x.t - y.t) < 1e-4f32 } }
+    }
+    // Plans that cannot describe the triangles are refused.
+    assert RayModel.with_plan(soup[0u64..899u64], plan) is .None
+    let twice = RayPlan { shape: plan.shape.clone(), order: plan.order.clone() }
+    twice.order[1u64] = twice.order[0u64]
+    assert RayModel.with_plan(soup, twice) is .None
+    let short = RayPlan { shape: plan.shape.clone(), order: plan.order.clone() }
+    let _ = short.shape.pop()?
+    assert RayModel.with_plan(soup, short) is .None
+    let long = RayPlan { shape: plan.shape.clone(), order: plan.order.clone() }
+    long.shape.push(1u8)
+    assert RayModel.with_plan(soup, long) is .None
+    // Interior nodes all the way down overflow the depth, not the stack.
+    let deep = RayPlan { shape: Vec.filled<u8>(1000u64, 0u8), order: [i for i in 0u32..900u32] }
+    assert RayModel.with_plan(soup, deep) is .None
+}
+
+test "a model with more triangles than two bytes count is built, planned and traced" {
+    let count = 70_000u64
+    let soup = Vec.with_capacity<RayTriangle>(count)
+    for i in 0u64..count {
+        let a = v3((i % 280u64).to_f32() * 0.5f32, 0.0f32, (i / 280u64).to_f32() * 0.5f32)
+        soup.push(RayTriangle {
+            points: [a, a.add(v3(0.4f32, 0.0f32, 0.0f32)), a.add(v3(0.0f32, 0.0f32, 0.4f32))]
+            albedo: if i >= 65_536u64 { v3(0.1f32, 0.85f32, 0.2f32) } else { v3(0.8f32, 0.2f32, 0.1f32) }
+            emission: 0.0f32, two_sided: true
+        })
+    }
+    let built = RayModel.build(soup)
+    assert built.triangles == count
+    // Every escape stays where a float holds each whole number.
+    let (i, visited) = (0u64, 0u64)
+    while i < built.rows.len() {
+        let escape = built.rows[i].lo[3u64].to_u64()
+        assert escape > i && escape <= built.rows.len() && escape < 1u64 << 24u64
+        visited += built.rows[i].hi[3u64].to_u64()
+        i += 1u64 + built.rows[i].hi[3u64].to_u64()
+    }
+    assert i == built.rows.len() && visited == count
+    let plan = RayModel.plan(soup).get()?
+    let decoded = RayPlan.from_json(std.json.Value.parse(plan.to_json())?).get()?
+    assert decoded == plan && plan.order.contains(69_999u32)
+    let fitted = RayModel.with_plan(soup, decoded).get()?
+    assert fitted.rows == built.rows
+    let (rows, top) = set_down(fitted, [stands(pe_math.Mat4.identity())])
+    let down = v3(0.0f32, -1.0f32, 0.0f32)
+    let low = trace_rays(rows, 0u64, top, v3(0.1f32, 5.0f32, 0.1f32), down, 1e-3f32, 20.0f32).get()?
+    assert std.f32.abs(low.t - 5.0f32) < 1e-4f32 && low.albedo.x > 0.7f32
+    let at = 69_000u64
+    let from = v3((at % 280u64).to_f32() * 0.5f32 + 0.1f32, 5.0f32, (at / 280u64).to_f32() * 0.5f32 + 0.1f32)
+    let high = trace_rays(rows, 0u64, top, from, down, 1e-3f32, 20.0f32).get()?
+    assert std.f32.abs(high.t - 5.0f32) < 1e-4f32 && high.albedo.y > 0.7f32 && high.albedo.x < 0.2f32
+}
