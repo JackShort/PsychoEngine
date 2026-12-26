@@ -1,0 +1,83 @@
+/// When the bytes of what was given back are free again.
+namespace pe_render
+
+/// How many things the stream of the device gives back.
+fn stream_farewells(d: pe_gpu_abi.GpuDevice) -> u64 {
+    let n = 0u64
+    let at = 0u64
+    while at < d.stream.cmds.len() {
+        let head = d.stream.cmds[at]
+        if head & 0xffffu32 == pe_gpu_abi.OP_DESTROY_RESOURCE { n += 1u64 }
+        at += (head >> 16u32).to_u64()
+    }
+    n
+}
+
+test "bytes stay on the card until it has finished the work that may read them" {
+    let k = Keeper.within(64u32, 64u32, PoolLimits { own: [1024u64, 1024u64, 1024u64, 1024u64], sum: std.u64.MAX, card: 1536u64 })
+    let old = k.buffer(.Textures, "old", 1000u64, gpu.BUF_COPY_SRC)?
+    let stays = k.buffer(.Rest, "stays", 100u64, gpu.BUF_UNIFORM)?
+    // This picture reads the old buffer.
+    let e = pe_gpu_abi.CommandEncoder.new()
+    e.copy_buffer_to_buffer(old, 0u32, stays, 0u32, 100u32)
+    let _ = k.submit(e)?
+    k.sent(5u64)
+    std.test.assert_eq("a new stream", k.dev.stream.cmds.len(), 0u64)
+
+    k.release_buffer(.Textures, old)
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    std.test.assert_eq("its pool", k.bytes[0u64], 0u64)
+    std.test.assert_eq("the card", k.on_card(), 1100u64)
+    // Its pool has room for the next one, but the card has not.
+    std.test.assert_eq("left", k.left(.Textures), 436u64)
+    let refused = false
+    let _ = k.buffer(.Textures, "new", 1000u64, gpu.BUF_UNIFORM) catch { _ => { refused = true; stays } }
+    assert refused
+
+    // The number of a submission that is still in the stream is not known yet.
+    k.finished(5u64)
+    std.test.assert_eq("first is done", k.in_flight(), 1u64)
+    std.test.assert_eq("nobody reads it", stream_farewells(k.dev), 1u64)
+    std.test.assert_eq("its bytes wait for the second", k.parting, 1000u64)
+    k.finished(9u64)
+    std.test.assert_eq("not sent", k.in_flight(), 1u64)
+    k.sent(6u64)
+    k.finished(5u64)
+    std.test.assert_eq("not done", k.parting, 1000u64)
+    k.finished(6u64)
+    std.test.assert_eq("done", k.on_card(), 100u64)
+    std.test.assert_eq("none left", k.in_flight(), 0u64)
+    std.test.assert_eq("left again", k.left(.Textures), 1024u64)
+    let _ = k.buffer(.Textures, "new", 1000u64, gpu.BUF_UNIFORM)?
+}
+
+test "a player may draw pictures without end" {
+    let k = Keeper.new(64u32, 64u32, 4096u64)
+    // More than a device follows at once, with the card three pictures behind
+    for picture in 1u64..301u64 {
+        let b = k.buffer(.Geometry, "of this picture", 256u64, gpu.BUF_UNIFORM)?
+        k.release_buffer(.Geometry, b)
+        let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        k.sent(picture)
+        if picture > 3u64 { k.finished(picture - 3u64) }
+        std.test.assert_eq("waiting", k.in_flight(), std.num.min(picture, 3u64))
+        std.test.assert_eq("on the card", k.on_card(), 256u64 * std.num.min(picture, 3u64))
+    }
+    k.finished(300u64)
+    assert k.on_card() == 0u64 && k.in_flight() == 0u64 && k.dev.leases.in_flight() == 0u64 && k.dev.leases.retired_count() == 0u64
+}
+
+test "one number stands for all submissions of a stream, and a fence that was told is no harm" {
+    let k = Keeper.new(64u32, 64u32, 4096u64)
+    let b = k.buffer(.Shadows, "map", 512u64, gpu.BUF_UNIFORM)?
+    let first = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    k.release_buffer(.Shadows, b)
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    // The card counts others too, so that its number is higher.
+    k.sent(7u64)
+    assert k.dev.complete_fence(first)
+    k.finished(6u64)
+    assert k.in_flight() == 2u64 && k.parting == 512u64
+    k.finished(7u64)
+    assert k.in_flight() == 0u64 && k.on_card() == 0u64
+}

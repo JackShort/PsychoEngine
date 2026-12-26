@@ -42,32 +42,48 @@ pub struct Keeper {
     held: Vec<Option<KeeperEntry>>
     /// What was given back and goes with the next submission
     leaving: Vec<KeeperEntry>
+    /// What was given back, and what the card still holds because it may be reading it
+    pub parting: u64
+    /// The submissions that the card may still work on, the oldest first
+    flights: Vec<KeeperFlight>
 }
 
 /// A thing on the card, the pool that it came from, and the bytes that were counted there.
 @derive(Copy)
 priv struct KeeperEntry { lease: gpu.ResourceId, slot: u64, bytes: u64 }
 
+/// A submission, and the bytes that go when the card has finished it.
+@derive(Copy)
+priv struct KeeperFlight {
+    fence: gpu.Fence
+    bytes: u64
+    /// The card's own number for it, once it was sent
+    number: Option<u64>
+}
+
 /// With one limit for everything together
 pub fn Keeper.new(width: u32, height: u32, limit: u64) -> Keeper { Keeper.within(width, height, PoolLimits.shared(limit)) }
 
 /// With a limit for each pool
 pub fn Keeper.within(width: u32, height: u32, limits: PoolLimits) -> Keeper {
-    Keeper { dev: pe_gpu_abi.GpuDevice.new(width, height, 1u64), bytes: [0u64; 4], limits, held: [], leaving: [] }
+    Keeper { dev: pe_gpu_abi.GpuDevice.new(width, height, 1u64), bytes: [0u64; 4], limits, held: [], leaving: [], parting: 0u64, flights: [] }
 }
 
 pub fn Keeper.total(k: Keeper) -> u64 { k.bytes[0u64] + k.bytes[1u64] + k.bytes[2u64] + k.bytes[3u64] }
+
+/// What the card holds, with what is about to go.
+pub fn Keeper.on_card(k: Keeper) -> u64 { k.total() + k.parting }
 
 /// What a pool can still give to things that a picture could do without.
 pub fn Keeper.left(k: Keeper, pool: Pool) -> u64 {
     let used = k.total()
     let own = over(k.limits.own[pool.slot()], k.bytes[pool.slot()])
-    std.num.min(own, std.num.min(over(k.limits.sum, used), over(k.limits.card, used)))
+    std.num.min(own, std.num.min(over(k.limits.sum, used), over(k.limits.card, k.on_card())))
 }
 
 /// Refuses what the card cannot hold. It is counted by `hold`, once the device has it.
 priv fn Keeper.fits(k: Keeper, label: str, wanted: u64) fails { KeepError } {
-    let left = over(k.limits.card, k.total())
+    let left = over(k.limits.card, k.on_card())
     if wanted > left { fail .Full { label: label.clone(), wanted, left } }
 }
 
@@ -175,13 +191,54 @@ pub fn Keeper.let_go(mut k: Keeper, leases: [gpu.ResourceId]) {
 
 /// Sends what was recorded, and lets go of all that was given back until now. An encoder that is
 /// still open must not use any of it.
+///
+/// The bytes of those things are free in their pools at once. The card needs them until it has
+/// finished this submission, so they count against its limit until then: see `finished`.
 pub fn Keeper.submit(mut k: Keeper, e: pe_gpu_abi.CommandEncoder) -> gpu.Fence fails { pe_gpu_abi.AbiError } {
     let fence = k.dev.queue_submit(e)?
+    let bytes = 0u64
     for i in 0u64..k.leaving.len() {
         let l = k.leaving[i]
         let _ = k.dev.retire_resource(l.lease)
         k.bytes[l.slot] -= l.bytes
+        bytes += l.bytes
     }
     k.leaving.clear()
+    k.parting += bytes
+    k.flights.push(KeeperFlight { fence, bytes, number: .None })
     fence
 }
+
+/// The stream went to the card, which gave its last submission this number. Everything that was
+/// submitted before is done when that one is. The next stream begins here and not after `finished`,
+/// which already writes into it.
+pub fn Keeper.sent(mut k: Keeper, number: u64) {
+    k.dev.begin_frame()
+    for i in 0u64..k.flights.len() {
+        if k.flights[i].number is .None { k.flights[i].number = .Some(number) }
+    }
+}
+
+/// The card has finished its work up to this number. The next stream gives back what only that
+/// work was using. A player says this for each picture, since a device follows 64 submissions at most.
+pub fn Keeper.finished(mut k: Keeper, number: u64) {
+    let done = 0u64
+    while done < k.flights.len() {
+        let f = k.flights[done]
+        let .Some(own) = f.number else { break }
+        if own > number { break }
+        // False where the caller has said it to the device already
+        let _ = k.dev.complete_fence(f.fence)
+        k.parting -= f.bytes
+        done += 1u64
+    }
+    if done == 0u64 { return }
+    for i in done..k.flights.len() {
+        let f = k.flights[i]
+        k.flights[i - done] = f
+    }
+    k.flights.truncate(k.flights.len() - done)
+}
+
+/// How many submissions the card may still work on.
+pub fn Keeper.in_flight(k: Keeper) -> u64 { k.flights.len() }

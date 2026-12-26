@@ -83,3 +83,25 @@ pub fn NativeGpuBackend.level(b: NativeGpuBackend) -> (pe_render.LevelChoice, pe
 pub fn NativeGpuBackend.graphics_card(b: NativeGpuBackend) -> pe_render.GpuCard needs { pe.ffi.wgpu.WgpuRaw } {
     graphics_card(match b.card_memory { .Some(m) => m, .None => silent_card(kind_of_card(b.wgpu_ctx)) })
 }
+
+/// Sends the keeper's stream to the card, begins the next one, and tells the keeper what the card has
+/// finished. Answers the status, 0 when all is well, and the report. It never waits.
+pub fn send_stream(ctx: u64, mut k: pe_render.Keeper) -> (i32, pe.ffi.wgpu.PeWgpuExecReport) needs { pe.ffi.wgpu.WgpuRaw } {
+    let report = pe.ffi.wgpu.PeWgpuExecReport.zero()
+    let status = pe.ffi.wgpu.WgpuRaw.execute_stream(ctx, k.dev.stream.cmds.view_of(), k.dev.stream.payload.view_of(), mut report)
+    let said = submissions(ctx)
+    k.sent(said.sent)
+    k.finished(said.done)
+    (status, report)
+}
+
+/// Tells the keeper what the card has finished since then, without a new stream.
+pub fn hear_from_card(ctx: u64, mut k: pe_render.Keeper) needs { pe.ffi.wgpu.WgpuRaw } { k.finished(submissions(ctx).done) }
+
+/// What was sent and what is finished. Without a card that is nothing, and nothing waits for it.
+/// After a loss of the card everything counts as finished.
+fn submissions(ctx: u64) -> pe.ffi.wgpu.PeWgpuSubmissions needs { pe.ffi.wgpu.WgpuRaw } {
+    let said = pe.ffi.wgpu.PeWgpuSubmissions { sent: 0u64, done: 0u64 }
+    let _ = pe.ffi.wgpu.WgpuRaw.context_submissions(ctx, mut said)
+    said
+}
