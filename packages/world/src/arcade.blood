@@ -108,6 +108,8 @@ pub struct Arcade {
     pub locals: pe_codec.SortedMap<Transform>
     pub ui_json: str
     pub controls: ControlsState
+    /// The sounds and events that the scripts of the running tick asked for.
+    pub effects: StepEffects
     pub params: ParamStore
     pub plugins: WorldPlugins
     pub telemetry: BudgetTelemetry
@@ -137,6 +139,7 @@ pub fn Arcade.bare(
         locals: pe_codec.SortedMap.new<Transform>()
         ui_json: "{}"
         controls: ControlsState.default()
+        effects: StepEffects.new()
         params: ParamStore.new()
         plugins: WorldPlugins.new()
         telemetry: BudgetTelemetry.default()
@@ -171,6 +174,7 @@ pub fn Arcade.clone_arcade(a: Arcade) -> Arcade {
         locals: clone_transform_map(a.locals)
         ui_json: a.ui_json.clone()
         controls: a.controls
+        effects: StepEffects.new()
         params: ParamStore.new()
         plugins: WorldPlugins.new()
         telemetry: a.telemetry.clone_telemetry()
@@ -503,14 +507,15 @@ priv fn arcade_process_intents<M: GameplayModule>(
                     data_json: data_json.clone()
                 })
             }
-            .Sound { cue, .. } => {
-                events.push(SimEvent.new(tick, "audio", cue))
+            .Sound { cue, pitch, gain, .. } => {
+                let call = SoundCall.new(cue)
+                // 1 changes nothing about a cue
+                if pitch != 1.0f32 { call.pitch = .Some(pitch) }
+                if gain != 1.0f32 { call.gain = .Some(gain) }
+                a.effects.sounds.push(move call)
             }
             .GameEvent { kind, detail_json, .. } => {
-                let full_kind = std.bytes.Bytes.with_capacity(5u64 + kind.len())
-                full_kind.push_str("game.")
-                full_kind.push_str(kind)
-                events.push(SimEvent.new(tick, full_kind.into_str_lossy(), detail_json))
+                a.effects.signals.push(ScriptSignal { kind: kind.clone(), detail_json: detail_json.clone() })
             }
             .SetUi { ui_json } => {
                 a.ui_json = ui_json.clone()
@@ -815,6 +820,9 @@ pub fn Arcade.step_tick<M: GameplayModule>(
     a.previous_camera = a.camera
     a.camera.cut = false
 
+    // What the scripts want heard and told stands in the log before anything the physics does.
+    a.effects.tell(tick, mut events)?
+
     // 6. Deterministic 60 Hz physics step (generates exact sensor ContactEvents).
     a.telemetry.bodies_at_edge.clear()
     a.physics.step_at(a.terrain, a.water_y, tick)?
@@ -910,6 +918,7 @@ pub fn Arcade.step_tick<M: GameplayModule>(
         return .Err(e.message())
     }
 
+    a.effects.tell(tick, mut events)?
     a.last_steps_used = budget.used
 
     .Ok(move finish_out)
