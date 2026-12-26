@@ -1,0 +1,268 @@
+/// Saving a project into its files. Only the files that differ are written, and each of them is whole
+/// at any moment, the old one or the new one. Whoever keeps a history notes the plan's digests
+/// before the first file is written, so that a save that was cut short can go on.
+namespace pe_project
+
+/// What a save has to do.
+pub struct SavePlan {
+    /// The full path of the project's folder.
+    pub root: str
+    /// In the order in which they are written.
+    pub write: Vec<str>
+    pub remove: Vec<str>
+    /// Files on the disk that belong in no way to the project that is saved. A save leaves them alone.
+    pub unknown: Vec<str>
+    /// Path and digest of every file as it is on the disk, and as the save leaves it.
+    pub before: pe_codec.SortedMap<str>
+    pub after: pe_codec.SortedMap<str>
+}
+
+/// How long a save waits for a file that another program holds, and how often it looks.
+pub const LONGEST_WAIT_MS: i64 = 2000i64
+priv const WAIT_STEP_MS: i64 = 50i64
+
+/// Path and digest of every file of the project on the disk.
+pub fn digests_on_disk(root: str) -> Result<pe_codec.SortedMap<str>, Vec<Fault>> needs { std.sys.Fs } {
+    let Folder { root: _, files, faults } = Folder.look(full_folder(root)?)
+    if !faults.is_empty() { return .Err(move faults) }
+    let out = pe_codec.SortedMap.with_capacity<str>(files.len())
+    for i in 0u64..files.len() {
+        let .Some(path) = files.key_at(i) else { continue }
+        let .Some(file) = files.val_at_view(i) else { continue }
+        let _ = out.insert(path.to_owned(), file.digest.clone())
+    }
+    .Ok(move out)
+}
+
+/// Path and digest of every file as the project has it.
+pub fn ProjectFiles.digests(p: ProjectFiles) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.with_capacity<str>(p.files.len())
+    for i in 0u64..p.files.len() {
+        let .Some(path) = p.files.key_at(i) else { continue }
+        let .Some(file) = p.files.val_at_view(i) else { continue }
+        let _ = out.insert(path.to_owned(), pe_codec.digest_str(file.text))
+    }
+    out
+}
+
+/// Takes a file out of the project. The next save removes it from the disk.
+pub fn ProjectFiles.remove(mut p: ProjectFiles, path: str) -> Result<(), Fault> {
+    if path == "game.json" { return .Err(Fault.new("invalid_path", path, "is what makes this folder a project")) }
+    let .Some(file) = p.files.remove(path) else { return .Err(Fault.new("file_missing", path, "is no file of this project")) }
+    if file.read is .Some(digest) { let _ = p.removed.insert(path.clone(), digest.clone()) }
+    .Ok(())
+}
+
+/// For texts that come from a history and not from this folder: they replace `on_disk`, which holds
+/// path and digest of the files that they may write over or remove.
+pub fn ProjectFiles.replaces(mut p: ProjectFiles, on_disk: pe_codec.SortedMap<str>) {
+    let paths = p.files.keys_cloned()
+    for i in 0u64..paths.len() { p.mark_read(paths[i], on_disk.get_cloned(paths[i])) }
+    p.removed.clear()
+    for i in 0u64..on_disk.len() {
+        let .Some(path) = on_disk.key_at(i) else { continue }
+        let .Some(digest) = on_disk.val_at_view(i) else { continue }
+        if !p.files.contains(path) { let _ = p.removed.insert(path.to_owned(), digest.to_owned()) }
+    }
+}
+
+/// Notes what the disk holds in the place of a file.
+priv fn ProjectFiles.mark_read(mut p: ProjectFiles, path: str, digest: Option<str>) {
+    let .Some(file) = p.files.remove(path) else { return }
+    let ProjectFile { text, read: _ } = move file
+    let _ = p.files.insert(path.clone(), ProjectFile { text: move text, read: digest.clone() })
+}
+
+/// Writes `game.lock` anew if another file has changed. It has the form that the Rust version gives
+/// it, which reads none of its fields and only sees whether they are up to date.
+pub fn ProjectFiles.renew_lock(mut p: ProjectFiles, engine: str, venom: str) -> Result<(), Fault> {
+    let changed = p.changed()
+    let others = !p.removed.is_empty()
+    for i in 0u64..changed.len() { if changed[i] != "game.lock" { others = true } }
+    if !others { return .Ok(()) }
+
+    let kits = std.json.object()
+    let assets = std.json.object()
+    let scripts = ""
+    // By their IDs. By their paths `a-b.json` would come before `a.json`
+    let ids = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..p.files.len() {
+        let .Some(path) = p.files.key_at(i) else { continue }
+        let .Some(file) = p.files.val_at_view(i) else { continue }
+        if path.starts_with("scripts/") { scripts = "${scripts}${path} ${pe_codec.digest_str(file.text)}\n" }
+        if !path.starts_with("kits/") && !path.starts_with("assets/") { continue }
+        if id_in(path) is .Some(id) { let _ = ids.insert(id.clone(), true) }
+    }
+    for i in 0u64..ids.len() {
+        let .Some(id) = ids.key_at(i) else { continue }
+        for folder in ["kits/", "assets/"] {
+            let path = if folder == "kits/" { "kits/${id}.json" } else { "assets/${id}.asset.json" }
+            let .Some(file) = p.files.get_view(path) else { continue }
+            let v = p.json(path)?
+            if folder == "assets/" {
+                assets.push(id.to_owned(), member(v, "digest"))
+                continue
+            }
+            let kit = std.json.object()
+            kit.push("version", member(v, "version"))
+            kit.push("digest", std.json.Value.Str { value: pe_codec.digest_str(file.text) })
+            kits.push(id.to_owned(), kit.finish())
+        }
+    }
+    let all = std.json.object()
+    all.push("schema", std.json.Value.Number { value: std.json.Number { text: "1" } })
+    all.push("engine", std.json.Value.Str { value: engine.clone() })
+    all.push("venom", std.json.Value.Str { value: venom.clone() })
+    all.push("kits", kits.finish())
+    all.push("scripts", std.json.Value.Str { value: pe_codec.digest_str(scripts) })
+    all.push("assets", assets.finish())
+    let text = json_text(all.finish()) catch { e => return .Err(Fault.new("bad_json", "game.lock", e.format())) }
+    // Git may have given the old one the line ends of Windows
+    let same = match p.files.get_view("game.lock") { .Some(file) => file.text.replace("\r\n", "\n") == text, .None => false }
+    if same { .Ok(()) } else { p.set_text("game.lock", move text) }
+}
+
+priv fn member(v: std.json.Value, name: str) -> std.json.Value {
+    match v.get_view(name) { .Some(value) => value.clone(), .None => std.json.Value.Null }
+}
+
+/// Compares the project with its folder and says what a save would do, or everything that stands
+/// against it. Writes nothing.
+pub fn ProjectFiles.plan_save(p: ProjectFiles, root: str) -> Result<SavePlan, Vec<Fault>> needs { std.sys.Fs } {
+    let full = full_folder(root)?
+    let before = digests_on_disk(full)?
+    let after = p.digests()
+    let faults = Vec.new<Fault>()
+    let write = Vec.new<str>()
+    let last = Vec.new<str>()
+    for i in 0u64..after.len() {
+        let .Some(path) = after.key_at(i) else { continue }
+        let .Some(file) = p.files.get_view(path) else { continue }
+        let there = before.get_cloned(path)
+        if there == after.get_cloned(path) { continue }
+        if there != file.read { faults.push(changed_outside(path)); continue }
+        check_json(path, file.text, mut faults)
+        // These two name other files, so they come when those are there
+        if path == "game.json" || path == "game.lock" { last.push(path.to_owned()) } else { write.push(path.to_owned()) }
+    }
+    for i in 0u64..last.len() { write.push(last[i].clone()) }
+
+    let remove = Vec.new<str>()
+    let unknown = Vec.new<str>()
+    for i in 0u64..before.len() {
+        let .Some(path) = before.key_at(i) else { continue }
+        if after.contains(path) { continue }
+        if !p.removed.contains(path) { unknown.push(path.to_owned()); continue }
+        if p.removed.get_cloned(path) != before.get_cloned(path) { faults.push(changed_outside(path)); continue }
+        remove.push(path.to_owned())
+    }
+    check_interface(after.keys_view(), mut faults)
+    for i in 0u64..write.len() { check_writable(full, write[i], before, mut faults) }
+    for i in 0u64..remove.len() { check_writable(full, remove[i], before, mut faults) }
+    if !faults.is_empty() { return .Err(move faults) }
+    .Ok(SavePlan {
+        root: move full
+        write: move write
+        remove: move remove
+        unknown: move unknown
+        before: move before
+        after: move after
+    })
+}
+
+pub fn SavePlan.is_empty(plan: SavePlan) -> bool { plan.write.is_empty() && plan.remove.is_empty() }
+
+priv fn changed_outside(path: str) -> Fault {
+    Fault.new("disk_conflict", path, "has changed on the disk since it was read, and nothing was written over it")
+}
+
+/// Windows would replace a file that is marked as read-only without asking.
+priv fn check_writable(root: str, path: str, before: pe_codec.SortedMap<str>, mut faults: Vec<Fault>) needs { std.sys.Fs } {
+    if !before.contains(path) { return }
+    let st = std.sys.Fs.stat("${root}/${path}") catch {
+        e => {
+            faults.push(Fault.of_disk("file_unreadable", path, e))
+            return
+        }
+    }
+    // The three write bits. No bits at all: this file system does not know them
+    if st.mode != 0u16 && (st.mode & 146u16) == 0u16 {
+        faults.push(Fault.new("read_only", path, "is marked as read-only"))
+    }
+}
+
+/// Does what the plan says, and stops at the first file that cannot be written. What was written until
+/// then counts as read, so that the next save goes on with the rest.
+pub fn ProjectFiles.write_files(mut p: ProjectFiles, plan: SavePlan) -> Result<(), Fault> needs { std.sys.Fs, std.sys.Clock } {
+    // Files that need no writing, as after a save that was cut short, are read ones from now on
+    let paths = plan.after.keys_cloned()
+    for i in 0u64..paths.len() {
+        let there = plan.before.get_cloned(paths[i])
+        if there == plan.after.get_cloned(paths[i]) { p.mark_read(paths[i], there) }
+    }
+    let gone = p.removed.keys_cloned()
+    for i in 0u64..gone.len() { if !plan.before.contains(gone[i]) { let _ = p.removed.remove(gone[i]) } }
+
+    for i in 0u64..plan.write.len() {
+        let path = plan.write[i].clone()
+        let .Some(file) = p.files.remove(path) else { continue }
+        let ProjectFile { text, read } = move file
+        let outcome = replace_file(plan, path, text)
+        if outcome is .Ok(_) { read = plan.after.get_cloned(path) }
+        let _ = p.files.insert(path.clone(), ProjectFile { text: move text, read: move read })
+        outcome?
+    }
+    for i in 0u64..plan.remove.len() {
+        replace_file(plan, plan.remove[i], "")?
+        let _ = p.removed.remove(plan.remove[i])
+    }
+    .Ok(())
+}
+
+/// Puts a new text in the place of a file, or removes it if the plan leaves none. On Windows nobody can replace a file that
+/// another program holds for itself, as virus scanners do for a moment. So it waits a little.
+priv fn replace_file(plan: SavePlan, path: str, text: str) -> Result<(), Fault> needs { std.sys.Fs, std.sys.Clock } {
+    let waited: i64 = 0i64
+    loop {
+        let outcome = try_replace(plan, path, text)
+        let in_use = outcome is .Err(fault) && fault.code == "file_in_use"
+        if !in_use || waited >= LONGEST_WAIT_MS { return move outcome }
+        std.sys.Clock.sleep(std.time.millis(WAIT_STEP_MS))
+        waited += WAIT_STEP_MS
+    }
+}
+
+priv fn try_replace(plan: SavePlan, path: str, text: str) -> Result<(), Fault> needs { std.sys.Fs } {
+    let full = "${plan.root}/${path}"
+    // Whoever held the file may have written it, so each try looks again
+    let have: Option<str> = .None
+    let there = std.sys.Fs.exists(full) catch { e => return .Err(write_fault(path, e)) }
+    if there {
+        let bytes = std.sys.Fs.read(full) catch { e => return .Err(write_fault(path, e)) }
+        have = .Some(pe_codec.digest(bytes.view_of()))
+    }
+    if have == plan.after.get_cloned(path) { return .Ok(()) }
+    if have != plan.before.get_cloned(path) { return .Err(changed_outside(path)) }
+    let folder = std.path.parent(full) catch { _ => plan.root.clone() }
+    try {
+        if plan.after.contains(path) {
+            std.sys.Fs.make_dir_all(folder)?
+            let bytes: [u8] = text
+            std.sys.Fs.write_durable(full, bytes, std.os.SyncMode.Stable)?
+        } else {
+            std.sys.Fs.remove(full)?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+        }
+    } catch { e => return .Err(write_fault(path, e)) }
+    .Ok(())
+}
+
+priv fn write_fault(path: str, e: std.sys.IoError) -> Fault {
+    match e.kind {
+        // What Windows says of a file that another program holds
+        .Denied => Fault.new("file_in_use", path, "cannot be replaced: ${e.kind.message()}. Another program may have it open")
+        .Other { code } if code == std.os.EBUSY => Fault.of_disk("file_in_use", path, e)
+        .Other { code } if code == std.os.ENOSPC => Fault.of_disk("no_room", path, e)
+        _ => Fault.of_disk("not_written", path, e)
+    }
+}
