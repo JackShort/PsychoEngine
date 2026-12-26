@@ -68,7 +68,8 @@ priv fn sleep_before_next_wait_ends(clients: [DaemonClient], longest: u64) -> u6
 }
 
 /// Answers whatever is complete in what the client has sent, up to a request that has to wait.
-/// `has_waited`: the first one has waited and gets its answer now.
+/// `has_waited`: the first one has waited and gets its answer now. One that asks a running game is run
+/// first and waits then, see `game_waits.blood`.
 ///
 /// Returns how many requests that were, and whether the service ends after them. `served` is how many
 /// there were before.
@@ -90,7 +91,9 @@ priv fn answer_client(
     let count: u64 = 0u64
     let ends = false
     let may_wait = !has_waited
-    if c.waiting is .Some(_) { return (0u64, false) }
+    if (c.waiting is .Some(_)) || (!has_waited && c.is_waiting()) { return (0u64, false) }
+    let given = c.game_wait
+    c.game_wait = .None
     match c.kind {
         .Unix => {
             // Process every complete newline-delimited JSON line in rx
@@ -113,6 +116,14 @@ priv fn answer_client(
                     }
                 }
                 may_wait = true
+                before_request(mut svc, line, given)
+                let (reply_opt, stop) = dispatch_daemon_message(
+                    line, opts, actual_http_port, mut svc, mut mcp, bundle, reg_summary,
+                    sqlite_db, served + count + 1u64, slots.active,
+                )
+                c.game_wait = question_left(mut svc, given)
+                if c.game_wait is .Some(_) { break }
+                given = .None
                 let rem = c.rx.len() - consumed
                 if rem == 0u64 {
                     c.rx.clear()
@@ -122,10 +133,6 @@ priv fn answer_client(
                     c.rx = move tail
                 }
                 count += 1u64
-                let (reply_opt, stop) = dispatch_daemon_message(
-                    line, opts, actual_http_port, mut svc, mut mcp, bundle, reg_summary,
-                    sqlite_db, served + count, slots.active,
-                )
                 if reply_opt is .Some(rep) {
                     c.tx.push_str(rep)
                     c.tx.push_byte(10u8)
@@ -138,7 +145,7 @@ priv fn answer_client(
             if c.tx_off < c.tx.len() {
                 flush_client_tx(mut poller, mut c, mut slots)
             }
-            if !c.closed && c.gone && (c.waiting is .None) && c.tx_off >= c.tx.len() {
+            if !c.closed && c.gone && !c.is_waiting() && c.tx_off >= c.tx.len() {
                 close_and_deregister_client(mut poller, mut c, mut slots)
             }
         }
@@ -156,12 +163,15 @@ priv fn answer_client(
                             return (0u64, false)
                         }
                     }
-                    c.rx.clear()
-                    count = 1u64
+                    before_request(mut svc, http_req.body, given)
                     let (wire, stop) = dispatch_http_request(
                         http_req, opts, actual_http_port, web_token, mut svc, mut mcp, bundle, reg_summary,
-                        sqlite_db, served + count, slots.active,
+                        sqlite_db, served + 1u64, slots.active,
                     )
+                    c.game_wait = question_left(mut svc, given)
+                    if c.game_wait is .Some(_) { return (0u64, false) }
+                    c.rx.clear()
+                    count = 1u64
                     c.tx = move wire
                     c.tx_off = 0u64
                     c.close_after_tx = true

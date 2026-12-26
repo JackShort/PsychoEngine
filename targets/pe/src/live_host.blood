@@ -1,0 +1,377 @@
+/// The players of a service's games: one process for each, `player-desktop --live`, with a connection
+/// over which questions go out and answers come back. `engine.LiveGames` says what to do, and is told
+/// what happened.
+///
+/// A player calls the service and not the other way round, so it ends by itself when the service is
+/// gone in whatever way. It gets the port and a token on its input, where no other program can read
+/// them. The door for the players opens with the first game and hears only this computer.
+///
+/// Nothing here waits. Each look takes what is there and gives back.
+namespace pe
+
+/// Of the door and all connections of players. An event only wakes the service up, `turn` looks at all.
+priv const POLL_TOKEN_LIVE: u64 = 3u64
+
+/// How soon the service looks again while a player has not called yet or does not take everything.
+priv const LIVE_BUSY_NS: u64 = 10_000_000u64
+
+/// How long a player may go on that has hung up.
+priv const LIVE_GOODBYE_NS: u64 = 2_000_000_000u64
+
+/// How long the last words of a player that has ended are waited for.
+priv const LIVE_LAST_WORDS_NS: u64 = 20_000_000u64
+
+/// How many callers may stand at the door without having said a token, how long, and how much they may
+/// say. Any program of this computer can call.
+priv const MOST_STRANGERS: u64 = 16u64
+priv const STRANGER_NS: u64 = 5_000_000_000u64
+priv const STRANGER_BYTES: u64 = 4096u64
+
+/// A player. Its process must be stopped, and the compiler sees to that.
+struct LivePlayer {
+    game: str
+    token: str
+    child: std.sys.IoChild
+    /// -1 before it has called and after it has hung up
+    raw: i32
+    has_called: bool
+    hung_up_at_ns: Option<u64>
+    rx: std.bytes.Bytes
+    /// How much of `rx` is known to hold no line end
+    looked: u64
+    tx: std.bytes.Bytes
+    sent: u64
+    log: engine.LogTail
+}
+
+/// Somebody who has called and not said yet which player it is.
+struct Stranger {
+    raw: i32
+    rx: std.bytes.Bytes
+    since_ns: u64
+}
+
+struct LiveHost {
+    program: Option<JobWorker>
+    repo_root: str
+    /// -1 before the first game
+    door: i32
+    port: u16
+    players: Vec<LivePlayer>
+    strangers: Vec<Stranger>
+}
+
+fn LiveHost.new(mut svc: engine.EngineService, opts: DaemonOptions) -> LiveHost {
+    svc.live.games.has_host = true
+    LiveHost {
+        program: match opts.live_player {
+            .Some(w) => .Some(JobWorker { program: w.program.clone(), args: w.args.clone() })
+            .None => .None
+        }
+        repo_root: opts.repo_root.clone()
+        door: -1i32
+        port: 0u16
+        players: Vec.new_linear<LivePlayer>()
+        strangers: Vec.new<Stranger>()
+    }
+}
+
+/// How long the service may sleep, at most `longest`, without keeping a game waiting.
+fn LiveHost.may_sleep_ns(h: LiveHost, svc: engine.EngineService, now_ns: u64, longest: u64) -> u64 {
+    let nap = svc.live.games.may_sleep_ns(now_ns, longest)
+    let busy = !h.strangers.is_empty()
+    for i in 0u64..h.players.len() {
+        // Without a connection nothing wakes the service up when the process ends
+        if h.players[i].raw < 0i32 || h.players[i].sent < h.players[i].tx.len() { busy = true }
+    }
+    if busy { std.num.min(nap, LIVE_BUSY_NS) } else { nap }
+}
+
+/// One look at all games: starts what was asked for, carries questions and answers, and notices what
+/// has ended or takes too long.
+fn LiveHost.turn(mut h: LiveHost, mut svc: engine.EngineService, mut poller: std.sys.Poller, now_ns: u64)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    while svc.live.games.next_start() is .Some(id) {
+        if h.start(mut svc, mut poller, id) is .Err(why) { svc.live.games.end_game(id, why) }
+    }
+    h.let_in(mut poller, now_ns)
+    let i: u64 = 0u64
+    while i < h.players.len() {
+        h.players[i].look(mut svc.live.games, mut poller, now_ns)
+        i += 1u64
+    }
+    // After what has come, so that an answer in the last moment still counts
+    svc.live.games.expire(now_ns)
+    i = 0u64
+    while i < h.players.len() {
+        if !has_ended(svc.live.games, h.players[i].game) {
+            i += 1u64
+            continue
+        }
+        // The last one takes its place, so `i` stays.
+        let one = h.players.swap_remove(i) catch { _ => return }
+        stop_player(move one, mut poller)
+    }
+}
+
+/// The service ends. Whoever still waits for a game hears that. Nothing starts after this.
+fn LiveHost.stop(mut h: LiveHost, mut svc: engine.EngineService, mut poller: std.sys.Poller) needs { std.sys.Process, std.sys.Net, std.sys.Poll } {
+    svc.live.games.has_host = false
+    for i in 0u64..svc.live.games.games.len() {
+        let id = svc.live.games.games[i].id.clone()
+        svc.live.games.end_game(id, engine.EngineFault.new(
+            "live_service_ended",
+            "The service has ended, and with it the games that it ran",
+        ))
+    }
+    while !h.players.is_empty() {
+        let one = h.players.swap_remove(0u64) catch { _ => break }
+        stop_player(move one, mut poller)
+    }
+    for i in 0u64..h.strangers.len() { hang_up_live(mut poller, h.strangers[i].raw) }
+    h.strangers.clear()
+    hang_up_live(mut poller, h.door)
+    h.door = -1i32
+}
+
+/// After `stop`. The compiler wants to see where the processes stay.
+fn LiveHost.end(move h: LiveHost, mut poller: std.sys.Poller) needs { std.sys.Process, std.sys.Net, std.sys.Poll } {
+    let LiveHost { program: _, repo_root: _, door: _, port: _, players, strangers: _ } = move h
+    for one in move players { stop_player(move one, mut poller) }
+}
+
+priv fn has_ended(l: engine.LiveGames, game: str) -> bool {
+    match l.place_of(game) { .Some(at) => l.games[at].state is .Ended, .None => true }
+}
+
+priv fn hang_up_live(mut poller: std.sys.Poller, raw: i32) needs { std.sys.Net, std.sys.Poll } {
+    if raw < 0i32 { return }
+    let _ = try std.sys.Poll.deregister(mut poller, raw)
+    raw_fd_close_quiet(raw)
+}
+
+/// Whatever the player has started itself goes with it.
+priv fn stop_player(move one: LivePlayer, mut poller: std.sys.Poller) needs { std.sys.Process, std.sys.Net, std.sys.Poll } {
+    let LivePlayer { game: _, token: _, child, raw, has_called: _, hung_up_at_ns: _, rx: _, looked: _, tx: _, sent: _, log: _ } = move one
+    hang_up_live(mut poller, raw)
+    child.abort()
+}
+
+/// Starts the player of a game. It calls back later.
+priv fn LiveHost.start(mut h: LiveHost, mut svc: engine.EngineService, mut poller: std.sys.Poller, game: str) -> Result<(), engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(at) = svc.live.games.place_of(game) else { return .Ok(()) }
+    let program = ""
+    let args = Vec.new<str>()
+    if h.program is .Some(w) {
+        program = w.program.clone()
+        args = w.args.clone()
+    } else if engine.discover_native_player_bin(h.repo_root) is .Some(found) {
+        program = found
+    } else {
+        let revision = svc.live.games.games[at].revision.clone()
+        return .Err(svc.why_no_live_game(revision, "There is no player to run the game in. Build the desktop player into target/native, or name one in PSYCHOENGINE_PLAYER_BIN"))
+    }
+    h.open_door(mut poller)?
+    let token = new_random_hex()?
+    let command = std.sys.command(program)
+    for i in 0u64..args.len() { std.sys.arg(mut command, args[i]) }
+    std.sys.arg(mut command, "--live")
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Null
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(command, options) catch {
+        _ => return .Err(engine.EngineFault.new("live_start_failed", "The player cannot be started: ${program}"))
+    }
+    // One that has ended already is noticed at the next look, with its last words
+    let _ = try child.write_all(std.bytes.of_str("{\"port\":${h.port},\"token\":\"${token}\"}\n").view_of())
+    child.close_stdin()
+    svc.live.games.games[at].pid = child.pid()
+    h.players.push(LivePlayer {
+        game: game.clone()
+        token
+        child: move child
+        raw: -1i32
+        has_called: false
+        hung_up_at_ns: .None
+        rx: std.bytes.Bytes.with_capacity(4096u64)
+        looked: 0u64
+        tx: std.bytes.Bytes.with_capacity(4096u64)
+        sent: 0u64
+        log: engine.LogTail.new()
+    })
+    .Ok(())
+}
+
+priv fn LiveHost.open_door(mut h: LiveHost, mut poller: std.sys.Poller) -> Result<(), engine.EngineFault> needs { std.sys.Net, std.sys.Poll } {
+    if h.door >= 0i32 { return .Ok(()) }
+    let lopts = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 16i32, v6_only: .None }
+    let door = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), lopts) catch {
+        _ => return .Err(engine.EngineFault.new("live_start_failed", "The system gave no port on which a player could call"))
+    }
+    let port = std.sys.Net.local_port(door) catch { _ => 0u16 }
+    let quiet = try std.sys.Net.set_nonblocking(door, true)
+    let raw = std.os.into_raw(move door)
+    if port == 0u16 || quiet.is_err() || !watch_live(mut poller, raw) {
+        raw_fd_close_quiet(raw)
+        return .Err(engine.EngineFault.new("live_start_failed", "The system cannot wait for a player to call"))
+    }
+    h.door = raw
+    h.port = port
+    .Ok(())
+}
+
+priv fn watch_live(mut poller: std.sys.Poller, raw: i32) -> bool needs { std.sys.Poll } {
+    (try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: POLL_TOKEN_LIVE }, std.sys.Interest.of(.Readable))).is_ok()
+}
+
+/// Takes new callers and gives those that say the token of a player to it. All others are hung up on.
+priv fn LiveHost.let_in(mut h: LiveHost, mut poller: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    if h.door < 0i32 { return }
+    loop {
+        let door = std.os.from_raw(h.door)
+        let came = try std.sys.Net.accept_nonblocking(door)
+        let _ = std.os.into_raw(move door)
+        let raw: i32 = match move came { .Ok(fd) => std.os.into_raw(move fd), .Err(_) => -1i32 }
+        if raw < 0i32 { break }
+        if h.strangers.len() >= MOST_STRANGERS || !watch_live(mut poller, raw) {
+            raw_fd_close_quiet(raw)
+            continue
+        }
+        h.strangers.push(Stranger { raw, rx: std.bytes.Bytes.with_capacity(256u64), since_ns: now_ns })
+    }
+    let i: u64 = 0u64
+    while i < h.strangers.len() {
+        let open = receive_live(h.strangers[i].raw, mut h.strangers[i].rx, STRANGER_BYTES)
+        let end = live_line_end(h.strangers[i].rx.view_of(), 0u64)
+        if open && (end is .None) && now_ns < h.strangers[i].since_ns + STRANGER_NS {
+            i += 1u64
+            continue
+        }
+        let one = h.strangers.swap_remove(i) catch { _ => return }
+        let known: Option<u64> = match end {
+            .Some(at) => h.player_with(std.text.from_utf8_lossy(one.rx.view_of()[0u64..at]))
+            .None => .None
+        }
+        let .Some(p) = known else {
+            hang_up_live(mut poller, one.raw)
+            continue
+        }
+        if end is .Some(at) { h.players[p].rx.push_bytes(one.rx.view_of()[(at + 1u64)..one.rx.len()]) }
+        h.players[p].raw = one.raw
+        h.players[p].has_called = true
+    }
+}
+
+/// The player that this first line belongs to. Each token opens the door once.
+priv fn LiveHost.player_with(h: LiveHost, line: str) -> Option<u64> {
+    let .Ok(said) = engine.parse_json_obj(line) else { return .None }
+    let .Some(token) = engine.j_opt_str(said, "token") else { return .None }
+    for i in 0u64..h.players.len() {
+        if !h.players[i].has_called && h.players[i].token == token { return .Some(i) }
+    }
+    .None
+}
+
+/// Takes what has come, up to more than `most`. False if the other end has hung up.
+priv fn receive_live(raw: i32, mut rx: std.bytes.Bytes, most: u64) -> bool needs { std.sys.Net } {
+    while rx.len() <= most {
+        let got = raw_fd_recv(raw, mut rx, 65536u64)
+        match got {
+            .Ok(0u64) => return false
+            .Ok(_) => {}
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => return true
+            .Err(_) => return false
+        }
+    }
+    false
+}
+
+/// Where the first line ends that does not end before `from`.
+priv fn live_line_end(bytes: [u8], from: u64) -> Option<u64> {
+    for i in from..bytes.len() { if bytes[i] == 10u8 { return .Some(i) } }
+    .None
+}
+
+/// Carries what is to be carried for one player, and tells its game if it has ended.
+priv fn LivePlayer.look(mut p: LivePlayer, mut games: engine.LiveGames, mut poller: std.sys.Poller, now_ns: u64)
+needs { std.sys.Process, std.sys.Net, std.sys.Poll } {
+    if has_ended(games, p.game) { return }
+    // Asked before reading: whatever a player said before its end is then there to be read.
+    let ended: Option<std.sys.Exit> = p.child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }
+    p.hear(mut games, mut poller, now_ns)
+    p.read_log(if ended is .Some(_) { LIVE_LAST_WORDS_NS } else { 0u64 })
+    if ended is .None {
+        p.say(mut games, mut poller, now_ns)
+        let .Some(since) = p.hung_up_at_ns else { return }
+        // It ends by itself now, and then says with what
+        if now_ns < since + LIVE_GOODBYE_NS { return }
+    }
+    // An answer among the last words may just have ended or started the game
+    let .Some(at) = games.place_of(p.game) else { return }
+    let was_running = games.games[at].state is .Running
+    games.end_game(p.game, engine.live_end_fault(was_running, ended, p.log))
+}
+
+priv fn LivePlayer.hear(mut p: LivePlayer, mut games: engine.LiveGames, mut poller: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !p.has_called { return }
+    if p.raw >= 0i32 && !receive_live(p.raw, mut p.rx, engine.LONGEST_LIVE_LINE) { p.lose(mut poller, now_ns) }
+    loop {
+        let end = live_line_end(p.rx.view_of(), p.looked)
+        let .Some(at) = end else { break }
+        let line = std.text.from_utf8_lossy(p.rx.view_of()[0u64..at])
+        p.rx.consume(at + 1u64)
+        p.looked = 0u64
+        games.hear(p.game, line)
+    }
+    p.looked = p.rx.len()
+}
+
+/// Sends what the game has for it, as much as the connection takes.
+priv fn LivePlayer.say(mut p: LivePlayer, mut games: engine.LiveGames, mut poller: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !p.has_called { return }
+    let .Some(at) = games.place_of(p.game) else { return }
+    for i in 0u64..games.games[at].outbox.len() {
+        p.tx.push_str(games.games[at].outbox[i])
+        p.tx.push_byte(10u8)
+    }
+    games.games[at].outbox.clear()
+    while p.raw >= 0i32 && p.sent < p.tx.len() {
+        let taken = raw_fd_send_from(p.raw, p.tx, p.sent)
+        match taken {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                p.sent += n
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
+            .Err(_) => p.lose(mut poller, now_ns)
+        }
+    }
+    if p.sent >= p.tx.len() {
+        p.tx.clear()
+        p.sent = 0u64
+    }
+}
+
+priv fn LivePlayer.lose(mut p: LivePlayer, mut poller: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    hang_up_live(mut poller, p.raw)
+    p.raw = -1i32
+    p.hung_up_at_ns = .Some(now_ns)
+}
+
+/// `wait_ns` is how long it may keep silent before it counts as having no more to say.
+priv fn LivePlayer.read_log(mut p: LivePlayer, wait_ns: u64) {
+    let piece = std.bytes.Bytes.with_capacity(4096u64)
+    // One that writes without end must not hold up the service
+    for _ in 0u64..16u64 {
+        // Nothing there is a failure too (`TimedOut`), and 0 is the end of the stream.
+        let n = p.child.read_stderr_within(mut piece, wait_ns) catch { _ => 0u64 }
+        if n == 0u64 { return }
+        p.log.feed(piece.view_of())
+        piece.clear()
+    }
+}
