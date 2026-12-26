@@ -92,7 +92,7 @@ priv fn disturb(mut w: Physics, mut ground: Terrain, mut level: f32, mut state: 
     let levels = [-2.0f32, 0.3f32, 0.8f32]
     let which = roll(mut state, 3u32)
     let heavy = roll(mut state, 2u32) == 0u32
-    let _: Result<(), str> = match roll(mut state, 15u32) {
+    let _: Result<(), str> = match roll(mut state, 16u32) {
         0u32 => w.apply(id, .Force { v: [side * 30.0f32, 40.0f32, 0.0f32] })
         1u32 => w.apply(id, .Impulse { v: [side, 1.0f32, -side] })
         2u32 => w.apply(id, .Teleport { translation: [side * 8.0f32, p[1u64] + 0.6f32, p[2u64]], rotation: q })
@@ -120,6 +120,11 @@ priv fn disturb(mut w: Physics, mut ground: Terrain, mut level: f32, mut state: 
             .Ok(())
         }
         13u32 => w.insert("${which}crate${tick}", box_of(0.2f32, 0.2f32, 0.2f32), [p[0u64] + side, p[1u64] + 0.8f32, p[2u64]], NO_TURN)
+        14u32 => {
+            let rows = Vec.new<BodyRow>()
+            if w.body_ref(id) is .Some(body) { rows.push(BodyRow.velocity(body, [side, 1.0f32, side])) }
+            w.apply_rows(rows.view_of())
+        }
         _ => {
             let wall = box_of(0.4f32, 0.2f32, 0.4f32)
             wall.kind = .Static
@@ -230,6 +235,21 @@ test "balls that rest without gravity fall when some comes" {
     for i in 0u64..20u64 {
         assert !w.entries[i].pose.sleeping && w.entries[i].pose.velocity[1u64] < -0.1f32
     }
+}
+
+test "a row wakes the body it changes and leaves the others out" {
+    let ground = Terrain.default()
+    let w = balls_at_rest(ground)
+    let .Some(body) = w.body_ref("ball7") else { assert false; return }
+    let rows = Vec.new<BodyRow>()
+    rows.push(BodyRow.velocity(body, [0.0f32, 1.0f32, 0.0f32]))
+    assert w.apply_rows(rows.view_of()) is .Ok(_)
+    assert w.has_sleep_groups && !w.sleep_groups.resting()
+    let all = w.clone_physics()
+    assert w.step_at(ground, 0.0f32, 81u32) is .Ok(_) && all.step_at(ground, 0.0f32, 81u32) is .Ok(_)
+    assert w.has_sleep_groups && w.sleep_groups.active_bodies.len() == 1u64
+    assert w.body_at(body) is .Some(e) && e.pose.velocity[1u64] == 1.0f32
+    assert w.digest_u64() == all.digest_u64()
 }
 
 test "what rests is asked again when the settings, the ground or the water change" {
