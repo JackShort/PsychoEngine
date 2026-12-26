@@ -58,7 +58,7 @@ pub fn Tape.at_tick(t: Tape, tick: u32) -> Vec<Command> {
 /// Snapshot checkpoint used by `seek`, `save_snapshot`, and `restore_snapshot`.
 pub struct RunSnapshot<P> {
     pub state: SimState
-    /// The plugins at that tick, as they were and not as bytes
+    /// The plugins at that tick, as they were and not as bytes. They lack their tables.
     pub plugins: P
     /// The state of the rules at that tick
     pub rules: str
@@ -172,7 +172,7 @@ pub fn Run.with_plugins<M: GameplayModule, P: PluginSet>(
 
     let init_copy = initial_state.clone_state()
     let mod_copy = module.clone_module()
-    let set_copy = PluginSet.duplicate(plugins)
+    let set_copy = PluginSet.copy_without_tables(plugins)
 
     let events = Vec.new<SimEvent>()
     events.push(SimEvent.new(0u32, "match.started", ""))
@@ -377,7 +377,7 @@ pub fn Run.save_snapshot<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> RunSn
     let digest = r.state.digest(rules, PluginSet.states(r.plugins))
     RunSnapshot {
         state: r.state.clone_state()
-        plugins: PluginSet.duplicate(r.plugins)
+        plugins: PluginSet.copy_without_tables(r.plugins)
         rules: move rules
         event_count: r.events.len()
         receipt_count: r.receipts.len()
@@ -393,7 +393,7 @@ pub fn Run.restore_snapshot<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, s
     r.module = move restored_mod
     r.state = snap.state.clone_state()
     r.state.play.poses.jumped()
-    r.plugins = PluginSet.duplicate(snap.plugins)
+    r.go_back_to(snap.plugins)
     if snap.event_count < r.events.len() {
         let ev = Vec.with_capacity<SimEvent>(snap.event_count)
         for i in 0u64..snap.event_count {
@@ -410,6 +410,29 @@ pub fn Run.restore_snapshot<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, s
         r.receipts = move rc
     }
     .Ok(r.digest())
+}
+
+/// The plugins as they were at another tick of this run. Their tables stay.
+priv fn Run.go_back_to<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, then: P) {
+    let next = PluginSet.duplicate(then)
+    PluginSet.move_tables(mut next, mut r.plugins)
+    r.plugins = move next
+}
+
+/// The number of the pieces of a broken model, or `.None` while it is whole. A picture asks only for
+/// those that it shows, and for the pieces themselves only if the number is another one.
+pub fn Run.pieces_version<M: GameplayModule, P: PluginSet + PluginServices>(r: Run<M, P>, entity: str, alpha: f32) -> Option<u64> {
+    PluginServices.pieces_version(r.plugins, entity, alpha)
+}
+
+/// Where the pieces of a broken model are, `alpha` of the way from the tick before to the last one
+pub fn Run.pieces<M: GameplayModule, P: PluginSet + PluginServices>(r: Run<M, P>, entity: str, alpha: f32) -> Option<Vec<pe_math.Mat4>> {
+    PluginServices.pieces(r.plugins, entity, alpha)
+}
+
+/// Whether the model of an entity is in pieces
+pub fn Run.is_broken<M: GameplayModule, P: PluginSet + PluginServices>(r: Run<M, P>, entity: str) -> bool {
+    r.pieces_version(entity, 1.0f32) is .Some(_)
 }
 
 /// Atomic hot-reload of the live gameplay module inside a running simulation.
@@ -441,7 +464,8 @@ pub fn Run.seek<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, target_tick: 
         .None => {
             r.state = r.initial.clone_state()
             r.module = r.initial_module.clone_module()
-            r.plugins = PluginSet.duplicate(r.initial_plugins)
+            let start = PluginSet.duplicate(r.initial_plugins)
+            r.go_back_to(start)
             r.events.clear()
             r.events.push(SimEvent.new(0u32, "match.started", ""))
             r.receipts.clear()

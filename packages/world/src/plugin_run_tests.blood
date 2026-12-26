@@ -300,3 +300,44 @@ test "a game that names a plugin does not start without it" {
     let .Ok(scene) = Run.from_project(game, "", StillModule.new()) else { assert false; return }
     assert scene.swap_scene(game, .Preserve) is .Ok(_)
 }
+
+priv fn names_known<M: GameplayModule>(run: Run<M, Linked>) -> u64 {
+    match run.plugins.units { .Some(u) => u.names.len(), .None => 0u64 }
+}
+
+test "the table of a plugin moves from tick to tick and stays when one fails" {
+    let .Ok(run) = Run.start_with(units_game(), "", StillModule.new(), Linked.new(), 1u32) else { assert false; return }
+    assert run.step() is .Ok(_) && run.step() is .Ok(_)
+    assert names_known(run) == 2u64
+
+    // What is kept for going back lacks it, and gets it back
+    let kept = run.save_snapshot()
+    assert kept.plugins.units is .Some(u) && u.names.is_empty() && u.moved == 4u32
+    assert run.step() is .Ok(_)
+    assert run.restore_snapshot(kept) is .Ok(_)
+    assert names_known(run) == 2u64 && run.state.tick == 2u32
+    assert run.seek(0u32) is .Ok(_) && names_known(run) == 2u64
+    assert run.step() is .Ok(_)
+    let .Ok(branch) = run.fork(1u32) else { assert false; return }
+    assert names_known(branch) == 2u64 && names_known(run) == 2u64
+    assert branch.seek(0u32) is .Ok(_) && branch.step() is .Ok(_)
+
+    if run.plugins.units is .Some(u) {
+        let lost = u.clone()
+        lost.bodies.push(BodyRef { index: 99u32, generation: 1u32 })
+        run.plugins.units = .Some(move lost)
+    }
+    assert run.step() is .Err(_)
+    assert names_known(run) == 2u64
+}
+
+test "a picture asks for the pieces of a broken model" {
+    let .Ok(run) = Run.start_with(units_game(), "", StillModule.new(), Linked.new(), 1u32) else { assert false; return }
+    assert !run.is_broken("left") && run.pieces("left", 1.0f32) is .None
+    assert run.step() is .Ok(_)
+    assert run.is_broken("left") && !run.is_broken("right")
+    let .Some(first) = run.pieces_version("left", 1.0f32) else { assert false; return }
+    assert run.pieces("left", 1.0f32) is .Some(all) && all.len() == 1u64
+    assert run.step() is .Ok(_)
+    assert run.pieces_version("left", 1.0f32) is .Some(second) && second != first
+}
