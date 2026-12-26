@@ -634,6 +634,8 @@ async function shutdown(){
   clearTimeout(timer)
   closeIPC()
   await browser?.close().catch(()=>{})
+  // The engine sends standard error there. See crates/engine/src/last_words.rs.
+  try{fs.unlinkSync(path.join(dir,'stderr'))}catch{}
   try{fs.rmdirSync(dir)}catch{}
 }
 // The engine clears the folder of a cancelled capture too, whichever is last.

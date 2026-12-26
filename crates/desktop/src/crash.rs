@@ -19,6 +19,7 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use world::hidden::Hidden;
 
 /// Reports to keep. The oldest go first.
 const KEPT: usize = 5;
@@ -44,7 +45,7 @@ struct Facts {
 }
 static FACTS: Mutex<Facts> = Mutex::new(Facts { folder: String::new(), name: String::new(), game: String::new(), version: String::new(), card: String::new(), known: false });
 static RECENT: Mutex<VecDeque<(f64, String)>> = Mutex::new(VecDeque::new());
-static HIDDEN: Mutex<Hidden> = Mutex::new(Hidden { folders: vec![], names: vec![] });
+static HIDDEN: Mutex<Hidden> = Mutex::new(Hidden::NOTHING);
 /// Set by the first fault or panic. The others are its consequences.
 static TAKEN: AtomicBool = AtomicBool::new(false);
 /// Set once the player has asked to close the game.
@@ -60,99 +61,6 @@ fn peek<T>(of: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
         Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
         Err(TryLockError::WouldBlock) => None,
     }
-}
-
-/// What a report must not repeat: where the player keeps files, and who they are.
-struct Hidden {
-    /// Folders and what stands for each. The longest is first.
-    folders: Vec<(String, &'static str)>,
-    names: Vec<(String, &'static str)>,
-}
-impl Hidden {
-    fn new(own: &[(PathBuf, &'static str)]) -> Self {
-        let var = |name: &str| std::env::var(name).ok();
-        let around = [("LOCALAPPDATA", "<local data>"), ("APPDATA", "<user data>"), ("TEMP", "<temporary files>"), ("TMPDIR", "<temporary files>"), ("USERPROFILE", "<user folder>"), ("HOME", "<user folder>")];
-        let mut folders: Vec<_> = own.iter().map(|(p, label)| (p.to_string_lossy().into_owned(), *label)).chain(around.iter().filter_map(|(name, label)| Some((var(name)?, *label)))).collect();
-        for (folder, _) in &mut folders {
-            *folder = folder.trim_start_matches(r"\\?\").trim_end_matches(['/', '\\']).to_string();
-        }
-        // The root of a drive says nothing about the player.
-        folders.retain(|(folder, _)| folder.len() > 3);
-        folders.sort_by_key(|(folder, _)| std::cmp::Reverse(folder.len()));
-        let names = [("USERNAME", "<user>"), ("USER", "<user>"), ("COMPUTERNAME", "<computer>")];
-        let names = names.iter().filter_map(|(name, label)| Some((var(name)?, *label))).filter(|(name, _)| name.chars().count() > 1).collect();
-        Self { folders, names }
-    }
-    /// The text without the player's name and with only the last part of each path.
-    fn clean(&self, text: &str) -> String {
-        let separator = |c: char| c == '/' || c == '\\';
-        let mut out = String::with_capacity(text.len());
-        let mut at = 0;
-        while let Some(c) = text[at..].chars().next() {
-            let rest = &text[at..];
-            let apart = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
-            if apart(out.chars().next_back()) {
-                let known = |list: &[(String, &'static str)]| list.iter().find_map(|(what, label)| Some((starts(rest, what).filter(|n| apart(rest[*n..].chars().next()))?, *label)));
-                if let Some((n, label)) = known(&self.folders).or_else(|| known(&self.names)) {
-                    out.push_str(label);
-                    at += n;
-                    continue;
-                }
-                if let Some(root) = root(rest, out.chars().next_back()) {
-                    // A path can hold spaces, so it goes on to a character it
-                    // cannot hold or to the next path.
-                    let mut before = c;
-                    let end = rest[root..].char_indices().find(|(i, c)| {
-                        let next = before == ' ' && self::root(&rest[root + i..], None).is_some();
-                        before = *c;
-                        next || "\"<>|*?:•".contains(*c) || c.is_control()
-                    });
-                    let path = &rest[..end.map_or(rest.len(), |(i, _)| root + i)];
-                    if let Some((last, c)) = path.char_indices().rfind(|(_, c)| separator(*c)) {
-                        out.push_str("<folder>");
-                        out.push(c);
-                        at += last + 1;
-                        continue;
-                    }
-                }
-            }
-            out.push(c);
-            at += c.len_utf8();
-        }
-        out
-    }
-}
-/// Whether `text` begins with `what`, in any case and with any separators.
-/// Returns the bytes it takes. Debug output doubles backslashes.
-fn starts(text: &str, what: &str) -> Option<usize> {
-    let separator = |c: char| c == '/' || c == '\\';
-    let mut from = text.char_indices().peekable();
-    for c in what.chars() {
-        let (_, found) = from.next()?;
-        if separator(c) {
-            if !separator(found) {
-                return None;
-            }
-            from.next_if(|(_, c)| *c == '\\');
-        } else if found != c && !found.to_lowercase().eq(c.to_lowercase()) {
-            return None;
-        }
-    }
-    Some(from.peek().map_or(text.len(), |(i, _)| *i))
-}
-/// The length of a path's beginning: a drive, a server or a home folder.
-fn root(text: &str, before: Option<char>) -> Option<usize> {
-    let b = text.as_bytes();
-    let separator = |b: Option<&u8>| matches!(b, Some(b'/' | b'\\'));
-    if b.first()?.is_ascii_alphabetic() && b.get(1) == Some(&b':') && separator(b.get(2)) {
-        return Some(2);
-    }
-    let server = text.starts_with(r"\\") && b.get(2).is_some_and(|b| b.is_ascii_alphanumeric());
-    // Not the rest of a path whose folder is replaced already.
-    if server && before != Some('>') {
-        return Some(2);
-    }
-    ["/Users/", "/home/", "/root/", "/Volumes/", "/media/", "/mnt/"].iter().any(|home| text.starts_with(home)).then_some(0)
 }
 
 /// Keep a message for the report.

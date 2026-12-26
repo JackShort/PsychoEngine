@@ -5,6 +5,7 @@
 //! interface, and mixes sound. The native player draws path-traced films.
 //! Both answer the same requests.
 use super::*;
+use engine::last_words::LastWords;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     process::{Child, Stdio},
@@ -103,6 +104,7 @@ fn due(budget: u64, done: u64, left: u64, since: Duration, opening: Duration) ->
 struct Spare {
     process: Child,
     results: mpsc::Receiver<String>,
+    words: LastWords,
 }
 
 /// The program that a worker runs.
@@ -117,6 +119,8 @@ pub(super) enum Host {
 pub(super) struct Worker {
     process: Child,
     results: mpsc::Receiver<String>,
+    /// What it writes when something goes wrong.
+    words: LastWords,
     work: PathBuf,
     root: PathBuf,
     build: PathBuf,
@@ -168,10 +172,11 @@ impl Worker {
         let s = &plan.settings;
         let open = json!({"op":"open","build":plan.build,"width":s.width,"height":s.height,"shadows":s.shadows,
             "rays":s.rays,"tileSize":s.tile_size});
-        let (process, results) = Self::spawn(&root, build, host, &work)?;
+        let (process, results, words) = Self::spawn(&root, build, host, &work)?;
         let mut worker = Self {
             process,
             results,
+            words,
             work,
             root,
             build: build.to_owned(),
@@ -204,7 +209,11 @@ impl Worker {
         build: &Path,
         host: &Host,
         work: &Path,
-    ) -> Result<(Child, mpsc::Receiver<String>)> {
+    ) -> Result<(Child, mpsc::Receiver<String>, LastWords)> {
+        // Two browsers can be open in the same folder.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let words = LastWords::new(work.join(format!("stderr-{n}")));
         let (mut command, needs) = match host {
             Host::Browser(client) => {
                 let mut command = engine::browser::command()?;
@@ -223,7 +232,7 @@ impl Worker {
         let mut process = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(words.stderr())
             .spawn()
             .context(needs)?;
         let reader = BufReader::new(process.stdout.take().unwrap());
@@ -236,7 +245,7 @@ impl Worker {
                 }
             }
         });
-        Ok((process, results))
+        Ok((process, results, words))
     }
     /// Lay out the states of `take` for the browser, which goes on from them instead of
     /// replaying the ticks before. Returns how many there are, and the ticks between them.
@@ -335,9 +344,9 @@ impl Worker {
             return;
         }
         // Without it the next one opens when it is needed.
-        self.spare = Self::spawn(&self.root, &self.build, &self.host, &self.work).ok().map(|(mut process, results)| {
+        self.spare = Self::spawn(&self.root, &self.build, &self.host, &self.work).ok().map(|(mut process, results, words)| {
             let _ = send(&mut process, &self.open).and_then(|()| send(&mut process, setup));
-            Spare { process, results }
+            Spare { process, results, words }
         });
     }
     /// Ask once, in a fresh process when the last one is gone or full.
@@ -358,6 +367,7 @@ impl Worker {
         if let (Some(spare), Some((setup, _))) = (self.spare.take(), &setup) {
             let mut old = std::mem::replace(&mut self.process, spare.process);
             self.results = spare.results;
+            self.words = spare.words;
             // Closing it takes a moment that the film need not wait for.
             self.closed();
             self.closing = thread::Builder::new().spawn(move || end(&mut old)).ok();
@@ -370,7 +380,7 @@ impl Worker {
         if actual.is_none() {
             end(&mut self.process);
             let began = Instant::now();
-            (self.process, self.results) =
+            (self.process, self.results, self.words) =
                 Self::spawn(&self.root, &self.build, &self.host, &self.work)?;
             send(&mut self.process, &self.open)?;
             if let Some((setup, _)) = &setup {
@@ -389,6 +399,7 @@ impl Worker {
     }
     fn rpc(&mut self, message: &Value, check: &mut impl FnMut() -> Result<()>) -> Result<Value> {
         check()?;
+        self.words.trim();
         send(&mut self.process, message)?;
         self.wait(message, check)
     }
@@ -440,11 +451,11 @@ impl Worker {
                     return Ok(data["report"].clone());
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(Lost(match self.host {
-                        Host::Browser(_) => "film worker closed. Check Playwright, the selected browser and device memory".into(),
-                        Host::Player(_) => "the native player closed while it traced".into(),
-                    })
-                    .into());
+                    let what = match self.host {
+                        Host::Browser(_) => "film worker closed. Check Playwright, the selected browser and device memory",
+                        Host::Player(_) => "the native player closed while it traced",
+                    };
+                    return Err(Lost(format!("{what}.{}", self.words.quote_child(&mut self.process))).into());
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => check()?,
             }

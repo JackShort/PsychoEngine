@@ -118,10 +118,11 @@ fn a_recording_that_panics_the_decoder_fails_the_import_only() {
     let folder = std::env::temp_dir().join(format!("engine-isolated-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     for (name, bytes) in [("demuxer.ogg", demuxer), ("codec.ogg", codec)] {
-        assert_eq!(message(crate::media::audio(bytes.clone(), name, &json!({}))), STOPPED, "{name}");
+        let stopped = |told: String| assert!(told.starts_with(STOPPED) && told.contains("panicked at"), "{name}: {told}");
+        stopped(message(crate::media::audio(bytes.clone(), name, &json!({}))));
         let path = folder.join(name);
         std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(message(stream::import(&path, "ogg", &json!({}))), STOPPED, "{name}");
+        stopped(message(stream::import(&path, "ogg", &json!({}))));
     }
     let _ = std::fs::remove_dir_all(&folder);
 }
@@ -129,7 +130,7 @@ fn a_recording_that_panics_the_decoder_fails_the_import_only() {
 #[test]
 fn decoder_errors_and_frames_cross_the_process_boundary() {
     let plain = message(crate::media::audio(b"not a recording".to_vec(), "clip.mp3", &json!({})));
-    assert!(!plain.is_empty() && plain != STOPPED, "{plain}");
+    assert!(!plain.is_empty() && !plain.starts_with(STOPPED), "{plain}");
     let request = frame(None, &json!({"kind":"memory"}), b"abc").unwrap();
     let (header, payload) = unframe(&request, None).unwrap();
     assert_eq!((header, payload), (json!({"kind":"memory"}), &b"abc"[..]));

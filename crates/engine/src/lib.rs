@@ -33,6 +33,7 @@ pub mod toolset;
 pub mod program;
 pub mod path_trace;
 pub mod preview;
+pub mod last_words;
 pub mod clip;
 pub mod reference;
 pub mod topics;
