@@ -160,15 +160,16 @@ pub fn Body.from_json(move v: std.json.Value, path: str, mut issues: Vec<Issue>)
     b.buoyancy = f.number("buoyancy", b.buoyancy)
     b.surface = f.maybe_text("surface")
     b.frame = f.maybe_text("frame")
-    if f.flag("separateSections", false) { f.issue("separateSections", "this version cannot read it yet") }
-    f.end(["partSurfaces", "surfaces", "triangleSurfaces", "triangleSections", "uvs"], mut issues)
+    b.triangle_sections = read_sections(mut f)
+    b.separate_sections = f.flag("separateSections", false)
+    f.end(["partSurfaces", "surfaces", "triangleSurfaces", "uvs"], mut issues)
     // What could not be read has no value to check
     if issues.len() > before { return .None }
     if b.check_around() is .Err(why) {
         issues.push(Issue { path: path.clone(), message: why })
         return .None
     }
-    if (b.shape is .Convex { .. }) || (b.shape is .Compound { .. }) {
+    if (b.shape is .Convex { .. }) || (b.shape is .Compound { .. }) || b.separate_sections {
         if b.validate() is .Err(why) {
             issues.push(Issue { path: path.clone(), message: why })
             return .None
@@ -236,6 +237,20 @@ priv fn read_shape(move v: std.json.Value, path: str, mut issues: Vec<Issue>) ->
     }
     f.end([], mut issues)
     if issues.len() > before { .None } else { .Some(move shape) }
+}
+
+/// The number of a section for each triangle. The first one that is wrong is the issue.
+priv fn read_sections(mut f: Fields) -> Vec<u16> {
+    let numbers = f.counts("triangleSections")
+    let out = Vec.with_capacity<u16>(numbers.len())
+    for i in 0u64..numbers.len() {
+        if numbers[i] > 65535u64 {
+            f.issue("triangleSections[${i}]", "needs a whole number from 0 to 65535")
+            break
+        }
+        out.push(numbers[i].to_u16())
+    }
+    out
 }
 
 /// Three numbers of corners for each triangle. The first one that is wrong is the issue.

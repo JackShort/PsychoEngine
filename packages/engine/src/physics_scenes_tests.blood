@@ -22,7 +22,7 @@ priv const PHYSICS_SCENES: str = "tests/fixtures/physics-scenes"
 
 /// In the two walks a few contacts have another point than in `main`, since `ccd` does nothing yet.
 /// So they are compared by their bodies alone.
-priv const PLAYED_SCENES: [str; 41] = [
+priv const PLAYED_SCENES: [str; 43] = [
     "settings-gravity", "settings-no-gravity", "settings-one-substep",
     "joints", "joints-wide-angles",
     "actions-boxes", "changes", "mass",
@@ -34,6 +34,7 @@ priv const PLAYED_SCENES: [str; 41] = [
     "ship-fault", "ship-rest", "ship-doze", "ship-crowd", "ship-dynamic",
     "shape-convex", "solids-parts", "solids-asked", "solids-hills", "solids-pushed",
     "solids-tide", "solids-lake", "solids-afloat", "solids-pile",
+    "house-solids", "house-sections",
     "low-signal-walk", "witchlight-walk",
 ]
 
@@ -52,6 +53,8 @@ priv enum SceneAct {
     Leave { ids: Vec<str> }
     /// Another body in the place of an entity's own one, or none. With `back` it is its own again.
     Own { id: str, body: Option<world.Body>, at: [f32; 3], turn: [f32; 4], back: bool }
+    /// The same for several entities at once
+    Remains { all: Vec<world.Remains> }
 }
 
 /// A body of a scene. One with an owner came off that entity.
@@ -271,6 +274,45 @@ priv fn read_scene_body(mut part: world.Fields, scene: str, mut issues: Vec<worl
     .Some(ScenePlaced { id: move id, owner: move owner, body: move body, at: at, turn: turn })
 }
 
+priv fn read_scene_remains(mut part: world.Fields, scene: str, mut issues: Vec<world.Issue>) -> world.Remains {
+    let id = part.text("id", "")
+    let body: Option<world.Body> = .None
+    if part.take("body") is .Some(v) {
+        if world.Body.from_json(move v, "${scene}.${id}.body", mut issues) is .Some(read) {
+            match solid_by_solid(read) {
+                .Ok(b) => { body = .Some(move b) }
+                .Err(why) => part.issue("body", why)
+            }
+        }
+    }
+    world.Remains {
+        entity: move id
+        body: move body
+        translation: part.triple("translation", [0.0f32, 0.0f32, 0.0f32])
+        rotation: part.quad("rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    }
+}
+
+/// The same body, put together from its sections as a plugin does it.
+priv fn solid_by_solid(b: world.Body) -> Result<world.Body, str> {
+    let .Mesh { vertices, triangles } = b.shape else { return .Err("this body is no mesh") }
+    let out = b.clone_body()
+    out.shape = .Sphere { radius: 0.5f32 }
+    out.triangle_sections.clear()
+    out.separate_sections = false
+    let first = 0u64
+    while first < b.triangle_sections.len() {
+        let section = b.triangle_sections[first]
+        let faces = Vec.new<[u16; 3]>()
+        while first < b.triangle_sections.len() && b.triangle_sections[first] == section {
+            faces.push(triangles[first])
+            first += 1u64
+        }
+        out.add_solid(section, vertices.view_of(), faces.view_of())?
+    }
+    .Ok(move out)
+}
+
 priv fn read_physics_scene(name: str, mut issues: Vec<world.Issue>) -> Option<PhysicsScene> needs { std.sys.Fs } {
     let text = read_scene_text("${name}.json")
     let .Some(f) = world.Fields.of_text(text, name, mut issues) else { return .None }
@@ -338,6 +380,13 @@ priv fn read_physics_scene(name: str, mut issues: Vec<world.Issue>) -> Option<Ph
                 let turn = act.quad("rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
                 let back = act.flag("back", false)
                 steps.push(SceneStep { from: from, to: to, act: .Own { id: move id, body: move body, at: at, turn: turn, back: back } })
+            } else if op == "remains" {
+                let all = Vec.new<world.Remains>()
+                for one in move act.objects("all") {
+                    all.push(read_scene_remains(mut one, name, mut issues))
+                    one.end([], mut issues)
+                }
+                steps.push(SceneStep { from: from, to: to, act: .Remains { all: move all } })
             } else {
                 act.issue("op", "this version cannot do '${op}' yet")
             }
@@ -367,6 +416,18 @@ priv fn scene_water(steps: Vec<SceneStep>, tick: u32, before: f32) -> f32 {
     out
 }
 
+/// A copy for the world to keep, since a step may hold for several ticks.
+priv fn remains_again(all: Vec<world.Remains>) -> Vec<world.Remains> {
+    let out = Vec.with_capacity<world.Remains>(all.len())
+    for i in 0u64..all.len() {
+        let body: Option<world.Body> = match all[i].body { .Some(b) => .Some(b.clone_body()), .None => .None }
+        out.push(world.Remains {
+            entity: all[i].entity.clone(), body: move body, translation: all[i].translation, rotation: all[i].rotation
+        })
+    }
+    out
+}
+
 /// One tick with what happens to the bodies before it. A text says what went wrong.
 priv fn play_scene_tick(
     mut w: world.Physics, field: Option<SceneField>, terrain: world.Terrain, water_y: f32, steps: Vec<SceneStep>, tick: u32,
@@ -378,6 +439,7 @@ priv fn play_scene_tick(
             .WaterLevel { .. } => .Ok(())
             .ComesIn { piece } => piece.put(mut w)
             .Leave { ids } => w.remove_pieces(ids.view_of())
+            .Remains { all } => w.replace_own_solids(remains_again(all))
             .Own { id, body, at, turn, back } => if back {
                 w.return_own(id, body, at, turn)
             } else {

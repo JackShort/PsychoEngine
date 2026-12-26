@@ -41,6 +41,8 @@ pub struct MeshTree {
     pub canon: Vec<u32>
     pub vertex_flat: Vec<pe_math.DVec3>
     pub radius: f64
+    /// The parts that `separate_sections` tells of, in the order of their numbers. Any other mesh has none.
+    pub solids: Vec<SolidPlace>
 }
 
 @derive(Copy, Eq, Show)
@@ -115,7 +117,7 @@ priv fn sort_half_edges(mut xs: Vec<HalfEdgeRec>) {
 }
 
 @derive(Copy, Eq, Show)
-priv struct TriItem {
+struct TriItem {
     pub idx: u32
     pub bounds: Bounds
 }
@@ -130,7 +132,7 @@ priv fn tri_item_less(a: TriItem, b: TriItem, axis: u64) -> bool {
 }
 
 @deterministic
-priv fn sort_tri_items(mut items: [TriItem], axis: u64) {
+fn sort_tri_items(mut items: [TriItem], axis: u64) {
     let n = items.len()
     if n <= 1u64 { return }
     let gap: u64 = n / 2u64
@@ -149,6 +151,18 @@ priv fn sort_tri_items(mut items: [TriItem], axis: u64) {
 }
 
 @deterministic
+fn Bounds.widest_axis(b: Bounds) -> u64 {
+    let ext = b.max.sub(b.min)
+    if ext.y > ext.x && ext.y > ext.z {
+        1u64
+    } else if ext.z > ext.x {
+        2u64
+    } else {
+        0u64
+    }
+}
+
+@deterministic
 priv fn build_bvh_rec(mut nodes: Vec<MeshBvhNode>, mut order: Vec<u32>, mut items: [TriItem]) {
     let bounds = items[0u64].bounds
     for i in 1u64..items.len() {
@@ -162,15 +176,7 @@ priv fn build_bvh_rec(mut nodes: Vec<MeshBvhNode>, mut order: Vec<u32>, mut item
         nodes.push(MeshBvhNode { bounds, first, count: items.len().to_u32() })
         return
     }
-    let ext = bounds.max.sub(bounds.min)
-    let axis: u64 = if ext.y > ext.x && ext.y > ext.z {
-        1u64
-    } else if ext.z > ext.x {
-        2u64
-    } else {
-        0u64
-    }
-    sort_tri_items(mut items, axis)
+    sort_tri_items(mut items, bounds.widest_axis())
     let n_items = items.len()
     let mid = n_items / 2u64
     let here = nodes.len()
@@ -370,6 +376,20 @@ pub fn MeshTree.build(vertices: [[f32; 3]], triangles: [[u16; 3]]) -> MeshTree {
         canon: move canon
         vertex_flat: move vertex_flat
         radius: std.f64.sqrt(max_r2)
+        solids: Vec.new<SolidPlace>()
+    }
+}
+
+fn MeshTree.empty() -> MeshTree {
+    MeshTree {
+        nodes: Vec.new<MeshBvhNode>()
+        order: Vec.new<u32>()
+        tri_normals: Vec.new<pe_math.DVec3>()
+        tri_edges: Vec.new<[MeshEdgeData; 3]>()
+        canon: Vec.new<u32>()
+        vertex_flat: Vec.new<pe_math.DVec3>()
+        radius: 0.0
+        solids: Vec.new<SolidPlace>()
     }
 }
 
@@ -803,6 +823,8 @@ pub fn MeshTree.clone_tree(t: MeshTree) -> MeshTree {
     for i in 0u64..t.canon.len() { canon.push(t.canon[i]) }
     let vertex_flat = Vec.with_capacity<pe_math.DVec3>(t.vertex_flat.len())
     for i in 0u64..t.vertex_flat.len() { vertex_flat.push(t.vertex_flat[i]) }
+    let solids = Vec.with_capacity<SolidPlace>(t.solids.len())
+    for i in 0u64..t.solids.len() { solids.push(t.solids[i]) }
     MeshTree {
         nodes: move nodes
         order: move order
@@ -811,6 +833,7 @@ pub fn MeshTree.clone_tree(t: MeshTree) -> MeshTree {
         canon: move canon
         vertex_flat: move vertex_flat
         radius: t.radius
+        solids: move solids
     }
 }
 

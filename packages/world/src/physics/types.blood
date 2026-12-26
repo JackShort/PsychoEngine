@@ -125,6 +125,10 @@ pub struct Body {
     pub can_sleep: bool
     pub buoyancy: f32
     pub surface: Option<str>
+    /// The number of the section that each face of a mesh belongs to, which hits report. Or empty
+    pub triangle_sections: Vec<u16>
+    /// Whether each section is a solid of its own, see `Body.add_solid`
+    pub separate_sections: bool
     pub frame: Option<str>
 }
 
@@ -154,11 +158,15 @@ pub fn Body.default() -> Body {
         can_sleep: true
         buoyancy: 0.0f32
         surface: .None
+        triangle_sections: Vec.new<u16>()
+        separate_sections: false
         frame: .None
     }
 }
 
 pub fn Body.clone_body(b: Body) -> Body {
+    let sections = Vec.with_capacity<u16>(b.triangle_sections.len())
+    for i in 0u64..b.triangle_sections.len() { sections.push(b.triangle_sections[i]) }
     Body {
         kind: b.kind
         shape: b.shape.clone_shape()
@@ -184,6 +192,8 @@ pub fn Body.clone_body(b: Body) -> Body {
         can_sleep: b.can_sleep
         buoyancy: b.buoyancy
         surface: match b.surface { .Some(s) => .Some(s.clone()), .None => .None }
+        triangle_sections: move sections
+        separate_sections: b.separate_sections
         frame: match b.frame { .Some(s) => .Some(s.clone()), .None => .None }
     }
 }
@@ -468,6 +478,8 @@ pub struct Hit {
     pub surface: Option<str>
     pub triangle: Option<u32>
     pub part: Option<u16>
+    /// The section of a mesh that the triangle belongs to
+    pub section: Option<u32>
 }
 
 pub fn Hit.clone_hit(h: Hit) -> Hit {
@@ -482,6 +494,7 @@ pub fn Hit.clone_hit(h: Hit) -> Hit {
         surface: match h.surface { .Some(s) => .Some(s.clone()), .None => .None }
         triangle: h.triangle
         part: h.part
+        section: h.section
     }
 }
 
@@ -687,6 +700,8 @@ pub struct Physics {
     holds_ccd: bool
     /// How often the own body of an entity was replaced
     shape_versions: pe_codec.SortedMap<u64>
+    /// Where the latest versions of a shape differ from the ones before, see `Physics.reshaped`
+    shape_changes: pe_codec.SortedMap<Vec<ShapeChange>>
     indices: BodyIndices
     pub fixed_bvh: QueryBvh
     pub fixed_bvh_valid: bool
@@ -717,6 +732,7 @@ pub fn Physics.new(move config: PhysicsConfig) -> Result<Physics, str> {
         pair_limit: .None
         holds_ccd: false
         shape_versions: pe_codec.SortedMap.new<u64>()
+        shape_changes: pe_codec.SortedMap.new<Vec<ShapeChange>>()
         indices: BodyIndices.new()
         fixed_bvh: QueryBvh.empty()
         fixed_bvh_valid: false
@@ -746,6 +762,7 @@ pub fn Physics.default() -> Physics {
         pair_limit: .None
         holds_ccd: false
         shape_versions: pe_codec.SortedMap.new<u64>()
+        shape_changes: pe_codec.SortedMap.new<Vec<ShapeChange>>()
         indices: BodyIndices.new()
         fixed_bvh: QueryBvh.empty()
         fixed_bvh_valid: false
@@ -931,7 +948,13 @@ fn Physics.check_ccd_of(w: Physics, id: str, body: Body, besides: u64) -> Result
 fn body_entry(id: str, body_in: Body, translation: [f32; 3], rotation: [f32; 4], index: u32) -> BodyEntry {
     let body = body_in.clone_body()
     body.canonicalize()
-    let built = Built.of(body.shape)
+    let built = Built.of_body(body)
+    entry_of(id, move body, move built, translation, rotation, index)
+}
+
+fn entry_of(
+    id: str, move body: Body, move built: Built, translation: [f32; 3], rotation: [f32; 4], index: u32,
+) -> BodyEntry {
     let (moments, principal) = body.mass_frame(built)
     let pose = Pose {
         translation: zero3(translation)
@@ -1334,11 +1357,37 @@ priv fn push_body_json(mut jb: JsonBuf, b: Body) {
         jb.push_raw(",\"surface\":")
         jb.push_str(sf)
     }
+    for i in 0u64..b.triangle_sections.len() {
+        jb.push_raw(if i == 0u64 { ",\"triangleSections\":[" } else { "," })
+        jb.push_u16(b.triangle_sections[i])
+    }
+    if !b.triangle_sections.is_empty() { jb.push_byte(93u8) }
+    if b.separate_sections { jb.push_raw(",\"separateSections\":true") }
     if b.frame is .Some(fr) {
         jb.push_raw(",\"frame\":")
         jb.push_str(fr)
     }
     jb.push_byte(125u8)
+}
+
+/// `[[version,[[[x,y,z],[x,y,z]],...]],...]`
+priv fn push_changes_json(mut jb: JsonBuf, changes: Vec<ShapeChange>) {
+    jb.push_byte(91u8)
+    for i in 0u64..changes.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_byte(91u8)
+        jb.push_u64(changes[i].version)
+        jb.push_raw(",[")
+        for k in 0u64..changes[i].boxes.len() {
+            jb.push_raw(if k == 0u64 { "[" } else { ",[" })
+            jb.push_f32_3(changes[i].boxes[k][0u64])
+            jb.push_byte(44u8)
+            jb.push_f32_3(changes[i].boxes[k][1u64])
+            jb.push_byte(93u8)
+        }
+        jb.push_raw("]]")
+    }
+    jb.push_byte(93u8)
 }
 
 priv fn push_hit_json(mut jb: JsonBuf, h: Hit) {
@@ -1367,6 +1416,10 @@ priv fn push_hit_json(mut jb: JsonBuf, h: Hit) {
     if h.part is .Some(pt) {
         jb.push_raw(",\"part\":")
         jb.push_u16(pt)
+    }
+    if h.section is .Some(n) {
+        jb.push_raw(",\"section\":")
+        jb.push_u32(n)
     }
     jb.push_byte(125u8)
 }
@@ -1653,6 +1706,13 @@ pub fn Physics.snapshot_json_buf(w: Physics) -> JsonBuf {
         if w.shape_versions.val_at_view(i) is .Some(n) { jb.push_u64(n) }
     }
     if !w.shape_versions.is_empty() { jb.push_byte(125u8) }
+    for i in 0u64..w.shape_changes.len() {
+        jb.push_raw(if i == 0u64 { ",\"shapeChanges\":{" } else { "," })
+        if w.shape_changes.key_at(i) is .Some(id) { jb.push_str(id) }
+        jb.push_byte(58u8)
+        if w.shape_changes.val_at_view(i) is .Some(changes) { push_changes_json(mut jb, changes) }
+    }
+    if !w.shape_changes.is_empty() { jb.push_byte(125u8) }
     jb.push_raw(",\"events\":[")
     for i in 0u64..w.events.len() {
         if i > 0u64 { jb.push_byte(44u8) }
@@ -1750,6 +1810,10 @@ pub fn Physics.clone_physics(w: Physics) -> Physics {
     for i in 0u64..w.shape_versions.len() {
         if w.shape_versions.key_at(i) is .Some(id) { let _ = versions.insert(id.to_owned(), w.shape_version(id)) }
     }
+    let changes = pe_codec.SortedMap.with_capacity<Vec<ShapeChange>>(w.shape_changes.len())
+    for i in 0u64..w.shape_changes.len() {
+        if w.shape_changes.key_at(i) is .Some(id) { let _ = changes.insert(id.to_owned(), w.known_changes(id)) }
+    }
     let events = Vec.with_capacity<ContactEvent>(w.events.len())
     for i in 0u64..w.events.len() { events.push(w.events[i].clone_event()) }
     let broken = Vec.with_capacity<JointBreakEvent>(w.broken_joints.len())
@@ -1781,6 +1845,7 @@ pub fn Physics.clone_physics(w: Physics) -> Physics {
         pair_limit: w.pair_limit
         holds_ccd: w.holds_ccd
         shape_versions: move versions
+        shape_changes: move changes
         indices: w.indices.duplicate()
         fixed_bvh: QueryBvh.empty()
         fixed_bvh_valid: false

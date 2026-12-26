@@ -12,6 +12,24 @@ pub struct Piece {
     pub rotation: [f32; 4]
 }
 
+/// What `replace_own_solids` puts in the place of an entity's own body.
+pub struct Remains {
+    pub entity: str
+    pub body: Option<Body>
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+}
+
+/// How many versions of a shape are remembered for `reshaped`.
+priv const REMEMBERED: u64 = 4u64
+
+/// A version of a shape, and the bounds in the world of every section in which it differs from the
+/// version before.
+pub struct ShapeChange {
+    pub version: u64
+    pub boxes: Vec<[[f32; 3]; 2]>
+}
+
 /// The entity that a body came off. One whose own body was replaced owns itself.
 pub fn Physics.piece_owner(w: Physics, id: str) -> Option<str> {
     let (known, at) = w.find_body(id)
@@ -22,6 +40,37 @@ pub fn Physics.piece_owner(w: Physics, id: str) -> Option<str> {
 /// 0 until `replace_own` or `return_own` changes the entity's shape, then one more each time.
 pub fn Physics.shape_version(w: Physics, id: str) -> u64 {
     w.shape_versions.get_cloned(id) ?? 0u64
+}
+
+/// The bounds in the world of all that changed about the entity's shape after its version `since`: a
+/// wall that lost three stones says where these were. None if that is not known. Then anything about
+/// the body may have changed.
+pub fn Physics.reshaped(w: Physics, id: str, since: u64) -> Option<Vec<[[f32; 3]; 2]>> {
+    let now = w.shape_version(id)
+    if since > now { return .None }
+    let out = Vec.new<[[f32; 3]; 2]>()
+    let later = 0u64
+    if w.shape_changes.get_view(id) is .Some(known) {
+        for i in 0u64..known.len() {
+            if known[i].version <= since { continue }
+            later += 1u64
+            for k in 0u64..known[i].boxes.len() { out.push(known[i].boxes[k]) }
+        }
+    }
+    if later == now - since { .Some(move out) } else { .None }
+}
+
+/// A copy of what is remembered of an entity's shape.
+fn Physics.known_changes(w: Physics, id: str) -> Vec<ShapeChange> {
+    let out = Vec.new<ShapeChange>()
+    if w.shape_changes.get_view(id) is .Some(known) {
+        for i in 0u64..known.len() {
+            let boxes = Vec.with_capacity<[[f32; 3]; 2]>(known[i].boxes.len())
+            for k in 0u64..known[i].boxes.len() { boxes.push(known[i].boxes[k]) }
+            out.push(ShapeChange { version: known[i].version, boxes: move boxes })
+        }
+    }
+    out
 }
 
 pub fn Physics.insert_piece(
@@ -126,37 +175,126 @@ pub fn Physics.remove_pieces(mut w: Physics, ids: [str]) -> Result<(), str> {
 pub fn Physics.replace_own(
     mut w: Physics, entity: str, body: Option<Body>, translation: [f32; 3], rotation: [f32; 4],
 ) -> Result<bool, str> {
+    if w.is_jointed(entity) { return .Ok(false) }
+    let next: Option<Body> = match body { .Some(b) => .Some(b.clone_body()), .None => .None }
+    let all = Vec.with_capacity<Remains>(1u64)
+    all.push(Remains { entity: entity.to_owned(), body: move next, translation: translation, rotation: rotation })
+    w.replace_all(move all)?
+    .Ok(true)
+}
+
+/// `replace_own` for several entities at once: all of them or, with an error, none. One that a joint
+/// holds keeps its body. A solid (`Body.add_solid`) that the entity had before costs next to nothing.
+pub fn Physics.replace_own_solids(mut w: Physics, move all: Vec<Remains>) -> Result<(), str> {
+    let free = Vec.with_capacity<bool>(all.len())
+    for i in 0u64..all.len() { free.push(!w.is_jointed(all[i].entity)) }
+    keep_marked(mut all, free.view_of())
+    w.replace_all(move all)
+}
+
+priv fn Physics.is_jointed(w: Physics, id: str) -> bool {
     for i in 0u64..w.config.joints.len() {
-        if w.config.joints[i].a == entity || w.config.joints[i].b == entity { return .Ok(false) }
+        if w.config.joints[i].a == id || w.config.joints[i].b == id { return true }
     }
-    if body is .Some(b) { b.validate()? }
-    if !valid_id(entity) { return .Err("\"${entity}\" is no body of its own") }
-    let (known, at) = w.find_body(entity)
+    false
+}
+
+/// Whether all of these may take the places of the bodies that are there. Gives a mark for each body
+/// that makes room.
+priv fn Physics.check_remains(w: Physics, all: [Remains]) -> Result<Vec<bool>, str> {
+    for i in 0u64..all.len() {
+        if all[i].body is .Some(b) { b.validate()? }
+    }
     let gone = w.no_marks()
-    if known { gone[at] = true }
-    match body {
-        .Some(b) => {
-            check_transform(translation, rotation)?
-            let count = if known { w.entries.len() } else { w.entries.len() + 1u64 }
-            let limit = w.max_bodies()
-            if count > limit { return .Err("Expected at most ${limit} bodies, not ${count}") }
-            w.check_ccd_of(entity, b, if known { at } else { NO_PLACE })?
+    let names = pe_codec.SortedMap.new<bool>()
+    let count = w.entries.len()
+    let ccd = false
+    for i in 0u64..all.len() {
+        let id = all[i].entity
+        if !valid_id(id) || names.contains(id) { return .Err("\"${id}\" is no body of its own") }
+        let _ = names.insert(id.clone(), true)
+        let (known, at) = w.find_body(id)
+        if known {
+            gone[at] = true
+            count -= 1u64
+        }
+        if all[i].body is .Some(b) {
+            check_transform(all[i].translation, all[i].rotation)?
+            count += 1u64
+            if b.ccd { ccd = true }
+        }
+    }
+    let limit = w.max_bodies()
+    if count > limit { return .Err("Expected at most ${limit} bodies, not ${count}") }
+    if !ccd && !w.holds_ccd { return .Ok(move gone) }
+
+    ccd = false
+    let felt = false
+    for i in 0u64..w.entries.len() {
+        if gone[i] { continue }
+        if w.entries[i].body.ccd { ccd = true }
+        if w.entries[i].body.feels_contacts() { felt = true }
+    }
+    for i in 0u64..all.len() {
+        if all[i].body is .Some(b) {
+            if b.ccd { ccd = true }
+            if b.feels_contacts() { felt = true }
+            if ccd && felt { return .Err("Body ${all[i].entity}: ${CCD_LATER}") }
+        }
+    }
+    .Ok(move gone)
+}
+
+/// All of them or, with an error, none.
+priv fn Physics.replace_all(mut w: Physics, move all: Vec<Remains>) -> Result<(), str> {
+    let gone = w.check_remains(all.view_of())?
+    w.let_go(gone.view_of())
+    // Those that get no body leave first, so that there is room for the others
+    let leaves = w.no_marks()
+    let any = false
+    for i in 0u64..all.len() {
+        let (known, at) = w.find_body(all[i].entity)
+        if known && all[i].body is .None {
+            leaves[at] = true
+            any = true
+        }
+    }
+    if any { w.leave(leaves.view_of()) }
+
+    for r in move all {
+        let Remains { entity, body, translation, rotation } = move r
+        let change: Option<Vec<[[f32; 3]; 2]>> = .None
+        if move body is .Some(given) {
+            let next = move given
+            let (known, at) = w.find_body(entity)
             if known {
-                w.let_go(gone.view_of())
+                next.canonicalize()
+                if next.ccd { w.holds_ccd = true }
+                let (built, differs) = w.entries[at].remade(next, translation, rotation)
+                change = move differs
                 let index = w.entries[at].index
-                w.entries[at] = body_entry(entity, b, translation, rotation, index)
-                if b.ccd { w.holds_ccd = true }
+                w.entries[at] = entry_of(entity, move next, move built, translation, rotation, index)
                 w.forget_places()
             } else {
-                w.insert(entity, b, translation, rotation)?
+                w.insert(entity, next, translation, rotation)?
             }
             w.entries[at].owner = .Some(entity.clone())
         }
-        .None => { if known { w.leave(gone.view_of()) } }
+        w.remember_change(entity, move change)
     }
+    .Ok(())
+}
+
+/// The shape of an entity has a new version, and `change` says where it differs from the last one.
+priv fn Physics.remember_change(mut w: Physics, entity: str, move change: Option<Vec<[[f32; 3]; 2]>>) {
     let version = w.shape_version(entity) + 1u64
-    let _ = w.shape_versions.insert(entity.clone(), version)
-    .Ok(true)
+    let _ = w.shape_versions.insert(entity.to_owned(), version)
+    let known = w.shape_changes.remove(entity) ?? Vec.new<ShapeChange>()
+    if move change is .Some(boxes) {
+        known.push(ShapeChange { version: version, boxes: move boxes })
+        if known.len() > REMEMBERED { let _ = try known.remove(0u64) }
+        let _ = w.shape_changes.insert(entity.to_owned(), move known)
+    }
 }
 
 /// Undoes `replace_own` with the body that the entity had.
