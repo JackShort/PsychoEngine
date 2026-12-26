@@ -1,0 +1,352 @@
+/// Small worlds that `main` played too (`tests/fixtures/physics-scenes`), compared with it number
+/// by number: `NAME.json` is the world and what happens in it, `NAME.wanted.json` has the digests
+/// of `main` every few ticks and where its bodies were, `NAME.state.json` its whole state at the
+/// first of them.
+///
+/// Not here yet, and what each waits for:
+///
+/// | Scenes | Wait for |
+/// |---|---|
+/// | `ship-fault` | gravity and damping on a platform that moves and leans |
+/// | `ship-dynamic` | a platform that forces push |
+/// | `water-sleep` | sleepers that notice a new level of the water |
+/// | `water-fault`, `water-load` | the water of a plugin in every substep |
+/// | `water-lying` | the same, and capsules that lie in it |
+/// | `ship`, `water-level`, `shape-cylinder`, `shape-cone`, `shape-convex`, `shape-compound`, `pile-of-shapes`, `water` | shapes other than sphere, box, capsule and mesh |
+/// | `joints-edited` | joints that change while the game runs |
+/// | `mass`, `actions` | changes of a body that scripts can ask for in `main` |
+/// | `fast` | `ccd` |
+/// | `queries` | rays and sweeps |
+/// | `removed` | bodies that leave |
+/// | `saved` | reading a state back |
+/// | `side-view` | the plane of x and y |
+/// | `wheels` | wheels |
+namespace engine
+
+priv const PHYSICS_SCENES: str = "tests/fixtures/physics-scenes"
+
+/// In the two walks a few contacts have another point than in `main`, since `ccd` does nothing yet.
+/// So they are compared by their bodies alone.
+priv const PLAYED_SCENES: [str; 10] = [
+    "settings-gravity", "settings-no-gravity", "settings-one-substep",
+    "joints", "joints-wide-angles",
+    "hills", "water-dry", "water-dug",
+    "low-signal-walk", "witchlight-walk",
+]
+
+/// What happens before the ticks `from` to `to`, both included.
+priv struct SceneStep {
+    from: u32
+    to: u32
+    act: SceneAct
+}
+
+priv enum SceneAct {
+    OnBody { id: str, action: world.BodyAction }
+    WaterLevel { y: f32 }
+}
+
+priv struct PhysicsScene {
+    physics: world.Physics
+    terrain: world.Terrain
+    water_y: f32
+    steps: Vec<SceneStep>
+}
+
+priv fn read_scene_text(file: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("${PHYSICS_SCENES}/${file}") catch { _ => "" }
+}
+
+/// The ground of a scene. Only a whole game has a reader for it.
+priv fn read_scene_ground(v: std.json.Value, mut issues: Vec<world.Issue>) -> world.Terrain {
+    let ground = std.json.encode<std.json.Value>(v)
+    let game = "{\"terrain\":${ground}}"
+    let none = pe_codec.SortedMap.new<str>()
+    let r = world.read_project(game, none, none, "")
+    for i in 0u64..r.issues.len() {
+        // The rest of the game is missing on purpose
+        if !r.issues[i].path.starts_with("game.terrain") { continue }
+        issues.push(world.Issue { path: r.issues[i].path.clone(), message: r.issues[i].message.clone() })
+    }
+    match r.project.game.terrain {
+        .Some(t) => t.clone_terrain()
+        .None => world.Terrain.default()
+    }
+}
+
+priv fn read_scene_move(mut f: world.Fields) -> world.CharacterMove {
+    let m = world.CharacterMove.default()
+    m.displacement = f.triple("displacement", m.displacement)
+    m.step_height = f.number("stepHeight", m.step_height)
+    m.snap_distance = f.number("snapDistance", m.snap_distance)
+    m.max_slope_degrees = f.number("maxSlopeDegrees", m.max_slope_degrees)
+    m.carry = f.flag("carry", m.carry)
+    m.carry_rotation = f.flag("carryRotation", m.carry_rotation)
+    m.local_space = f.flag("localSpace", m.local_space)
+    m.max_slides = f.whole("maxSlides", m.max_slides.to_i64(), 0i64, 255i64).to_u8()
+    m
+}
+
+/// The change of one body as scripts write it, or none if this version cannot do it.
+priv fn read_scene_action(mut f: world.Fields, mut issues: Vec<world.Issue>) -> Option<world.BodyAction> {
+    let zero = [0.0f32, 0.0f32, 0.0f32]
+    let kind = f.text("type", "")
+    if kind == "wake" { return .Some(.Wake) }
+    if kind == "velocity" { return .Some(.Velocity { v: f.triple("value", zero) }) }
+    if kind == "angularVelocity" { return .Some(.AngularVelocity { w: f.triple("value", zero) }) }
+    if kind == "impulse" { return .Some(.Impulse { v: f.triple("value", zero) }) }
+    if kind == "angularImpulse" { return .Some(.AngularImpulse { w: f.triple("value", zero) }) }
+    if kind == "force" { return .Some(.Force { v: f.triple("value", zero) }) }
+    if kind == "torque" { return .Some(.Torque { w: f.triple("value", zero) }) }
+    if kind == "enabled" { return .Some(.Enabled { enabled: f.flag("value", true) }) }
+    if kind == "frame" { return .Some(.Frame { frame: f.maybe_text("value") }) }
+    if kind == "moveAndSlide" {
+        let request = world.CharacterMove.default()
+        if f.object("value") is .Some(inner) {
+            request = read_scene_move(mut inner)
+            inner.end([], mut issues)
+        }
+        return .Some(.MoveAndSlide { request: request })
+    }
+    if kind == "kinematicTarget" || kind == "teleport" {
+        let translation = zero
+        let rotation = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        if f.object("value") is .Some(inner) {
+            translation = inner.triple("translation", translation)
+            rotation = inner.quad("rotation", rotation)
+            inner.end([], mut issues)
+        }
+        if kind == "teleport" { return .Some(.Teleport { translation: translation, rotation: rotation }) }
+        return .Some(.KinematicTarget { translation: translation, rotation: rotation })
+    }
+    f.issue("type", "this version cannot do '${kind}' yet")
+    .None
+}
+
+priv fn read_physics_scene(name: str, mut issues: Vec<world.Issue>) -> Option<PhysicsScene> needs { std.sys.Fs } {
+    let text = read_scene_text("${name}.json")
+    let .Some(f) = world.Fields.of_text(text, name, mut issues) else { return .None }
+    let _ = f.text("about", "")
+    let _ = f.count("ticks", 0u32)
+    let _ = f.count("every", 0u32)
+    let w = world.Physics.default()
+    if f.take("config") is .Some(v) {
+        if world.PhysicsConfig.from_json(move v, "${name}.config", mut issues) is .Some(c) {
+            match world.Physics.new(move c) {
+                .Ok(made) => { w = move made }
+                .Err(why) => f.issue("config", why)
+            }
+        }
+    }
+    let terrain = match f.take("terrain") {
+        .Some(v) => read_scene_ground(v, mut issues)
+        .None => world.Terrain.default()
+    }
+    let water_y = f.number("waterLevel", 0.0f32)
+
+    for part in move f.objects("bodies") {
+        let id = part.text("id", "")
+        let at = part.triple("translation", [0.0f32, 0.0f32, 0.0f32])
+        let turn = part.quad("rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        if part.take("body") is .Some(v) {
+            if world.Body.from_json(move v, "${name}.${id}.body", mut issues) is .Some(b) {
+                if w.insert(id, b, at, turn) is .Err(why) { part.issue("body", why) }
+            }
+        }
+        part.end([], mut issues)
+    }
+    if w.check_links() is .Err(why) { f.issue("bodies", why) }
+
+    let steps = Vec.new<SceneStep>()
+    for part in move f.objects("steps") {
+        let from = part.count("from", 0u32)
+        let to = part.count("to", 0u32)
+        for act in move part.objects("do") {
+            let op = act.text("op", "")
+            if op == "waterLevel" {
+                steps.push(SceneStep { from: from, to: to, act: .WaterLevel { y: act.number("y", 0.0f32) } })
+            } else if op == "body" {
+                let id = act.text("id", "")
+                if act.object("action") is .Some(inner) {
+                    if read_scene_action(mut inner, mut issues) is .Some(action) {
+                        steps.push(SceneStep { from: from, to: to, act: .OnBody { id: move id, action: move action } })
+                    }
+                    inner.end([], mut issues)
+                }
+            } else {
+                act.issue("op", "this version cannot do '${op}' yet")
+            }
+            act.end([], mut issues)
+        }
+        part.end([], mut issues)
+    }
+    f.end(["field", "queries"], mut issues)
+    .Some(PhysicsScene { physics: move w, terrain: move terrain, water_y: water_y, steps: move steps })
+}
+
+/// How high the water stands in a tick, if it stood at `before` in the last one.
+priv fn scene_water(steps: Vec<SceneStep>, tick: u32, before: f32) -> f32 {
+    let out = before
+    for i in 0u64..steps.len() {
+        if tick < steps[i].from || tick > steps[i].to { continue }
+        if steps[i].act is .WaterLevel { y } { out = y }
+    }
+    out
+}
+
+/// One tick with what happens to the bodies before it. A text says what went wrong.
+priv fn play_scene_tick(mut w: world.Physics, terrain: world.Terrain, water_y: f32, steps: Vec<SceneStep>, tick: u32) -> str {
+    for i in 0u64..steps.len() {
+        if tick < steps[i].from || tick > steps[i].to { continue }
+        if steps[i].act is .OnBody { id, action } {
+            if w.apply(id, action) is .Err(why) { return "tick ${tick}, ${id}: ${why}" }
+        }
+    }
+    if w.step_at(terrain, water_y, tick) is .Err(why) { return "tick ${tick}: ${why}" }
+    ""
+}
+
+priv fn hash_scene_byte(h: u64, b: u8) -> u64 {
+    std.u64.wrapping_mul(h ^ b.to_u64(), 0x100000001b3u64)
+}
+
+priv fn hash_scene_text(h: u64, text: str) -> u64 {
+    let bytes: [u8] = text
+    let out = h
+    for i in 0u64..bytes.len() { out = hash_scene_byte(out, bytes[i]) }
+    out
+}
+
+priv fn hash_scene_numbers(h: u64, numbers: [f32]) -> u64 {
+    let out = h
+    for i in 0u64..numbers.len() {
+        let bits = numbers[i].to_bits()
+        for k in 0u32..4u32 { out = hash_scene_byte(out, ((bits >> (k * 8u32)) & 255u32).to_u8()) }
+    }
+    out
+}
+
+/// A digest that needs no text of the state, FNV-1a in 64 bits. Of each body in the order of the
+/// IDs: the ID, a zero, its 13 numbers from the lowest byte up, a byte of flags, what it stands on
+/// and a zero.
+priv fn hash_scene_bodies(w: world.Physics) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i]
+        h = hash_scene_byte(hash_scene_text(h, e.id), 0u8)
+        h = hash_scene_numbers(h, e.pose.translation)
+        h = hash_scene_numbers(h, e.pose.rotation)
+        h = hash_scene_numbers(h, e.pose.velocity)
+        h = hash_scene_numbers(h, e.pose.angular_velocity)
+        let flags = if e.pose.enabled { 1u8 } else { 0u8 }
+        if e.pose.sleeping { flags += 2u8 }
+        if e.pose.grounded { flags += 4u8 }
+        h = hash_scene_byte(h, flags)
+        if e.pose.support is .Some(on) { h = hash_scene_text(h, on) }
+        h = hash_scene_byte(h, 0u8)
+    }
+    h
+}
+
+/// The bodies that are not where `main` has them, one line each.
+priv fn scene_places(w: world.Physics, mut places: world.Fields) -> str {
+    let out = ""
+    for i in 0u64..w.entries.len() {
+        let p = w.entries[i].pose.translation
+        if places.maybe_triple(w.entries[i].id) is .Some(q) {
+            if p[0u64] == q[0u64] && p[1u64] == q[1u64] && p[2u64] == q[2u64] { continue }
+            out = "${out}\n  ${w.entries[i].id} is at ${p[0u64]}, ${p[1u64]}, ${p[2u64]}, in main at ${q[0u64]}, ${q[1u64]}, ${q[2u64]}"
+        }
+    }
+    if out.is_empty() { "\n  every body is in its place, but turned or moving otherwise" } else { out }
+}
+
+/// What is wrong with the files of a scene, one line each.
+priv fn scene_faults(issues: Vec<world.Issue>) -> str {
+    let out = ""
+    for i in 0u64..issues.len() { out = "${out}\n  ${issues[i].path}: ${issues[i].message}" }
+    out
+}
+
+/// Where a scene first differs from `main`, or an empty text.
+priv fn scene_difference(name: str) -> str needs { std.sys.Fs } {
+    let issues = Vec.new<world.Issue>()
+    let .Some(s) = read_physics_scene(name, mut issues) else { return "${name}${scene_faults(issues)}\n" }
+    let wanted = read_scene_text("${name}.wanted.json")
+    let .Some(f) = world.Fields.of_text(wanted, "${name}.wanted", mut issues) else {
+        return "${name}${scene_faults(issues)}\n"
+    }
+    let rows = f.objects("rows")
+    f.end([], mut issues)
+
+    let PhysicsScene { physics, terrain, water_y, steps } = move s
+    let told = scene_faults(issues)
+    let tick = 0u32
+    let same_rows = 0u64
+    for row in move rows {
+        let at = row.count("tick", 0u32)
+        let poses = world.digest_prefix_u64(row.text("poses", ""))
+        let state = row.text("state", "")
+        while told.is_empty() && tick < at {
+            tick += 1u32
+            water_y = scene_water(steps, tick, water_y)
+            let wrong = play_scene_tick(mut physics, terrain, water_y, steps, tick)
+            if !wrong.is_empty() { told = "\n  ${wrong}" }
+        }
+        if row.object("at") is .Some(places) {
+            if told.is_empty() && hash_scene_bodies(physics) != poses {
+                let where_to = scene_places(physics, mut places)
+                told = " at tick ${tick}:${where_to}"
+            }
+            places.leave(mut issues)
+        }
+        if told.is_empty() && !state.is_empty() && physics.digest_u64() != world.digest_prefix_u64(state) {
+            told = " at tick ${tick}: the bodies are as in main, but not the rest of the state"
+            // Only the first row has the text of the state
+            if same_rows == 0u64 {
+                let text = read_scene_text("${name}.state.json")
+                let place = world.first_difference(text.trim(), physics.snapshot_json())
+                told = "${told}\n  ${place}"
+            }
+        }
+        if told.is_empty() { same_rows += 1u64 }
+        row.leave(mut issues)
+    }
+    if told.is_empty() { told = scene_faults(issues) }
+    if told.is_empty() && same_rows == 0u64 { told = "\n  there is nothing to compare" }
+    if told.is_empty() { return "" }
+    "${name}${told}\n"
+}
+
+test "small worlds move as in main, to the last bit" {
+    provide { std.sys.SystemFs } {
+        // All of them in one text, so that one run tells everything
+        let told = ""
+        for i in 0u64..10u64 {
+            let one = scene_difference(PLAYED_SCENES[i])
+            told = "${told}${one}"
+        }
+        assert told == ""
+    }
+}
+
+test "a small world that moves otherwise is found out" {
+    provide { std.sys.SystemFs } {
+        // The same bodies over a lake and over dry ground
+        let issues = Vec.new<world.Issue>()
+        let .Some(dry) = read_physics_scene("water-dry", mut issues) else { assert false; return }
+        let .Some(dug) = read_physics_scene("water-dug", mut issues) else { assert false; return }
+        assert issues.is_empty()
+        assert hash_scene_bodies(dry.physics) == hash_scene_bodies(dug.physics)
+        assert play_scene_tick(mut dry.physics, dry.terrain, dry.water_y, dry.steps, 1u32) == ""
+        assert play_scene_tick(mut dug.physics, dug.terrain, dug.water_y, dug.steps, 1u32) == ""
+        assert hash_scene_bodies(dry.physics) != hash_scene_bodies(dug.physics)
+
+        let .Some(places) = world.Fields.of_text("{\"alone\":[1,2,3]}", "p", mut issues) else { assert false; return }
+        let told = scene_places(dug.physics, mut places)
+        places.end([], mut issues)
+        assert told.contains("\n  alone is at ") && told.contains(", in main at 1")
+        assert issues.is_empty()
+        assert scene_difference("no-such-scene").starts_with("no-such-scene\n")
+    }
+}
