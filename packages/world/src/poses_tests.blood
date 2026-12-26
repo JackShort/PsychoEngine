@@ -1,0 +1,265 @@
+/// The poses of a world over its ticks: who changed, what a failed tick leaves, and what a tick
+/// copies (`Poses`).
+namespace world
+
+/// Three actors by number: 0 is "tree", 1 a lamp without a pose, 2 is "bird". By place the bird comes
+/// first.
+priv fn few_poses() -> Poses {
+    let names: Vec<str> = ["tree", "lamp", "bird"]
+    let poses = Vec.new<Option<ActorPose>>()
+    poses.push(.Some(ActorPose.new(Presentation.default())))
+    poses.push(Option<ActorPose>.None)
+    poses.push(.Some(ActorPose.new(Presentation.default())))
+    Poses.of(move names, move poses)
+}
+
+/// An actor by its number, in its first life
+priv fn number(index: u32) -> ActorId { ActorId { index: index, generation: 1u32 } }
+
+/// Both ticks as the state has them, and what else a tick that fails must not change
+priv fn all_of(p: Poses) -> str {
+    let jb = JsonBuf.with_capacity(1024u64)
+    push_poses_json(mut jb, p)
+    push_poses_before_json(mut jb, p)
+    let lives = ""
+    for i in 0u64..p.names.len() {
+        if p.names.key_at(i) is .Some(name) && p.id_of(name) is .Some(id) { lives = "${lives} ${id.index}.${id.generation}" }
+    }
+    let text = jb.into_str()
+    "${text}${lives}"
+}
+
+priv fn is_changed(p: Poses, places: [u32]) -> bool {
+    let changed = p.changed()
+    if p.reordered() || changed.len() != places.len() { return false }
+    for i in 0u64..places.len() { if changed[i] != places[i] { return false } }
+    true
+}
+
+test "an actor is found by its number and by its place" {
+    let p = few_poses()
+    assert p.len() == 2u64 && p.reordered()
+    assert p.key_at(0u64) is .Some(first) && first == "bird"
+    assert p.key_at(1u64) is .Some(second) && second == "tree"
+    assert p.key_at(2u64) is .None
+    assert p.ref_of("bird") == .Some(number(2u32)) && p.place_of(number(2u32)) == .Some(0u64)
+    assert p.ref_of("tree") == .Some(number(0u32)) && p.place_of(number(0u32)) == .Some(1u64)
+    // The lamp has a number and no pose
+    assert p.ref_of("lamp") is .None && p.place_of(number(1u32)) is .None && p.at(number(1u32)) is .None
+    assert p.id_of("lamp") == .Some(ActorId { index: 1u32, generation: 1u32 })
+    assert p.id_of("fish") is .None && p.place_of(number(3u32)) is .None
+}
+
+test "the number of an earlier life is refused" {
+    let p = few_poses()
+    p.begin_life(2u64, 2u32)
+    assert p.place_of(number(2u32)) is .None && !p.show(number(2u32), false, "") && !p.touch(number(2u32))
+    let .Some(bird) = p.ref_of("bird") else { assert false; return }
+    assert bird == ActorId { index: 2u32, generation: 2u32 } && p.place_of(bird) == .Some(0u64)
+}
+
+test "only who looks different counts as changed" {
+    let p = few_poses()
+    let there: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let straight: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+
+    // Nobody plays a clip, so the clocks run unseen
+    p.begin_tick()
+    p.finish_tick()
+    assert is_changed(p, [])
+
+    p.begin_tick()
+    let rows: [PoseRow; 2] = [
+        PoseRow { who: number(0u32), translation: there, rotation: straight },
+        PoseRow { who: number(1u32), translation: there, rotation: straight },
+    ]
+    // The lamp cannot be moved, and the tree is
+    assert p.place_rows(rows) == 1u32
+    p.finish_tick()
+    assert is_changed(p, [1u32])
+    assert p.before_at(1u64) is .Some(before) && before.at.translation == [0.0f32, 0.0f32, 0.0f32]
+
+    // Written with what is there, there and back again, and by the way for everything else
+    p.begin_tick()
+    assert p.place(number(0u32), there, straight)
+    assert p.edit(number(2u32), { mut pose: ActorPose => pose.opacity = 0.5f32 })
+    assert p.edit(number(2u32), { mut pose: ActorPose => pose.opacity = 1.0f32 })
+    p.finish_tick()
+    assert is_changed(p, [])
+
+    // What no pose says
+    p.begin_tick()
+    assert p.touch(number(2u32)) && !p.touch(number(1u32))
+    p.finish_tick()
+    assert is_changed(p, [0u32])
+}
+
+test "a clip changes its actor in every tick until it ends" {
+    let p = few_poses()
+    p.begin_tick()
+    assert p.show(number(0u32), true, "wave")
+    p.finish_tick()
+    assert is_changed(p, [1u32])
+    assert p.at(number(0u32)) is .Some(begun) && begun.seconds == 0.0f32
+
+    p.begin_tick()
+    // The same clip goes on
+    assert p.show(number(0u32), true, "wave")
+    p.finish_tick()
+    assert is_changed(p, [1u32])
+    assert p.at(number(0u32)) is .Some(on) && on.seconds == 0.016666668f32
+    assert p.seconds_before(1u64) == 0.0f32
+
+    p.begin_tick()
+    assert p.show(number(0u32), true, "")
+    p.finish_tick()
+    assert is_changed(p, [1u32])
+    p.begin_tick()
+    p.finish_tick()
+    assert is_changed(p, [])
+}
+
+test "a write between two ticks is seen after the next one" {
+    let p = few_poses()
+    p.begin_tick()
+    p.finish_tick()
+    assert p.show(number(2u32), false, "")
+    // The tick before stays as it was
+    assert p.before_at(0u64) is .Some(before) && before.visible
+    p.begin_tick()
+    assert p.before_at(0u64) is .Some(last) && !last.visible
+    p.finish_tick()
+    assert is_changed(p, [0u32])
+}
+
+test "an actor that jumps was there before" {
+    let p = few_poses()
+    p.begin_tick()
+    assert p.place(number(0u32), [7.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    p.jump("tree")
+    p.finish_tick()
+    assert is_changed(p, [1u32])
+    assert p.before("tree") is .Some(before) && before.at.translation[0u64] == 7.0f32
+}
+
+test "an actor that comes shifts the places and keeps the numbers" {
+    let p = few_poses()
+    p.begin_tick()
+    assert p.place(number(0u32), [7.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    p.set("cat", ActorPose.new(Presentation.default()))
+    p.finish_tick()
+    assert p.reordered() && p.len() == 3u64
+    assert p.key_at(1u64) is .Some(name) && name == "cat"
+    assert p.ref_of("cat") == .Some(number(3u32)) && p.place_of(number(0u32)) == .Some(2u64)
+    // What is known of the tick before stays with the actor
+    assert p.before("tree") is .Some(before) && before.at.translation[0u64] == 0.0f32
+
+    p.begin_tick()
+    p.remove("bird")
+    p.finish_tick()
+    assert p.reordered() && p.len() == 2u64 && !p.contains("bird") && p.ref_of("tree") == .Some(number(0u32))
+    p.begin_tick()
+    p.finish_tick()
+    assert is_changed(p, [])
+}
+
+/// Everything that a tick can do to three actors
+priv fn busy_tick(mut p: Poses, comes: bool) {
+    let straight: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let _ = p.show(number(2u32), false, "fall")
+    p.begin_life(2u64, 5u32)
+    p.begin_tick()
+    let bird = ActorId { index: 2u32, generation: 5u32 }
+    let _ = p.place(number(0u32), [3.0f32, 0.0f32, 0.0f32], straight)
+    p.jump("tree")
+    if comes { p.set("cat", ActorPose.new(Presentation.default())) }
+    let _ = p.place(bird, [4.0f32, 0.0f32, 0.0f32], straight)
+    let _ = p.touch(number(0u32))
+}
+
+test "a tick that fails leaves no trace" {
+    for round in 0u32..2u32 {
+        let p = few_poses()
+        p.begin_tick()
+        let _ = p.place(number(0u32), [1.0f32, 2.0f32, 3.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        let _ = p.show(number(2u32), true, "sing")
+        p.finish_tick()
+        let whole = all_of(p)
+
+        p.stage()
+        busy_tick(mut p, round == 1u32)
+        assert all_of(p) != whole
+        p.roll_back()
+        std.test.assert_eq("round ${round}", all_of(p), whole)
+        std.test.assert_eq("changed in round ${round}", is_changed(p, [0u32, 1u32]), true)
+
+        // The next one goes as if nothing had been
+        let untouched = few_poses()
+        untouched.begin_tick()
+        let _ = untouched.place(number(0u32), [1.0f32, 2.0f32, 3.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        let _ = untouched.show(number(2u32), true, "sing")
+        untouched.finish_tick()
+        untouched.begin_tick()
+        untouched.finish_tick()
+        p.stage()
+        p.begin_tick()
+        p.finish_tick()
+        std.test.assert_eq("after round ${round}", all_of(p), all_of(untouched))
+        std.test.assert_eq("changed after round ${round}", is_changed(p, [0u32]), true)
+    }
+}
+
+test "a world says who moved and whose body was switched off" {
+    let .Ok(run) = Run.from_project(yard_project(), "", StillModule.new()) else { assert false; return }
+    assert run.state.play.poses.reordered()
+    // By place: the crate, the flag, the floor. The crate falls.
+    assert run.step() is .Ok(())
+    assert is_changed(run.state.play.poses, [0u32])
+    assert run.state.play.is_shown(0u64) && !run.state.play.is_shown(1u64)
+
+    let change = ActorChange.none()
+    change.enabled = .Some(false)
+    wish_for(mut run, "floor", move change)
+    assert run.step() is .Ok(())
+    assert is_changed(run.state.play.poses, [0u32, 2u32])
+    assert !run.state.play.is_shown(2u64)
+    assert run.state.play.shown(2u64, 0.5f32) is .Some(gone) && !gone.visible
+    assert run.step() is .Ok(())
+    assert is_changed(run.state.play.poses, [0u32])
+
+    // Halfway between both ticks
+    let .Some(crate) = run.state.play.shown(0u64, 0.5f32) else { assert false; return }
+    let now = height_of(run.state.play.poses, "crate")
+    let before = place_before(run.state.play.poses, "crate")[1u64]
+    assert now < crate.at.translation[1u64] && crate.at.translation[1u64] < before
+
+    // Whoever goes back has to look at everybody
+    assert run.seek(1u32) is .Ok(_)
+    assert run.state.play.poses.reordered()
+}
+
+test "a tick with 20,000 actors copies those that move" {
+    let names = Vec.with_capacity<str>(20000u64)
+    let poses = Vec.with_capacity<Option<ActorPose>>(20000u64)
+    for i in 0u64..20000u64 {
+        names.push("actor${100000u64 + i}")
+        poses.push(.Some(ActorPose.new(Presentation.default())))
+    }
+    let p = Poses.of(move names, move poses)
+    p.begin_tick()
+    p.finish_tick()
+    let before = p.copies()
+
+    // Every one is written, as from bodies that rest, and 300 of them move
+    let rows = Vec.with_capacity<PoseRow>(20000u64)
+    for i in 0u32..20000u32 {
+        let x = if i < 300u32 { 1.0f32 } else { 0.0f32 }
+        rows.push(PoseRow { who: number(i), translation: [x, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] })
+    }
+    p.stage()
+    p.begin_tick()
+    assert p.place_rows(rows.view_of()) == 0u32
+    p.finish_tick()
+    std.test.assert_eq("copies", p.copies() - before, 300u64)
+    assert p.changed().len() == 300u64
+}

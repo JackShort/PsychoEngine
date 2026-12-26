@@ -312,8 +312,8 @@ pub fn Run.swap_scene<M: GameplayModule, P: PluginSet>(
     }
 
     // What moved in the project jumps to its new place, and keeps how it is shown. The rest goes on.
-    let next_poses = pe_codec.SortedMap.new<ActorPose>()
-    let next_prev = pe_codec.SortedMap.new<ActorPose>()
+    let next_poses = fresh_play.poses.clone_poses()
+    for i in 0u64..next_actors.len() { next_poses.begin_life(i, next_actors[i].generation) }
     for i in 0u64..fresh_play.poses.len() {
         let id = match fresh_play.poses.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
         if fresh_play.poses.val_at_view(i) is .Some(fresh_pose) {
@@ -328,13 +328,12 @@ pub fn Run.swap_scene<M: GameplayModule, P: PluginSet>(
             let prev = if pose_mode == .Authored || is_moved {
                 pose.clone_pose()
             } else {
-                match r.state.play.previous.get_view(id) {
-                    .Some(p) => p.clone_pose()
+                match r.state.play.poses.before(id) {
+                    .Some(p) => move p
                     .None => pose.clone_pose()
                 }
             }
-            let _ = next_poses.insert(id.clone(), move pose)
-            let _ = next_prev.insert(id.clone(), move prev)
+            next_poses.carry(i, move pose, move prev)
         }
     }
 
@@ -359,15 +358,15 @@ pub fn Run.swap_scene<M: GameplayModule, P: PluginSet>(
     }
 
     let next_plugins = PluginSet.duplicate(r.plugins)
-    PluginSet.refresh(mut next_plugins, fresh_play.terrain, next_physics)?
+    PluginSet.refresh(mut next_plugins, fresh_play.terrain, next_physics, next_poses)?
 
     r.plugins = move next_plugins
     r.state.play.physics = move next_physics
     r.state.play.terrain = fresh_play.terrain.clone_terrain()
     r.state.play.water_y = fresh_play.water_y
     r.state.play.sdk.actors = move next_actors
+    next_poses.jumped()
     r.state.play.poses = move next_poses
-    r.state.play.previous = move next_prev
     r.state.play.locals = move next_locals
     r.template = .Some(move effective)
     .Ok(move baked_ops)

@@ -77,8 +77,8 @@ pub struct Arcade {
     /// time that its script uses it, a level that is built by hand from the start.
     pub sdk_on: bool
     /// How every actor that can change is shown now, and one tick before.
-    pub poses: pe_codec.SortedMap<ActorPose>
-    pub previous: pe_codec.SortedMap<ActorPose>
+    /// How every actor is shown, now and a tick before
+    pub poses: Poses
     pub camera: Lens
     pub previous_camera: Lens
     /// What the questions of the last tick to the physics found, by the name of the question.
@@ -114,8 +114,7 @@ pub fn Arcade.bare(
         water_y: water_y
         sdk: move sdk
         sdk_on: true
-        poses: pe_codec.SortedMap.new<ActorPose>()
-        previous: pe_codec.SortedMap.new<ActorPose>()
+        poses: Poses.new()
         camera: Lens.default()
         previous_camera: Lens.default()
         hits_json: "{}"
@@ -146,14 +145,20 @@ priv fn clone_transform_map(m: pe_codec.SortedMap<Transform>) -> pe_codec.Sorted
 }
 
 pub fn Arcade.clone_arcade(a: Arcade) -> Arcade {
+    let out = a.clone_but_poses()
+    out.poses = a.poses.clone_poses()
+    out
+}
+
+/// A copy without the poses, for a tick that may fail. That one takes them over and gives them back.
+fn Arcade.clone_but_poses(a: Arcade) -> Arcade {
     Arcade {
         physics: a.physics.clone_physics()
         terrain: a.terrain.clone_terrain()
         water_y: a.water_y
         sdk: a.sdk.clone_store()
         sdk_on: a.sdk_on
-        poses: clone_pose_map(a.poses)
-        previous: clone_pose_map(a.previous)
+        poses: Poses.new()
         camera: a.camera
         previous_camera: a.previous_camera
         hits_json: a.hits_json.clone()
@@ -214,6 +219,30 @@ pub fn authored_world_pose(project: Project, terrain: Terrain, entity_idx: u64) 
     }
 }
 
+/// Whether an actor can be seen: its pose says so, and its body is not switched off. Builds nothing.
+pub fn Arcade.is_shown(a: Arcade, place: u64) -> bool {
+    let .Some(pose) = a.poses.val_at_view(place) else { return false }
+    let .Some(id) = a.poses.key_at(place) else { return false }
+    if !pose.visible { return false }
+    let (has_body, at) = a.physics.find_body(id)
+    !has_body || a.physics.entries[at].pose.enabled
+}
+
+/// How an actor is shown in a picture, `alpha` of the way from the tick before to the last one. Many
+/// games keep more actors ready than they show. There is nothing to tell of those but their place.
+pub fn Arcade.shown(a: Arcade, place: u64, alpha: f32) -> Option<ActorPose> {
+    let .Some(pose) = a.poses.val_at_view(place) else { return .None }
+    if !pose.visible {
+        let hidden = ActorPose.new(pose.at)
+        hidden.visible = false
+        return .Some(move hidden)
+    }
+    let .Some(before) = a.poses.before_at(place) else { return .None }
+    let out = pose.sample(before, a.poses.seconds_before(place), pe_math.f32_clamp(alpha, 0.0f32, 1.0f32))
+    out.visible = a.is_shown(place)
+    .Some(move out)
+}
+
 /// Builds a fresh deterministic `Arcade` from a `Project` (resolving parent-child world poses,
 /// terrain elevation for root entities, `locals`, `poses`, SDK actors, and Physics bodies).
 pub fn Arcade.from_project(project: Project) -> Result<Arcade, str> {
@@ -223,7 +252,8 @@ pub fn Arcade.from_project(project: Project) -> Result<Arcade, str> {
     let phys = Physics.with_body_limit(move settings, budgets.world.bodies)?
     phys.limit_pairs(budgets.world.pairs)
     let sdk = SdkStore.new(project.scene.scene)
-    let poses = pe_codec.SortedMap.new<ActorPose>()
+    let names = Vec.with_capacity<str>(project.scene.entities.len())
+    let poses = Vec.with_capacity<Option<ActorPose>>(project.scene.entities.len())
     let locals = pe_codec.SortedMap.new<Transform>()
 
     for i in 0u64..project.scene.entities.len() {
@@ -232,8 +262,11 @@ pub fn Arcade.from_project(project: Project) -> Result<Arcade, str> {
         if e.has_pose() {
             let pose = ActorPose.new(wp)
             pose.visible = match e.visual { .Some(v) => v.visible, .None => true }
-            let _ = poses.insert(e.id.clone(), move pose)
+            poses.push(.Some(move pose))
+        } else {
+            poses.push(Option<ActorPose>.None)
         }
+        names.push(e.id.clone())
         if !(e.parent is .None) {
             let _ = locals.insert(e.id.clone(), e.transform)
         }
@@ -265,8 +298,7 @@ pub fn Arcade.from_project(project: Project) -> Result<Arcade, str> {
 
     let a = Arcade.bare(move phys, move terrain, project.game.environment.water_y, move sdk)
     a.sdk_on = false
-    a.previous = clone_pose_map(poses)
-    a.poses = move poses
+    a.poses = Poses.of(move names, move poses)
     a.locals = move locals
     a.telemetry = move tel
     a.progress.most = progress_limit(budgets.simulation)
@@ -303,7 +335,7 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.Plu
     jb.push_raw(",\"poses\":")
     push_poses_json(mut jb, a.poses)
     jb.push_raw(",\"previous\":")
-    push_poses_json(mut jb, a.previous)
+    push_poses_before_json(mut jb, a.poses)
     jb.push_raw(",\"hits\":")
     jb.push_raw(a.hits_json)
     if a.sdk_on {
@@ -360,6 +392,7 @@ priv fn arcade_process_intents<M: GameplayModule>(
                     a.sdk.actors[ai].active = true
                     a.sdk.actors[ai].visible = true
                     a.sdk.actors[ai].generation += 1u32
+                    a.poses.begin_life(ai, a.sdk.actors[ai].generation)
                     for bi in 0u64..a.sdk.actors[ai].bindings.len() {
                         a.sdk.actors[ai].bindings[bi].state_json = a.sdk.actors[ai].bindings[bi].initial_state_json.clone()
                     }
@@ -624,32 +657,6 @@ priv fn arcade_drain_inbox<M: GameplayModule>(
     .Ok(())
 }
 
-/// The poses of the last tick become the previous ones, and the clocks of all clips go on.
-priv fn arcade_advance_poses(mut a: Arcade) {
-    let last = std.mem.replace(mut a.poses, pe_codec.SortedMap.new<ActorPose>())
-    for i in 0u64..last.len() {
-        let id = match last.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
-        if last.val_at_view(i) is .Some(v) {
-            let pose = v.clone_pose()
-            pose.seconds = advance_seconds(pose.seconds, 1.0f32)
-            let _ = a.poses.insert(move id, move pose)
-        }
-    }
-    a.previous = move last
-}
-
-/// What has a body, a static one too, is where its body is now.
-priv fn arcade_follow_bodies(mut a: Arcade) {
-    for i in 0u64..a.physics.entries.len() {
-        let id = a.physics.entries[i].id.clone()
-        let now: Option<ActorPose> = match a.poses.get_view(id) { .Some(p) => .Some(p.clone_pose()), .None => .None }
-        let .Some(pose) = move now else { continue }
-        pose.at.translation = a.physics.entries[i].pose.translation
-        pose.at.rotation = a.physics.entries[i].pose.rotation
-        let _ = a.poses.insert(move id, move pose)
-    }
-}
-
 /// Every contact that began or ended in this tick.
 priv fn arcade_tell_contacts(a: Arcade, tick: u32, mut events: Vec<SimEvent>) {
     for i in 0u64..a.physics.events.len() {
@@ -825,7 +832,7 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
     a.effects.tell(tick, mut events)?
 
     // The clocks go first, so a clip that begins in this tick stands at its start.
-    arcade_advance_poses(mut a)
+    a.poses.begin_tick()
     a.carry_out_actors()?
 
     PluginSet.run(mut plugins, .PrePhysics, at, a.terrain, mut a.physics, mut a.poses)?
@@ -851,7 +858,7 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
         }
     }
 
-    arcade_follow_bodies(mut a)
+    a.poses.follow(a.physics)
     arcade_tell_contacts(a, tick, mut events)
 
     PluginSet.run(mut plugins, .Animation, at, a.terrain, mut a.physics, mut a.poses)?
