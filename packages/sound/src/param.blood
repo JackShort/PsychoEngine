@@ -1,0 +1,100 @@
+/// A value that follows scheduled changes: the level of a bus, the place of a voice.
+namespace sound
+
+@derive(Copy)
+pub enum Turn {
+    /// Forget every change from a frame on.
+    Cancel
+    Set { level: f32 }
+    /// Approach a level with a time constant in seconds.
+    Approach { level: f32, seconds: f32 }
+    /// Reach a level in a straight line at a frame.
+    Line { level: f32, end: u64 }
+}
+
+@derive(Copy)
+priv struct Change {
+    at: u64
+    turn: Turn
+}
+
+pub struct Param {
+    pub value: f32
+    target: f32
+    /// The share of the way to `target` that one frame goes. Zero holds the value.
+    step: f32
+    /// A straight line to `target`: whether there is one, its last frame and its slope.
+    on_line: bool
+    line_end: u64
+    slope: f32
+    /// The changes in their order in time. Those before `next` have happened.
+    changes: Vec<Change>
+    next: u64
+}
+
+pub fn Param.new(value: f32) -> Param {
+    Param {
+        value, target: value, step: 0.0f32, on_line: false, line_end: 0u64, slope: 0.0f32
+        changes: Vec.new<Change>(), next: 0u64
+    }
+}
+
+/// Plans a change for a frame. Of two for the same frame the later call wins.
+pub fn Param.turn(mut p: Param, at: u64, turn: Turn) {
+    if turn is .Cancel {
+        while p.changes.len() > p.next && p.changes[p.changes.len() - 1u64].at >= at {
+            p.changes.truncate(p.changes.len() - 1u64)
+        }
+        return
+    }
+    p.changes.push(Change { at, turn })
+    let i = p.changes.len() - 1u64
+    while i > p.next && p.changes[i - 1u64].at > at {
+        p.changes.swap(i - 1u64, i)
+        i -= 1u64
+    }
+}
+
+/// Goes on by one frame and gives the value there.
+pub fn Param.tick(mut p: Param, frame: u64, rate: f32) -> f32 {
+    while p.next < p.changes.len() && p.changes[p.next].at <= frame {
+        let change = p.changes[p.next]
+        p.next += 1u64
+        p.on_line = false
+        match change.turn {
+            .Cancel => {}
+            .Set { level } => {
+                p.value = level
+                p.target = level
+                p.step = 0.0f32
+            }
+            .Approach { level, seconds } => {
+                p.target = level
+                p.step = 1.0f32 - std.f32.exp(-1.0f32 / (std.f32.max(seconds, 1e-5f32) * rate))
+            }
+            .Line { level, end } => {
+                let frames = if end > change.at { end - change.at } else { 1u64 }
+                p.target = level
+                p.step = 0.0f32
+                p.on_line = true
+                p.line_end = end
+                p.slope = (level - p.value) / frames.to_f32()
+            }
+        }
+        if p.next == p.changes.len() {
+            p.changes.clear()
+            p.next = 0u64
+        }
+    }
+    if p.on_line {
+        if frame < p.line_end {
+            p.value += p.slope
+        } else {
+            p.value = p.target
+            p.on_line = false
+        }
+    } else if p.step > 0.0f32 {
+        p.value += (p.target - p.value) * p.step
+    }
+    p.value
+}

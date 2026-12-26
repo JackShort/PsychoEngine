@@ -1,0 +1,197 @@
+/// The echo of a room: a stereo sound with a response of up to many seconds. The response is cut into
+/// equal parts and every part works in the frequency domain, so a second of echo costs a few hundred
+/// operations per frame instead of a hundred thousand. The echo comes one block late, less the
+/// silence that the response begins with.
+namespace sound
+
+pub const ROOM_BLOCK: u64 = 512u64
+priv const BINS: u64 = 513u64
+priv const WINDOW: u64 = 1024u64
+
+pub struct Room {
+    fourier: Fourier
+    /// Four ways through the room: left to left, left to right, right to left, right to right. Each
+    /// has `parts * BINS` values here.
+    response_re: Vec<f32>
+    response_im: Vec<f32>
+    ways: [bool; 4]
+    parts: u64
+    /// The spectra of the last blocks of both inputs.
+    past_re: Vec<f32>
+    past_im: Vec<f32>
+    /// Which of these blocks hold any sound.
+    loud: Vec<bool>
+    cursor: u64
+    /// Two blocks of each input. The second fills up.
+    heard: Vec<f32>
+    fill: u64
+    /// The echo of the last block, left and then right.
+    ready: Vec<f32>
+    /// Blocks of silence since the last sound.
+    quiet: u64
+    /// The block at work, so that the mix asks for no memory
+    re: Vec<f32>
+    im: Vec<f32>
+}
+
+/// `impulse` has `channels` values for each frame: 2 for a left and a right response, 4 for all ways.
+pub fn Room.new(impulse: [f32], channels: u64, scale: f32) -> Room {
+    let all = impulse.len() / channels
+    let lead = leading_silence(impulse, channels, if all < ROOM_BLOCK { all } else { ROOM_BLOCK })
+    let frames = all - lead
+    let whole = (frames + ROOM_BLOCK - 1u64) / ROOM_BLOCK
+    let parts = if whole == 0u64 { 1u64 } else { whole }
+    let r = Room {
+        fourier: Fourier.new(WINDOW)
+        response_re: Vec.filled<f32>(4u64 * parts * BINS, 0.0f32)
+        response_im: Vec.filled<f32>(4u64 * parts * BINS, 0.0f32)
+        ways: if channels == 4u64 { [true, true, true, true] } else { [true, false, false, true] }
+        parts
+        past_re: Vec.filled<f32>(2u64 * parts * BINS, 0.0f32)
+        past_im: Vec.filled<f32>(2u64 * parts * BINS, 0.0f32)
+        loud: Vec.filled<bool>(2u64 * parts, false)
+        cursor: 0u64
+        heard: Vec.filled<f32>(2u64 * WINDOW, 0.0f32)
+        fill: 0u64
+        ready: Vec.filled<f32>(2u64 * ROOM_BLOCK, 0.0f32)
+        // Nothing was heard yet, however long the response is.
+        quiet: 1_000_000_000u64
+        re: Vec.filled<f32>(WINDOW, 0.0f32)
+        im: Vec.filled<f32>(WINDOW, 0.0f32)
+    }
+    for way in 0u64..4u64 {
+        if !r.ways[way] { continue }
+        let channel = if channels == 4u64 { way } else { way / 3u64 }
+        for p in 0u64..parts {
+            let re = Vec.filled<f32>(WINDOW, 0.0f32)
+            let im = Vec.filled<f32>(WINDOW, 0.0f32)
+            let from = p * ROOM_BLOCK
+            let left = if frames > from { frames - from } else { 0u64 }
+            let count = if left < ROOM_BLOCK { left } else { ROOM_BLOCK }
+            for i in 0u64..count {
+                re[i] = impulse[(lead + from + i) * channels + channel] * scale
+            }
+            r.fourier.run(mut re.items.slice_mut(0u64, WINDOW), mut im.items.slice_mut(0u64, WINDOW), false)
+            let at = (way * parts + p) * BINS
+            for b in 0u64..BINS {
+                r.response_re[at + b] = re[b]
+                r.response_im[at + b] = im[b]
+            }
+        }
+    }
+    r
+}
+
+priv fn leading_silence(impulse: [f32], channels: u64, most: u64) -> u64 {
+    for i in 0u64..most {
+        for c in 0u64..channels {
+            if impulse[i * channels + c] != 0.0f32 { return i }
+        }
+    }
+    most
+}
+
+/// Takes the sound that goes into the room and puts what comes back in its place.
+pub fn Room.run(mut r: Room, mut left: [f32], mut right: [f32]) {
+    for i in 0u64..left.len() {
+        r.heard[ROOM_BLOCK + r.fill] = left[i]
+        r.heard[WINDOW + ROOM_BLOCK + r.fill] = right[i]
+        left[i] = r.ready[r.fill]
+        right[i] = r.ready[ROOM_BLOCK + r.fill]
+        r.fill += 1u64
+        if r.fill == ROOM_BLOCK {
+            r.fill = 0u64
+            r.next_block()
+        }
+    }
+}
+
+/// The second block of an input becomes its first.
+priv fn Room.move_on(mut r: Room, input: u64) {
+    let at = input * WINDOW
+    for i in 0u64..ROOM_BLOCK { r.heard[at + i] = r.heard[at + ROOM_BLOCK + i] }
+}
+
+priv fn Room.is_loud(r: Room, from: u64, to: u64) -> bool {
+    for i in from..to { if r.heard[i] != 0.0f32 { return true } }
+    false
+}
+
+priv fn Room.next_block(mut r: Room) {
+    let silent = !r.is_loud(ROOM_BLOCK, WINDOW) && !r.is_loud(WINDOW + ROOM_BLOCK, 2u64 * WINDOW)
+    r.quiet = if silent { r.quiet + 1u64 } else { 0u64 }
+    if r.quiet > r.parts + 1u64 {
+        // Nothing that was heard can still ring.
+        for i in 0u64..(2u64 * ROOM_BLOCK) { r.ready[i] = 0.0f32 }
+        r.move_on(0u64)
+        r.move_on(1u64)
+        return
+    }
+    r.cursor = (r.cursor + r.parts - 1u64) % r.parts
+    for input in 0u64..2u64 {
+        let slot = input * r.parts + r.cursor
+        let at = input * WINDOW
+        r.loud[slot] = r.is_loud(at, at + WINDOW)
+        if r.loud[slot] {
+            for i in 0u64..WINDOW {
+                r.re[i] = r.heard[at + i]
+                r.im[i] = 0.0f32
+            }
+            r.fourier.run(mut r.re.items.slice_mut(0u64, WINDOW), mut r.im.items.slice_mut(0u64, WINDOW), false)
+            for b in 0u64..BINS {
+                r.past_re[slot * BINS + b] = r.re[b]
+                r.past_im[slot * BINS + b] = r.im[b]
+            }
+        }
+        r.move_on(input)
+    }
+    for output in 0u64..2u64 {
+        for i in 0u64..WINDOW {
+            r.re[i] = 0.0f32
+            r.im[i] = 0.0f32
+        }
+        for input in 0u64..2u64 {
+            let way = 2u64 * input + output
+            if !r.ways[way] { continue }
+            for p in 0u64..r.parts {
+                let slot = input * r.parts + (r.cursor + p) % r.parts
+                if !r.loud[slot] { continue }
+                let x = slot * BINS
+                let h = (way * r.parts + p) * BINS
+                add_product(
+                    mut r.re.items.slice_mut(0u64, BINS), mut r.im.items.slice_mut(0u64, BINS),
+                    r.past_re.view_of()[x..(x + BINS)], r.past_im.view_of()[x..(x + BINS)],
+                    r.response_re.view_of()[h..(h + BINS)], r.response_im.view_of()[h..(h + BINS)],
+                )
+            }
+        }
+        // The upper half of the spectrum of a real signal mirrors the lower.
+        for b in 1u64..ROOM_BLOCK {
+            r.re[WINDOW - b] = r.re[b]
+            r.im[WINDOW - b] = -r.im[b]
+        }
+        r.fourier.run(mut r.re.items.slice_mut(0u64, WINDOW), mut r.im.items.slice_mut(0u64, WINDOW), true)
+        for i in 0u64..ROOM_BLOCK { r.ready[output * ROOM_BLOCK + i] = r.re[ROOM_BLOCK + i] }
+    }
+}
+
+/// Adds the product of two spectra to a third.
+@overflow(wrap)
+priv fn add_product(mut re: [f32], mut im: [f32], xr: [f32], xi: [f32], hr: [f32], hi: [f32]) {
+    for b in 0u64..re.len() {
+        re[b] = re[b] + (xr[b] * hr[b] - xi[b] * hi[b])
+        im[b] = im[b] + (xr[b] * hi[b] + xi[b] * hr[b])
+    }
+}
+
+/// The gain that a browser gives a response, so that rooms are about as loud as each other.
+pub fn room_scale(impulse: [f32], channels: u64, rate: f32) -> f32 {
+    let frames = impulse.len() / channels
+    let sum = 0.0f32
+    for i in 0u64..impulse.len() { sum += impulse[i] * impulse[i] }
+    let values = if frames == 0u64 { channels } else { channels * frames }
+    let read = std.f32.sqrt(sum / values.to_f32())
+    let power = if std.f32.is_finite(read) && read >= 0.000125f32 { read } else { 0.000125f32 }
+    let scale = std.f32.pow(10.0f32, -58.0f32 * 0.05f32) / power * 44100.0f32 / rate
+    if channels == 4u64 { scale * 0.5f32 } else { scale }
+}

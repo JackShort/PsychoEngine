@@ -1,0 +1,91 @@
+/// A fast Fourier transform of a power of two, for the rooms.
+namespace sound
+
+pub struct Fourier {
+    n: u64
+    /// Where each value goes before the first round.
+    reverse: Vec<u64>
+    /// The turns of every round, one round after the other: 1, then 2, then 4 and so on.
+    cos: Vec<f32>
+    sin: Vec<f32>
+}
+
+/// `n` has to be a power of two.
+pub fn Fourier.new(n: u64) -> Fourier {
+    let reverse = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let left = i
+        let out = 0u64
+        let size = n
+        while size > 1u64 {
+            out = out * 2u64 + left % 2u64
+            left /= 2u64
+            size /= 2u64
+        }
+        reverse.push(out)
+    }
+    let cos = Vec.with_capacity<f32>(n)
+    let sin = Vec.with_capacity<f32>(n)
+    let half = 1u64
+    while half < n {
+        for k in 0u64..half {
+            let i = k * (n / (2u64 * half))
+            let turn = 2.0f32 * PI * i.to_f32() / n.to_f32()
+            cos.push(std.f32.cos(turn))
+            sin.push(std.f32.sin(turn))
+        }
+        half *= 2u64
+    }
+    Fourier { n, reverse: move reverse, cos: move cos, sin: move sin }
+}
+
+/// Transforms `n` values in place, or back.
+pub fn Fourier.run(f: Fourier, mut re: [f32], mut im: [f32], inverse: bool) {
+    let n = f.n
+    for i in 0u64..n {
+        let j = f.reverse[i]
+        if j > i {
+            let (x, y) = (re[i], im[i])
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = x
+            im[j] = y
+        }
+    }
+    let half = 1u64
+    while half < n {
+        let from = half - 1u64
+        let to = 2u64 * half - 1u64
+        fourier_round(mut re, mut im, f.cos.view_of()[from..to], f.sin.view_of()[from..to], inverse)
+        half *= 2u64
+    }
+    if inverse {
+        let k = 1.0f32 / n.to_f32()
+        for i in 0u64..n {
+            re[i] = re[i] * k
+            im[i] = im[i] * k
+        }
+    }
+}
+
+/// One round, over pairs as far apart as there are turns.
+@overflow(wrap)
+priv fn fourier_round(mut re: [f32], mut im: [f32], cos: [f32], sin: [f32], inverse: bool) {
+    let half = cos.len()
+    let start = 0u64
+    while start < re.len() {
+        for k in 0u64..half {
+            let a = start + k
+            let b = a + half
+            let c = cos[k]
+            let s = if inverse { sin[k] } else { -sin[k] }
+            let tr = re[b] * c - im[b] * s
+            let ti = re[b] * s + im[b] * c
+            re[b] = re[a] - tr
+            im[b] = im[a] - ti
+            re[a] = re[a] + tr
+            im[a] = im[a] + ti
+        }
+        start += 2u64 * half
+    }
+}

@@ -1,0 +1,74 @@
+/// The end of the mix. It lifts quiet passages and holds loud ones below full scale: a soft bend above
+/// -12 dB, a ratio of 8 beyond it, and a gain that makes up for both.
+namespace sound
+
+priv fn decibels(v: f32) -> f32 { 20.0f32 * std.f32.log10(std.f32.max(v, 1e-9f32)) }
+
+priv fn linear(db: f32) -> f32 { std.f32.pow(10.0f32, db / 20.0f32) }
+
+pub struct Limiter {
+    threshold: f32
+    bend_end: f32
+    bend_end_db: f32
+    bend_end_out_db: f32
+    /// How sharp the bend is.
+    k: f32
+    makeup: f32
+    attack: f32
+    release: f32
+    /// By how much it turns down now, in decibels: zero or less.
+    pub reduction: f32
+    /// It hears a sound six milliseconds before it lets it out.
+    delay: Vec<[f32; 2]>
+    cursor: u64
+}
+
+priv const SLOPE: f32 = 0.125f32
+
+priv fn bent(x: f32, threshold: f32, k: f32) -> f32 {
+    if x < threshold { x } else { threshold + (1.0f32 - std.f32.exp(-k * (x - threshold))) / k }
+}
+
+pub fn Limiter.new(rate: f32) -> Limiter {
+    let threshold = linear(-12.0f32)
+    let bend_end_db = -1.0f32
+    let bend_end = linear(bend_end_db)
+    // Look for the bend whose slope at its end is that of the ratio.
+    let lo = 0.1f32
+    let hi = 10000.0f32
+    let k = 5.0f32
+    for _ in 0u32..15u32 {
+        let x = bend_end
+        let x2 = bend_end * 1.001f32
+        let slope = (decibels(bent(x2, threshold, k)) - decibels(bent(x, threshold, k))) / (decibels(x2) - decibels(x))
+        if slope < SLOPE { hi = k } else { lo = k }
+        k = std.f32.sqrt(lo * hi)
+    }
+    let bend_end_out_db = decibels(bent(bend_end, threshold, k))
+    let full = linear(bend_end_out_db + SLOPE * (0.0f32 - bend_end_db))
+    Limiter {
+        threshold, bend_end, bend_end_db, bend_end_out_db, k
+        makeup: std.f32.pow(1.0f32 / full, 0.6f32)
+        attack: 1.0f32 - std.f32.exp(-1.0f32 / (0.004f32 * rate))
+        release: 1.0f32 - std.f32.exp(-1.0f32 / (0.235f32 * rate))
+        reduction: 0.0f32
+        delay: Vec.filled<[f32; 2]>((0.006f32 * rate).to_u64() + 1u64, [0.0f32, 0.0f32])
+        cursor: 0u64
+    }
+}
+
+priv fn Limiter.shaped(m: Limiter, x: f32) -> f32 {
+    if x < m.bend_end { bent(x, m.threshold, m.k) }
+    else { linear(m.bend_end_out_db + SLOPE * (decibels(x) - m.bend_end_db)) }
+}
+
+pub fn Limiter.run(mut m: Limiter, l: f32, r: f32) -> (f32, f32) {
+    let level = std.f32.max(std.f32.abs(l), std.f32.abs(r))
+    let wanted = if level > m.threshold { decibels(m.shaped(level) / level) } else { 0.0f32 }
+    m.reduction += (wanted - m.reduction) * (if wanted < m.reduction { m.attack } else { m.release })
+    let late = m.delay[m.cursor]
+    m.delay[m.cursor] = [l, r]
+    m.cursor = (m.cursor + 1u64) % m.delay.len()
+    let gain = linear(m.reduction) * m.makeup
+    (late[0u64] * gain, late[1u64] * gain)
+}
