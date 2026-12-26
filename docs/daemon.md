@@ -80,6 +80,16 @@ pe play.actors '{"session":"...","run":"run_1","near":[0,1,0],"radius":5}'
 - **Two clients, one run.** With `expectedTick` a change fails with `tick_conflict` if somebody else has moved the run. `version` counts the changes, and `stream` how often the run went back.
 - **Nothing of it is saved.** Runs and snapshots live in the memory of the service. They end with it, with `session.close`, and with `run.stop` or `run.forget`. A session keeps at most 64 snapshots and 64 subscriptions.
 
+## A build to give away
+
+`build.create` starts a job, and `job.wait` tells its build. Then:
+
+- **`build.verify`** reads every file of the build, also the compressed copies, and compares it with the digest that it was made with.
+- **`export.web`** copies the build to a new folder beneath `dist`, which any file server can offer. Without `build` it takes the newest one of the revision. The folder appears at once and whole, and nothing that is there already is replaced. `deliveryProfile` and `maxFileBytes` refuse a build with a file that is too large for the host (see [delivery](delivery.md)).
+- **`publish.plan`** lists the files with type, digest and size, and tells how to go back to an earlier build. Nothing is uploaded.
+
+The service reads the whole build for each of them, and nobody else gets an answer meanwhile. A build has no player yet, so all that a browser shows is an empty page. `export.web` and `publish.plan` say so in `warnings`.
+
 ## Running games
 
 `runtime.open` runs a revision of the project in a player of its own, without a window, and answers when it runs. Then `runtime.attach` and `runtime.query` tell its tick, state and digest while it goes on, and `runtime.close` ends it. The service needs the [desktop player](native-player.md) in `target/native`, or its path in `PSYCHOENGINE_PLAYER_BIN`.

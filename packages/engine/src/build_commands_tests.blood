@@ -1,0 +1,145 @@
+/// A finished build is checked, listed for a file server and copied beneath `dist`.
+namespace engine
+
+/// Runs a command that needs the folder. The answer, or the code of the error with its message.
+priv fn told_build(mut svc: EngineService, sid: str, op: str, more: str) -> str needs { Errands } {
+    match svc.run(op, "{\"session\":\"${sid}\"${more}}") { .Ok(answer) => answer, .Err(f) => "${f.code}\n${f.message}" }
+}
+
+priv fn code_told(answer: str) -> str {
+    let lines = answer.split("\n")
+    lines[0u64].clone()
+}
+
+/// Packs the head of `main` into the folder of the builds. The ID of that build.
+priv fn build_head(mut svc: EngineService, root: str) -> Result<str, EngineFault> needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let head = svc.store.branch_head("main")?
+    let bundle = pack_project_bundle(svc.store.read_revision(head)?, pe_codec.SortedMap.new<Vec<u8>>(), ExportOptions.default())?
+    let _ = bundle.write_dir(build_place(root, bundle.build_id))?
+    svc.jobs.pin_build_seal(bundle.build_id, head, bundle.manifest_sha256, "{}")?
+    .Ok(bundle.build_id.clone())
+}
+
+test "a finished build is checked, listed and copied" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(gives_a_build_away())
+    }
+}
+
+fn gives_a_build_away() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("export")?
+    let root = db.root.clone()
+    assert told_build(mut svc, sid, "export.web", ",\"path\":\"dist/web\",\"requestKey\":\"none\"").starts_with("needs_build\n")
+    let id = build_head(mut svc, root)?
+    let named = ",\"build\":\"${id}\""
+
+    let checked = told_build(mut svc, sid, "build.verify", named)
+    assert checked.contains("\"build\":\"${id}\"") && checked.contains("\"manifestSha256\":\"") && !checked.contains("\"verified\":2,")
+    assert told_build(mut svc, sid, "build.verify", ",\"build\":\"00000000000000000000\"").starts_with("unknown_build\n")
+
+    let plan = told_build(mut svc, sid, "publish.plan", named)
+    assert plan.contains("\"path\":\"app-${id}/world.json\"") && plan.contains("\"path\":\"manifest.json\"") && plan.contains("\"path\":\"index.html\"")
+    assert plan.contains("\"published\":false") && plan.contains("\"type\":\"text/html; charset=utf-8\"") && plan.contains("has no player")
+
+    let made = told_build(mut svc, sid, "export.web", ",\"path\":\"dist/web\",\"requestKey\":\"a\"")
+    assert made.contains("\"build\":\"${id}\"") && made.contains("\"warnings\":[")
+    let copy = check_build_dir("${root}/dist/web", .None, false)?
+    assert copy.build_id == id && copy.files > 1u64
+    assert (std.sys.Fs.exists("${root}/dist/web/app-${id}/world.json.gz") catch { _ => false })
+    assert !(std.sys.Fs.exists("${root}/dist/.unfinished-${id}") catch { _ => true })
+    // Again with the same key, and with another one for the folder that is there
+    assert told_build(mut svc, sid, "export.web", ",\"path\":\"dist/web\",\"requestKey\":\"a\"") == made
+    assert told_build(mut svc, sid, "export.web", ",\"path\":\"${root}/dist/web\",\"requestKey\":\"b\"${named}").contains("\"verified\":")
+
+    write_text(root, "dist/notes", "mine")
+    assert told_build(mut svc, sid, "export.web", ",\"path\":\"dist/notes\",\"requestKey\":\"c\"").starts_with("destination_exists\n")
+    assert text_on_disk(root, "dist/notes") == "mine"
+    end_service(mut svc, db)
+}
+
+test "an export that cannot be given says why" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(refuses_exports())
+    }
+}
+
+fn refuses_exports() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("refused")?
+    let root = db.root.clone()
+    let id = build_head(mut svc, root)?
+    for path in ["web", "dist", "../dist/web", "dist/../web", "/dist/web", "dist/a:b", "dist/web.", "assets/web"] {
+        std.test.assert_eq(path, code_told(told_build(mut svc, sid, "export.web", ",\"path\":\"${path}\",\"requestKey\":\"a\"")), "invalid_request")
+    }
+    for more in ["\"deliveryProfile\":\"huge\"", "\"maxFileBytes\":10", "\"deliveryProfile\":\"static-10mib\",\"maxFileBytes\":99999999"] {
+        std.test.assert_eq(more, code_told(told_build(mut svc, sid, "export.web", ",\"path\":\"dist/web\",${more},\"requestKey\":\"a\"")), "invalid_request")
+    }
+    for more in ["compressedOnly", "debugDraw"] {
+        std.test.assert_eq(more, code_told(told_build(mut svc, sid, "export.web", ",\"path\":\"dist/web\",\"${more}\":true,\"requestKey\":\"a\"")), "not_ported")
+    }
+    assert !(std.sys.Fs.exists("${root}/dist") catch { _ => true })
+
+    // Only the service that has the project keeps the answer, so another one does not begin
+    svc.jobs.hold.ours = false
+    assert told_build(mut svc, sid, "export.web", ",\"path\":\"dist/web\",\"requestKey\":\"a\"").starts_with("project_in_use\n")
+    assert told_build(mut svc, sid, "build.verify", ",\"build\":\"${id}\"").contains("\"verified\":")
+    svc.jobs.hold.ours = true
+    end_service(mut svc, db)
+}
+
+test "a build that somebody changed is not given away" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(finds_changed_builds())
+    }
+}
+
+fn finds_changed_builds() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("changed")?
+    let root = db.root.clone()
+    let id = build_head(mut svc, root)?
+    let named = ",\"build\":\"${id}\""
+    let place = ".engine/builds/${id}"
+    let page = text_on_disk(root, "${place}/index.html")
+
+    // The page, and a compressed copy, which `pe verify` did not look at before
+    write_text(root, "${place}/index.html", "${page} ")
+    assert told_build(mut svc, sid, "build.verify", named).starts_with("verify_failed\ndigest mismatch for 'index.html'")
+    write_text(root, "${place}/index.html", page)
+    let copy = "${place}/app-${id}/world.json.gz"
+    let packed = std.sys.Fs.read("${root}/${copy}") catch { _ => Vec.new<u8>() }
+    write_text(root, copy, "changed")
+    assert told_build(mut svc, sid, "build.verify", named).contains("world.json.gz")
+    assert told_build(mut svc, sid, "export.web", ",\"path\":\"dist/web\",\"requestKey\":\"a\"").starts_with("verify_failed\n")
+    assert !(std.sys.Fs.exists("${root}/dist") catch { _ => true })
+
+    // A file host may do without the gzip copies, but not with wrong ones
+    assert check_build_dir("${root}/${place}", .None, true) is .Err(_)
+    assert (try std.sys.Fs.remove("${root}/${copy}")).is_ok()
+    assert check_build_dir("${root}/${place}", .None, true) is .Ok(_)
+    assert check_build_dir("${root}/${place}", .None, false) is .Err(_)
+    assert check_build_dir("${root}/${place}", .Some(100u64), true) is .Err(EngineFault { code: "size_limit", .. })
+    assert (try std.sys.Fs.write("${root}/${copy}", move packed)).is_ok()
+    assert told_build(mut svc, sid, "build.verify", named).contains("\"verified\":")
+
+    // A manifest that fits its files, but is not the one of this build
+    let manifest = text_on_disk(root, "${place}/manifest.json")
+    write_text(root, "${place}/manifest.json", "${manifest} ")
+    assert told_build(mut svc, sid, "publish.plan", named).contains("manifest of build")
+    let _ = try std.sys.Fs.remove_tree("${root}/${place}")
+    assert told_build(mut svc, sid, "build.verify", named).starts_with("missing_build\n")
+    end_service(mut svc, db)
+}
+
+test "the newest build of a revision is found by its job" {
+    let svc = EngineService.local("nowhere", Project.blank("jobs", "Jobs"))
+    svc.jobs.has_worker = true
+    let first = "11111111111111111111"
+    let second = "22222222222222222222"
+    assert svc.jobs.pin_build_seal(first, "r_1", "one", "{}") is .Ok(_) && svc.jobs.pin_build_seal(second, "r_2", "two", "{}") is .Ok(_)
+    // `r_3` changed nothing that a player sees, so its build is the one of `r_1`
+    let .Ok(job) = svc.jobs.enqueue("local", "s_1", "r_3", "build.create", "{}") else { assert false; return }
+    assert svc.newest_build_of("r_3") is .None
+    assert svc.jobs.begin_job(job.id) is .Ok(_) && svc.jobs.complete_job(job.id, "{\"build\":\"${first}\"}") is .Ok(_)
+    std.test.assert_eq("by its job", svc.newest_build_of("r_3") ?? "", first)
+    std.test.assert_eq("by its seal", svc.newest_build_of("r_2") ?? "", second)
+    assert svc.newest_build_of("r_4") is .None
+}

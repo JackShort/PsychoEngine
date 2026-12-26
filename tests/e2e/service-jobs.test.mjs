@@ -92,6 +92,16 @@ test('a build is made by a process of its own and is the one of pe pack',{timeou
       const draft=await service.ask('runtime.draft',{session,fromBuild:first.result.build,revision:first.revision})
       assert.ok(!draft.error,JSON.stringify(draft))
     })
+    await t.test('it is copied beneath dist as it was built',async()=>{
+      const made=await service.ask('export.web',{session,path:'dist/web',revision:first.revision,requestKey:'web'})
+      assert.equal(made.build,first.result.build,JSON.stringify(made))
+      const dist=path.join(project,'dist')
+      assert.deepEqual(await folders(dist),['web'])
+      assert.deepEqual(await fs.readFile(path.join(dist,'web','manifest.json')),await fs.readFile(path.join(builds,made.build,'manifest.json')))
+      await promisify(execFile)(engine,['verify',path.join(dist,'web')],{env,windowsHide:true})
+      const plan=await service.ask('publish.plan',{session,build:made.build})
+      for(const file of plan.files)assert.equal((await fs.stat(path.join(dist,'web',file.path))).size,file.bytes,file.path)
+    })
     await t.test('a draft of a change is on the disk for a running game, also one that follows another',async()=>{
       const sha=bytes=>createHash('sha256').update(bytes).digest('hex')
       const base=first.result.build

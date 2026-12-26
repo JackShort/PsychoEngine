@@ -1,0 +1,173 @@
+/// Checks the folder of a finished build against its manifest, and copies it out of `.engine`.
+namespace engine
+
+/// A build in a folder whose files are all there as its manifest names them.
+pub struct CheckedBuild {
+    pub build_id: str
+    pub manifest: std.json.Value
+    pub manifest_sha256: str
+    pub manifest_bytes: u64
+    /// Every file that belongs to it, also the compressed copies. The page and the manifest are last.
+    pub paths: Vec<str>
+    /// The files of the game, without copies, page and manifest, and their bytes.
+    pub files: u64
+    pub bytes: u64
+}
+
+/// Which build goes where.
+pub struct BuildExport {
+    pub build: str
+    /// The digest that the manifest has had since the build was made.
+    pub manifest_sha256: str
+    /// Beneath the project's folder, such as `dist/web`.
+    pub path: str
+    /// No file may have more bytes than this.
+    pub most: Option<u64>
+}
+
+pub struct ExportedBuild {
+    /// The full path of its folder.
+    pub place: str
+    pub build: CheckedBuild
+}
+
+priv fn damaged(why: str) -> EngineFault { EngineFault.new("verify_failed", why) }
+
+/// A file of a build, if it has this digest and no more than `most` bytes.
+priv fn read_build_file(dir: str, path: str, sha256: str, most: Option<u64>) -> Result<Vec<u8>, EngineFault> needs { std.sys.Fs } {
+    let full = resolve_project_path(dir, path)?
+    let raw = std.sys.Fs.read(full) catch { _ => return .Err(damaged("missing bundle file '${path}'")) }
+    if most is .Some(limit) && raw.len() > limit {
+        return .Err(EngineFault.new("size_limit", "file '${path}' (${raw.len()} B) exceeds limit (${limit} B)"))
+    }
+    if pe_codec.sha256(raw.view_of()) != sha256 { return .Err(damaged("digest mismatch for '${path}'")) }
+    .Ok(move raw)
+}
+
+/// Reads all files of a build, also the compressed copies and the page. These copies are compared with
+/// their digests and not unpacked, as the manifest was written together with them. A file host may have
+/// no gzip copies, which `may_lack_gzip` allows.
+pub fn check_build_dir(dir: str, most: Option<u64>, may_lack_gzip: bool) -> Result<CheckedBuild, EngineFault> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${dir}/manifest.json") catch { _ => return .Err(damaged("missing manifest.json in '${dir}'")) }
+    let manifest = parse_json_obj(text)?
+    let build_id = j_req_str(manifest, "build")?
+    if !is_valid_build_id(build_id) { return .Err(damaged("manifest.json in '${dir}' is none of a build")) }
+    let home = "app-${build_id}/"
+    let (paths, files, bytes) = check_listed_files(dir, manifest, home, most, may_lack_gzip)?
+
+    let entry = value_below(manifest, ["entry"])
+    let page = read_build_file(dir, "index.html", j_req_str(entry, "sha256")?, most)?
+    if !std.text.from_utf8_lossy(page.view_of()).contains("<link rel=\"license\" href=\"${home}${NOTICES_FILENAME}\">") {
+        return .Err(damaged("index.html missing THIRD-PARTY-NOTICES license link"))
+    }
+    paths.push("index.html")
+    paths.push("manifest.json")
+    .Ok(CheckedBuild { build_id, manifest_sha256: pe_codec.sha256_str(text), manifest_bytes: text.len(), manifest: move manifest, paths: move paths, files, bytes })
+}
+
+/// The files that the manifest lists, with their copies. Their paths, how many they are without the
+/// copies, and the bytes of those.
+priv fn check_listed_files(dir: str, manifest: std.json.Value, home: str, most: Option<u64>, may_lack_gzip: bool) -> Result<(Vec<str>, u64, u64), EngineFault> needs { std.sys.Fs } {
+    let .Some(.Object { keys, values }) = manifest.get_view("files") else { return .Err(damaged("manifest.json in '${dir}' lists no files")) }
+    let paths = Vec.new<str>()
+    let bytes: u64 = 0u64
+    for i in 0u64..keys.len() {
+        let row = values[i]
+        let path = j_req_str(row, "path")?
+        if !path.starts_with(home) { return .Err(damaged("'${path}' is not in the folder of its build")) }
+        bytes += read_build_file(dir, path, j_req_str(row, "sha256")?, most)?.len()
+        paths.push(path.clone())
+        if j_opt_str(row, "gzipSha256") is .Some(sha) {
+            let packed = "${path}.gz"
+            let there = std.sys.Fs.exists("${dir}/${packed}") catch { _ => false }
+            if there || !may_lack_gzip {
+                let _ = read_build_file(dir, packed, sha, most)?
+                paths.push(packed.clone())
+            }
+        }
+        if row.get_view("brotli") is .Some(copied) {
+            let packed = "${path}.br"
+            let _ = read_build_file(dir, packed, j_req_str(copied, "sha256")?, most)?
+            paths.push(packed.clone())
+        }
+    }
+    .Ok((move paths, keys.len(), bytes))
+}
+
+/// A build in its place under `.engine/builds`. Its manifest must still be the one that was sealed.
+fn check_sealed_build(root: str, build: str, manifest_sha256: str, most: Option<u64>) -> Result<CheckedBuild, EngineFault> needs { std.sys.Fs } {
+    let place = build_place(root, build)
+    if !(std.sys.Fs.exists(place) catch { _ => false }) { return .Err(EngineFault.new("missing_build", "The files of build '${build}' are gone. Start build.create again with a new requestKey")) }
+    let found = check_build_dir(place, most, false)?
+    if found.manifest_sha256 != manifest_sha256 || found.build_id != build { return .Err(damaged("the manifest of build '${build}' was changed")) }
+    .Ok(move found)
+}
+
+/// No part of `path` that is there already may be a link that leads out of `home`.
+priv fn check_stays_within(home: str, path: str) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let parts = path.split("/")
+    let at = home.clone()
+    for i in 0u64..parts.len() {
+        at = "${at}/${parts[i]}"
+        if !(std.sys.Fs.exists(at) catch { e => return .Err(cannot("look for", at, e)) }) { return .Ok(()) }
+        let full = std.sys.Fs.resolve(at) catch { e => return .Err(cannot("follow", at, e)) }
+        if !lies_within(as_written(full), home) { return .Err(EngineFault.new("invalid_request", "`${path}` leads out of the project's folder.")) }
+    }
+    .Ok(())
+}
+
+/// Copies a build. It appears in its place at once and whole. The same build may be there already, and
+/// anything else that is there stays as it is.
+fn export_build_folder(root: str, what: BuildExport) -> Result<ExportedBuild, EngineFault> needs { std.sys.Fs, std.sys.Clock } {
+    let from = check_sealed_build(root, what.build, what.manifest_sha256, what.most)?
+    let home = as_written(std.sys.Fs.resolve(root) catch { e => return .Err(cannot("find", root, e)) })
+    check_stays_within(home, what.path)?
+    let place = resolve_project_path(home, what.path)?
+    if std.sys.Fs.exists(place) catch { e => return .Err(cannot("look for", place, e)) } {
+        if check_build_dir(place, what.most, false) is .Ok(there) && there.manifest_sha256 == from.manifest_sha256 { return .Ok(ExportedBuild { place, build: move from }) }
+        return .Err(EngineFault.new("destination_exists", "`${what.path}` is there already with something else in it. Choose a folder that is not there yet"))
+    }
+    let .Some((above, _)) = rsplit_once_byte(place, 47u8) else { return .Err(damaged("`${what.path}` is in no folder")) }
+    // What an export left there that did not end
+    let part = "${above}/.unfinished-${what.build}"
+    let _ = try std.sys.Fs.remove_tree(part)
+    match copy_build(build_place(root, what.build), part, from) {
+        .Ok(_) => {}
+        .Err(f) => {
+            let _ = try std.sys.Fs.remove_tree(part)
+            return .Err(f.clone())
+        }
+    }
+    if !moved_into_place(part, place) {
+        let _ = try std.sys.Fs.remove_tree(part)
+        return .Err(EngineFault.new("export_held", "The finished folder could not be moved to `${what.path}`. Some program holds a file of it open, or may not write there. Try again"))
+    }
+    .Ok(ExportedBuild { place, build: move from })
+}
+
+priv fn copy_build(from: str, to: str, build: CheckedBuild) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let made = ""
+    for i in 0u64..build.paths.len() {
+        let path = build.paths[i].clone()
+        let full = "${to}/${path}"
+        if rsplit_once_byte(full, 47u8) is .Some((parent, _)) && parent != made {
+            std.sys.Fs.make_dir_all(parent) catch { e => return .Err(cannot("create the folder", parent, e)) }
+            made = parent.clone()
+        }
+        let source = "${from}/${path}"
+        let bytes = std.sys.Fs.read(source) catch { e => return .Err(cannot("read", source, e)) }
+        std.sys.Fs.write(full, bytes) catch { e => return .Err(cannot("write", full, e)) }
+    }
+    if check_build_dir(to, .None, false)?.manifest_sha256 != build.manifest_sha256 { return .Err(damaged("the copy of the build is not like the build")) }
+    .Ok(())
+}
+
+/// On Windows a folder does not move while a program has a file in it open, and a virus scanner looks
+/// at each new file for a moment.
+priv fn moved_into_place(from: str, to: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..20u64 {
+        if (try std.sys.Fs.rename(from, to)).is_ok() { return true }
+        std.sys.Clock.sleep(std.time.millis(50i64))
+    }
+    false
+}
