@@ -80,6 +80,8 @@ pub struct Draft {
     /// moves them.
     pub heads: Vec<Value>,
     pub follows: Vec<Value>,
+    /// Where the floor keeps plants of the ground out.
+    pub clearing: Option<Value>,
     pub wheels: Vec<Wheel>,
     pub helm: Option<Value>,
     pub car: Option<Car>,
@@ -560,5 +562,6 @@ pub fn draft(source: &Source, called: &str, way: &Way, masses: &BTreeMap<String,
         "the parts that reach have more than {MOVES} pieces together, which a script cannot move in one tick. Model longer pieces of the ones that stretch"
     );
     let helm = helm.map(|g| drive::turned(model, leads[g], &name(g), &world));
-    Ok(Draft { made, joints, screws, links, heads, follows, wheels, helm, car, table, notices, leads, names })
+    let clearing = if way.fixed { super::clearing::draft(model, scale) } else { None };
+    Ok(Draft { made, joints, screws, links, heads, follows, clearing, wheels, helm, car, table, notices, leads, names })
 }

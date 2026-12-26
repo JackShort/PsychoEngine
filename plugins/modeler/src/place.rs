@@ -11,6 +11,7 @@ mod figure;
 mod floor;
 mod keep;
 mod level;
+mod clearing;
 mod links;
 mod past;
 mod pieces;
@@ -268,6 +269,9 @@ pub fn over(olds: &[Old], p: &Project, source: &Source, a: &Value) -> Result<Pla
     let spot = DVec3::from(at.map(f64::from)) + DVec3::Y * ground;
     let spots = pose::Spots::new(p, olds, &new, &terrain, DAffine3::from_rotation_translation(rotation, spot), way.scale);
 
+    let low = !terrain.empty() && !terrain.streamed() && floors.is_empty() && at[1].abs() < 0.3;
+    let cleared = clearing::change(new.clearing.as_ref(), before.as_ref().map(|b| b.entity), olds, low, settles);
+
     // Wheels come after the body that they hang on.
     let (mut ops, mut riders) = (vec![], vec![]);
     for m in &new.made {
@@ -312,6 +316,16 @@ pub fn over(olds: &[Old], p: &Project, source: &Source, a: &Value) -> Result<Pla
         ops.extend(put(p, &m.key, &parts));
     }
     ops.extend(riders);
+    match cleared {
+        Some(Some(value)) => {
+            ops.push(json!({"op":"component.set","entity":want.name,"component":"Clearing","value":value}));
+            if p.game.environment.vegetation > 0. && before.as_ref().is_none_or(|b| b.entity.components.clearing.is_none()) {
+                notices.push(format!("Grass of the ground stays out of the floor of `{}`, because it has a `Clearing` there now. The component moves with it, and its `areas` can be changed.", want.name));
+            }
+        }
+        Some(None) => ops.push(json!({"op":"component.remove","entity":want.name,"component":"Clearing"})),
+        None => {}
+    }
 
     let bodies: BTreeSet<String> = new.made.iter().map(|m| m.key.clone()).collect();
     let stale = stand::stale(p, id, &want.name, &bodies);
