@@ -1,0 +1,174 @@
+/// Powers and cube roots of `f32` with the same bits as Rust's `libm` 0.2.16.
+/// See `libm.blood` for why. The brackets decide the last bit here too.
+///
+/// Derived from FreeBSD's msun by way of `libm`:
+/// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+/// Developed at SunPro, a Sun Microsystems, Inc. business. Permission to use, copy, modify, and
+/// distribute this software is freely granted, provided that this notice is preserved.
+namespace pe_math
+
+@deterministic
+@inline
+priv fn of_bits_f32(b: u32) -> f32 { std.f32.from_bits(b) }
+
+/// The number without its lowest twelve bits, so that a product of two of them is exact.
+@deterministic
+@inline
+priv fn short_f32(x: f32) -> f32 { std.f32.from_bits(std.f32.to_bits(x) & 0xffff_f000u32) }
+
+/// 0 when `a` is no whole number, 1 when it is odd and 2 when it is even. `a` is not below 0.
+@deterministic
+priv fn whole_kind_f32(a: f32) -> u32 {
+    if a >= 16777216.0f32 { return 2u32 }
+    if a < 1.0f32 { return 0u32 }
+    let whole = a.to_u32()
+    if whole.to_f32() != a { 0u32 } else { 2u32 - (whole & 1u32) }
+}
+
+/// The logarithm of `ax` to the base 2 in two parts, for `ax` above 0 and not 1.
+@deterministic
+priv fn log2_parts_f32(ax_in: f32) -> (f32, f32) {
+    let ax = ax_in
+    let ix = std.f32.to_bits(ax)
+    let n = 0i32
+    if ix < 0x0080_0000u32 {
+        ax *= 16777216.0f32
+        n = -24i32
+        ix = std.f32.to_bits(ax)
+    }
+    n += (ix >> 23u32).to_i32() - 127i32
+    let j = ix & 0x007f_ffffu32
+    ix = j | 0x3f80_0000u32
+    let upper = j > 0x001c_c471u32 && j < 0x005d_b3d7u32
+    if j >= 0x005d_b3d7u32 {
+        n += 1i32
+        ix -= 0x0080_0000u32
+    }
+    ax = of_bits_f32(ix)
+    let (base, dp_h, dp_l) = if upper { (1.5f32, of_bits_f32(0x3f15_c000u32), of_bits_f32(0x35d1_cfdcu32)) } else { (1.0f32, 0.0f32, 0.0f32) }
+    let u = ax - base
+    let v = 1.0f32 / (ax + base)
+    let ss = u * v
+    let s_h = short_f32(ss)
+    let t_h = of_bits_f32((((ix >> 1u32) & 0xffff_f000u32) | 0x2000_0000u32) + 0x0040_0000u32 + (if upper { 0x0020_0000u32 } else { 0u32 }))
+    let t_l = ax - (t_h - base)
+    let s_l = v * ((u - s_h * t_h) - s_h * t_l)
+    let s2 = ss * ss
+    let r = s2 * s2 * (of_bits_f32(0x3f19_999au32) + s2 * (of_bits_f32(0x3edb_6db7u32) + s2 * (of_bits_f32(0x3eaa_aaabu32)
+        + s2 * (of_bits_f32(0x3e8b_a305u32) + s2 * (of_bits_f32(0x3e6c_3255u32) + s2 * of_bits_f32(0x3e53_f142u32))))))
+    r += s_l * (s_h + ss)
+    let h2 = s_h * s_h
+    let w_h = short_f32(3.0f32 + h2 + r)
+    let w_l = r - ((w_h - 3.0f32) - h2)
+    let a = s_h * w_h
+    let b = s_l * w_h + w_l * ss
+    let p_h = short_f32(a + b)
+    let p_l = b - (p_h - a)
+    let z_h = of_bits_f32(0x3f76_4000u32) * p_h
+    let z_l = of_bits_f32(0xb8f6_23c6u32) * p_h + p_l * of_bits_f32(0x3f76_384fu32) + dp_l
+    let t = n.to_f32()
+    let t1 = short_f32(((z_h + z_l) + dp_h) + t)
+    (t1, z_l - (((t1 - t) - dp_h) - z_h))
+}
+
+/// `x` to the power of `y`, as `libm::powf` gives it.
+@deterministic
+pub fn libm_pow_f32(x: f32, y: f32) -> f32 {
+    let huge: f32 = 1.0e30f32
+    let tiny: f32 = 1.0e-30f32
+    if y == 0.0f32 || x == 1.0f32 { return 1.0f32 }
+    if x != x || y != y { return x + y }
+    let below = (std.f32.to_bits(x) >> 31u32) == 1u32
+    let up = (std.f32.to_bits(y) >> 31u32) == 0u32
+    let ax = std.f32.abs(x)
+    let ay = std.f32.abs(y)
+    let kind = if below { whole_kind_f32(ay) } else { 0u32 }
+    if std.f32.to_bits(ay) == 0x7f80_0000u32 {
+        if ax == 1.0f32 { return 1.0f32 }
+        return if (ax > 1.0f32) == up { ay } else { 0.0f32 }
+    }
+    if ay == 1.0f32 { return if up { x } else { 1.0f32 / x } }
+    if y == 2.0f32 { return x * x }
+    if y == 0.5f32 && !below { return std.f32.sqrt(x) }
+    if ax == 0.0f32 || ax == 1.0f32 || std.f32.to_bits(ax) == 0x7f80_0000u32 {
+        let z = if up { ax } else { 1.0f32 / ax }
+        if !below { return z }
+        if ax == 1.0f32 && kind == 0u32 { return (z - z) / (z - z) }
+        return if kind == 1u32 { -z } else { z }
+    }
+    if below && kind == 0u32 { return (x - x) / (x - x) }
+    let s = if kind == 1u32 { -1.0f32 } else { 1.0f32 }
+    let (t1, t2) = if std.f32.to_bits(ay) > 0x4d00_0000u32 {
+        let ix = std.f32.to_bits(ax)
+        if ix < 0x3f7f_fff8u32 { return if up { s * tiny * tiny } else { s * huge * huge } }
+        if ix > 0x3f80_0007u32 { return if up { s * huge * huge } else { s * tiny * tiny } }
+        // `x` is so close to 1 that four terms of the series will do
+        let t = ax - 1.0f32
+        let w = (t * t) * (0.5f32 - t * (of_bits_f32(0x3eaa_aaabu32) - t * 0.25f32))
+        let u = of_bits_f32(0x3fb8_aa00u32) * t
+        let v = t * of_bits_f32(0x36ec_a570u32) - w * of_bits_f32(0x3fb8_aa3bu32)
+        let first = short_f32(u + v)
+        (first, v - (first - u))
+    } else {
+        log2_parts_f32(ax)
+    }
+    let y1 = short_f32(y)
+    let p_l = (y - y1) * t1 + y * t2
+    let p_h = y1 * t1
+    let z = p_l + p_h
+    if z >= 128.0f32 {
+        if z > 128.0f32 || p_l + of_bits_f32(0x3338_aa3cu32) > z - p_h { return s * huge * huge }
+    } else if z <= -150.0f32 {
+        if z < -150.0f32 || p_l <= z - p_h { return s * tiny * tiny }
+    }
+    // Two to the power of p_h + p_l
+    let bits = std.f32.to_bits(z)
+    let size = bits & 0x7fff_ffffu32
+    let n = 0i32
+    if size > 0x3f00_0000u32 {
+        let m = bits + (0x0080_0000u32 >> ((size >> 23u32) - 126u32))
+        let k = ((m & 0x7fff_ffffu32) >> 23u32) - 127u32
+        n = (((m & 0x007f_ffffu32) | 0x0080_0000u32) >> (23u32 - k)).to_i32()
+        if (bits >> 31u32) == 1u32 { n = -n }
+        p_h -= of_bits_f32(m & ~(0x007f_ffffu32 >> k))
+    }
+    let t = of_bits_f32(std.f32.to_bits(p_l + p_h) & 0xffff_8000u32)
+    let u = t * of_bits_f32(0x3f31_7200u32)
+    let v = (p_l - (t - p_h)) * of_bits_f32(0x3f31_7218u32) + t * of_bits_f32(0x35bf_be8cu32)
+    let e = u + v
+    let w = v - (e - u)
+    let ee = e * e
+    let c = e - ee * (of_bits_f32(0x3e2a_aaabu32) + ee * (of_bits_f32(0xbb36_0b61u32) + ee * (of_bits_f32(0x388a_b355u32)
+        + ee * (of_bits_f32(0xb5dd_ea0eu32) + ee * of_bits_f32(0x3331_bb4cu32)))))
+    let r = (e * c) / (c - 2.0f32) - (w + e * w)
+    let q = 1.0f32 - (r - e)
+    // From -150 to 128. Outside the range of one factor it takes two
+    let whole = if n > 127i32 {
+        q * of_bits_f32(0x7f00_0000u32) * of_bits_f32(n.to_u32() * 0x0080_0000u32)
+    } else if n < -126i32 {
+        q * of_bits_f32(0x0c80_0000u32) * of_bits_f32((n + 229i32).to_u32() * 0x0080_0000u32)
+    } else {
+        q * of_bits_f32((n + 127i32).to_u32() * 0x0080_0000u32)
+    }
+    s * whole
+}
+
+/// The cube root of `x`, as `libm::cbrtf` gives it.
+@deterministic
+pub fn libm_cbrt_f32(x: f32) -> f32 {
+    let bits = std.f32.to_bits(x)
+    let low = bits & 0x7fff_ffffu32
+    if low >= 0x7f80_0000u32 || low == 0u32 { return x + x }
+    let start = if low < 0x0080_0000u32 {
+        (std.f32.to_bits(x * 16777216.0f32) & 0x7fff_ffffu32) / 3u32 + 642849266u32
+    } else {
+        low / 3u32 + 709958130u32
+    }
+    let t = of_bits_f32((bits & 0x8000_0000u32) | start).to_f64()
+    let w = x.to_f64()
+    for _ in 0u32..2u32 {
+        let r = t * t * t
+        t = t * (w + w + r) / (w + r + r)
+    }
+    t.to_f32()
+}
