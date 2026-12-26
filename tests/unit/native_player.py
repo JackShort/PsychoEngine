@@ -139,7 +139,7 @@ class NativePlayer(unittest.TestCase):
         self.assertEqual(out["target"], "wasm32")
         self.assertEqual(out["triple"], "wasm32-unknown-unknown")
         self.assertEqual(out["sha256"], hashlib.sha256(b"\x00asm\x01\x00\x00\x00").hexdigest())
-        self.assertTrue(out["player"].endswith("target/client/player_bg.wasm"))
+        self.assertEqual(Path(out["player"]), self.root / "target/client/player_bg.wasm")
 
     def test_a_player_with_the_path_tracer_does_not_ship(self):
         shader = (ROOT / "packages/render/shaders/path_trace.wgsl").read_bytes()
