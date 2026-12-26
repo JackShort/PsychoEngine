@@ -1,0 +1,33 @@
+/// A build as a folder: written, checked and moved to its place.
+namespace engine
+
+const BUILD_FOLDER_DIR: str = "/tmp/pe-engine-test-build-folder"
+
+priv fn packed_project(name: str) -> Option<PackedBundle> needs { pe.ffi.codecs.CodecsRaw } {
+    match pack_project_bundle(Project.blank("folder", name), pe_codec.SortedMap.new<Vec<u8>>(), ExportOptions.default()) {
+        .Ok(b) => .Some(move b)
+        .Err(_) => .None
+    }
+}
+
+test "every file of a build is in its folder as it was packed" {
+    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let dir = "${BUILD_FOLDER_DIR}/written"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let .Some(b) = packed_project("Written") else { assert false; return }
+        let .Ok(bytes) = b.write_dir(dir) else { assert false; return }
+        let total: u64 = 0u64
+        for i in 0u64..b.files.len() {
+            if b.files.key_at(i) is .Some(rel) && b.files.val_at_view(i) is .Some(data) {
+                let read = std.sys.Fs.read("${dir}/${rel}") catch { _ => Vec.new<u8>() }
+                assert read.len() == data.len() && pe_codec.sha256(read.view_of()) == pe_codec.sha256(data.view_of())
+                total += data.len()
+            }
+        }
+        assert b.files.len() > 4u64 && bytes == total
+        // A folder that cannot be made is an error with its path and the reason.
+        let blocked = "${dir}/manifest.json/below"
+        assert b.write_dir(blocked) is .Err(EngineFault { code: "io_error", .. })
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
