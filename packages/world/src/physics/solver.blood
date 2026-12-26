@@ -127,6 +127,25 @@ pub fn Rigid.wake(mut r: Rigid) {
     }
 }
 
+/// Notes how much the water lifts the body, as a multiple of its weight. True if it sleeps and goes
+/// on doing so. It wakes when the lift differs from the one it fell asleep with, and sooner when the
+/// lift now outweighs the body or no longer does.
+@deterministic
+pub fn Rigid.sleeps_on(mut r: Rigid, lift: f64) -> bool {
+    let now = zero_f32(lift.to_f32())
+    if r.sleeping {
+        let old = if r.lift is .Some(before) { before } else { now }
+        let change = std.f32.abs(now - old)
+        if change <= LIFT_CHANGE && (change <= 0.1f32 * LIFT_CHANGE || (now > 1.0f32) == (old > 1.0f32)) {
+            r.lift = .Some(old)
+            return true
+        }
+        r.wake()
+    }
+    r.lift = .Some(now)
+    false
+}
+
 @deterministic
 pub fn Rigid.mark_support(mut r: Rigid, index: u64, y: f64) {
     if y > 0.05 { r.supported_up = true }
@@ -525,6 +544,7 @@ pub fn Rigid.kick_free_in(mut r: Rigid, entries: [BodyEntry], gravity: pe_math.D
     if !r.enabled || !r.is_dynamic() || (r.sleeping && !floats) { return .Ok(()) }
     let frac = if floats { rigid_surface_immersion(entries, r, r.origin(), r.q, terrain, water_y) } else { 0.0 }
     let lift = frac * r.buoyancy.to_f64()
+    if floats && r.sleeps_on(lift) { return .Ok(()) }
     let accel = gravity.scale(r.gravity_scale.to_f64()).scale(1.0 - lift).add(r.force.scale(r.mass_inv))
     r.v = braked(r.v.add(accel.scale(dt)), r.linear_damping.to_f64() + frac * 2.5, dt)
     r.w = braked(r.w.add(r.inverse.mul_vec3(r.torque).scale(dt)), r.angular_damping.to_f64() + frac * 1.5, dt)
@@ -2772,6 +2792,14 @@ priv fn solve_tick(
     let end = nb_all - 1u64
     let n_links = links.len()
     let threads = std.sync.SimPool.configured_threads()
+
+    // What sleeps in the water wakes when the water rises or falls
+    for i in 0u64..end {
+        if bodies[i].enabled && bodies[i].is_dynamic() && bodies[i].buoyancy > 0.0f32 && bodies[i].frame is .None {
+            let frac = rigid_surface_immersion(w.entries.view_of(), bodies[i], bodies[i].origin(), bodies[i].q, terrain, water_y_d)
+            let _ = bodies[i].sleeps_on(frac * bodies[i].buoyancy.to_f64())
+        }
+    }
 
     let frames = FramePaths.plan(bodies.view_of(), substeps, h)
     let candidates = Vec.new<BodyPair>()
