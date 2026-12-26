@@ -104,5 +104,5 @@ If interrupted, use job.wait to reconnect. For a failed job inspect error and fi
 pe --session "$SID" film.direct --action still --camera camera --tick 160 --quality review --key still-1
 pe --session "$SID" film.direct --action preview --camera camera --duration 2 --quality review --key proof-1
 pe --session "$SID" film.direct --action render --from-preview "$PLAN" --format webm --wait-ms 0 --key deliver-1
-pe --session "$SID" job.wait "$JOB" --timeout-ms 120000
+pe --session "$SID" job.wait --job "$JOB" --timeout-ms 120000
 ```

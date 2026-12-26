@@ -33,7 +33,7 @@ For a long still or clip set `background:true`. The call seals the build and ret
 
 ```sh
 pe --session "$SID" render.capture --camera '$game' --duration 22 --audio true --format mp4 --resolution '[992,558]' --background true --key long-1
-pe --session "$SID" job.status "$JOB"
+pe --session "$SID" job.status --job "$JOB"
 ```
 
 For a picture with exact light, soft shadows, reflections of everything and real refraction, add `pathTrace:true` or its settings to a still. It is slow and never what players see. Read `pathTrace[0].notTraced` in the result before you trust it: it names what the picture leaves out. The first picture of a project compiles its shader, 10 to 30 seconds. `film.*` and `runtime.capture` take the same setting. It needs the native authoring player: run `./scripts/native.sh` once. See `docs/path-tracer.md`.
@@ -60,8 +60,8 @@ Use --max-steps, --heap-mib (or JSON heapMiB) and --timeout-ms. Script execution
 
 ```sh
 pe --session "$SID" script.submit ship.psy --max-steps 150000000 --key ship-1
-pe --session "$SID" job.status "$JOB"
-pe --session "$SID" job.wait "$JOB" --timeout-ms 120000
+pe --session "$SID" job.status --job "$JOB"
+pe --session "$SID" job.wait --job "$JOB" --timeout-ms 120000
 ```
 
 Use `await checkpoint(25,{next:4})` in submitted scripts. Store a small JSON cursor within 64 KiB. Poll progress.checkpoint, then read result.result and result.previews on success. Repeat job.wait if still running. To cancel use `job.cancel "$JOB" --key stop-1`. Cancellation withdraws the lease. Work already running may finish, but the worker checks its lease at host calls and before publishing. Resume from progress.checkpoint or error.lastProgress.checkpoint by passing the cursor as input to a new submission and reading ctx.input. Verify any previously committed edits first. Checkpoints store only the JSON data you supply.

@@ -106,7 +106,7 @@ A sweep of more than 144000 simulated ticks, or one with `background: true`, is 
 { "mode": "job", "id": "job_…", "state": "queued", "count": 64, "work": 2304000, "base": { "run": "run_…", "tick": 300, "version": 4, "digest": "…" } }
 ```
 
-Call `job.wait` with the `id`. Its `result` is the report above with `mode: "job"`. `job.status` shows `progress.completed` and `progress.total` while the job runs. `job.cancel` or closing the session stops the workers within a quarter second and publishes nothing, including no persisted runs. An actor has two job slots, shared with builds, renders and scripts.
+Call `job.wait` with that `id` as `job`. Its `result` is the report above with `mode: "job"`. `job.status` shows `progress.completed` and `progress.total` while the job runs. `job.cancel` or closing the session stops the workers within a quarter second and publishes nothing, including no persisted runs. An actor has two job slots, shared with builds, renders and scripts.
 
 A job is pinned to the base run it was checked against. If that run is stepped, sought or stopped before the job starts, the job fails with `base run changed since scheduling`. An interrupted job starts over when `job.wait` reclaims it. It keeps no partial results.
 

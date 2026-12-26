@@ -166,7 +166,7 @@ For direct CLI authoring:
 ./pe run build.venom --state '{}' --input '{"project":"passage"}'
 ./pe --session "$SID" build.create --key build-passage
 # Set JOB from the returned id field.
-./pe --session "$SID" job.wait "$JOB"
+./pe --session "$SID" job.wait --job "$JOB"
 ./pe --session "$SID" export.web dist/web --key export-passage
 ./pe verify "$PWD/passage/dist/web"
 ./pe serve "$PWD/passage/dist/web" --port 4180
@@ -182,7 +182,7 @@ Use `film.direct` and `sequence.*` over CLI/MCP (or `pe-cinema` APIs in Venom sc
 ./pe --session "$SID" film.direct --action still --camera camera --tick 160 --quality review --key still-1
 ./pe --session "$SID" film.direct --action preview --camera camera --duration 2 --quality review --key proof-1
 ./pe --session "$SID" film.direct --action render --from-preview "$PLAN" --format webm --wait-ms 0 --key deliver-1
-./pe --session "$SID" job.wait "$JOB" --timeout-ms 120000
+./pe --session "$SID" job.wait --job "$JOB" --timeout-ms 120000
 ```
 
 Sequences support 36 mm lens and crop settings, keyframed camera rails, speed ramps, dissolves, 180° shutter multi-sample motion blur, multi-subject [focus solving](docs/cinema-focus.md), overhead [horizon stabilization](docs/cinema-motion.md), per-shot [key/rim/fill lighting](docs/cinema-lighting.md), and layered [actor poses, IK, and camera clearance](docs/cinema-actors.md) — without changing the recorded physics or continuity.
