@@ -102,6 +102,8 @@ pub fn Run.at_start<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Result<Run
     child.script_code = r.script_code.clone()
     child.horizon = r.horizon
     child.step_budget = r.step_budget
+    child.take_turns(r, std.u32.MAX)
+    child.open_first_scene()?
     .Ok(move child)
 }
 
@@ -110,6 +112,7 @@ pub fn Run.twin<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<Run
     let child = r.fork(r.state.tick)?
     child.inputs = r.inputs.clone_tape()
     child.horizon = r.horizon
+    child.take_turns(r, std.u32.MAX)
     .Ok(move child)
 }
 
@@ -119,8 +122,19 @@ pub fn Run.saved_recording<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Sav
     for i in 0u64..r.inputs.commands.len() {
         if r.inputs.commands[i].tick <= r.state.tick { inputs.push(r.inputs.commands[i].clone_cmd()) }
     }
+    // Changed scripts first. A game has either those or changed scenes, never both.
+    let epochs = Vec.new<RecordingEpoch>()
+    for e in r.epochs { epochs.push(e.clone_epoch()) }
+    for i in 0u64..r.turns.len() {
+        let t = r.turns[i]
+        if t.to.is_empty() || t.tick > r.state.tick { continue }
+        epochs.push(RecordingEpoch {
+            tick: t.tick, from: t.from.clone(), to: t.to.clone(), source: r.simulation.clone(), target: r.simulation.clone()
+            before: t.before.clone(), after: t.after.clone(), kind: .Some("scene"), pose_mode: t.mode
+        })
+    }
     let out = SavedRecording {
-        epochs: [e.clone_epoch() for e in r.epochs]
+        epochs: move epochs
         version: ENGINE_API
         simulation: r.simulation.clone()
         seed: r.state.seed

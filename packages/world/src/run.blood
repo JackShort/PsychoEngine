@@ -66,6 +66,8 @@ pub struct RunSnapshot<P> {
     pub scripts: Option<ScriptSave> = .None
     pub event_count: u64
     pub receipt_count: u64
+    /// How many turns the run had passed (`run_turns.blood`)
+    turn_count: u64
     pub digest: str
     /// How often the scripts had been changed by then
     epochs: u64 = 0u64
@@ -79,6 +81,7 @@ pub fn RunSnapshot.clone_snap<P: PluginSet>(sn: RunSnapshot<P>) -> RunSnapshot<P
         scripts: match sn.scripts { .Some(s) => .Some(s.clone_save()), .None => .None }
         event_count: sn.event_count
         receipt_count: sn.receipt_count
+        turn_count: sn.turn_count
         digest: sn.digest.clone()
         epochs: sn.epochs
     }
@@ -161,6 +164,12 @@ pub struct Run<M, P> {
     pub horizon: u32
     pub step_budget: u64
     exchange: ProgressExchange
+    /// What somebody has changed from outside, in the order of the ticks (`run_turns.blood`)
+    pub turns: Vec<RunTurn<P>>
+    /// The scene from before the first turn with another one
+    first_scene: Option<RunScene<P>>
+    /// Whose scene it has now: the place of a turn, counted from 1, or 0 for that of the start
+    scene_place: u64
 }
 
 /// A run without plugins
@@ -213,6 +222,9 @@ pub fn Run.with_plugins<M: GameplayModule, P: PluginSet>(
         horizon: 0u32
         step_budget: DEFAULT_GAMEPLAY_MAX_STEPS
         exchange: ProgressExchange.new()
+        turns: Vec.new<RunTurn<P>>()
+        first_scene: .None
+        scene_place: 0u64
     })
 }
 
@@ -359,6 +371,7 @@ pub fn Run.input<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move cmd: Co
     if t <= r.state.tick || t > r.state.limit { return .Err("invalid_input_tick") }
     if r.state.tick < r.horizon {
         r.inputs.cut(r.state.tick)
+        r.forget_turns_after(r.state.tick)
         r.horizon = r.state.tick
     }
     cmd.tick = t
@@ -383,6 +396,7 @@ pub fn Run.step<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(),
         r.keep_progress(next_tick, cmds.view_of(), std.mem.replace(mut st.progress, Option<Vec<ProgressSection>>.None))
         r.horizon = r.state.tick
     }
+    r.pass_turns()?
     if r.state.tick % SNAP_INTERVAL == 0u32 && r.write_down() is .Ok(_) {
         let sn = r.save_snapshot()
         if r.cache.len() >= SNAP_CAP {
@@ -443,6 +457,7 @@ pub fn Run.save_snapshot<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> RunSn
         scripts: PluginSet.written_scripts(r.plugins, r.state.tick)
         event_count: r.events.len()
         receipt_count: r.receipts.len()
+        turn_count: r.turns_until(r.state.tick)
         digest: move digest
         epochs: r.epochs.len()
     }
@@ -458,6 +473,7 @@ pub fn Run.restore_snapshot<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, s
     r.module = move restored_mod
     r.state = snap.state.clone_state()
     r.state.play.poses.jumped()
+    r.go_before_turn(snap.turn_count)
     r.go_back_to(snap.plugins)
     if snap.event_count < r.events.len() {
         let ev = Vec.with_capacity<SimEvent>(snap.event_count)
@@ -491,7 +507,7 @@ priv fn Run.restore_scripts<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, s
 }
 
 /// The plugins as they were at another tick of this run. Their tables stay.
-priv fn Run.go_back_to<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, then: P) {
+fn Run.go_back_to<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, then: P) {
     let next = PluginSet.duplicate(then)
     PluginSet.move_tables(mut next, mut r.plugins)
     r.plugins = move next
@@ -556,11 +572,13 @@ pub fn Run.seek<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, target_tick: 
             r.restore_scripts(first)?
             r.state = r.initial.clone_state()
             r.module = r.initial_module.clone_module()
+            r.use_scene(0u64)
             let start = PluginSet.duplicate(r.initial_plugins)
             r.go_back_to(start)
             r.events.clear()
             r.events.push(SimEvent.new(0u32, "match.started", "${r.state.seed}"))
             r.receipts.clear()
+            r.pass_turns()?
         }
     }
     while r.state.tick < target_tick && (r.state.result is .None) {
@@ -609,6 +627,7 @@ fn Run.branch<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, tick: u32) -> R
     child.script_code = move ccode
     child.horizon = tick
     child.step_budget = r.step_budget
+    child.take_turns(r, tick)
     child.events.clear()
     for i in 0u64..r.events.len() {
         child.events.push(SimEvent.new(r.events[i].tick, r.events[i].kind, r.events[i].detail))

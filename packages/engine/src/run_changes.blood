@@ -3,9 +3,9 @@
 /// that somebody else has moved meanwhile.
 namespace engine
 
-priv const RUN_CHANGES: [str; 12] = [
+priv const RUN_CHANGES: [str; 14] = [
     "run.input", "run.step", "run.until", "run.seek", "run.fork", "run.stop", "run.snapshot", "run.restore", "run.forget",
-    "run.subscribe", "run.cancel", "run.sweep"
+    "run.subscribe", "run.cancel", "run.sweep", "run.reload", "run.intervene"
 ]
 /// A snapshot holds a whole state, so a session that never forgets any would fill the memory.
 const MAX_SNAPSHOTS: u64 = 64u64
@@ -36,8 +36,14 @@ fn tick_of(args: std.json.Value, key: str, default_val: u32) -> Result<u32, Engi
     .Ok(n.to_u32())
 }
 
-/// Does one of `RUN_CHANGES`.
-fn RunnerHost.change<M: world.GameplayModule>(mut host: RunnerHost<M>, session_id: str, op: str, args: std.json.Value) -> Result<str, EngineFault> {
+/// Does one of `RUN_CHANGES`. `next` is the project that `run.reload` asks for.
+fn RunnerHost.change<M: world.GameplayModule>(
+    mut host: RunnerHost<M>,
+    session_id: str,
+    op: str,
+    args: std.json.Value,
+    next: Option<PlayedProject>,
+) -> Result<str, EngineFault> {
     if op == "run.forget" { return host.forget_snapshot(session_id, j_req_str(args, "snapshot")?) }
     if op == "run.cancel" { return host.cancel_watch(session_id, j_req_str(args, "subscription")?) }
     let id = j_req_str(args, "run")?
@@ -48,7 +54,7 @@ fn RunnerHost.change<M: world.GameplayModule>(mut host: RunnerHost<M>, session_i
     let out: Result<str, EngineFault> = match expected {
         .Err(f) => .Err(move f)
         .Ok(tick) => if tick == now {
-            host.change_run(mut mr, op, args)
+            host.change_run(mut mr, op, args, next)
         } else {
             .Err(EngineFault.with_detail(
                 "tick_conflict",
@@ -67,6 +73,7 @@ priv fn RunnerHost.change_run<M: world.GameplayModule>(
     mut mr: ManagedRun<M>,
     op: str,
     args: std.json.Value,
+    next: Option<PlayedProject>,
 ) -> Result<str, EngineFault> {
     let failed = |why: str| EngineFault.new("sim_error", why)
     if op == "run.fork" { return host.branch_run(mut mr, args) }
@@ -119,9 +126,17 @@ priv fn RunnerHost.change_run<M: world.GameplayModule>(
         mr.version += 1u32
         mr.stream += 1u32
         more = ",\"restored\":\"${wanted}\""
+    } else if op == "run.reload" {
+        let .Some(project) = next else { return .Err(bad_request("run.reload needs a revision")) }
+        more = reload_run(mut mr, project, args)?
+        mr.version += 1u32
+    } else if op == "run.intervene" {
+        more = intervene_in(mut mr, args)?
+        mr.version += 1u32
     } else if op == "run.stop" {
         more = ",\"stopped\":true"
     }
+    mr.revision = revision_at(mr.run, mr.run.state.tick, mr.revision)
     .Ok(with_members(mr.info(), more))
 }
 
@@ -133,11 +148,13 @@ priv fn new_receipts<M: world.GameplayModule>(run: world.Run<M, world.NoPlugins>
 }
 
 priv fn RunnerHost.branch_run<M: world.GameplayModule>(mut host: RunnerHost<M>, mut mr: ManagedRun<M>, args: std.json.Value) -> Result<str, EngineFault> {
-    let run = match mr.run.fork(tick_of(args, "tick", 0u32)?) { .Ok(r) => move r, .Err(why) => return .Err(EngineFault.new("sim_error", why)) }
+    let tick = tick_of(args, "tick", 0u32)?
+    let revision = revision_at(mr.run, tick, mr.revision)
+    let run = match mr.run.fork(tick) { .Ok(r) => move r, .Err(why) => return .Err(EngineFault.new("sim_error", why)) }
     let (_, info) = host.take_in(ManagedRun {
         id: ""
         session_id: mr.session_id.clone()
-        revision: mr.revision.clone()
+        revision
         origin: .Some(mr.id.clone())
         experiment: mr.experiment || j_opt_bool(args, "experiment", false)
         run: move run

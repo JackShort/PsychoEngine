@@ -1,0 +1,139 @@
+/// A box falls 2.5 m onto a floor while somebody changes the game from outside.
+namespace world
+
+priv fn fallen_to(run: Run<StillModule, NoPlugins>) -> f32 {
+    match run.state.play.physics.pose("crate") { .Some(p) => p.translation[1u64], .None => -1000.0f32 }
+}
+
+/// The project of the yard with its box at another height
+priv fn yard_with_crate_at(y: f32) -> Project {
+    let p = yard_project()
+    p.scene.entities[0u64].transform.translation = [0.0f32, y, 0.0f32]
+    p
+}
+
+test "a run goes back and forth past another version of its project" {
+    let .Ok(run) = Run.from_project(yard_project(), "", StillModule.new()) else { assert false; return }
+    assert run.step_n(20u32) is .Ok(_)
+    let before = run.digest()
+    assert run.change_project(yard_with_crate_at(9.0f32), .Preserve, "first", "second") is .Ok(_)
+    let after = run.digest()
+    assert after != before && fallen_to(run) == 9.0f32
+    assert run.turns.len() == 1u64 && run.turns[0u64].before == before && run.turns[0u64].after == after
+    let told = run.events[run.events.len() - 1u64]
+    assert told.tick == 20u32 && told.kind == "scene.swapped" && told.detail.contains("\"from\":\"first\",\"to\":\"second\"")
+    // Far enough for a checkpoint after the change
+    assert run.step_n(130u32) is .Ok(_)
+    let late = run.digest()
+    let said = run.events.len()
+
+    // Before the change it has the old project, and at its tick the new one again
+    assert run.seek(19u32) is .Ok(_)
+    let .Some(old) = run.template() else { assert false; return }
+    assert old.scene.entities[0u64].transform.translation[1u64] == 4.0f32
+    assert run.seek(20u32) == .Ok(after.clone())
+    let .Some(new) = run.template() else { assert false; return }
+    assert new.scene.entities[0u64].transform.translation[1u64] == 9.0f32
+    assert run.seek(150u32) == .Ok(late.clone()) && run.events.len() == said
+    // The checkpoint of tick 120 belongs to the new project as well
+    assert run.seek(130u32) is .Ok(_)
+    assert run.seek(150u32) == .Ok(late.clone())
+
+    // Copies come to the same end
+    let .Ok(again) = run.at_start() else { assert false; return }
+    assert again.state.tick == 0u32 && fallen_to(again) == 4.0f32
+    assert again.step_n(150u32) is .Ok(_) && again.digest() == late
+    let .Ok(branch) = run.fork(60u32) else { assert false; return }
+    assert branch.turns.len() == 1u64 && branch.step_n(90u32) is .Ok(_) && branch.digest() == late
+    assert branch.seek(10u32) is .Ok(_) && branch.seek(60u32) is .Ok(_)
+    let .Ok(early) = run.fork(10u32) else { assert false; return }
+    assert early.turns.is_empty() && early.step_n(10u32) is .Ok(_) && early.digest() == before
+    assert run.state.tick == 150u32 && run.digest() == late
+}
+
+test "a change of the project forgets what was played after it" {
+    let .Ok(run) = Run.from_project(yard_project(), "", StillModule.new()) else { assert false; return }
+    assert run.step_n(20u32) is .Ok(_)
+    assert run.change_project(yard_with_crate_at(9.0f32), .Preserve, "first", "second") is .Ok(_)
+    assert run.step_n(120u32) is .Ok(_)
+    // Back to before the change, and another one there
+    assert run.seek(10u32) is .Ok(_)
+    assert run.change_project(yard_with_crate_at(7.0f32), .Preserve, "first", "third") is .Ok(_)
+    assert run.horizon == 10u32 && run.turns.len() == 1u64 && run.turns[0u64].to == "third"
+    assert run.seek(20u32) == .Err("seek_past_horizon")
+    assert run.step_n(20u32) is .Ok(_) && fallen_to(run) < 7.0f32
+    // A checkpoint from after the change would bring back the box of the second version
+    assert run.step_n(100u32) is .Ok(_)
+    let end = run.digest()
+    assert run.seek(5u32) is .Ok(_) && run.seek(130u32) == .Ok(end)
+}
+
+test "a snapshot of the same tick is from before the change" {
+    let .Ok(run) = Run.from_project(yard_project(), "", StillModule.new()) else { assert false; return }
+    assert run.step_n(20u32) is .Ok(_)
+    let kept = run.save_snapshot()
+    let before = kept.digest.clone()
+    assert run.change_project(yard_with_crate_at(9.0f32), .Preserve, "first", "second") is .Ok(_)
+    assert run.restore_snapshot(kept) == .Ok(before)
+    let .Some(old) = run.template() else { assert false; return }
+    assert run.turns.is_empty() && old.scene.entities[0u64].transform.translation[1u64] == 4.0f32
+}
+
+test "a try changes gravity, and going back and forth finds it again" {
+    let .Ok(run) = Run.from_project(yard_project(), "", StillModule.new()) else { assert false; return }
+    // The box rests by then, and has to wake
+    assert run.step_n(200u32) is .Ok(_)
+    let rest = fallen_to(run)
+    let before = run.digest()
+    assert run.intervene("{\"gravity\":[0,2,0]}") is .Ok(_)
+    assert run.tries() == 1u64 && run.turns[0u64].before == before && run.turns[0u64].kind == "experiment.applied"
+    assert run.step_n(60u32) is .Ok(_)
+    let risen = fallen_to(run)
+    let end = run.digest()
+    assert risen > rest + 0.5f32
+    assert run.seek(199u32) is .Ok(_) && run.seek(260u32) == .Ok(end.clone())
+    let .Ok(again) = run.at_start() else { assert false; return }
+    assert again.step_n(260u32) is .Ok(_) && again.digest() == end
+    // Another project would undo it
+    assert run.change_project(yard_project(), .Preserve, "first", "second") is .Err(_)
+}
+
+test "a try moves an actor, its speed, the camera and the wind" {
+    let .Ok(run) = Run.from_project(yard_project(), "", StillModule.new()) else { assert false; return }
+    let changes = "{\"actors\":{\"crate\":{\"translation\":[1,8,0],\"velocity\":[0,3,0],\"tint\":\"#ff0000\"}},\"weather\":{\"wind\":5}}"
+    assert run.intervene(changes) == .Ok(())
+    let .Some(at) = run.state.play.physics.pose("crate") else { assert false; return }
+    assert at.translation == [1.0f32, 8.0f32, 0.0f32] && at.velocity == [0.0f32, 3.0f32, 0.0f32]
+    assert run.state.play.weather.wind == 5.0f32
+    let .Some(shown) = run.state.play.poses.get_view("crate") else { assert false; return }
+    assert shown.tint == [1.0f32, 0.0f32, 0.0f32]
+    // Wind alone is a change too, though the digest does not tell it
+    assert run.intervene("{\"weather\":{\"wind\":6}}") == .Ok(())
+    assert run.step_n(10u32) is .Ok(_)
+    let end = run.digest()
+    assert run.seek(0u32) is .Ok(_) && run.state.play.weather.wind == 6.0f32
+    assert run.seek(10u32) == .Ok(end)
+}
+
+test "a wrong try says what is wrong and changes nothing" {
+    let .Ok(run) = Run.from_project(yard_project(), "", StillModule.new()) else { assert false; return }
+    assert run.step_n(10u32) is .Ok(_)
+    let before = run.digest()
+    let wrong = [
+        ("{}", "change nothing"), ("[]", "changes"), ("{\"gravity\":[0,\"up\",0]}", "changes.gravity"), ("{\"gravity\":[0,-5000,0]}", "gravity"),
+        ("{\"speed\":2}", "speed"), ("{\"freeze\":{\"actors\":[\"crate\"]}}", "freeze"), ("{\"weather\":{\"wind\":900}}", "changes.weather.wind"),
+        ("{\"actors\":{\"ghost\":{\"visible\":false}}}", "changes.actors.ghost"),
+        ("{\"gravity\":[0,1,0],\"actors\":{\"crate\":{\"height\":2}}}", "height"),
+        ("{\"actors\":{\"crate\":{\"tint\":\"red\"}}}", "changes.actors.crate.tint"),
+    ]
+    for i in 0u64..wrong.len() {
+        match run.intervene(wrong[i].0) {
+            .Ok(_) => std.test.assert_eq(wrong[i].0, "refused", "")
+            .Err(why) => { if !why.contains(wrong[i].1) { std.test.assert_eq(wrong[i].0, why, wrong[i].1) } }
+        }
+    }
+    assert run.digest() == before && run.turns.is_empty()
+    // Only the last played tick can be changed
+    assert run.seek(5u32) is .Ok(_)
+    assert run.intervene("{\"gravity\":[0,1,0]}") is .Err(_) && run.horizon == 10u32
+}
