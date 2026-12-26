@@ -1,8 +1,8 @@
 /// The second way to compute a tick, as `step_substep` in `crates/world/src/physics/constraints.rs`.
 /// It looks for pairs and touching points before every substep. The first way (`solve_tick` in
 /// `solver.blood`) does so once, along the way of the whole tick, and works out the ways of decks and
-/// lifts beforehand. It cannot do that for a deck that forces push, so a tick goes this way when
-/// somebody rides on one.
+/// lifts beforehand. It cannot do that for a deck that forces push, nor for the water of a plugin, which
+/// moves. So a tick goes this way when somebody rides on such a deck or a body floats in such water.
 namespace world
 
 /// A group of bodies during a substep.
@@ -31,13 +31,24 @@ priv fn ridden_states(bodies: [Rigid]) -> Vec<FrameState> {
     out
 }
 
-/// Gravity, forces and still water for the length of a substep.
-@deterministic
-priv fn kick_substep(entries: [BodyEntry], rules: TickRules, terrain: Terrain, mut bodies: [Rigid]) -> Result<(), str> {
+/// Gravity, forces and water for the length of substep `s`.
+priv fn kick_substep<W: pe_plugin.WaterField>(
+    entries: [BodyEntry], rules: TickRules, terrain: Terrain, field: W, s: u64, mut bodies: [Rigid],
+) -> Result<(), str> {
+    // In the water of a plugin, the time in the middle of the substep
+    let seconds: Option<f32> = match rules.water_tick {
+        .Some(tick) => .Some(((tick.to_f64() - 1.0 + (s.to_f64() + 0.5) / rules.substeps.to_f64()) / HZ.to_f64()).to_f32())
+        .None => .None
+    }
     let frames = ridden_states(bodies)
     for i in 0u64..bodies.len() {
         if bodies[i].frame is .Some(fi) {
             bodies[i].kick_in_frame(entries, frames[fi], rules.gravity, rules.h)?
+            continue
+        }
+        let floats = bodies[i].enabled && bodies[i].is_dynamic() && bodies[i].buoyancy > 0.0f32
+        if floats && seconds is .Some(at) {
+            bodies[i].kick_in_water(entries, rules.gravity, terrain, field, at, rules.h)?
         } else {
             bodies[i].kick_free_in(entries, rules.gravity, terrain, rules.water_y, rules.h)?
         }
@@ -161,10 +172,11 @@ priv fn add_seen(seen: [ObsRec], more: [ObsRec]) -> Vec<ObsRec> {
 
 /// Moves the bodies through a tick, substep by substep. False if the tick has to start over with more
 /// bodies. Until then only copies have changed, so it may stop in any substep.
-fn solve_substeps(
+fn solve_substeps<W: pe_plugin.WaterField>(
     mut w: Physics,
     rules: TickRules,
     terrain: Terrain,
+    field: W,
     is_partial: bool,
     links: [LinkItem],
     excluded: [BodyPair],
@@ -193,7 +205,7 @@ fn solve_substeps(
     let nothing: [u32; 0] = []
 
     for s in 0u64..rules.substeps {
-        kick_substep(w.entries.view_of(), rules, terrain, mut bodies.slice_mut(0u64, nb_all))?
+        kick_substep(w.entries.view_of(), rules, terrain, field, s, mut bodies.slice_mut(0u64, nb_all))?
         for i in 0u64..nb_all {
             bodies[i].has_support = false
             bodies[i].supported_up = false
