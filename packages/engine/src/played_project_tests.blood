@@ -1,0 +1,142 @@
+/// The commands that run and check the open project, asked as a client asks them. The project is the
+/// first game (`first_game_tests.blood`), whole or with something broken in it.
+namespace engine
+
+/// The first game after `from` has become `to` in one of its files. The others stay as they are.
+priv fn changed_game(file: str, from: str, to: str) -> world.Reading needs { std.sys.Fs, std.test.Asserts } {
+    let texts = Vec.new<str>()
+    for name in ["game.json", "scenes/main.scene.json", "scripts/game.venom"] {
+        let text = std.sys.Fs.read_text("tests/fixtures/first-game/${name}") catch { _ => "" }
+        assert !text.is_empty()
+        if name == file {
+            assert text.contains(from)
+            text = text.replace(from, to)
+        }
+        texts.push(move text)
+    }
+    let scenes = pe_codec.SortedMap.new<str>()
+    let _ = scenes.insert("main", texts[1u64].clone())
+    let scripts = pe_codec.SortedMap.new<str>()
+    let _ = scripts.insert("game", texts[2u64].clone())
+    world.read_project(texts[0u64], scenes, scripts, "")
+}
+
+/// A service with this project open, and the session that asks.
+priv fn service_playing(move reading: world.Reading) -> (EngineService, str) needs { std.test.Asserts } {
+    let svc = EngineService.local("/projects/first-game", Project.blank("first-game", "First Game"))
+    assert svc.play_files(move reading) is .Ok(_)
+    let sid = match svc.call("session.open", "{}") { .Ok(told) => part_of(told, "session"), .Err(_) => "" }
+    assert !sid.is_empty()
+    (move svc, sid)
+}
+
+/// The text of a field, or an empty one.
+priv fn part_of(json: str, key: str) -> str {
+    match parse_json_obj(json) {
+        .Ok(v) => match j_opt_str(v, key) { .Some(s) => s, .None => "" }
+        .Err(_) => ""
+    }
+}
+
+/// The answer, or the code of the error with its message and detail.
+priv fn told(mut svc: EngineService, op: str, sid: str, more: str) -> str {
+    match svc.call(op, "{\"session\":\"${sid}\"${more}}") {
+        .Ok(answer) => answer
+        .Err(f) => "${f.code}\n${f.message}\n${f.detail_json}"
+    }
+}
+
+test "a run of the open project has the states of the Rust version" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("", "", ""))
+        let info = told(mut svc, "run.start", sid, ",\"requestKey\":\"a\"")
+        assert part_of(info, "digest") == pe_codec.digest_str(kept_state(0u32))
+        let id = part_of(info, "run")
+        let _ = told(mut svc, "run.step", sid, ",\"run\":\"${id}\",\"ticks\":60,\"requestKey\":\"b\"")
+        let after = told(mut svc, "run.inspect", sid, ",\"run\":\"${id}\"")
+        assert part_of(after, "digest") == pe_codec.digest_str(kept_state(60u32))
+
+        // Another seed is another start
+        let other = told(mut svc, "run.start", sid, ",\"seed\":7,\"requestKey\":\"c\"")
+        assert other.contains("\"seed\":7,") && part_of(other, "digest") != part_of(info, "digest")
+        assert told(mut svc, "run.start", sid, ",\"seed\":4294967296,\"requestKey\":\"d\"").starts_with("invalid_request")
+        assert told(mut svc, "run.start", sid, ",\"seat\":1,\"requestKey\":\"e\"").starts_with("invalid_request")
+    }
+}
+
+test "the check of a whole project passes, and says what it played" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("", "", ""))
+        let answer = told(mut svc, "qa.check", sid, "")
+        assert part_of(answer, "verdict") == "pass"
+        assert answer.contains("\"checks\":{\"play\":{\"ticks\":60,\"digest\":\"${pe_codec.digest_str(kept_state(60u32))}\"}}")
+        let work = told(mut svc, "profile.triage", sid, ",\"ticks\":60")
+        assert part_of(work, "finalDigest") == pe_codec.digest_str(kept_state(60u32))
+    }
+}
+
+/// The check fails, a run and a triage are refused, and each of them names the place.
+priv fn is_refused(file: str, from: str, to: str, place: str) needs { std.sys.Fs, std.test.Asserts } {
+    let (svc, sid) = service_playing(changed_game(file, from, to))
+    let answer = told(mut svc, "qa.check", sid, "")
+    assert part_of(answer, "verdict") == "fail"
+    assert answer.contains("\"target\":\"${place}\"")
+    let start = told(mut svc, "run.start", sid, ",\"requestKey\":\"a\"")
+    assert start.starts_with("project_not_playable\n") && start.contains("\"path\":\"${place}\"")
+    assert told(mut svc, "profile.triage", sid, "").starts_with("project_not_playable\n")
+}
+
+test "a broken project fails with the place of what is wrong" {
+    provide { std.sys.SystemFs } {
+        is_refused("game.json", "\"scene\": \"main\"", "\"scene\": \"cave\"", "game.scene")
+        is_refused("game.json", "\"rules\": \"game\"", "\"rules\": \"brain\"", "game.rules")
+        is_refused("game.json", "\"tickLimit\": 600", "\"tickLimit\": 0", "game.tickLimit")
+        is_refused("scenes/main.scene.json", "\"fov\": 50", "\"fov\": \"wide\"", "scenes/main: entities.camera.components.Camera.fov")
+    }
+}
+
+test "a script that does something is refused and not left out" {
+    provide { std.sys.SystemFs } {
+        is_refused("scripts/game.venom", "{\\\"state\\\":", "{\\\"result\\\":{},\\\"state\\\":", "scripts/game")
+    }
+}
+
+test "what was not checked is a warning and no pass" {
+    provide { std.sys.SystemFs } {
+        let reading = changed_game("", "", "")
+        let _ = reading.project.scripts.insert("menu", "not a script at all")
+        reading.project.ui = "{\"version\":1}"
+        let (svc, sid) = service_playing(move reading)
+        let answer = told(mut svc, "qa.check", sid, "")
+        assert part_of(answer, "verdict") == "warn"
+        assert answer.contains("\"errors\":0,\"warnings\":2,\"info\":0,\"total\":2,\"byKind\":{\"interface_unchecked\":1,\"script_unchecked\":1}")
+        assert answer.contains("\"target\":\"scripts/menu\"") && answer.contains("\"target\":\"ui\"")
+    }
+}
+
+test "without the files of a revision nothing is played in its place" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("", "", ""))
+        svc.played = .Some(PlayedProject { revision: "r_earlier", reading: changed_game("", "", "") })
+        for op in ["qa.check", "profile.triage"] {
+            assert told(mut svc, op, sid, "").starts_with("revision_not_playable\n")
+        }
+        assert told(mut svc, "run.start", sid, ",\"requestKey\":\"a\"").starts_with("revision_not_playable\n")
+        svc.played = .None
+        for op in ["qa.check", "profile.triage"] {
+            assert told(mut svc, op, sid, "").starts_with("no_project_files\n")
+        }
+        assert told(mut svc, "run.start", sid, ",\"requestKey\":\"a\"").starts_with("no_project_files\n")
+    }
+}
+
+test "only a script that gives its state back counts as one that does nothing" {
+    provide { std.sys.SystemFs } {
+        let script = std.sys.Fs.read_text("tests/fixtures/first-game/scripts/game.venom") catch { _ => "" }
+        assert keeps_its_state(script)
+        assert keeps_its_state(script.replace("\n", "\r\n"))
+        assert !keeps_its_state("")
+        assert !keeps_its_state(script.replace(".Ok(", ".Err("))
+        assert !keeps_its_state(DEFAULT_VENOM_SCRIPT)
+    }
+}
