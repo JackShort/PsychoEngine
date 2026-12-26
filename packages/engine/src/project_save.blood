@@ -47,7 +47,7 @@ pub fn save_into_folder(
     revision: str,
 ) -> Result<FilesSaved, EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
     let texts = revision_texts(st, to, revision)?
-    let plan = match texts.plan_save(to.root) { .Ok(plan) => move plan, .Err(faults) => return .Err(files_fault(faults)) }
+    let plan = match texts.plan_save(to.root) { .Ok(plan) => move plan, .Err(faults) => return .Err(plan_fault(to.root, faults)) }
 
     // The digests of the last save are what the next start compares with
     let differing = changed_files(st.checkout_files, plan.before)
@@ -96,7 +96,7 @@ pub fn finish_in_folder(
         .None => return .Ok(FilesSaved { written: Vec.new<str>(), removed: Vec.new<str>() })
     }
     let texts = revision_texts(st, to, revision)?
-    let plan = match texts.plan_save(to.root) { .Ok(plan) => move plan, .Err(faults) => return .Err(files_fault(faults)) }
+    let plan = match texts.plan_save(to.root) { .Ok(plan) => move plan, .Err(faults) => return .Err(plan_fault(to.root, faults)) }
     let same = match to.unfinished { .Some(save) => changed_files(save.files, plan.after).is_empty(), .None => false }
     // Another version of the engine writes another `game.lock`, so its save begins anew
     if !same { return save_into_folder(mut st, mut to, revision) }
@@ -161,6 +161,17 @@ priv fn write_and_finish(
 
 /// What a folder holds, as one digest of its files.
 fn folder_digest(files: pe_codec.SortedMap<str>) -> str { pe_codec.digest_str(digests_to_json(files)) }
+
+/// Why a save cannot begin. If only somebody else's changes stand against it, the answer also says what
+/// the folder holds now, which `workspace.import` asks for.
+priv fn plan_fault(root: str, faults: Vec<pe_project.Fault>) -> EngineFault needs { std.sys.Fs } {
+    let paths = Vec.new<str>()
+    for i in 0u64..faults.len() {
+        if faults[i].code != "disk_conflict" { return files_fault(faults) }
+        paths.push(faults[i].path.clone())
+    }
+    match pe_project.digests_on_disk(root) { .Ok(now) => conflict(paths, now), .Err(more) => files_fault(more) }
+}
 
 priv fn conflict(paths: Vec<str>, on_disk: pe_codec.SortedMap<str>) -> EngineFault {
     let faults = Vec.new<pe_project.Fault>()
