@@ -284,10 +284,11 @@ fn ray_color(o:vec3f,d:vec3f,h:Hit,max_dist:f32)->vec3f{
     }
     return min(vec3f(16.),incident*min(h.albedo,vec3f(.88))+h.albedo*h.emission);
 }
-// Every texel is independent. Read the previous diffuse field, current
+// The ray of one texel of a local reflection. Every texel is independent.
+// `update_probes` traces it like a probe's: the previous diffuse field, current
 // BVH, lamps and sun shadow. Transparent misses keep the far environment.
-fn trace_local_radiance(id:u32){
-    if id>=f.reflection_counts.z{return;}
+struct TexelRay{o:vec3f,d:vec3f,reach:f32,at:vec2i,layer:i32}
+fn texel_ray(id:u32)->TexelRay{
     let side=f.reflection_counts.y;
     let dst=vec2u(id%side,(id/side)%side);
     let layer=f.reflection_counts.w+id/(side*side);
@@ -306,12 +307,7 @@ fn trace_local_radiance(id:u32){
     let d=normalize(dir);
     let origin=b.capture.xyz;
     let reach=reflection_exit(b,origin,d)+.02;
-    let h=cast_ray(origin,d,reach,reach,0.);
-    var value=vec4f(0.);
-    if h.d<reach&&h.d>.004{
-        value=vec4f(ray_color(origin,d,h,reach),1.);
-    }
-    textureStore(local_radiance,vec2i(dst),i32(layer),value);
+    return TexelRay(origin,d,reach,vec2i(dst),i32(layer));
 }
 fn ramp2(old_packed:u32,fresh:vec2f,w:f32)->u32{
     return pack2x16float(clamp(mix(unpack2x16float(old_packed),fresh,w),vec2f(-65000.),vec2f(65000.)));
@@ -354,8 +350,7 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
 @compute @workgroup_size(64) fn update_probes(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocation_index) local:u32){
     let lanes=f.trace.x*PROBE_LANES;
     let probe_thread=gid.x<lanes;
-    if !probe_thread{trace_local_radiance(gid.x-lanes);}
-    grid_before=true;
+    grid_before=probe_thread;
     // The list holds a probe's record, a ray factor, the samples it holds
     // and its turn: see `entry` in lighting/field.rs.
     let entry=updates[min(gid.x/PROBE_LANES,max(f.trace.x,1u)-1u)];
@@ -399,12 +394,31 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     let total=probe_rays[group];
     let pos=probe_starts[group].xyz;let model=max(0.,probe_starts[group].w-1.);
     var sum:ProbeSum;
-    for(var j=lane;j<total;j+=PROBE_LANES){
-       let ray=probe_ray(j,total,vertical,azimuth);
-       let skip=husk_exit(probe_husks[group],pos,ray);
-       let begin=pos+ray*skip;
-       let hit=cast_ray(begin,ray,OBJECT_REACH,GROUND_REACH,model);
-       let c=ray_color(begin,ray,hit,GROUND_REACH);
+    // A thread past the probes has one ray, for a texel of a local reflection. It goes
+    // through this loop too: compilers copy the ray and all its light to each place
+    // that asks for them, and that is most of this program.
+    let texel=gid.x-lanes;
+    let single=!probe_thread&&texel<f.reflection_counts.z;
+    var own:TexelRay;
+    if single{own=texel_ray(texel);}
+    let last=select(total,1u,single);
+    for(var j=select(lane,0u,single);j<last;j+=PROBE_LANES){
+       var ray=own.d;var begin=own.o;var skip=0.;
+       var objects=own.reach;var ground=own.reach;var inside=0.;
+       if !single{
+          ray=probe_ray(j,total,vertical,azimuth);
+          skip=husk_exit(probe_husks[group],pos,ray);
+          begin=pos+ray*skip;
+          objects=OBJECT_REACH;ground=GROUND_REACH;inside=model;
+       }
+       let hit=cast_ray(begin,ray,objects,ground,inside);
+       let seen=!single||(hit.d<own.reach&&hit.d>.004);
+       var c=vec3f(0.);
+       if seen{c=ray_color(begin,ray,hit,ground);}
+       if single{
+          textureStore(local_radiance,own.at,own.layer,vec4f(c,select(0.,1.,seen)));
+          break;
+       }
        // A ray inside a traced solid sees no light, and its short depth
        // keeps the probe from lighting points past that surface.
        let reach=min(vec3f(hit.d+skip),limit);

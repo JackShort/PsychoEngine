@@ -1,0 +1,65 @@
+/// The noise that all surfaces share. It tiles, so a surface may repeat it as often as it likes.
+namespace pe_render
+
+pub const GRAIN_SIDE: u32 = 256u32
+
+/// A value of a lattice that repeats after `freq` steps, from 0 to 255.
+@deterministic
+priv fn lattice(x: i32, y: i32, freq: i32, seed: i32) -> f32 {
+    let a = x % freq
+    let b = y % freq
+    (pe_math.mix((seed * 231741i32 + a * 9731i32 + b * 974371i32).to_u32()) >> 24u32).to_f32()
+}
+
+@deterministic
+priv fn eased(t: f32) -> f32 {
+    let k = pe_math.f32_clamp(t, 0.0f32, 1.0f32)
+    k * k * (3.0f32 - 2.0f32 * k)
+}
+
+@deterministic
+priv fn wave(x: u32, z: u32, freq: i32, seed: i32) -> f32 {
+    let u = x.to_f32() * freq.to_f32() / GRAIN_SIDE.to_f32()
+    let v = z.to_f32() * freq.to_f32() / GRAIN_SIDE.to_f32()
+    let (i, j) = (u.to_i32(), v.to_i32())
+    let (a, b) = (eased(u - i.to_f32()), eased(v - j.to_f32()))
+    (lattice(i, j, freq, seed) * (1.0f32 - a) + lattice(i + 1i32, j, freq, seed) * a) * (1.0f32 - b)
+        + (lattice(i, j + 1i32, freq, seed) * (1.0f32 - a) + lattice(i + 1i32, j + 1i32, freq, seed) * a) * b
+}
+
+/// The finest level, four bytes a texel.
+@deterministic
+pub fn grain_texels() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>((GRAIN_SIDE * GRAIN_SIDE * 4u32).to_u64())
+    for z in 0u32..GRAIN_SIDE {
+        for x in 0u32..GRAIN_SIDE {
+            for k in 0i32..4i32 {
+                let shift = k * 17i32
+                let c = if k < 2i32 {
+                    wave(x, z, 31i32, shift) * 0.46f32 + wave(x, z, 84i32, shift + 1i32) * 0.35f32 + wave(x, z, 256i32, shift + 2i32) * 0.19f32
+                } else if k == 2i32 {
+                    wave(x, z, 8i32, shift) * 0.48f32 + wave(x, z, 23i32, shift + 1i32) * 0.27f32 + wave(x, z, 71i32, shift + 2i32) * 0.16f32 + wave(x, z, 175i32, shift + 3i32) * 0.09f32
+                } else {
+                    wave(x, z, 176i32, 89i32) * 0.42f32 + wave(x, z, 253i32, 96i32) * 0.58f32
+                }
+                out.push(pe_math.f32_clamp((c - 127.0f32) * 1.26f32 + 127.0f32, 0.0f32, 255.0f32).to_u8())
+            }
+        }
+    }
+    out
+}
+
+/// Turns the first `side` by `side` texels into the next coarser level, in place.
+@deterministic
+pub fn halve_texels(mut texels: Vec<u8>, side: u32) {
+    let (n, half) = (side.to_u64(), (side / 2u32).to_u64())
+    for y in 0u64..half {
+        for x in 0u64..half {
+            for k in 0u64..4u64 {
+                let i = (x + y * n) * 8u64 + k
+                let sum = texels[i].to_u32() + texels[i + 4u64].to_u32() + texels[i + n * 4u64].to_u32() + texels[i + n * 4u64 + 4u64].to_u32()
+                texels[(x + y * half) * 4u64 + k] = (sum / 4u32).to_u8()
+            }
+        }
+    }
+}

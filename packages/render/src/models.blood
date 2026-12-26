@@ -1,0 +1,168 @@
+/// Models of a picture: each mesh once, and where it stands with which look.
+///
+/// The shaders fetch vertices themselves, from groups that `art.pack_card` packs. The one vertex
+/// attribute is the number of the instance, since not every card counts them for an indirect draw.
+namespace pe_render
+
+/// The bytes of one object, `ModelInstance` in `main.wgsl`.
+pub const OBJECT_BYTES: u64 = 192u64
+/// The number that says a surface has no texture.
+pub const NO_TEXTURE: u32 = 2016u32
+
+/// How the surface of a model looks.
+@derive(Copy)
+pub struct Look {
+    /// Linear
+    pub color: pe_math.Vec3 = pe_math.Vec3.one()
+    pub opacity: f32 = 1.0f32
+    /// Linear light that it gives off
+    pub glow: pe_math.Vec3 = pe_math.Vec3.zero()
+    pub roughness: f32 = 0.5f32
+    pub metallic: f32 = 0.0f32
+    /// How much rain wets it
+    pub wetness: f32 = 1.0f32
+    /// `Shading.packed` with the wind above it
+    pub coat: u32 = 0u32
+    pub texture: u32 = NO_TEXTURE
+    pub repeat: f32 = 1.0f32
+    /// Scale and offset of its texture coordinates
+    pub uv: pe_math.Vec4 = pe_math.Vec4.new(1.0f32, 1.0f32, 0.0f32, 0.0f32)
+    /// The least alpha that shows
+    pub cutoff: f32 = 0.0f32
+    pub decals: bool = true
+}
+
+/// A mesh at a place.
+@derive(Copy)
+pub struct Placed {
+    /// Which of the meshes
+    pub mesh: u32
+    pub place: pe_math.Mat4
+    /// The same for all parts of an object, and never 0
+    pub tag: u32
+    pub look: Look
+}
+
+/// What a picture shows besides the ground.
+pub struct Models {
+    pub meshes: Vec<art.PrimitiveMesh>
+    pub placed: Vec<Placed>
+}
+
+pub fn Models.none() -> Models { Models { meshes: [], placed: [] } }
+
+priv fn push_row(mut out: Vec<u8>, r: pe_math.Vec4) {
+    push_word(mut out, std.f32.to_bits(r.x))
+    push_word(mut out, std.f32.to_bits(r.y))
+    push_word(mut out, std.f32.to_bits(r.z))
+    push_word(mut out, std.f32.to_bits(r.w))
+}
+
+/// One object as the shaders read it. `old` is where it stood in the last picture.
+pub fn push_object(mut out: Vec<u8>, p: Placed, old: pe_math.Mat4) {
+    for m in [p.place, old] {
+        push_row(mut out, pe_math.Vec4.new(m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x))
+        push_row(mut out, pe_math.Vec4.new(m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y))
+        push_row(mut out, pe_math.Vec4.new(m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z))
+    }
+    let look = p.look
+    push_row(mut out, look.color.extend(look.opacity))
+    push_row(mut out, look.glow.extend(look.cutoff))
+    push_row(mut out, pe_math.Vec4.new(look.roughness, look.metallic, look.repeat, 0.0f32))
+    let dry = std.f32.round((1.0f32 - pe_math.f32_clamp(look.wetness, 0.0f32, 1.0f32)) * 255.0f32).to_u32()
+    push_word(mut out, (p.tag & 0xffffffu32) | (dry << 24u32))
+    push_word(mut out, 0u32)
+    push_word(mut out, (look.texture & 255u32) | (look.coat << 8u32))
+    push_word(mut out, NO_TEXTURE & 255u32)
+    push_row(mut out, look.uv)
+    push_word(mut out, 0u32)
+    push_word(mut out, 0u32)
+    push_word(mut out, ((look.texture >> 8u32) & 15u32) << 16u32 | ((NO_TEXTURE >> 8u32) & 15u32) << 20u32 | (if look.decals { 0u32 } else { OBJ_FLAG_NO_DECALS }))
+    push_word(mut out, 0u32)
+}
+
+/// The models of a picture in buffers.
+struct Crowd {
+    vertices: pe_gpu_abi.Buffer
+    indices: pe_gpu_abi.Buffer
+    objects: pe_gpu_abi.Buffer
+    numbers: pe_gpu_abi.Buffer
+    joints: pe_gpu_abi.Buffer
+    deltas: pe_gpu_abi.Buffer
+    /// First index, index count, first object and object count of each draw
+    draws: Vec<[u32; 4]>
+}
+
+priv fn push_words(mut out: Vec<u8>, words: [u32]) {
+    for i in 0u64..words.len() { push_word(mut out, words[i]) }
+}
+
+fn Crowd.new(mut k: Keeper, m: Models) -> Crowd fails { KeepError, pe_gpu_abi.AbiError } {
+    // All meshes are packed as one, which shares groups between small ones.
+    let (all, wanted) = (Vec.new<art.ModelVertex>(), Vec.new<u32>())
+    let spans = Vec.new<[u32; 2]>()
+    for i in 0u64..m.meshes.len() {
+        let mesh = m.meshes[i]
+        let base = all.len().to_u32()
+        spans.push([wanted.len().to_u32(), mesh.indices.len().to_u32()])
+        // On the grid of its own size, so that a mesh looks the same beside any other.
+        let vertices = Vec.with_capacity<art.ModelVertex>(mesh.vertices.len())
+        vertices.append_copy(mesh.vertices)
+        art.pack_snap(mut vertices)
+        all.append_copy(vertices)
+        for j in 0u64..mesh.indices.len() { wanted.push(base + mesh.indices[j]) }
+    }
+    let (words, packed) = art.pack_card(all.view_of(), wanted.view_of())
+    let (vertices, indices) = (Vec.with_capacity<u8>(words.len() * 4u64), Vec.with_capacity<u8>(packed.len() * 4u64))
+    push_words(mut vertices, words.view_of())
+    push_words(mut indices, packed.view_of())
+    // Objects of the same mesh stand together, so that one draw shows them all.
+    let (objects, numbers) = (Vec.new<u8>(), Vec.new<u8>())
+    let draws = Vec.new<[u32; 4]>()
+    let count: u32 = 0u32
+    for i in 0u64..spans.len() {
+        let first = count
+        for j in 0u64..m.placed.len() {
+            if m.placed[j].mesh.to_u64() != i { continue }
+            push_object(mut objects, m.placed[j], m.placed[j].place)
+            push_word(mut numbers, count)
+            count += 1u32
+        }
+        if count > first && spans[i][1u64] > 0u32 { draws.push([spans[i][0u64], spans[i][1u64], first, count - first]) }
+    }
+    Crowd {
+        vertices: k.filled(.Geometry, "model vertices", gpu.BUF_STORAGE, vertices.view_of())?
+        indices: k.filled(.Geometry, "model indices", gpu.BUF_INDEX, indices.view_of())?
+        objects: k.filled(.Geometry, "visual instances", gpu.BUF_STORAGE, objects.view_of())?
+        numbers: k.filled(.Geometry, "visual instance ids", gpu.BUF_VERTEX, numbers.view_of())?
+        joints: k.buffer(.Geometry, "no joints", 128u64, gpu.BUF_STORAGE)?
+        deltas: k.buffer(.Geometry, "no blend shapes", 16u64, gpu.BUF_STORAGE)?
+        draws: move draws
+    }
+}
+
+fn crowd_layout() -> Vec<pe_gpu_abi.VertexLayout> {
+    let out = Vec.new<pe_gpu_abi.VertexLayout>()
+    out.push(pe_gpu_abi.VertexLayout { stride: 4u32, step: pe_gpu_abi.STEP_INSTANCE, attributes: [attribute(pe_gpu_abi.ATTR_UINT32, 0u32, 6u32)] })
+    out
+}
+
+/// The buffers that every shader of a model fetches from.
+fn Crowd.entries(c: Crowd, mut to: Vec<pe_gpu_abi.BindGroupEntry>) {
+    to.push(whole(14u32, c.joints))
+    to.push(whole(15u32, c.objects))
+    to.push(whole(26u32, c.deltas))
+    to.push(whole(60u32, c.vertices))
+}
+
+fn Crowd.draw(c: Crowd, mut e: pe_gpu_abi.CommandEncoder, pipeline: pe_gpu_abi.RenderPipeline, group: pe_gpu_abi.BindGroup) {
+    if c.draws.is_empty() { return }
+    e.set_render_pipeline(pipeline)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
+    e.set_vertex_buffer(0u32, c.numbers, 0u32, 0u32)
+    e.set_index_buffer(c.indices, .U32, 0u32, 0u32)
+    for i in 0u64..c.draws.len() {
+        let d = c.draws[i]
+        e.draw_indexed(d[1u64], d[3u64], d[0u64], 0i32, d[2u64])
+    }
+}

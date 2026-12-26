@@ -281,7 +281,73 @@ test "a_foundation_is_read_from_all_its_files_and_level_pins" {
     assert fixed_len == raw_art.len() && vis_len == 0u64
 }
 
-test "the renderer's own shaders draw a sky on the real graphics card" {
+/// Hills with one path under a clear sky, as in `main`'s picture of the same project.
+priv fn hills() -> art.TerrainSpec {
+    let t = art.TerrainSpec.flat(0.0f32)
+    t.form = .Hills
+    t.relief = 3.0f32
+    t.wavelength = 40.0f32
+    t.paths.push(art.TrailSpec { points: [[-20.0f32, 6.0f32], [0.0f32, 2.0f32], [18.0f32, -14.0f32]], width: 2.4f32 })
+    t
+}
+
+/// The same place, light and camera as `main`'s picture of these hills.
+priv fn hills_picture() -> pe_render.Picture {
+    let weather = pe_atmosphere.Weather.default()
+    weather.fog = 0.0f32
+    weather.clouds = 0.0f32
+    weather.wind = 0.0f32
+    weather.sun = [0.45f32, 0.5f32, 0.55f32]
+    weather.sun_strength = 4.0f32
+    weather.exposure = 1.0f32
+    let eye = pe_math.Vec3.new(0.0f32, 5.0f32, 14.0f32)
+    pe_render.Picture {
+        lens: pe_render.Lens { eye, target: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), near: 0.07f32, far: 490.0f32, width: 480u32, height: 270u32 }
+        sky: sky_light(pe_atmosphere.SkyEnvironment.default(), weather, eye, 0.0f32)
+        now: pe_render.Conditions {
+            exposure: 1.0f32
+            display: world.Grade.default().compile().params
+            weather: pe_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, -0.6f32)
+            fog: 0.0f32
+            land: art.linear(0x789741u32).extend(0.0f32)
+            trail: art.linear(0xb68d5cu32).extend(0.0f32)
+            lake: art.linear(0x197084u32).extend(0.0f32)
+        }
+        scenery: art.landscape_ground(hills(), false)
+        models: shapes()
+        absent: pe_render.FWD_ABSENT_ALL
+    }
+}
+
+/// One shape in the scene: what it is, its size, how high above the ground it is, and how it looks.
+priv fn put(mut m: pe_render.Models, kind: str, size: [f32; 3], bevel: f32, tube: f32, at: pe_math.Vec3, turn: pe_math.Quat, look: pe_render.Look) {
+    let spec = art.VisualSpec.new(kind, size)
+    spec.bevel = bevel
+    spec.tube = tube
+    let mesh = art.build_primitive(spec) catch { _ => { assert false; return } }
+    m.meshes.push(move mesh)
+    let n = m.meshes.len().to_u32()
+    let ground = hills().position(at.x, at.z).y
+    m.placed.push(pe_render.Placed { mesh: n - 1u32, place: pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.from_array(size), turn, at.add(pe_math.Vec3.new(0.0f32, ground, 0.0f32))), tag: 2000u32 + n, look })
+}
+
+/// Seven shapes over the hills, some of metal and one that glows, as in `main`'s picture of them.
+priv fn shapes() -> pe_render.Models {
+    let m = pe_render.Models.none()
+    let up = pe_math.Quat.identity()
+    let at = |x: f32, y: f32, z: f32| pe_math.Vec3.new(x, y, z)
+    put(mut m, "box", [2.0f32, 1.6f32, 2.0f32], 0.12f32, 0.12f32, at(-5.5f32, 3.2f32, 2.0f32), pe_math.Quat.from_xyzw(0.0f32, 0.2588190451f32, 0.0f32, 0.9659258263f32), pe_render.Look { color: art.linear(0xb5723cu32), roughness: 0.7f32 })
+    put(mut m, "sphere", [2.0f32, 2.0f32, 2.0f32], 0.0f32, 0.12f32, at(-2.6f32, 3.4f32, 3.0f32), up, pe_render.Look { color: art.linear(0xc8c8d0u32), roughness: 0.25f32, metallic: 1.0f32 })
+    put(mut m, "cylinder", [1.6f32, 2.0f32, 1.6f32], 0.0f32, 0.12f32, at(0.4f32, 3.3f32, 2.5f32), up, pe_render.Look { color: art.linear(0x3c6db5u32), roughness: 0.45f32 })
+    put(mut m, "cone", [1.8f32, 2.6f32, 1.8f32], 0.0f32, 0.12f32, at(3.0f32, 3.6f32, 2.0f32), up, pe_render.Look { color: art.linear(0xd8483au32), roughness: 0.9f32 })
+    put(mut m, "torus", [2.4f32, 2.4f32, 2.4f32], 0.0f32, 0.14f32, at(5.6f32, 3.8f32, 3.0f32), pe_math.Quat.from_xyzw(0.7071067812f32, 0.0f32, 0.0f32, 0.7071067812f32), pe_render.Look { color: art.linear(0xe0b63au32), roughness: 0.35f32, metallic: 1.0f32 })
+    put(mut m, "capsule", [0.8f32, 1.8f32, 0.8f32], 0.0f32, 0.12f32, at(1.6f32, 2.7f32, 6.0f32), up, pe_render.Look { color: art.linear(0x59a868u32), roughness: 0.5f32 })
+    let lamp = art.linear(0xffd890u32)
+    put(mut m, "box", [0.6f32, 0.6f32, 0.6f32], 0.0f32, 0.12f32, at(-1.2f32, 2.5f32, 6.2f32), up, pe_render.Look { color: lamp, glow: lamp.scale(2.0f32), roughness: 0.5f32 })
+    move m
+}
+
+test "the renderer's own shaders draw a small scene on the real graphics card" {
     provide {
         std.sys.SystemFs,
         std.sys.Env.Snapshot,
@@ -294,21 +360,7 @@ test "the renderer's own shaders draw a sky on the real graphics card" {
     } {
         if std.os.target_os() != 1u8 { return }
         let b = NativeGpuBackend.open_headless(480u32, 270u32, .None)
-        let weather = pe_atmosphere.Weather.default()
-        let eye = pe_math.Vec3.new(0.0f32, 2.0f32, 6.0f32)
-        let made = b.view_scene(pe_render.Picture {
-            lens: pe_render.Lens { eye, target: pe_math.Vec3.new(0.0f32, 3.0f32, 0.0f32), near: 0.07f32, far: 490.0f32, width: 480u32, height: 270u32 }
-            sky: sky_light(pe_atmosphere.SkyEnvironment.default(), weather, eye, 0.0f32)
-            now: pe_render.Conditions {
-                exposure: 1.0f32
-                display: world.Grade.default().compile().params
-                weather: pe_math.Vec4.new(weather.wind, 0.0f32, 0.0f32, 0.0f32)
-                fog: 0.0f32
-                land: pe_math.Vec4.zero()
-                trail: pe_math.Vec4.zero()
-                lake: pe_math.Vec4.zero()
-            }
-        }, 1073741824u64)
+        let made = b.view_scene(hills_picture(), 1073741824u64)
         b.close()
         match made {
             .Err(why) => assert why == "drawn"
@@ -318,11 +370,18 @@ test "the renderer's own shaders draw a sky on the real graphics card" {
                         std.sys.Fs.write(path, png) catch { _ => assert false }
                     }
                 }
-                assert seen.draws == 4u32
-                // Blue above the horizon, and no two rows of the sky alike.
-                let top = (20u64 * 480u64 + 240u64) * 4u64
-                assert seen.rgba[top + 2u64] > seen.rgba[top]
-                assert seen.rgba[top + 3u64] == 255u8
+                // Blue above the horizon, green below it, and a brown path across the hills.
+                let at = |x: u64, y: u64| (y * 480u64 + x) * 4u64
+                let (sky, grass, path) = (at(240u64, 20u64), at(240u64, 220u64), at(60u64, 192u64))
+                assert seen.rgba[sky + 2u64] > seen.rgba[sky]
+                assert seen.rgba[grass + 1u64] > seen.rgba[grass] && seen.rgba[grass + 1u64] > seen.rgba[grass + 2u64]
+                assert seen.rgba[path] > seen.rgba[path + 1u64]
+                // The shapes in their colours: a blue drum, a red cone, a green pill and a lamp that glows.
+                let (drum, cone, pill, lamp) = (at(250u64, 95u64), at(318u64, 95u64), at(298u64, 115u64), at(195u64, 128u64))
+                assert seen.rgba[drum + 2u64] > seen.rgba[drum] + 40u8
+                assert seen.rgba[cone] > seen.rgba[cone + 1u64] + 60u8
+                assert seen.rgba[pill + 1u64] > seen.rgba[pill] + 30u8 && seen.rgba[pill + 2u64] > seen.rgba[grass + 2u64]
+                assert seen.rgba[lamp] > 230u8 && seen.rgba[lamp + 2u64] > 180u8
             }
         }
     }

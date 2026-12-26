@@ -288,7 +288,22 @@ test "world_env: climate optics, HDR grading, IES LM-63 parser, reflection probe
     let sdr_d = sdr.apply(dark_in, 1.0f32, 0.0f32)
     let hdr_d = hdr.apply(dark_in, 1.0f32, 0.0f32)
     assert std.f32.abs(sdr_d.x - hdr_d.x) < 1e-5f32
-    assert hdr.apply(bright_in, 1.0f32, 0.0f32).x > 1.5f32 && sdr.apply(bright_in, 1.0f32, 0.0f32).x <= 1.0f32
+    // White is 1, and the film curve's own tint adds a little red to it.
+    assert hdr.apply(bright_in, 1.0f32, 0.0f32).x > 1.5f32 && sdr.apply(bright_in, 1.0f32, 0.0f32).x <= 1.0165f32
+
+    // A game without a grade gets the film curve with its own tint and a vignette.
+    for x in [0.0f32, 0.01f32, 0.18f32, 0.72f32, 1.0f32, 4.0f32, 6.0f32, 300.0f32, 65504.0f32] {
+        for radius in [0.0f32, 0.03125f32, 0.25f32, 0.5f32] {
+            let lens = 1.05f32 * (1.0f32 - 0.654f32 * radius * radius - 0.11f32 * radius) * 0.87f32
+            let film = |v: f32| pe_math.f32_min((v * (2.51f32 * v + 0.03f32)) / (v * (2.43f32 * v + 0.59f32) + 0.14f32), 1.0f32)
+            let c = pe_math.Vec3.new(film(x * lens), film(x * 0.7f32 * lens), film(x * 0.048f32 * lens))
+            let y = grade_luma(c)
+            let got = sdr.apply(pe_math.Vec3.new(x, x * 0.7f32, x * 0.048f32), 1.05f32, radius)
+            assert std.f32.abs(got.x - ((y + (c.x - y) * 1.018f32) * 1.014f32 + 0.002f32)) < 1e-5f32
+            assert std.f32.abs(got.y - ((y + (c.y - y) * 1.018f32) * 1.006f32 + 0.004f32)) < 1e-5f32
+            assert std.f32.abs(got.z - pe_math.f32_max((y + (c.z - y) * 1.018f32) * 0.987f32 + 0.009f32, 0.0f32)) < 1e-5f32
+        }
+    }
 
     // LM-63 Type-C IES parser & sampling
     let ies_txt = "IESNA:LM-63-2002\nTILT=NONE\n1 1000 1.0 3 1 1 2 0.1 0.1 0.1 1 1 10\n0 45 90\n0\n500 250 0\n"
