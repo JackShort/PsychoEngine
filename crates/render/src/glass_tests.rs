@@ -184,6 +184,7 @@ fn shoot(room: Room, eye: [f32; 3], target: [f32; 3], more: Value, name: &str) -
             game.advance(1).unwrap();
         }
         assert!(r.draw(&game, &options).unwrap());
+        r.catch_up();
     }
     r.request_capture();
     if moving {
@@ -513,6 +514,7 @@ fn film(both: bool, glass_there: bool, orbit: Option<bool>) -> Vec<Vec<f32>> {
             game.advance(1).unwrap();
         }
         assert!(r.draw(&game, &json!({"eye":eye,"target":[0,2,0],"fov":40,"jitter":true}).to_string()).unwrap());
+        r.catch_up();
         if k >= 0 {
             film.push(r.resolved_now().chunks_exact(4).map(|p| (p[0] + p[1] + p[2]) / 3.).collect());
         }

@@ -375,6 +375,16 @@ impl Renderer{
         self.rebind_subs();
         self.invalidate_live_inspector();
     }
+    /// Wait for what comes later on a busy computer: what a frame reads back, such as the
+    /// brightness, and the programs that compile behind the game. Else two pictures of the same
+    /// scene differ.
+    #[cfg(test)]
+    pub(crate) fn catch_up(&self){
+        self.device.poll(w::PollType::wait_indefinitely()).unwrap();
+        while self.later.as_ref().is_some_and(|l|!l.done()){
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
     /// What a level opens with and this game has yet to compile. The game asks
     /// once a level is on its way, so these go before the others.
     pub fn level_pipelines(&mut self,game:&Game,id:&str,manifest_text:&str)->u32{
