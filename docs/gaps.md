@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-114. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-115. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -87,6 +87,12 @@ Items marked *optional* have a workaround or an accepted limit.
 ### ER-113 · Washington’s browser frame takes 147 ms · Owner: Codex (Meridian)
 
 *Investigating.* On 3ebafbff with the layer fix, run the full first battle in Chrome 151 through `runtime.open` (1440×900, standard, editable). Follow Start, Begin Invasion, Washington DC, Invade. A single local instance measured 178 frame intervals averaging 147 ms. `runtime.window` reports 129 ms in the worker, including 73 ms in advance, 36 ms in instances, and 18 ms on the GPU measured independently. Inspect `web/runtime.mjs`, world tick costs and the renderer’s instance preparation. Compare the same scene and view in an uninstrumented player and on desktop before assigning causes. Use the desktop player in the meantime. Preserve content, play speed, timing and detail in the comparison.
+
+**Stress case.** Build the same scene with 50 walking Bastions and 14 batteries firing 34 rockets/s. In the standalone Chrome 151 player at 1440×900, 39 frames took 24 s (618 ms median) and only 472 game ticks ran. Under destruction, convex rubble contacts, navigation repairs and issuing thousands of poses on a turn all cost time. A separate profile of the campaign also shows time spent preparing emitters and gathering instances. Changing the built-in `looseBodies` budget affects how rubble collides. Check the same camera route, damage, visuals, simulation progress and frame intervals together.
+
+### ER-114 · Transparent model cards have to chase the camera · Owner: Codex (Meridian)
+
+*Blocking smooth turns.* At ef6b32087, turn the camera for five seconds in the Washington stress case. Roughly 2,000 pieces of filmed dust plus 300 explosions use lit transparent mesh cards. Turning them through actor edits in `crates/world/src/arcade.rs` can cost an extra 8 ms per tick in V8. Updating subsets leaves some facing a stale view. The flight orientation and particle sprites lack a fixed ground anchor with compensated depth and independent sorting. Add an opt-in presentation transform in `crates/render/src/visual.rs` computed from the interpolated view. Until then refresh every visible card on a turn. Check off-axis ground contact, perspective size, cuts, alpha order, clearing the setting and no change to saved transforms. Re-run the browser and desktop route.
 
 ## Streaming and materials
 
