@@ -1,0 +1,43 @@
+namespace pe_player_desktop
+
+priv fn said(kind: u32, mib: u64) -> pe.ffi.wgpu.PeWgpuCardMemory {
+    pe.ffi.wgpu.PeWgpuCardMemory {
+        total_bytes: mib << 20u64, budget_bytes: (mib - 512u64) << 20u64, used_bytes: 0u64, kind, source: pe.ffi.wgpu.MEM_SRC_DXGI,
+        has_total: 1u32, has_budget: 1u32, has_used: 0u32, _pad: 0u32,
+    }
+}
+
+priv fn level_of(card: pe_render.GpuCard) -> pe_render.QualityTier { card.level(.None, pe_render.BudgetOverrides.none(), 16384u32).tier }
+
+test "the renderer hears what the driver says about the card" {
+    let card = graphics_card(said(pe.ffi.wgpu.CARD_DISCRETE, 16384u64))
+    assert card.kind == .Discrete
+    assert card.total == .Some(16384u64 << 20u64) && card.budget == .Some(15872u64 << 20u64)
+    // A number that the driver does not give is none, and not nothing.
+    assert card.used is .None
+    std.test.assert_eq("source", card.source, "dxgi")
+    assert level_of(card) == .Ultra
+    assert level_of(graphics_card(said(pe.ffi.wgpu.CARD_INTEGRATED, 16384u64))) == .Standard
+    let silent = graphics_card(silent_card(pe.ffi.wgpu.CARD_DISCRETE))
+    assert silent.total is .None && silent.available_bytes() is .None
+    assert level_of(silent) == .Standard
+    assert level_of(graphics_card(silent_card(pe.ffi.wgpu.CARD_SOFTWARE))) == .Compact
+}
+
+test "a pretended size counts, also where the card gives no number" {
+    let cards = [said(pe.ffi.wgpu.CARD_DISCRETE, 16384u64), silent_card(pe.ffi.wgpu.CARD_DISCRETE)]
+    for i in 0u64..cards.len() {
+        let small = graphics_card(pe.ffi.wgpu.apply_pretend_memory(cards[i], .Some(2048u32)))
+        assert small.available_bytes() == .Some(2048u64 << 20u64)
+        std.test.assert_eq("source", small.source, "pretended")
+        assert level_of(small) == .Compact
+        assert level_of(graphics_card(pe.ffi.wgpu.apply_pretend_memory(cards[i], .Some(8192u32)))) == .High
+    }
+}
+
+test "a pretended size stands in for a player without a card" {
+    provide { pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let .Some(m) = read_card_memory(0u64, .Some(3072u32)) else { assert false; return }
+        assert graphics_card(m).available_bytes() == .Some(3072u64 << 20u64)
+    }
+}

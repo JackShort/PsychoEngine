@@ -1,0 +1,63 @@
+/// What the player knows about its graphics card, and the level of graphics that follows from it.
+namespace pe_player_desktop
+
+/// The memory of the card behind `ctx`, from Metal on a Mac and from the driver elsewhere. `.None`
+/// where nobody says a number. `--graphics-memory` stands in for the size, also where there is none.
+pub fn read_card_memory(ctx: u64, pretend_mib: Option<u32>) -> Option<pe.ffi.wgpu.PeWgpuCardMemory>
+needs { pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let found = pe.ffi.wgpu.probe_macos_metal_vram()
+    if found is .None && ctx != 0u64 {
+        let said = silent_card(pe.ffi.wgpu.CARD_UNKNOWN)
+        if pe.ffi.wgpu.WgpuRaw.context_card_memory(ctx, mut said) == 0i32 { found = .Some(said) }
+    }
+    if found is .None && pretend_mib is .Some(_) { found = .Some(silent_card(kind_of_card(ctx))) }
+    match found {
+        .Some(m) => .Some(pe.ffi.wgpu.apply_pretend_memory(m, pretend_mib))
+        .None => .None
+    }
+}
+
+/// A card that says what it is, but not how much it holds
+priv fn silent_card(kind: u32) -> pe.ffi.wgpu.PeWgpuCardMemory {
+    pe.ffi.wgpu.PeWgpuCardMemory {
+        total_bytes: 0u64, budget_bytes: 0u64, used_bytes: 0u64, kind, source: pe.ffi.wgpu.MEM_SRC_UNKNOWN,
+        has_total: 0u32, has_budget: 0u32, has_used: 0u32, _pad: 0u32,
+    }
+}
+
+/// What the adapter says it is, as `CARD_…`
+priv fn kind_of_card(ctx: u64) -> u32 needs { pe.ffi.wgpu.WgpuRaw } {
+    if ctx == 0u64 { return pe.ffi.wgpu.CARD_UNKNOWN }
+    let info = pe.ffi.wgpu.PeWgpuAdapterInfo {
+        backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+        features: 0u32, name_len: 0u32, name: [0u8; 96],
+    }
+    if pe.ffi.wgpu.WgpuRaw.context_adapter_info(ctx, mut info) == 0i32 { info.card_kind } else { pe.ffi.wgpu.CARD_UNKNOWN }
+}
+
+/// The card in the words of the renderer
+pub fn graphics_card(m: pe.ffi.wgpu.PeWgpuCardMemory) -> pe_render.GpuCard {
+    let kind: pe_render.GpuCardKind = if m.kind == pe.ffi.wgpu.CARD_DISCRETE { .Discrete }
+        else if m.kind == pe.ffi.wgpu.CARD_UNIFIED { .Unified }
+        else if m.kind == pe.ffi.wgpu.CARD_INTEGRATED { .Integrated }
+        else if m.kind == pe.ffi.wgpu.CARD_SOFTWARE { .Software }
+        else { .Unknown }
+    let source = if m.source == pe.ffi.wgpu.MEM_SRC_VK_BUDGET || m.source == pe.ffi.wgpu.MEM_SRC_VK_HEAPS { "vulkan" }
+        else if m.source == pe.ffi.wgpu.MEM_SRC_DXGI { "dxgi" }
+        else if m.source == pe.ffi.wgpu.MEM_SRC_METAL_WORKING_SET { "metal" }
+        else if m.source == pe.ffi.wgpu.MEM_SRC_PRETENDED { "pretended" }
+        else { "none" }
+    let said = |has: u32, bytes: u64| -> Option<u64> { if has != 0u32 { .Some(bytes) } else { .None } }
+    pe_render.GpuCard {
+        kind
+        total: said(m.has_total, m.total_bytes)
+        budget: said(m.has_budget, m.budget_bytes)
+        used: said(m.has_used, m.used_bytes)
+        source: source.clone()
+    }
+}
+
+/// The card that this backend draws on. Without numbers it still says what kind it is.
+pub fn NativeGpuBackend.graphics_card(b: NativeGpuBackend) -> pe_render.GpuCard needs { pe.ffi.wgpu.WgpuRaw } {
+    graphics_card(match b.card_memory { .Some(m) => m, .None => silent_card(kind_of_card(b.wgpu_ctx)) })
+}
