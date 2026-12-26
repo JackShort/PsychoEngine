@@ -165,7 +165,7 @@ python3 -B scripts/shader_compiler.py --from path/to/unpacked-dxc \
 
 From version 1.8.2505 `dxcompiler.dll` is enough. Older versions also need `dxil.dll`, which signs the shaders, and the script then requires and copies both. Versions before 1.6 do not work with wgpu.
 
-**Shader cache.** DXC is slow, and neither Windows nor wgpu keeps what it makes. The player therefore stores each compiled shader in `%LOCALAPPDATA%\PsychoEngine\shader-cache`, where all games share it. A file is found by a digest of the compiler, its settings and the shader's source, and is checked before use. The player removes the files unused for longest once the folder passes 256 MB. Deleting the folder is safe. A player cross-built with Zig has no such cache, because only MSVC builds export the function it relies on.
+**Shader cache.** DXC is slow, and neither Windows nor wgpu keeps what it makes. The player therefore stores each compiled shader in `%LOCALAPPDATA%\PsychoEngine\dxil-cache`, where all games share it. A file is found by a digest of the compiler, its settings and the shader's source, and is checked before use. The player removes the files unused for longest once the folder passes 256 MB. Deleting the folder is safe. A player cross-built with Zig has no such cache.
 
 ## Ship it: sign, then zip
 

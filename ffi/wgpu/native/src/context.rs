@@ -151,6 +151,11 @@ impl Context {
             backends.set(backend, wanted.backends >> bit & 1 != 0);
         }
         let mut backend_options = w::BackendOptions::from_env_or_default();
+        #[cfg(windows)]
+        if backends.contains(w::Backends::DX12) {
+            crate::dxil_cache::choose(wanted.dxc, &mut backend_options.dx12.shader_compiler);
+        }
+        #[cfg(not(windows))]
         if let Some(path) = wanted.dxc {
             backend_options.dx12.shader_compiler = w::Dx12Compiler::DynamicDxc { dxc_path: path.into() };
         }
