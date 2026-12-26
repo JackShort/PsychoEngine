@@ -18,7 +18,8 @@ fn recipe(preset: &str, settings: Value) -> Recipe {
 fn every_repeating_image_meets_itself_at_its_rim() {
     let plain = FAMILIES.iter().map(|f| (f.0, json!({})));
     let rough = ["cast", "sand", "hammered"].map(|r| ("concrete", json!({ "relief": r })));
-    for (preset, settings) in plain.chain(rough) {
+    let old = [("brick", json!({ "wear": 0.9, "dirt": 0.9 }))];
+    for (preset, settings) in plain.chain(rough).chain(old) {
         let r = recipe(preset, settings.clone());
         if repeat::span(&r) == [1., 1.] {
             continue;
@@ -59,6 +60,39 @@ fn shows(m: &Model, part: usize, p: DVec3) -> (f32, bool) {
         best = (q.distance(p), l, of > 0);
     }
     (best.1, best.2)
+}
+
+/// Joints take the colour a recipe names, and age shows on a flat wall, far
+/// from any edge that wear and dirt could gather at.
+#[test]
+fn a_brick_wall_ages_and_its_joints_have_a_colour() {
+    const N: usize = 384;
+    let wall = |settings: Value| {
+        let image = paint_tile(false, &recipe("brick", settings), N);
+        (0..N * N).map(|i| image.again([((i % N) as f32 + 0.5) / N as f32, ((i / N) as f32 + 0.5) / N as f32], 1.).color).collect::<Vec<_>>()
+    };
+    // The clay is black, so all red is mortar, however dark age has made it.
+    let red = |c: &glam::Vec3| c.x > 0.15;
+    let joints = |settings: Value| wall(settings).iter().filter(|c| red(c)).count() as f32 / (N * N) as f32;
+    let new = json!({ "color": "#000000", "mortar": "#ff0000", "wear": 0, "dirt": 0 });
+    // 22 by 7.5 cm with the joint and 21 by 6.5 without it make 17 %, and the
+    // soft rim of a brick is red as well.
+    let share = joints(new);
+    assert!((0.17..0.34).contains(&share), "{share}");
+    let green = wall(json!({ "color": "#000000", "mortar": "#00ff00", "wear": 0, "dirt": 0 }));
+    assert!(green.iter().all(|c| !red(c)), "the joints take the colour that the recipe names");
+    // Black mortar stays black with age and worn clay gets lighter, so what is
+    // dark here is a gap between bricks.
+    let gaps = |wear: f32| wall(json!({ "color": "#ff0000", "mortar": "#000000", "wear": wear, "dirt": 0 })).iter().filter(|c| c.x < 0.1).count();
+    let (sharp, worn) = (gaps(0.), gaps(0.9));
+    assert!(worn as f32 > 1.15 * sharp as f32, "worn bricks leave wider gaps: {worn} against {sharp} of {}", N * N);
+    // A broken brick is a third lighter.
+    let [fresh, used] = [0., 0.2].map(|wear| wall(json!({ "wear": wear, "dirt": 0 })));
+    let other = fresh.iter().zip(&used).filter(|(a, b)| (**a - **b).abs().max_element() > 0.03).count() as f32 / fresh.len() as f32;
+    assert!(other < 0.01, "a wall that is nearly new has no broken brick, but {other} of it changed");
+    let mean = |dirt: f32| wall(json!({ "wear": 0, "dirt": dirt })).iter().map(|c| c.element_sum()).sum::<f32>();
+    let [clean, some, much] = [0., 0.5, 1.].map(mean);
+    assert!(some < 0.92 * clean && much < 0.85 * some, "{clean} {some} {much}");
 }
 
 const HOUSE: &str = "const brick = material(\"brick\", \"brick\", { wear: 0, dirt: 0.2 })

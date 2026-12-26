@@ -286,6 +286,8 @@ const drum = material("drum", "steel", { wear: 0, layers: [
 
 Look before you tune: `model.inspect {id, mask: "coat"}` draws in white where a layer lies, `{id, layer: "coat"}` what it looks like alone, and `{id, mask: "edges"}` a mask of the shape. A layer that shows nowhere is reported by the build.
 
+Old brick needs no layer. `material("hearth", "brick", { mortar: "#6b6258", wear: 0.7, dirt: 0.7 })`: above 0.2, `wear` rounds the bricks, breaks pieces off and washes out the joints, and `dirt` darkens the joints and leaves clouds of smoke on the wall. `mortar` is the colour of the joints, for this preset only. Soot around a fire is a layer that follows a part: `{ name: "soot", color: "#120f0d", roughness: 1, amount: 0.95, uneven: 0.8, on: { near: { part: "fire", width: 0.45 } } }`.
+
 Brushed metal: `anisotropy: { strength: 0.7 }` stretches highlights along the grain, on every face alike. The previews do not draw it. The game does.
 
 `finish({ masks: true })` adds one more texture to the model for a shader of your own: edges in red, corners and cavities in green, height in blue, up in alpha. It costs a texture, so leave it out unless something reads it.
