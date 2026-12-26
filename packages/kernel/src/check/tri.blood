@@ -132,3 +132,51 @@ pub fn between(a: [DVec3; 3], b: [DVec3; 3], na: DVec3, nb: DVec3) -> Span {
     }
     Span { distance: std.f64.sqrt(best.distance), from: best.from, to: best.to }
 }
+
+/// The distance along a ray to a triangle. The direction need not be a unit.
+@deterministic
+pub fn ray_hit(origin: DVec3, direction: DVec3, t: [DVec3; 3]) -> Option<f64> {
+    let (e1, e2) = (t[1] - t[0], t[2] - t[0])
+    let p = DVec3.cross(direction, e2)
+    let det = DVec3.dot(e1, p)
+    if std.f64.abs(det) < 1.0e-18 { return .None }
+    let s = origin - t[0]
+    let u = DVec3.dot(s, p) / det
+    let q = DVec3.cross(s, e1)
+    let v = DVec3.dot(direction, q) / det
+    let slack = 1.0e-9
+    if u >= -slack && v >= -slack && u + v <= 1.0 + slack { .Some(DVec3.dot(e2, q) / det) } else { .None }
+}
+
+/// A piece of a plane, and its middle.
+@derive(Copy)
+pub struct Patch {
+    pub area: f64
+    pub middle: DVec3
+}
+/// What two triangles in one plane share. Clips one by the other in their plane (Sutherland and
+/// Hodgman, 1974). `n` is the unit normal of `b`.
+@deterministic
+pub fn shared_patch(a: [DVec3; 3], b: [DVec3; 3], n: DVec3) -> Option<Patch> {
+    let poly: Vec<DVec3> = [p - n * DVec3.dot(p - b[0], n) for p in a]
+    for k in 0u64..3 {
+        let (from, to) = (b[k], b[(k + 1) % 3])
+        let inward = kernel.unit_or_zero(DVec3.cross(n, to - from))
+        let next: Vec<DVec3> = []
+        for i in 0..poly.len() {
+            let (p, q) = (poly[i], poly[(i + 1) % poly.len()])
+            let (dp, dq) = (DVec3.dot(p - from, inward), DVec3.dot(q - from, inward))
+            if dp >= 0.0 { next.push(p) }
+            if dp > 0.0 && dq < 0.0 || dp < 0.0 && dq > 0.0 { next.push(p + (q - p) * (dp / (dp - dq))) }
+        }
+        poly = next
+        if poly.len() < 3 { return .None }
+    }
+    let (sum, middle) = (0.0f64, DVec3.ZERO)
+    for i in 1..poly.len() - 1 {
+        let area = DVec3.length(DVec3.cross(poly[i] - poly[0], poly[i + 1] - poly[0])) * 0.5
+        sum += area
+        middle = middle + kernel.over(poly[0] + poly[i] + poly[i + 1], 3.0) * area
+    }
+    if sum > 0.0 { .Some(Patch { area: sum, middle: kernel.over(middle, sum) }) } else { .None }
+}

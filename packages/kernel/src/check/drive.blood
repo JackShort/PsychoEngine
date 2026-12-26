@@ -1,0 +1,262 @@
+/// The ways each joint can move, and where every part is when it does.
+namespace kernel.check
+
+/// One direction in which a joint moves. A ball joint has two.
+pub struct Drive {
+    /// The part that owns the joint.
+    pub joint: u64
+    pub axis: DVec3
+    pub slide: bool
+    /// Radians or metres, always including where the part rests.
+    pub range: [f64; 2]
+    /// Metres along the axis for each radian, for a screw.
+    climb: f64
+    /// Turns without end, as a wheel does.
+    pub endless: bool
+    pub ball: bool
+    /// Rubbing this close to the axis is what a hinge does.
+    hub: f64
+    /// The joints that follow this one.
+    riders: Vec<Rider>
+}
+/// A joint that moves with the one of a drive.
+priv struct Rider {
+    joint: u64
+    axis: DVec3
+    slide: bool
+    hub: f64
+    /// What it does for a value of the drive, one after the other.
+    row: Vec<kernel.motion.Follow>
+    /// How much faster than the drive it may go.
+    steep: f64
+}
+priv fn riders_of(s: Scene, head: u64) -> Vec<Rider> {
+    let parts = s.model.parts
+    let out: Vec<Rider> = []
+    for i in 0..parts.len() {
+        let .Some(j) = parts[i].joint else { continue }
+        let row: Vec<kernel.motion.Follow> = []
+        let next = kernel.motion.follows(parts[i])
+        while next is .Some(f) {
+            row.push(f.clone())
+            next = kernel.motion.follows(parts[f.leader])
+        }
+        if row.is_empty() || row[row.len() - 1].leader != head { continue }
+        row.reverse()
+        let steep = 1.0
+        for f in row { steep *= f.steepest() }
+        out.push(Rider { joint: i, axis: j.axis, slide: j.kind == .Slider, hub: hub_of(s, i, j.axis), row, steep })
+    }
+    out
+}
+@deterministic
+priv fn ride(r: Rider, lead: f64) -> kernel.Affine {
+    let x = lead
+    for f in r.row { x = f.value(x) }
+    if r.slide { kernel.Affine.from_translation(r.axis * x) } else { kernel.Affine.from_mat3(kernel.Mat3.from_axis_angle(r.axis, x)) }
+}
+/// Turns of an endless joint that show all that goes slower with it.
+priv const TURNS: f64 = 16.0
+
+/// Every way the model's joints move. A slider without limits has none.
+pub fn drives_of(s: Scene) -> Vec<Drive> {
+    let out: Vec<Drive> = []
+    for i in 0..s.model.parts.len() {
+        let .Some(j) = s.model.parts[i].joint else { continue }
+        if j.follows is .Some(_) { continue }
+        let riders = riders_of(s, i)
+        // An hour hand needs twelve turns of the minute hand to go round.
+        let turns = 1.0
+        for r in riders {
+            let plain = for f in r.row { if f.way is .Times(_) {} else { break false } } else { true }
+            if plain && r.steep < 1.0 { turns = kernel.max(turns, std.f64.ceil(1.0 / r.steep - 1.0e-9)) }
+        }
+        turns = kernel.min(turns, TURNS)
+        let hub = hub_of(s, i, j.axis)
+        let one = |axis: DVec3, a: f64, b: f64| -> Drive {
+            Drive {
+                joint: i, axis, slide: j.kind == .Slider, range: [kernel.min(kernel.min(a, b), 0.0), kernel.max(kernel.max(a, b), 0.0)]
+                climb: j.climb(1.0), endless: j.kind == .Spin && j.limits is .None, ball: j.kind == .Ball, hub, riders: riders.clone()
+            }
+        }
+        if j.kind == .Ball {
+            let lean = if j.limits is .Some(l) { std.f64.abs(l[1]) } else { kernel.PI / 4.0 }
+            let m = kernel.basis(j.axis)
+            out.push(one(m.x_axis, -lean, lean))
+            out.push(one(m.z_axis, -lean, lean))
+        } else if j.limits is .Some(l) { out.push(one(j.axis, l[0], l[1])) } else {
+            match j.kind {
+                .Spin | .Screw => { out.push(one(j.axis, 0.0, kernel.TAU * turns)) }
+                .Hinge => { out.push(one(j.axis, -kernel.PI, kernel.PI)) }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+@deterministic
+pub fn Drive.rest(d: Drive) -> f64 { kernel.clamp(0.0, d.range[0], d.range[1]) }
+@deterministic
+priv fn Drive.motion(d: Drive, value: f64) -> kernel.Affine {
+    if d.slide { return kernel.Affine.from_translation(d.axis * value) }
+    kernel.Affine.from_translation(d.axis * d.climb * value).mul(kernel.Affine.from_mat3(kernel.Mat3.from_axis_angle(d.axis, value)))
+}
+/// Every joint that moves with this drive, its own first.
+priv fn joints_of(d: Drive) -> Vec<u64> {
+    let out: Vec<u64> = [d.joint]
+    for r in d.riders { out.push(r.joint) }
+    out
+}
+/// Whether the drive moves a part.
+priv fn drives_part(s: Scene, d: Drive, part: u64) -> bool { for j in joints_of(d) { if s.items[part].joints.contains(j) { break true } } else { false } }
+/// What it does to the joint of `part`, if anything.
+@deterministic
+priv fn Drive.carry(d: Drive, part: u64, value: f64) -> Option<kernel.Affine> {
+    if part == d.joint { return .Some(d.motion(value)) }
+    for r in d.riders { if r.joint == part { return .Some(ride(r, value)) } }
+    .None
+}
+priv fn is_among(all: [u64], x: u64) -> bool { for y in all { if y == x { break true } } else { false } }
+/// The furthest any point of `part` travels for one unit of this joint, whatever the joints in `free`
+/// below it do. Joints that `not` lists carry the other part of a pair as well.
+@deterministic
+priv fn speed_of(s: Scene, d: Drive, part: u64, free: [u64], not: [u64]) -> f64 {
+    let on = |j: u64| -> bool { s.items[part].joints.contains(j) && !is_among(not, j) }
+    if d.riders.is_empty() { return speed_alone(s, part, d.joint, d.axis, d.slide, d.climb, free) }
+    let all = [j for j in free]
+    for j in joints_of(d) { all.push(j) }
+    let own = if on(d.joint) { speed_alone(s, part, d.joint, d.axis, d.slide, d.climb, all) } else { 0.0 }
+    let rides = 0.0
+    for r in d.riders { if on(r.joint) { rides += r.steep * speed_alone(s, part, r.joint, r.axis, r.slide, 0.0, all) } }
+    own + rides
+}
+@deterministic
+priv fn speed_alone(s: Scene, part: u64, joint: u64, axis: DVec3, slide: bool, climb: f64, free: [u64]) -> f64 {
+    if slide { return 1.0 }
+    let .Some(b) = s.items[part].bounds else { return 0.0 }
+    // Down the chain, each joint that also moves may straighten the arm.
+    let chain: Vec<u64> = []
+    let begun = false
+    for j in s.items[part].joints {
+        if j == joint { begun = true }
+        if begun && (j == joint || is_among(free, j)) { chain.push(j) }
+    }
+    let last = if chain.is_empty() { DVec3.ZERO } else { s.world[chain[chain.len() - 1]].translation }
+    let (far, ring) = (0.0f64, 0.0f64)
+    for i in 0u64..8 {
+        let c = DVec3.new(if i & 1 > 0 { b.max.x } else { b.min.x }, if i & 2 > 0 { b.max.y } else { b.min.y }, if i & 4 > 0 { b.max.z } else { b.min.z })
+        far = kernel.max(far, kernel.distance(c, last))
+        ring = kernel.max(ring, DVec3.length(kernel.reject_from(c - last, axis)))
+    }
+    if chain.len() <= 1 { return ring + std.f64.abs(climb) }
+    let (arm, slack) = (0.0f64, 0.0f64)
+    for i in 1..chain.len() { arm += kernel.distance(s.world[chain[i - 1]].translation, s.world[chain[i]].translation) }
+    for k in chain {
+        let .Some(j) = s.model.parts[k].joint else { continue }
+        let .Some(l) = j.limits else { continue }
+        slack += kernel.max(std.f64.abs(l[0]), std.f64.abs(l[1])) * (if j.kind == .Slider { 1.0 } else { std.f64.abs(j.climb(1.0)) })
+    }
+    std.f64.abs(climb) + arm + slack + far
+}
+
+/// The same for a part that reaches: how fast its two places move, and what lies beyond them. Looked at
+/// in a row of poses, with some room to spare.
+@deterministic
+priv fn speed_reaching(s: Scene, drives: [Drive], d: u64, part: u64) -> f64 {
+    let looks: u64 = 48
+    let p = s.model.parts[part]
+    let .Some(r) = p.reach else { return 0.0 }
+    let .Some(up) = p.parent else { return 0.0 }
+    let (low, high) = (drives[d].range[0], drives[d].range[1])
+    let route = route_between(s, part, part)
+    let ends: Vec<[DVec3; 2]> = []
+    for k in 0..=looks {
+        let pose = pose_of(s, drives, route, [(d, low + (high - low) * k.to_f64() / looks.to_f64())])
+        ends.push([part_at(s, route, pose, up).point(r.from), part_at(s, route, pose, r.to).point(r.at)])
+    }
+    let (near, far, most) = (kernel.INFINITY, 0.0f64, 0.0f64)
+    for e in ends { near = kernel.min(near, kernel.distance(e[0], e[1])) }
+    for q in p.solid.points { far = kernel.max(far, DVec3.length(q)) }
+    for k in 1..ends.len() { most = kernel.max(most, kernel.distance(ends[k - 1][0], ends[k][0]) + kernel.distance(ends[k - 1][1], ends[k][1])) }
+    let step = kernel.max(high - low, 1.0e-9) / looks.to_f64()
+    most / step * kernel.max(far / kernel.max(near, 1.0e-3), 1.0) * 1.5
+}
+
+/// A door turns about a corner of its own thickness, and that corner rubs the frame. The hub covers it.
+/// A fan's hub covers only its middle.
+@deterministic
+priv fn hub_of(s: Scene, part: u64, axis: DVec3) -> f64 {
+    let m = kernel.basis(axis).transpose()
+    let (low, high, far) = (DVec3.new(kernel.INFINITY, kernel.INFINITY, kernel.INFINITY), DVec3.new(-kernel.INFINITY, -kernel.INFINITY, -kernel.INFINITY), 0.0f64)
+    for q in s.model.parts[part].solid.points {
+        let p = m.vec(q)
+        low = kernel.min3(low, p)
+        high = kernel.max3(high, p)
+        far = kernel.max(far, pe_math.libm_hypot(p.x, p.z))
+    }
+    if far == 0.0 { return 0.0 }
+    let near = |a: f64, b: f64| -> f64 { kernel.min(std.f64.abs(a), std.f64.abs(b)) }
+    kernel.min(pe_math.libm_hypot(near(low.x, high.x), near(low.z, high.z)) * 1.1, far * 0.25)
+}
+
+/// The parts that move when the joints between two parts do, in order: those above either, but not
+/// above both. The rest stay where they are.
+priv fn route_between(s: Scene, a: u64, b: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.reaches(a) || s.reaches(b) {
+        // It hangs on two others, so everything above may matter.
+        let open: Vec<u64> = [a, b]
+        while (try open.pop()).ok() is .Some(i) {
+            if out.contains(i) { continue }
+            out.push(i)
+            if s.model.parts[i].parent is .Some(p) { open.push(p) }
+            if s.model.parts[i].reach is .Some(r) { open.push(r.to) }
+        }
+        out.sort()
+        return out
+    }
+    let (p, q): (Option<u64>, Option<u64>) = (.Some(a), .Some(b))
+    // A part comes after its parent, so the later of two is never above the other.
+    while p != q {
+        let first = if p is .Some(x) { if q is .Some(y) { x > y } else { true } } else { false }
+        let i = (if first { p } else { q }) ?? 0
+        out.push(i)
+        if first { p = s.model.parts[i].parent } else { q = s.model.parts[i].parent }
+    }
+    out.reverse()
+    out
+}
+/// Where the parts of a route are while some drives have these values. They must be on the route.
+@deterministic
+priv fn pose_of(s: Scene, drives: [Drive], route: [u64], values: [(u64, f64)]) -> Vec<kernel.Affine> {
+    let out: Vec<kernel.Affine> = Vec.with_capacity(route.len())
+    for i in route {
+        let p = s.model.parts[i]
+        let above = if p.parent is .Some(k) { part_at(s, route, out, k) } else { kernel.Affine.IDENTITY }
+        if p.reach is .Some(r) {
+            out.push(above.mul(r.local(above, part_at(s, route, out, r.to))))
+            continue
+        }
+        let own = kernel.Affine.from_translation(p.origin)
+        for v in values { if drives[v.0].carry(i, v.1) is .Some(m) { own = own.mul(m) } }
+        out.push(if p.parent is .Some(_) { above.mul(own) } else { own })
+    }
+    out
+}
+/// Where a part is in a pose. While a pose is made it holds only the first parts of its route.
+@inline @deterministic
+priv fn part_at(s: Scene, route: [u64], pose: [kernel.Affine], i: u64) -> kernel.Affine {
+    let k = std.slice.partition_point(route, |r: u64| -> bool { r < i })
+    if k < pose.len() && route[k] == i { pose[k] } else { s.world[i] }
+}
+/// Where every part is at one moment of a clip. `tracks` has the clip's track for each part.
+@deterministic
+priv fn clip_pose(s: Scene, c: kernel.Clip, tracks: [Option<u64>], time: f64) -> Vec<kernel.Affine> {
+    let out: Vec<kernel.Affine> = Vec.with_capacity(s.items.len())
+    for i in 0..s.items.len() {
+        let own = kernel.Affine.from_translation(s.model.parts[i].origin)
+        if tracks[i] is .Some(k) { if !c.tracks[k].keys.is_empty() { own = c.tracks[k].at(time) } }
+        out.push(if s.model.parts[i].parent is .Some(k) { out[k].mul(own) } else { own })
+    }
+    out
+}

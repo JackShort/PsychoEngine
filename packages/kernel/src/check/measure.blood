@@ -1,0 +1,238 @@
+/// Single measurements: distance between parts, a cut through the model, wall thickness and a table of
+/// parts.
+namespace kernel.check
+
+/// How far two parts are from each other.
+pub struct Distance {
+    /// Zero when the parts touch or overlap.
+    pub distance: f64
+    pub from: [f64; 3]
+    pub to: [f64; 3]
+    /// How far they reach into each other, when they do.
+    pub depth: Option<f64>
+    pub message: str
+}
+pub struct Section {
+    /// The two directions that `points` count along, and the plane's origin.
+    pub origin: [f64; 3]
+    pub u: [f64; 3]
+    pub v: [f64; 3]
+    pub parts: Vec<Outline>
+    /// Sum over parts in square metres.
+    pub area: f64
+}
+pub struct Outline {
+    pub part: str
+    pub area: f64
+    /// Smallest and largest `[u, v]`.
+    pub bounds: [[f64; 2]; 2]
+    /// Closed loops. Holes run clockwise and have a negative area.
+    pub loops: Vec<Loop>
+}
+pub struct Loop {
+    pub area: f64
+    pub points: Vec<[f64; 2]>
+}
+pub struct Thickness {
+    /// The surface point nearest to the one asked for, in model space.
+    pub at: [f64; 3]
+    pub normal: [f64; 3]
+    pub surface: str
+    /// From there straight through to the next surface of the same part.
+    pub thickness: f64
+    pub opposite: str
+}
+
+priv fn index_of(model: kernel.Model, name: str) -> u64 fails { kernel.Fault } {
+    if model.find(name) is .Some(i) { return i }
+    let all = [p.name.clone() for p in model.parts]
+    let fix = if kernel.nearest(name, all) is .Some(n) { "Use `$n`." } else { "Use one of the listed names." }
+    fail kernel.Fault.new("unknown_part", "No part is named `$name`. Parts are: ${std.text.join(all, ", ")}.").with_fix(fix)
+}
+@deterministic
+priv fn micron(p: DVec3) -> [f64; 3] { [tidied(p.x, 1.0e6), tidied(p.y, 1.0e6), tidied(p.z, 1.0e6)] }
+
+/// How far apart two parts are, or how deep in each other. `pose` has joint values in radians or
+/// metres, by part name.
+pub fn distance_between(model: kernel.Model, a: str, b: str, pose: Map<str, f64>) -> Distance fails { kernel.Fault } {
+    let (i, j) = (index_of(model, a)?, index_of(model, b)?)
+    if i == j { fail kernel.Fault.new("same_part", "`$a` was given twice.").with_fix("Name two different parts.") }
+    let (p, q) = (Body.new(model.parts[i].solid), Body.new(model.parts[j].solid))
+    let world = model.world(pose)
+    let place = place_of(world, i, j)
+    let .Some(gap) = p.gap(q, place, kernel.INFINITY) else { fail kernel.Fault.new("part_empty", "`$a` or `$b` has no geometry to measure.") }
+    let slack = 1.0e-5
+    let up = world[i]
+    if p.closed && q.closed {
+        if depth_of(p, q, place, Ask { slack, enough: kernel.INFINITY, thorough: true }, Rub.none()) is .Some(d) {
+            let at = micron(up.point(d.at))
+            return Distance { distance: 0.0, from: at, to: at, depth: .Some(d.depth), message: "`$a` and `$b` overlap by ${length(d.depth)}." }
+        }
+    }
+    let (from, to) = (up.point(gap.span.from), up.point(gap.span.to))
+    if gap.span.distance < slack { return Distance { distance: 0.0, from: micron(from), to: micron(to), depth: .None, message: "`$a` touches `$b`." } }
+    Distance {
+        distance: gap.span.distance, from: micron(from), to: micron(to), depth: .None
+        message: "`$a` is ${length(gap.span.distance)} from `$b`. Moving `$a` by ${spot(to - from)} closes the gap."
+    }
+}
+
+/// Cut every part by a plane. An empty list means the plane misses them all.
+pub fn section(model: kernel.Model, at: DVec3, normal: DVec3, pose: Map<str, f64>) -> Section fails { kernel.Fault } {
+    let n = kernel.unit_or_zero(normal)
+    if n == DVec3.ZERO || !kernel.is_finite(n) { fail kernel.Fault.new("bad_normal", "The normal of a section has no length.").with_fix("Use [0, 1, 0] for a level cut.") }
+    // Seen from the side the normal points to.
+    let m = kernel.basis(n)
+    let (u, v) = (m.z_axis, m.x_axis)
+    let world = model.world(pose)
+    let parts: Vec<Outline> = []
+    let whole = 0.0
+    for k in 0..model.parts.len() {
+        let loops = loops_of(model.parts[k].solid, world[k], at, n, u, v)
+        if loops.is_empty() { continue }
+        let (low, high, area): ([f64; 2], [f64; 2], f64) = ([kernel.INFINITY, kernel.INFINITY], [-kernel.INFINITY, -kernel.INFINITY], 0.0)
+        for l in loops {
+            area += l.area
+            for p in l.points { for c in 0u64..2 { low[c] = kernel.min(low[c], p[c]); high[c] = kernel.max(high[c], p[c]) } }
+        }
+        whole += area
+        parts.push(Outline { part: model.parts[k].name.clone(), area, bounds: [low, high], loops })
+    }
+    Section { origin: micron(at), u: micron(u), v: micron(v), area: whole, parts }
+}
+@deterministic
+priv fn loops_of(solid: kernel.Solid, w: kernel.Affine, at: DVec3, n: DVec3, u: DVec3, v: DVec3) -> Vec<Loop> {
+    let points = [w.point(p) - at for p in solid.points]
+    let side = [DVec3.dot(p, n) for p in points]
+    // A corner exactly on the plane counts as above it, always, so every triangle is crossed by none or
+    // two of its edges and loops close.
+    let next: Map<u64, u64> = Map.new()
+    let edges: Vec<u64> = []
+    for t in solid.triangles {
+        let (enter, leave): (Option<u64>, Option<u64>) = (.None, .None)
+        for k in 0u64..3 {
+            let (a, b) = (t[k].to_u64(), t[(k + 1) % 3].to_u64())
+            let key = std.num.min(a, b) << 32 | std.num.max(a, b)
+            let (p, q) = (side[a] >= 0.0f64, side[b] >= 0.0f64)
+            if p && !q { enter = .Some(key) }
+            if q && !p { leave = .Some(key) }
+        }
+        let .Some(a) = enter else { continue }
+        let .Some(b) = leave else { continue }
+        next.insert(a, b)
+        edges.push(a)
+    }
+    edges.sort()
+    let out: Vec<Loop> = []
+    for start in edges {
+        let key = start
+        let all: Vec<[f64; 2]> = []
+        while next.get_cloned(key) is .Some(to) {
+            next.remove(key)
+            let (a, b) = (key >> 32, key & 0xffff_ffff)
+            let x = kernel.lerp(points[a], points[b], side[a] / (side[a] - side[b]))
+            let q: [f64; 2] = [DVec3.dot(x, u), DVec3.dot(x, v)]
+            if all.is_empty() || pe_math.libm_hypot(all[all.len() - 1][0] - q[0], all[all.len() - 1][1] - q[1]) > 1.0e-9 { all.push(q) }
+            key = to
+        }
+        let points = straightened(all)
+        let area = 0.0
+        for i in 0..points.len() {
+            let (a, b) = (points[i], points[(i + 1) % points.len()])
+            area += a[0] * b[1] - b[0] * a[1]
+        }
+        area *= 0.5
+        if points.len() > 2 && std.f64.abs(area) > 1.0e-12 { out.push(Loop { area, points }) }
+    }
+    out
+}
+/// Without points in the middle of straight runs.
+@deterministic
+priv fn straightened(points: [[f64; 2]]) -> Vec<[f64; 2]> {
+    let n = points.len()
+    let out: Vec<[f64; 2]> = []
+    for i in 0..n {
+        let (a, b, c) = (points[(i + n - 1) % n], points[i], points[(i + 1) % n])
+        let (px, py, qx, qy) = (b[0] - a[0], b[1] - a[1], c[0] - b[0], c[1] - b[1])
+        let long = pe_math.libm_hypot(px, py) * pe_math.libm_hypot(qx, qy)
+        if std.f64.abs(px * qy - py * qx) > 1.0e-9 * long || px * qx + py * qy < 0.0 { out.push(b) }
+    }
+    out
+}
+
+/// How thick a part is at the surface point nearest to `at`, in model space.
+pub fn thickness_at(model: kernel.Model, part: str, at: DVec3) -> Thickness fails { kernel.Fault } {
+    let i = index_of(model, part)?
+    let solid = model.parts[i].solid
+    let body = Body.new(solid)
+    let world = model.rest()[i]
+    let called = |t: u32| -> str { solid.surfaces[solid.owner[t.to_u64()].to_u64()].name.clone() }
+    let .Some(near) = body.nearest(world.inverse().point(at), kernel.INFINITY) else { fail kernel.Fault.new("part_empty", "`$part` has no geometry to measure.") }
+    let n = body.normals[near.triangle.to_u64()]
+    let .Some(hit) = body.ray(near.point, -n, 1.0e-7, kernel.INFINITY) else {
+        fail kernel.Fault.new("part_open", "`$part` has no surface behind this point, so it is not closed.").with_fix("Run the checks first. They show where it is open.")
+    }
+    Thickness { at: micron(world.point(near.point)), normal: micron(world.vector(n)), surface: called(near.triangle), thickness: hit.distance, opposite: called(hit.triangle) }
+}
+
+/// One part in the table.
+pub struct Row {
+    pub name: str
+    pub bounds: Option<kernel.Bounds>
+    pub volume: f64
+    pub mass_center: DVec3
+    pub triangles: u64
+    pub touching: Vec<str>
+    pub parent: Option<str>
+    pub joint: Option<recipe.JointKind>
+    pub materials: Vec<str>
+    pub closed: bool
+    pub shells: u64
+    pub thinnest: Option<f64>
+}
+/// One row for each part. `check` returns the same rows.
+pub fn table(model: kernel.Model) -> Vec<Row> {
+    let s = Scene.new(model)
+    rows_of(s, each_stats(s), contacts_of(s))
+}
+pub fn rows_of(s: Scene, stats: [Stats], contacts: Contacts) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for i in 0..s.items.len() {
+        let part = s.model.parts[i]
+        let item = s.items[i]
+        let body = s.bodies[item.body]
+        let materials: Vec<str> = []
+        for x in part.paints() { if x is .Some(m) { if m.to_u64() < s.model.materials.len() { materials.push(s.model.materials[m.to_u64()].name.clone()) } } }
+        materials.sort()
+        materials.dedup()
+        out.push(Row {
+            name: part.name.clone(), bounds: item.bounds, volume: stats[i].volume, mass_center: mass_of(s, i).1, triangles: part.solid.triangles.len()
+            touching: [s.name(if c.parts[0] == i { c.parts[1] } else { c.parts[0] }) for c in contacts.pairs if c.has(i) && c.touching(s)]
+            parent: if part.parent is .Some(p) { .Some(s.name(p)) } else { .None }
+            joint: if part.joint is .Some(j) { .Some(j.kind) } else { .None }
+            materials, closed: body.closed, shells: body.shells, thinnest: if stats[i].wall is .Some(w) { .Some(w.thickness) } else { .None }
+        })
+    }
+    out
+}
+pub fn Row.to_json(r: Row) -> std.json.Value {
+    let triple = |p: DVec3| -> std.json.Value { numbers_value([tidied(p.x, 1.0e5), tidied(p.y, 1.0e5), tidied(p.z, 1.0e5)]) }
+    let word = |w: str| -> std.json.Value { std.json.Value.Str { value: w.clone() } }
+    let whole = |n: u64| -> std.json.Value { std.json.Value.Number { value: std.json.Number { text: "$n" } } }
+    let o = fields()
+    put(mut o, "name", word(r.name))
+    put(mut o, "size", if r.bounds is .Some(b) { triple(b.size()) } else { std.json.Value.Null })
+    put(mut o, "center", if r.bounds is .Some(b) { triple(b.center()) } else { std.json.Value.Null })
+    put(mut o, "volume", number_value(kernel.round(r.volume * 1.0e9) / 1.0e9))
+    put(mut o, "massCenter", triple(r.mass_center))
+    put(mut o, "triangles", whole(r.triangles))
+    put(mut o, "touching", words_value(r.touching))
+    // Only what differs from the usual, to keep the table short.
+    if r.parent is .Some(p) { put(mut o, "parent", word(p)) }
+    if r.joint is .Some(j) { put(mut o, "joint", word(j.name())) }
+    if !r.materials.is_empty() { put(mut o, "materials", words_value(r.materials)) }
+    if !r.closed { put(mut o, "closed", std.json.Value.Bool { value: false }) }
+    if r.shells > 1 { put(mut o, "shells", whole(r.shells)) }
+    if r.thinnest is .Some(t) { put(mut o, "thinnest", number_value(tidied(t, 1.0e5))) }
+    object_of(move o)
+}

@@ -1,0 +1,672 @@
+/// Collisions through the whole range of every joint, through pairs of joints, through a sample of poses
+/// with all joints moving, and through every clip.
+///
+/// One joint is swept outward from rest. When two parts are apart by more than the motion could cover,
+/// the sweep jumps ahead by that much, which is conservative advancement (Mirtich and Canny, 1995) and
+/// cannot skip a thin part. Parts already in contact, such as a door and its frame, are sampled in steps
+/// smaller than the thinner of the two.
+///
+/// All of it draws on one budget. Parts with the fewest joints between them and the least room come
+/// first, and every pair is tried with one joint before any is tried with two.
+namespace kernel.check
+
+/// Pairs of joint values tried for one pair of parts and one pair of joints.
+priv const TRIES: u64 = 160
+/// Joints, and pairs of joints, tried for one pair of parts in one go.
+priv const ONES: u64 = 4
+priv const TWOS: u64 = 16
+/// Looking at two parts with this many triangles costs one look more.
+priv const DENSE: u64 = 256
+/// Poses tried with every joint of a pair of parts moving, and joints that take part in them at most.
+priv const POSES: u64 = 64
+priv const PRIMES: [u64; 12] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37]
+/// Moments tested in each clip.
+priv const MOMENTS: u64 = 24
+
+/// Two parts that meet while something moves.
+pub struct Clash {
+    pub parts: [u64; 2]
+    pub cause: Cause
+    pub at: DVec3
+    /// The deepest found, and the values of the moving joints there.
+    pub depth: f64
+    pub worst: Vec<f64>
+}
+pub enum Cause {
+    /// Indices into the drives, and the first value of each that collides.
+    Joints(Vec<(u64, f64)>)
+    During { clip: u64, time: f64 }
+}
+
+/// What every pair of parts is measured against.
+priv struct Ground {
+    drives: Vec<Drive>
+    /// The drives of each part's joint, or of the one that it follows.
+    of: Vec<Vec<u64>>
+    /// For a part that reaches, the most that each drive moves it.
+    paces: Map<(u64, u64), f64>
+}
+priv fn ground_of(s: Scene) -> Ground {
+    let drives = drives_of(s)
+    let of: Vec<Vec<u64>> = [[] for _ in s.items]
+    for d in 0..drives.len() { for j in joints_of(drives[d]) { of[j].push(d) } }
+    // All pieces of one that stretches have the ends of the first.
+    let paces: Map<(u64, u64), f64> = Map.new()
+    for i in s.solid() {
+        if !s.reaches(i) { continue }
+        for d in named_drives(of, s.items[i].joints) { paces.insert((i, d), speed_reaching(s, drives, d, i)) }
+    }
+    Ground { drives, of, paces }
+}
+/// Each drive of these joints once, in their order.
+priv fn named_drives(of: [Vec<u64>], joints: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for j in joints { for d in of[j] { if !out.contains(d) { out.push(d) } } }
+    out
+}
+
+/// A line through a part about which others may rub.
+@derive(Copy)
+priv struct Hinge {
+    part: u64
+    axis: DVec3
+    hub: f64
+}
+/// Where one part is fastened to the other: the part, the place in its space and the room around it.
+@derive(Copy)
+priv struct Pin {
+    part: u64
+    at: DVec3
+    room: f64
+}
+/// One pair of parts with the depth that counts as a collision.
+priv struct Couple {
+    a: u64
+    b: u64
+    limit: f64
+    /// The drives between the two, from the root outward.
+    own: Vec<u64>
+    /// Joints whose axis runs through the pair. Parts may rub right there.
+    hinges: Vec<Hinge>
+    pins: Vec<Pin>
+    route: Vec<u64>
+    /// The work of one look at this pair, and of all so far.
+    look: u64
+    spent: u64
+    triangles: u64
+}
+@deterministic
+priv fn couple_of(s: Scene, contacts: Contacts, g: Ground, a: u64, b: u64) -> Couple {
+    let small = kernel.min(s.items[a].diagonal, s.items[b].diagonal)
+    // Two thin rods can only ever be half their thickness deep.
+    let base = kernel.max(kernel.min(kernel.clamp(small * 2.0e-3, 3.0e-4, 3.0e-3), kernel.min(thinnest(s, a), thinnest(s, b)) * 0.2), s.touch * 2.0)
+    let rest = contacts.depth(a, b)
+    let limit = if s.intended(a, b) { rest * 2.0 + base * 3.0 } else { rest * 1.5 + base }
+    let between = s.between(a, b)
+    let own = named_drives(g.of, between)
+    let hinges: Vec<Hinge> = []
+    for k in own {
+        let d = g.drives[k]
+        if !d.slide && between.contains(d.joint) { hinges.push(Hinge { part: d.joint, axis: d.axis, hub: d.hub }) }
+        for r in d.riders { if !r.slide && between.contains(r.joint) { hinges.push(Hinge { part: r.joint, axis: r.axis, hub: r.hub }) } }
+    }
+    let route = route_between(s, a, b)
+    let triangles = s.bodies[s.items[a].body].triangles.len() + s.bodies[s.items[b].body].triangles.len()
+    let pins: Vec<Pin> = []
+    for (i, on) in [(a, b), (b, a)] {
+        let p = s.model.parts[i]
+        let .Some(r) = p.reach else { continue }
+        let way = kernel.unit_or_zero(r.way)
+        let thick = 0.0
+        for q in p.solid.points { thick = kernel.max(thick, DVec3.length(q - way * DVec3.dot(q, way))) }
+        if p.parent == .Some(on) { pins.push(Pin { part: on, at: r.from, room: thick * 1.5 }) }
+        if r.to == on { pins.push(Pin { part: on, at: r.at, room: thick * 1.5 + (if r.run is .Some(run) { run.pitch } else { 0.0 }) }) }
+    }
+    let look = 1 + route.len() / 16 + triangles / DENSE
+    Couple { a, b, limit, own, hinges, pins, route, look, spent: 0, triangles }
+}
+/// The most steps in one sweep.
+@deterministic
+priv fn steps_of(c: Couple) -> f64 { kernel.clamp(400000.0 / c.triangles.to_f64(), 96.0, 2000.0) }
+
+/// Metres that any point of one part can travel against the other for one unit of a drive, while the
+/// joints in `free` move too.
+@deterministic
+priv fn pace_of(s: Scene, g: Ground, c: Couple, d: u64, free: [u64]) -> f64 {
+    let drive = g.drives[d]
+    if !s.reaches(c.a) && !s.reaches(c.b) {
+        if drive.riders.is_empty() { return speed_of(s, drive, if drives_part(s, drive, c.a) { c.a } else { c.b }, free, []) }
+        let both = [j for j in s.items[c.a].joints if s.items[c.b].joints.contains(j)]
+        return speed_of(s, drive, c.a, free, both) + speed_of(s, drive, c.b, free, both)
+    }
+    let one = |i: u64| -> f64 {
+        // Another joint may bring the ends nearer to each other.
+        if g.paces.get_cloned((s.first(i), d)) is .Some(pace) { return pace * (if free.len() > 1 { 2.0 } else { 1.0 }) }
+        if drives_part(s, drive, i) { speed_of(s, drive, i, free, []) } else { 0.0 }
+    }
+    one(c.a) + one(c.b)
+}
+/// Takes the second part's space to the first one's. Counts one look.
+@deterministic
+priv fn place_in(s: Scene, mut c: Couple, pose: [kernel.Affine]) -> kernel.Affine {
+    c.spent += c.look
+    part_at(s, c.route, pose, c.a).inverse().mul(part_at(s, c.route, pose, c.b))
+}
+/// How deep the pair is in a pose, when over the limit. `full` measures the true depth and otherwise
+/// the first point over the limit will do.
+@deterministic
+priv fn deep_in(s: Scene, mut c: Couple, pose: [kernel.Affine], full: bool) -> Option<Depth> {
+    let place = place_in(s, mut c, pose)
+    deep_at(s, c, c.route, pose, place, full)
+}
+@deterministic
+priv fn deep_at(s: Scene, c: Couple, route: [u64], pose: [kernel.Affine], place: kernel.Affine, full: bool) -> Option<Depth> {
+    let back = part_at(s, route, pose, c.a).inverse()
+    let rub = Rub.none()
+    for h in c.hinges {
+        let m = back.mul(part_at(s, route, pose, h.part))
+        rub.lines.push((m.translation, m.vector(h.axis), h.hub))
+    }
+    for p in c.pins { rub.pins.push((back.mul(part_at(s, route, pose, p.part)).point(p.at), p.room)) }
+    let ask = Ask { slack: c.limit * 0.5, enough: if full { kernel.INFINITY } else { c.limit }, thorough: false }
+    let .Some(d) = depth_of(s.bodies[s.items[c.a].body], s.bodies[s.items[c.b].body], place, ask, rub) else { return .None }
+    if d.depth > c.limit { .Some(d) } else { .None }
+}
+priv fn clash_of(s: Scene, c: Couple, pose: [kernel.Affine], move cause: Cause, move worst: Vec<f64>, depth: f64, at: DVec3) -> Clash {
+    Clash { parts: [c.a, c.b], cause: move cause, at: part_at(s, c.route, pose, c.a).point(at), depth, worst: move worst }
+}
+
+/// Move one joint from rest toward `end` and return the first collision.
+@deterministic
+priv fn sweep(s: Scene, g: Ground, mut c: Couple, d: u64, end: f64) -> Option<Clash> {
+    let start = g.drives[d].rest()
+    let way = kernel.signum(end - start)
+    let total = std.f64.abs(end - start)
+    if total < 1.0e-9 { return .None }
+    let speed = kernel.max(pace_of(s, g, c, d, []), 1.0e-9)
+    let stride = kernel.max(kernel.min(thinnest(s, c.a), thinnest(s, c.b)) * 0.5, c.limit)
+    // Light meshes can afford fine steps, which matter for thin rods.
+    let steps = kernel.clamp(std.f64.ceil(total * speed / stride), 16.0, steps_of(c))
+    let step = total / steps
+    let route = c.route.clone()
+    let pose = |x: f64| -> Vec<kernel.Affine> { pose_of(s, g.drives, route, [(d, start + way * x)]) }
+    let (x, idle) = (0.0f64, 0u64)
+    let (low, high) = (0.0f64, 0.0f64)
+    while true {
+        if x >= total { return .None }
+        if idle == 0 {
+            let place = place_in(s, mut c, pose(x))
+            let .Some(gap) = s.bodies[s.items[c.a].body].gap(s.bodies[s.items[c.b].body], place, (total - x) * speed) else { return .None }
+            if gap.span.distance > step * speed {
+                x += gap.span.distance / speed * 0.999
+                continue
+            }
+            idle = 6
+        }
+        idle -= 1
+        let next = kernel.min(x + step, total)
+        if deep_in(s, mut c, pose(next), false) is .Some(_) {
+            low = x
+            high = next
+            break
+        }
+        x = next
+    }
+    for _ in 0u64..9 {
+        let middle = (low + high) * 0.5
+        if deep_in(s, mut c, pose(middle), false) is .Some(_) { high = middle } else { low = middle }
+    }
+    let first = pose(high)
+    let .Some(best) = deep_in(s, mut c, first, true) else { return .None }
+    let (at, worst) = (best.at, high)
+    // Close by for something it only brushes, and out to the far end.
+    let looks: Vec<f64> = [high + step * (1u64 << k).to_f64() for k in 0u64..6]
+    for k in 1u64..=4 { looks.push(high + (total - high) * k.to_f64() / 4.0) }
+    for x in looks {
+        if x > total { continue }
+        if deep_in(s, mut c, pose(x), true) is .Some(e) { if e.depth > best.depth { best = e; worst = x } }
+    }
+    .Some(clash_of(s, c, first, .Joints([(d, start + way * high)]), [start + way * worst], best.depth, at))
+}
+
+/// Whether one part is sunk into the other on purpose and only slides deeper into it or back out, as a
+/// recoiling barrel does in a solid gun. Nothing of that shows, unless it comes out at another side,
+/// which is false. None when the pair is not like this at all.
+@deterministic
+priv fn telescopes(s: Scene, contacts: Contacts, g: Ground, mut c: Couple) -> Option<bool> {
+    if c.own.len() != 1 || s.reaches(c.a) || s.reaches(c.b) { return .None }
+    let d = c.own[0]
+    // Stages that come out together are several joints and one drive.
+    let between = s.between(c.a, c.b)
+    let slides = for j in between { if !s.slides(j) { break false } } else { true }
+    if between.is_empty() { return .None }
+    let joint = between[between.len() - 1]
+    if !slides || !(contacts.depth(c.a, c.b) > s.touch * 4.0) || !s.intended(c.a, c.b) { return .None }
+    let inner = if s.items[c.a].joints.contains(joint) { c.a } else { c.b }
+    let outer = c.a + c.b - inner
+    let mover = s.bodies[s.items[inner].body]
+    let host = s.bodies[s.items[outer].body]
+    let points = s.model.parts[inner].solid.points
+    let at = |x: f64| -> kernel.Affine {
+        let pose = pose_of(s, g.drives, c.route, [(d, x)])
+        part_at(s, c.route, pose, outer).inverse().mul(part_at(s, c.route, pose, inner))
+    }
+    let rest = g.drives[d].rest()
+    let back = at(rest).inverse()
+    let sunk = |p: DVec3| -> bool { if host.nearest(p, kernel.INFINITY) is .Some(n) { n.signed < -c.limit * 0.1 } else { false } }
+    let step = std.num.max((points.len() + 299) / 300, 1u64)
+    for end in g.drives[d].range {
+        let places = [at(rest + (end - rest) * k.to_f64() / 16.0) for k in 0u64..=16]
+        let i: u64 = 0
+        while i < points.len() {
+            for k in 1..places.len() {
+                let (from, to) = (places[k - 1].point(points[i]), places[k].point(points[i]))
+                if !sunk(from) || sunk(to) { continue }
+                // Leaving through the opening it already fills is fine.
+                let way = to - from
+                let long = kernel.max(DVec3.length(way), 1.0e-12)
+                let door = if host.ray(from, kernel.over(way, long), 0.0, long) is .Some(h) { from + kernel.over(way, long) * h.distance } else { to }
+                let out = if mover.nearest(back.point(door), kernel.INFINITY) is .Some(n) { n.signed > c.limit } else { true }
+                if out { return .Some(false) }
+            }
+            i += step
+        }
+    }
+    .Some(true)
+}
+/// Declared contact excuses depth, but not coming out behind.
+@deterministic
+priv fn excuse(s: Scene, contacts: Contacts, mut c: Couple, inside: Option<bool>) {
+    if inside == .Some(false) { c.limit = contacts.depth(c.a, c.b) * 1.2 + s.touch * 2.0 }
+}
+
+/// Whether moving two joints at once says something new. Two wheels or gears turn together or not at
+/// all.
+priv fn is_crossed(p: Drive, q: Drive) -> bool { p.joint != q.joint && !(p.endless && q.endless) }
+/// How many pairs of joints `twos` goes through, without listing them.
+priv fn crossings(drives: [Drive], own: [u64]) -> u64 {
+    let two = |n: u64| -> u64 { if n < 2 { 0 } else { n * (n - 1) / 2 } }
+    let (same, endless) = (0u64, 0u64)
+    for k in 0..own.len() {
+        if k > 0 && drives[own[k - 1]].joint == drives[own[k]].joint { same += 1 }
+        if drives[own[k]].endless { endless += 1 }
+    }
+    two(own.len()) - same - two(endless)
+}
+/// The first collision with two joints moving, among one turn's share of the pairs of joints.
+@deterministic
+priv fn twos(s: Scene, g: Ground, mut c: Couple, turn: u64) -> Option<Clash> {
+    let seen: u64 = 0
+    let own = c.own.clone()
+    for i in 0..own.len() {
+        for j in i + 1..own.len() {
+            if !is_crossed(g.drives[own[i]], g.drives[own[j]]) { continue }
+            seen += 1
+            if seen <= turn * TWOS { continue }
+            if seen > (turn + 1) * TWOS { return .None }
+            if cross_joints(s, g, mut c, own[i], own[j]) is .Some(hit) { return .Some(hit) }
+        }
+    }
+    .None
+}
+/// A region of the values of two joints.
+@derive(Copy)
+priv struct Region {
+    x: [f64; 2]
+    y: [f64; 2]
+    level: u64
+}
+/// Search two joints at once, near rest first. A region is dropped when the parts are further apart in
+/// its middle than they can move within it.
+@deterministic
+priv fn cross_joints(s: Scene, g: Ground, mut c: Couple, d: u64, e: u64) -> Option<Clash> {
+    let p = g.drives[d]
+    let q = g.drives[e]
+    let all: [u64; 2] = [p.joint, q.joint]
+    let (fast_x, fast_y) = (pace_of(s, g, c, d, all), pace_of(s, g, c, e, all))
+    let route = c.route.clone()
+    let pose = |x: f64, y: f64| -> Vec<kernel.Affine> { pose_of(s, g.drives, route, [(d, x), (e, y)]) }
+    let (rest_x, rest_y) = (p.rest(), q.rest())
+    let open: Vec<Region> = [Region { x: p.range, y: q.range, level: 0 }]
+    let tries: u64 = 0
+    while (try open.pop()).ok() is .Some(r) {
+        let (x, y) = ((r.x[0] + r.x[1]) * 0.5f64, (r.y[0] + r.y[1]) * 0.5f64)
+        let (wide_x, wide_y) = ((r.x[1] - r.x[0]) * 0.5f64, (r.y[1] - r.y[0]) * 0.5f64)
+        tries += 1
+        if tries > TRIES { return .None }
+        let at = pose(x, y)
+        let place = place_in(s, mut c, at)
+        if !s.bodies[s.items[c.a].body].within(s.bodies[s.items[c.b].body], place, wide_x * fast_x + wide_y * fast_y) { continue }
+        if deep_in(s, mut c, at, false) is .Some(_) {
+            // Walk back toward rest to the first collision.
+            let mix = |t: f64| -> Vec<kernel.Affine> { pose(rest_x + (x - rest_x) * t, rest_y + (y - rest_y) * t) }
+            let (low, high) = (0.0f64, 1.0f64)
+            for _ in 0u64..8 {
+                let t = (low + high) * 0.5
+                if deep_in(s, mut c, mix(t), false) is .Some(_) { high = t } else { low = t }
+            }
+            let first = mix(high)
+            let .Some(end) = deep_in(s, mut c, at, true) else { return .None }
+            let .Some(near) = deep_in(s, mut c, first, true) else { return .None }
+            // Further the same way it usually gets worse.
+            let far = deep_in(s, mut c, pose(if x > rest_x { p.range[1] } else { p.range[0] }, if y > rest_y { q.range[1] } else { q.range[0] }), true)
+            let depth = kernel.max(kernel.max(end.depth, near.depth), if far is .Some(f) { f.depth } else { 0.0 })
+            let cause: Cause = .Joints([(d, rest_x + (x - rest_x) * high), (e, rest_y + (y - rest_y) * high)])
+            return .Some(clash_of(s, c, first, move cause, [x, y], depth, near.at))
+        }
+        if r.level >= 8 { continue }
+        let (one, two) = (Region { x: r.x, y: r.y, level: r.level + 1 }, Region { x: r.x, y: r.y, level: r.level + 1 })
+        let nearer = false
+        if wide_y * fast_y > wide_x * fast_x {
+            one.y[1] = y
+            two.y[0] = y
+            nearer = std.f64.abs((one.y[0] + one.y[1]) * 0.5 - rest_y) < std.f64.abs((two.y[0] + two.y[1]) * 0.5 - rest_y)
+        } else {
+            one.x[1] = x
+            two.x[0] = x
+            nearer = std.f64.abs((one.x[0] + one.x[1]) * 0.5 - rest_x) < std.f64.abs((two.x[0] + two.x[1]) * 0.5 - rest_x)
+        }
+        open.push(if nearer { two } else { one })
+        open.push(if nearer { one } else { two })
+    }
+    .None
+}
+
+/// Poses with every joint moving, spread evenly by Halton's sequence (1960) and drawn toward the limits,
+/// where parts meet. The same model always gets the same ones. Joints that turn out to have no part in a
+/// collision go back to rest, so that the pose shows only what matters.
+@deterministic
+priv fn together(s: Scene, g: Ground, mut c: Couple) -> Option<Clash> {
+    // Wheels turn together or not at all, so one of them is enough.
+    let own: Vec<u64> = []
+    let wheel = false
+    for d in c.own {
+        if g.drives[d].endless { if wheel { continue }; wheel = true }
+        own.push(d)
+    }
+    own.truncate(PRIMES.len())
+    if own.len() < 3 { return .None }
+    let rest = [g.drives[d].rest() for d in own]
+    let route = c.route.clone()
+    let pose = |x: [f64]| -> Vec<kernel.Affine> { pose_of(s, g.drives, route, [(own[k], x[k]) for k in 0..own.len()]) }
+    let found: Vec<f64> = []
+    for i in 1u64..=POSES {
+        let x: Vec<f64> = []
+        for k in 0..own.len() {
+            let share = 0.5 - 0.5 * kernel.cos(kernel.PI * halton(i, PRIMES[k]))
+            let r = g.drives[own[k]].range
+            x.push(r[0] + (r[1] - r[0]) * share)
+        }
+        if deep_in(s, mut c, pose(x), false) is .Some(_) { found = x; break }
+    }
+    if found.is_empty() { return .None }
+    for k in 0..own.len() {
+        let kept = found[k]
+        found[k] = rest[k]
+        if deep_in(s, mut c, pose(found), false) is .None { found[k] = kept }
+    }
+    // Walk back toward rest to the first collision.
+    let mix = |t: f64| -> Vec<f64> { [rest[k] + (found[k] - rest[k]) * t for k in 0..own.len()] }
+    let (low, high) = (0.0f64, 1.0f64)
+    for _ in 0u64..8 {
+        let t = (low + high) * 0.5
+        if deep_in(s, mut c, pose(mix(t)), false) is .Some(_) { high = t } else { low = t }
+    }
+    let start = mix(high)
+    let first = pose(start)
+    let .Some(near) = deep_in(s, mut c, first, true) else { return .None }
+    let depth = kernel.max(if deep_in(s, mut c, pose(found), true) is .Some(d) { d.depth } else { 0.0 }, near.depth)
+    let moved = [k for k in 0..own.len() if std.f64.abs(found[k] - rest[k]) > 1.0e-9]
+    .Some(clash_of(s, c, first, .Joints([(own[k], start[k]) for k in moved]), [found[k] for k in moved], depth, near.at))
+}
+/// The digits of `i` in `base`, mirrored about the point.
+@deterministic
+priv fn halton(i: u64, base: u64) -> f64 {
+    let (i, out, share) = (i, 0.0f64, 1.0f64)
+    while i > 0 {
+        share /= base.to_f64()
+        out += share * (i % base).to_f64()
+        i /= base
+    }
+    out
+}
+
+/// Two parts, the drives between them and the room between their boxes at rest.
+@derive(Copy)
+priv struct Nearby {
+    drives: u64
+    room: f32
+    parts: [u64; 2]
+}
+/// Pairs of solid parts, likeliest to meet first.
+@deterministic
+priv fn nearest_pairs(s: Scene, g: Ground, solid: [u64]) -> Vec<Nearby> {
+    let counts: Vec<u64> = []
+    for i in s.items {
+        let n: u64 = 0
+        for j in i.joints { n += g.of[j].len() }
+        counts.push(n)
+    }
+    // Two joints may then hang on one drive.
+    let led = for d in g.drives { if !d.riders.is_empty() { break true } } else { false }
+    let rows = each(solid.len(), 4, |k: u64| -> Vec<Nearby> {
+        let a = solid[k]
+        let out: Vec<Nearby> = Vec.with_capacity(solid.len() - k)
+        for l in k + 1..solid.len() {
+            let b = solid[l]
+            let between: u64 = 0
+            if led || s.reaches(a) || s.reaches(b) {
+                if !s.nested(a, b) { between = named_drives(g.of, s.between(a, b)).len() }
+            } else {
+                // The last joint that carries both.
+                let p = s.items[a].joints
+                let q = s.items[b].joints
+                let shared: u64 = 0
+                while shared < p.len() && shared < q.len() && p[shared] == q[shared] { shared += 1 }
+                between = counts[a] + counts[b] - (if shared > 0 { 2 * counts[p[shared - 1]] } else { 0 })
+            }
+            let room = 0.0
+            if s.items[a].bounds is .Some(p) { if s.items[b].bounds is .Some(q) { room = kernel.max(boxes_apart(p, q), 0.0) } }
+            out.push(Nearby { drives: between, room: room.to_f32(), parts: [a, b] })
+        }
+        out
+    })
+    let out: Vec<Nearby> = []
+    for r in rows { for n in r { out.push(n) } }
+    out.sort_by { p, q => if p.drives != q.drives { Ord.cmp(p.drives, q.drives) } else { by_room(p, q) } }
+    out
+}
+priv fn by_room(p: Nearby, q: Nearby) -> Ordering {
+    if p.room < q.room { return .Less }
+    if p.room > q.room { return .Greater }
+    if p.parts[0] != q.parts[0] { Ord.cmp(p.parts[0], q.parts[0]) } else { Ord.cmp(p.parts[1], q.parts[1]) }
+}
+
+/// What the sweeps of one joint at a time found for one turn's share of a pair's joints.
+priv struct Swept {
+    inside: Option<bool>
+    hits: Vec<Clash>
+}
+priv fn ones(s: Scene, contacts: Contacts, g: Ground, mut c: Couple, turn: u64) -> Swept {
+    let inside = telescopes(s, contacts, g, mut c)
+    let hits: Vec<Clash> = []
+    if inside == .Some(true) { return Swept { inside, hits } }
+    excuse(s, contacts, mut c, inside)
+    for k in turn * ONES..std.num.min((turn + 1) * ONES, c.own.len()) {
+        let d = c.own[k]
+        for end in [g.drives[d].range[1], g.drives[d].range[0]] { if sweep(s, g, mut c, d, end) is .Some(hit) { hits.push(hit) } }
+    }
+    Swept { inside, hits }
+}
+/// A pair that no single joint brings together.
+priv struct Open {
+    parts: [u64; 2]
+    inside: Option<bool>
+    turns: u64
+    hit: Option<Clash>
+}
+/// Every collision, one for each pair of parts and cause, and what there was no budget for.
+priv fn find_clashes(s: Scene, contacts: Contacts, g: Ground, budget: u64) -> (Vec<Clash>, Untested) {
+    let solid = [i for i in s.shown() if s.bodies[s.items[i].body].closed]
+    let near = nearest_pairs(s, g, solid)
+    let pairs = [n.parts for n in near if n.drives > 0]
+    let purse = Purse.new(budget)
+    let missed = Untested { pairs: pairs.len(), one: 0, two: 0, all: 0, clips: [], example: .None }
+
+    // Every sweep takes a look, so more tasks than that are never reached.
+    let tasks: Vec<([u64; 2], u64)> = []
+    for n in near {
+        if n.drives == 0 { continue }
+        for turn in 0..(n.drives + ONES - 1) / ONES { if tasks.len() < budget { tasks.push((n.parts, turn)) } }
+        if tasks.len() >= budget { break }
+    }
+    let swept = purse.spend(budget / 2, tasks.len(), |k: u64| -> u64 {
+        let c = couple_of(s, contacts, g, tasks[k].0[0], tasks[k].0[1])
+        (ONES.to_f64() * (steps_of(c) * 4.0 + 80.0)).to_u64() * c.look
+    }, |k: u64| -> (Swept, u64) {
+        let c = couple_of(s, contacts, g, tasks[k].0[0], tasks[k].0[1])
+        let out = ones(s, contacts, g, mut c, tasks[k].1)
+        (out, c.spent)
+    })
+
+    // The rest is for pairs that no single joint brings together.
+    let open: Vec<Open> = []
+    let hits: Vec<Clash> = []
+    let inside: Vec<[u64; 2]> = []
+    let whole: u64 = 0
+    let k: u64 = 0
+    while k < swept.len() {
+        let parts = tasks[k].0
+        let end = k
+        while end < swept.len() && tasks[end].0 == parts { end += 1 }
+        let own = named_drives(g.of, s.between(parts[0], parts[1]))
+        let sunk = swept[k].inside
+        let found: Vec<Clash> = []
+        for i in k..end { for h in swept[i].hits { found.push(h.clone()) } }
+        if (end - k) * ONES < own.len() {
+            for h in found { hits.push(h.clone()) }
+            break
+        }
+        whole += 1
+        if sunk == .Some(true) { inside.push(parts) } else if found.is_empty() {
+            open.push(Open { parts, inside: sunk, turns: (crossings(g.drives, own) + TWOS - 1) / TWOS, hit: .None })
+        } else { for h in found { hits.push(h.clone()) } }
+        k = end
+    }
+    missed.one = pairs.len() - whole
+    if whole < pairs.len() { missed.example = .Some(pairs[whole]) }
+    let ready = |o: Open| -> Couple {
+        let c = couple_of(s, contacts, g, o.parts[0], o.parts[1])
+        excuse(s, contacts, mut c, o.inside)
+        c
+    }
+    let floor = purse.left / 2
+    let waiting = [i for i in 0..open.len() if open[i].turns > 0]
+    let turn: u64 = 0
+    while true {
+        let found = purse.spend(floor, waiting.len(), |k: u64| -> u64 { TWOS * (TRIES * 2 + 12) * ready(open[waiting[k]]).look }, |k: u64| -> (Option<Clash>, u64) {
+            let c = ready(open[waiting[k]])
+            let out = twos(s, g, mut c, turn)
+            (out, c.spent)
+        })
+        for i in 0..found.len() { open[waiting[i]].hit = found[i].clone() }
+        let late = [waiting[i] for i in found.len()..waiting.len()]
+        waiting = [waiting[i] for i in 0..found.len() if open[waiting[i]].hit is .None && open[waiting[i]].turns > turn + 1]
+        if !late.is_empty() || waiting.is_empty() {
+            for i in late { waiting.push(i) }
+            break
+        }
+        turn += 1
+    }
+    missed.two = waiting.len()
+    if missed.example is .None && !waiting.is_empty() {
+        let first = waiting[0]
+        for i in waiting { first = std.num.min(first, i) }
+        missed.example = .Some(open[first].parts)
+    }
+
+    let last = [i for i in 0..open.len() if open[i].hit is .None && open[i].turns > 0]
+    let found = purse.spend(purse.left / 2, last.len(), |k: u64| -> u64 { (POSES + 30) * ready(open[last[k]]).look }, |k: u64| -> (Option<Clash>, u64) {
+        let c = ready(open[last[k]])
+        let out = together(s, g, mut c)
+        (out, c.spent)
+    })
+    missed.all = last.len() - found.len()
+    if missed.example is .None && found.len() < last.len() { missed.example = .Some(open[last[found.len()]].parts) }
+    for o in open { if o.hit is .Some(h) { hits.push(h.clone()) } }
+    for f in found { if f is .Some(h) { hits.push(h.clone()) } }
+    // As the model lists its parts, whatever came first here.
+    hits.sort_by(by_parts)
+    let known: Map<(u64, u64), bool> = Map.new()
+    for h in hits { known.insert((h.parts[0], h.parts[1]), true) }
+    for p in inside { known.insert((p[0], p[1]), true) }
+    for h in clip_clashes(s, contacts, g, near, known, mut purse, mut missed) { hits.push(h.clone()) }
+    (hits, missed)
+}
+priv fn by_parts(p: Clash, q: Clash) -> Ordering { if p.parts[0] != q.parts[0] { Ord.cmp(p.parts[0], q.parts[0]) } else { Ord.cmp(p.parts[1], q.parts[1]) } }
+
+priv fn clip_clashes(s: Scene, contacts: Contacts, g: Ground, near: [Nearby], move known: Map<(u64, u64), bool>, mut purse: Purse, mut missed: Untested) -> Vec<Clash> {
+    let known = move known
+    let out: Vec<Clash> = []
+    let clips = s.model.clips.len()
+    if clips == 0 { return out }
+    // Whatever moves, parts that rest close by meet first.
+    let close = [n for n in near]
+    close.sort_by(by_room)
+    for k in 0..clips {
+        let c = s.model.clips[k]
+        // Each clip has an equal share of what the ones before it left.
+        let floor = purse.left - purse.left / (clips - k)
+        let tracks: Vec<Option<u64>> = [.None for _ in s.items]
+        for t in 0..c.tracks.len() { if c.tracks[t].target is .Part(i) { if tracks[i] is .None { tracks[i] = .Some(t) } } }
+        // The last part from the root down to each that the clip moves.
+        let moves: Vec<Option<u64>> = []
+        for i in 0..s.items.len() {
+            let above: Option<u64> = if s.model.parts[i].parent is .Some(p) { moves[p] } else { .None }
+            moves.push(if tracks[i] is .Some(_) { .Some(i) } else { above })
+        }
+        let pairs = [n.parts for n in close if moves[n.parts[0]] != moves[n.parts[1]] && !known.contains((n.parts[0], n.parts[1])) && !s.nested(n.parts[0], n.parts[1])]
+        if pairs.is_empty() { continue }
+        purse.pay((MOMENTS + 1) * s.items.len() / 16 + close.len() / 64)
+        let (times, poses): (Vec<f64>, Vec<Vec<kernel.Affine>>) = ([], [])
+        if purse.left > floor {
+            for m in 0..=MOMENTS { times.push(c.seconds * m.to_f64() / MOMENTS.to_f64()) }
+            poses = [clip_pose(s, c, tracks, t) for t in times]
+        }
+        let every = [i for i in 0..s.items.len()]
+        let hits = purse.spend(floor, pairs.len(), |_p: u64| -> u64 { (MOMENTS + 1) * 4 }, |p: u64| -> (Option<Clash>, u64) {
+            let pair = couple_of(s, contacts, g, pairs[p][0], pairs[p][1])
+            pair.route = every.clone()
+            let rest = place_of(s.world, pair.a, pair.b)
+            let out: Option<Clash> = .None
+            for m in 0..times.len() {
+                let place = place_in(s, mut pair, poses[m])
+                // Depth in a stretched space means nothing.
+                if std.f64.abs(place.matrix.determinant() - 1.0) > 1.0e-6 || alike(place, rest, 1.0e-9) { continue }
+                if deep_in(s, mut pair, poses[m], false) is .None { continue }
+                let .Some(d) = deep_in(s, mut pair, poses[m], true) else { continue }
+                out = .Some(clash_of(s, pair, poses[m], .During { clip: k, time: times[m] }, [], d.depth, d.at))
+                break
+            }
+            (out, pair.spent)
+        })
+        if hits.len() < pairs.len() {
+            missed.clips.push((k, pairs.len() - hits.len()))
+            if missed.example is .None { missed.example = .Some(pairs[hits.len()]) }
+        }
+        let found: Vec<Clash> = []
+        for h in hits { if h is .Some(x) { found.push(x.clone()) } }
+        found.sort_by(by_parts)
+        for h in found {
+            known.insert((h.parts[0], h.parts[1]), true)
+            out.push(h.clone())
+        }
+    }
+    out
+}
+/// Whether no number of two transforms differs by more.
+@deterministic
+priv fn alike(a: kernel.Affine, b: kernel.Affine, by: f64) -> bool {
+    let near = |p: DVec3, q: DVec3| -> bool { std.f64.abs(p.x - q.x) <= by && std.f64.abs(p.y - q.y) <= by && std.f64.abs(p.z - q.z) <= by }
+    near(a.matrix.x_axis, b.matrix.x_axis) && near(a.matrix.y_axis, b.matrix.y_axis) && near(a.matrix.z_axis, b.matrix.z_axis) && near(a.translation, b.translation)
+}

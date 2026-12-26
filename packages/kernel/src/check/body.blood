@@ -1,4 +1,4 @@
-/// A solid prepared for questions: how far, how deep. The tree is a plain median split over triangle
+/// A solid prepared for questions: how far, how deep, what does a ray hit. The tree is a plain median split over triangle
 /// bounds. The sign of a distance comes from angle weighted normals, after Baerentzen and Aanaes,
 /// "Signed Distance Computation Using the Angle Weighted Pseudonormal" (2005).
 namespace kernel.check
@@ -6,6 +6,10 @@ namespace kernel.check
 /// Triangles in one leaf.
 priv const LEAF: u64 = 4
 priv const NONE: u32 = 0xffff_ffff
+/// Shells that get their own sample points.
+priv const CORES: u64 = 64
+/// Facets meeting more sharply than this are a real corner, not a curve.
+priv const SMOOTH: f64 = 1.05
 
 @derive(Copy)
 pub struct Node {
@@ -16,6 +20,8 @@ pub struct Node {
     pub first: u64
     /// Zero for a branch.
     pub count: u64
+    /// The shell that owns everything below, or `NONE` for several.
+    pub shell: u32
 }
 /// Corners and normal of a triangle.
 @derive(Copy)
@@ -25,6 +31,7 @@ priv struct Facet {
 }
 
 pub struct Body {
+    pub points: Vec<DVec3>
     pub triangles: Vec<[u32; 3]>
     pub normals: Vec<DVec3>
     pub nodes: Vec<Node>
@@ -33,8 +40,21 @@ pub struct Body {
     faces: Vec<Facet>
     /// Separate connected shell of each triangle.
     pub shell: Vec<u32>
+    pub shells: u64
+    /// How far the true surface stands off each flat facet of a curve. Positive outside a convex
+    /// curve, negative in a bore.
+    pub sag: Vec<f64>
+    pub closed: bool
+    /// The triangle across each edge, `NONE` where there is none.
+    pub across: Vec<[u32; 3]>
+    /// One point inside each of the first shells, and one of its corners.
+    pub cores: Vec<DVec3>
+    pub heads: Vec<u32>
     corner_normals: Vec<DVec3>
     edge_normals: Vec<[DVec3; 3]>
+    /// Neighbouring points of each point, as ranges into `links`.
+    starts: Vec<u32>
+    links: Vec<u32>
 }
 
 /// The surface point nearest to a place.
@@ -62,35 +82,122 @@ priv struct Extent {
 pub fn Body.new(solid: kernel.Solid) -> Body {
     let n = solid.triangles.len()
     let b = Body {
-        triangles: solid.triangles.clone(), normals: [solid.normal(t) for t in 0..n], nodes: Vec.with_capacity(n)
-        order: [t.to_u32() for t in 0..n], faces: [], shell: Vec.filled(n, 0u32), corner_normals: [], edge_normals: []
+        points: solid.points.clone(), triangles: solid.triangles.clone(), normals: [solid.normal(t) for t in 0..n], nodes: Vec.with_capacity(n)
+        order: [t.to_u32() for t in 0..n], faces: [], shell: Vec.filled(n, 0u32), shells: 0, sag: Vec.filled(n, 0.0f64), closed: false
+        across: neighbours(solid), cores: [], heads: [], corner_normals: [], edge_normals: [], starts: [], links: []
     }
     let shells = solid.shells()
+    b.shells = shells.len()
     for i in 0..shells.len() { for t in shells[i] { b.shell[t.to_u64()] = i.to_u32() } }
+    b.closed = n > 0 && for t in b.across { if t[0] == NONE || t[1] == NONE || t[2] == NONE { break false } } else { true }
     b.add_normals(solid)
     if n > 0 {
         let boxes: Vec<Extent> = [Extent { low: low3(solid.corners(t)), high: high3(solid.corners(t)) } for t in 0..n]
         b.split(boxes, 0, n)
         b.faces = [Facet { corners: solid.corners(t.to_u64()), normal: b.normals[t.to_u64()] } for t in b.order]
+        b.mark_shells()
     }
+    b.link()
     b
 }
+/// One that holds nothing.
+pub fn Body.empty() -> Body { Body.new(kernel.Solid.empty()) }
+pub fn Body.is_empty(b: Body) -> bool { b.nodes.is_empty() }
+@inline @deterministic
+pub fn Body.corners(b: Body, t: u32) -> [DVec3; 3] {
+    let c = b.triangles[t.to_u64()]
+    [b.points[c[0].to_u64()], b.points[c[1].to_u64()], b.points[c[2].to_u64()]]
+}
+@deterministic
+pub fn Body.bounds(b: Body) -> Option<kernel.Bounds> {
+    if b.nodes.is_empty() { return .None }
+    let n = b.nodes[0]
+    .Some(kernel.Bounds { min: n.center - n.half, max: n.center + n.half })
+}
+/// How far the true surface stands off the facets at `p`, a point on triangle `t`, toward `way`. A drum
+/// lies on its side with its rim touching, but standing on its end it gains nothing.
+@deterministic
+pub fn Body.bulge(b: Body, t: u32, p: DVec3, way: DVec3) -> f64 {
+    let way = kernel.unit_or_zero(way)
+    let most = 0.0
+    let see = |most: f64, t: u32| -> f64 {
+        if t == NONE || !(DVec3.dot(b.normals[t.to_u64()], way) > 0.8) { most } else { kernel.max(b.sag[t.to_u64()], most) }
+    }
+    let beside = b.across[t.to_u64()]
+    match closest(p, b.corners(t)).feature {
+        .Face => {}
+        .Edge(k) => { most = see(most, beside[k]) }
+        .Corner(k) => {
+            most = see(most, beside[k])
+            most = see(most, beside[(k + 2) % 3])
+        }
+    }
+    see(most, t)
+}
+/// How far a facet edge cuts into the open space of a bore. Zero elsewhere.
+@deterministic
+pub fn Body.chord(b: Body, t: u32, edge: u64) -> f64 {
+    let own = kernel.min(b.sag[t.to_u64()], 0.0)
+    let other = b.across[t.to_u64()][edge]
+    if other == NONE { own } else { kernel.min(own, b.sag[other.to_u64()]) }
+}
+pub fn Body.neighbours(b: Body, point: u32) -> Vec<u32> { [b.links[i] for i in b.starts[point.to_u64()].to_u64()..b.starts[point.to_u64() + 1].to_u64()] }
+priv fn Body.link(mut b: Body) {
+    let pairs: Vec<u64> = Vec.with_capacity(b.triangles.len() * 6)
+    for t in b.triangles { for k in 0u64..3 {
+        let (p, q) = (t[k].to_u64(), t[(k + 1) % 3].to_u64())
+        pairs.push(p << 32 | q)
+        pairs.push(q << 32 | p)
+    } }
+    pairs.sort()
+    pairs.dedup()
+    b.starts = Vec.filled(b.points.len() + 1, 0u32)
+    for p in pairs { b.starts[(p >> 32) + 1] += 1 }
+    for i in 0..b.points.len() { b.starts[i + 1] += b.starts[i] }
+    b.links = [(p & 0xffff_ffff).to_u32() for p in pairs]
+}
+@deterministic
+priv fn Body.mark_shells(mut b: Body) {
+    let seen: u64 = 0
+    for t in 0..b.triangles.len() {
+        // Shells are numbered by their first triangle.
+        if b.shell[t].to_u64() != seen || seen >= CORES { continue }
+        seen += 1
+        b.heads.push(b.triangles[t][0])
+        let c = b.corners(t.to_u32())
+        let (from, inward) = (kernel.over(c[0] + c[1] + c[2], 3.0f64), -b.normals[t])
+        if b.ray(from, inward, 1.0e-9, kernel.INFINITY) is .Some(hit) { b.cores.push(from + inward * hit.distance * 0.5) }
+    }
+}
 
-/// The normals of corners and edges, from the triangles around them.
+/// The normals of corners and edges, from the triangles around them, and how far curves stand off.
 @deterministic
 priv fn Body.add_normals(mut b: Body, solid: kernel.Solid) {
     b.corner_normals = Vec.filled(solid.points.len(), DVec3.ZERO)
     b.edge_normals = Vec.with_capacity(b.triangles.len())
-    let across = neighbours(solid)
     for t in 0..b.triangles.len() {
         let (c, n) = (solid.corners(t), b.normals[t])
+        let owner = solid.owner[t]
+        let kind = solid.surfaces[owner.to_u64()].kind
         let edges: [DVec3; 3] = [n, n, n]
         for k in 0u64..3 {
             let (u, v) = (c[(k + 1) % 3] - c[k], c[(k + 2) % 3] - c[k])
-            let angle = pe_math.libm_atan2(DVec3.length(DVec3.cross(u, v)), DVec3.dot(u, v))
+            let angle = kernel.angle_of(DVec3.length(DVec3.cross(u, v)), DVec3.dot(u, v))
             let i = b.triangles[t][k].to_u64()
             b.corner_normals[i] = b.corner_normals[i] + n * angle
-            if across[t][k] != NONE { edges[k] = n + b.normals[across[t][k].to_u64()] }
+            if b.across[t][k] == NONE { continue }
+            let twin = b.across[t][k].to_u64()
+            let other = b.normals[twin]
+            edges[k] = n + other
+            if kind == .Flat || solid.owner[twin] != owner { continue }
+            let bend = DVec3.cross(n, other)
+            let turn = kernel.angle_of(DVec3.length(bend), DVec3.dot(n, other))
+            if turn > SMOOTH || turn < 1.0e-6 { continue }
+            // Facets of width w that turn by an angle a approximate an arc whose middle stands
+            // w / 2 * tan(a / 4) off the chord.
+            let sag = DVec3.length(kernel.reject_from(v, u)) * 0.5 * pe_math.libm_tan(turn * 0.25)
+            let signed = if DVec3.dot(bend, u) >= 0.0 { sag } else { -sag }
+            if std.f64.abs(signed) > std.f64.abs(b.sag[t]) { b.sag[t] = signed }
         }
         b.edge_normals.push(edges)
     }
@@ -112,7 +219,9 @@ priv fn Body.split(mut b: Body, boxes: Vec<Extent>, start: u64, end: u64) {
     let at = b.nodes.len()
     // Rounding must never leave a corner outside its own box.
     let half = (high - low) * 0.5 * (1.0 + 1.0e-12) + DVec3.new(1.0e-15, 1.0e-15, 1.0e-15)
-    b.nodes.push(Node { center: (low + high) * 0.5, half, first: start, count: end - start })
+    let shell = b.shell[b.order[start].to_u64()]
+    let one = for t in b.order[start..end] { if b.shell[t.to_u64()] != shell { break false } } else { true }
+    b.nodes.push(Node { center: (low + high) * 0.5, half, first: start, count: end - start, shell: if one { shell } else { NONE } })
     if end - start <= LEAF { return }
     let spread = far - near
     let axis: u64 = if spread.y > spread.x { if spread.z > spread.y { 2 } else { 1 } } else if spread.z > spread.x { 2 } else { 0 }
@@ -221,20 +330,63 @@ priv fn box_gap(a: Node, b: Node, place: kernel.Affine) -> f64 {
     DVec3.length(kernel.max3(kernel.abs3(place.point(b.center) - a.center) - a.half - half, DVec3.ZERO))
 }
 
+/// Where a ray meets a body.
+@derive(Copy)
+pub struct Struck {
+    pub distance: f64
+    pub triangle: u32
+}
+/// The first surface along a ray, at least `from` and at most `to` away.
+@deterministic
+pub fn Body.ray(b: Body, origin: DVec3, direction: DVec3, from: f64, to: f64) -> Option<Struck> {
+    if b.nodes.is_empty() { return .None }
+    let best = Struck { distance: to, triangle: NONE }
+    let (x, y, z) = (1.0f64 / direction.x, 1.0f64 / direction.y, 1.0f64 / direction.z)
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(i) {
+        let n = b.nodes[i]
+        let (p, q) = (n.center - n.half - origin, n.center + n.half - origin)
+        let (ax, ay, az) = (p.x * x, p.y * y, p.z * z)
+        let (bx, by, bz) = (q.x * x, q.y * y, q.z * z)
+        // A ray inside a slab face gives NaN, which min and max discard.
+        let enter = kernel.max(kernel.max(kernel.min(ax, bx), kernel.min(ay, by)), kernel.min(az, bz))
+        let leave = kernel.min(kernel.min(kernel.max(ax, bx), kernel.max(ay, by)), kernel.max(az, bz))
+        if enter > leave * (1.0 + 1.0e-12) + 1.0e-12 || leave < from || enter > best.distance { continue }
+        if n.count == 0 {
+            stack.push(n.first)
+            stack.push(i + 1)
+            continue
+        }
+        for slot in n.first..n.first + n.count {
+            if ray_hit(origin, direction, b.faces[slot].corners) is .Some(d) {
+                if d >= from && d < best.distance { best = Struck { distance: d, triangle: b.order[slot] } }
+            }
+        }
+    }
+    if best.triangle != NONE { .Some(best) } else { .None }
+}
+
 /// The smallest distance to another body, if it is under `limit`. `place` takes the other body's space
 /// to this one and must not scale.
 @deterministic
-pub fn Body.gap(a: Body, b: Body, place: kernel.Affine, limit: f64) -> Option<Gap> {
+pub fn Body.gap(a: Body, b: Body, place: kernel.Affine, limit: f64) -> Option<Gap> { approach(a, b, place, limit, false) }
+/// Whether another body is nearer than `limit`, which is quicker to say than how near.
+@deterministic
+pub fn Body.within(a: Body, b: Body, place: kernel.Affine, limit: f64) -> bool { approach(a, b, place, limit, true) is .Some(_) }
+/// The smallest gap under `limit`, or with `any` the first one found.
+@deterministic
+priv fn approach(a: Body, b: Body, place: kernel.Affine, limit: f64, any: bool) -> Option<Gap> {
     if a.nodes.is_empty() || b.nodes.is_empty() { return .None }
     let best: Option<Gap> = .None
     let bound = limit
+    let none = Facet { corners: [DVec3.ZERO, DVec3.ZERO, DVec3.ZERO], normal: DVec3.ZERO }
+    let moved: [Facet; 4] = [none, none, none, none]
     let stack: Vec<Pair> = [Pair { bound: box_gap(a.nodes[0], b.nodes[0], place), a: 0, b: 0 }]
     while (try stack.pop()).ok() is .Some(top) {
         if top.bound >= bound { continue }
         let (m, n) = (a.nodes[top.a], b.nodes[top.b])
         if m.count == 0 || n.count == 0 {
-            // Open the larger node, or the only one that is a branch.
-            let mine = n.count > 0 || m.count == 0 && kernel.max_element(m.half) >= kernel.max_element(n.half)
+            let mine = opens_first(m, n)
             let pair = |i: u64, j: u64| -> Pair { Pair { bound: box_gap(a.nodes[i], b.nodes[j], place), a: i, b: j } }
             let one = if mine { pair(m.first, top.b) } else { pair(top.a, n.first) }
             let two = if mine { pair(top.a + 1, top.b) } else { pair(top.a, top.b + 1) }
@@ -242,23 +394,81 @@ pub fn Body.gap(a: Body, b: Body, place: kernel.Affine, limit: f64) -> Option<Ga
             stack.push(if one.bound < two.bound { one } else { two })
             continue
         }
+        for j in 0..n.count {
+            let g = b.faces[n.first + j]
+            moved[j] = Facet { corners: [place.point(g.corners[0]), place.point(g.corners[1]), place.point(g.corners[2])], normal: place.matrix.vec(g.normal) }
+        }
         for i in m.first..m.first + m.count {
-            for j in n.first..n.first + n.count {
-                let (f, g) = (a.faces[i], b.faces[j])
-                let corners: [DVec3; 3] = [place.point(g.corners[0]), place.point(g.corners[1]), place.point(g.corners[2])]
-                let normal = place.matrix.vec(g.normal)
+            let f = a.faces[i]
+            for j in 0..n.count {
+                let g = moved[j]
                 // Most pairs are ruled out for much less than it costs to measure them.
-                if apart(f.corners, corners, f.normal, normal) > bound { continue }
-                let span = between(f.corners, corners, f.normal, normal)
+                if apart(f.corners, g.corners, f.normal, g.normal) > bound { continue }
+                let span = between(f.corners, g.corners, f.normal, g.normal)
                 if span.distance < bound {
                     bound = span.distance
-                    best = .Some(Gap { span, triangles: [a.order[i], b.order[j]] })
+                    best = .Some(Gap { span, triangles: [a.order[i], b.order[n.first + j]] })
+                    if any { return best }
                 }
             }
         }
         if bound <= 0.0 { break }
     }
     best
+}
+/// Whether to open the first of two nodes: the larger one, or the only one that is a branch.
+@deterministic
+priv fn opens_first(m: Node, n: Node) -> bool { n.count > 0 || m.count == 0 && kernel.max_element(m.half) >= kernel.max_element(n.half) }
+
+/// How far two boxes are from each other on each axis, below 0 where they overlap.
+@deterministic
+priv fn box_slack(a: Node, b: Node, place: kernel.Affine) -> DVec3 {
+    let m = place.matrix
+    let half = kernel.Mat3.from_cols(kernel.abs3(m.x_axis), kernel.abs3(m.y_axis), kernel.abs3(m.z_axis)).vec(b.half)
+    kernel.abs3(place.point(b.center) - a.center) - a.half - half
+}
+/// The triangles that may reach into a box after `place`, in order.
+@deterministic
+pub fn Body.reaching(b: Body, place: kernel.Affine, into: kernel.Bounds) -> Vec<u32> {
+    let own = Node { center: into.center(), half: into.size() * 0.5, first: 0, count: 0, shell: 0 }
+    let found: Vec<u32> = []
+    let stack: Vec<u64> = if b.nodes.is_empty() { [] } else { [0] }
+    while (try stack.pop()).ok() is .Some(i) {
+        let n = b.nodes[i]
+        if !(kernel.max_element(box_slack(own, n, place)) <= 1.0e-9) { continue }
+        if n.count > 0 { for slot in n.first..n.first + n.count { found.push(b.order[slot]) } } else {
+            stack.push(n.first)
+            stack.push(i + 1)
+        }
+    }
+    found.sort()
+    found
+}
+/// A walk over the pairs of nodes of two bodies whose boxes come within `reach` of each other.
+pub struct Walk {
+    place: kernel.Affine
+    reach: f64
+    open: Vec<[u64; 2]>
+}
+pub fn Walk.new(a: Body, b: Body, place: kernel.Affine, reach: f64) -> Walk { Walk { place, reach, open: if a.nodes.is_empty() || b.nodes.is_empty() { [] } else { [[0, 0]] } } }
+/// The next pair. Look at its triangles if both are leaves. Otherwise `open` it, or leave it out.
+@deterministic
+pub fn Walk.next(mut w: Walk, a: Body, b: Body) -> Option<[u64; 2]> {
+    while (try w.open.pop()).ok() is .Some(p) {
+        if kernel.max_element(box_slack(a.nodes[p[0]], b.nodes[p[1]], w.place)) <= w.reach { return .Some(p) }
+    }
+    .None
+}
+@deterministic
+pub fn Walk.enter(mut w: Walk, a: Body, b: Body, p: [u64; 2]) {
+    let (m, n) = (a.nodes[p[0]], b.nodes[p[1]])
+    if opens_first(m, n) {
+        w.open.push([m.first, p[1]])
+        w.open.push([p[0] + 1, p[1]])
+    } else {
+        w.open.push([p[0], n.first])
+        w.open.push([p[0], p[1] + 1])
+    }
 }
 
 /// The triangle across each edge, or none at a hole or where more than two triangles meet.

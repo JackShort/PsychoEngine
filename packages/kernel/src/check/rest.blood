@@ -1,0 +1,263 @@
+/// Findings about parts at rest.
+namespace kernel.check
+
+/// Loose places of one part that are told by size and place.
+priv const TOLD: u64 = 4
+
+pub fn rest_findings(s: Scene, contacts: Contacts) -> Vec<Finding> {
+    let out = floating(s, contacts.islands)
+    for f in loose_pieces(s, contacts.islands) { out.push(f.clone()) }
+    for f in overlaps(s, contacts) { out.push(f.clone()) }
+    let told: Vec<str> = []
+    for f in uneven(s, contacts) {
+        for p in f.parts { told.push(p.clone()) }
+        out.push(f.clone())
+    }
+    for f in near_misses(s, contacts, told) { out.push(f.clone()) }
+    for f in flicker(s, contacts) { out.push(f.clone()) }
+    for f in unseen(s, contacts) { out.push(f.clone()) }
+    out
+}
+priv fn family_of(s: Scene, i: u64) -> str { stem(s.model.parts[i].name) }
+
+priv fn floating(s: Scene, islands: [Island]) -> Vec<Finding> {
+    let whole = [i.clone() for i in islands if !i.parts.is_empty()]
+    let keys = ["${family_of(s, i.parts[0])}\n${i.parts.len()}\n${if i.nearest is .Some(n) { family_of(s, n.0) } else { "\n" }}" for i in whole]
+    let out: Vec<Finding> = []
+    for group in families(keys) {
+        let lead = whole[group[0]]
+        let who = [s.name(whole[k].parts[0]) for k in group]
+        let all: Vec<str> = []
+        for k in group { for p in whole[k].parts { all.push(s.name(p)) } }
+        let verb = if who.len() == 1 { "floats" } else { "float" }
+        let message = "${names(who)} $verb."
+        if lead.parts.len() > 1 {
+            let more = [s.name(lead.parts[i]) for i in 1..lead.parts.len()]
+            let held = if who.len() == 1 { names(more) } else { count(more.len(), "attached part") }
+            message = "${names(who)} $verb together with $held."
+        }
+        let .Some((other, gap)) = lead.nearest else {
+            out.push(Finding.new(Level.Problem, "floating_part", message).with_fix("Attach it to another part.").about(all).placed(.Some(lead.at)))
+            continue
+        }
+        let (gaps, nearest): (Vec<f64>, Vec<str>) = ([], [])
+        let step = gap.to - gap.from
+        let same = true
+        for k in group {
+            let .Some((o, g)) = whole[k].nearest else { same = false; continue }
+            gaps.push(g.distance)
+            nearest.push(s.name(o))
+            if !(DVec3.length(g.to - g.from - step) < 2.0e-4) { same = false }
+        }
+        nearest.sort()
+        nearest.dedup()
+        message.push(" The nearest other part is ${names(nearest)}, ${between_lengths(gaps)} away.")
+        let it = if who.len() > 1 && same { "each of them" } else { "`${who[0]}`" }
+        let to = s.name(other)
+        for n in nearest { all.push(n.clone()) }
+        out.push(Finding.new(Level.Problem, "floating_part", message)
+            .with_fix("Move $it by ${spot(step)} to touch `$to`, or snap it there. If the gap is meant, add `$to` to its `touches`.")
+            .about(all).placed(.Some((gap.from + gap.to) * 0.5)))
+    }
+    out
+}
+
+/// What a cut leaves behind is tiny or as thin as paper. A nut is neither.
+priv fn is_crumb(i: Island) -> bool { i.share < 1.0e-3 && (kernel.max_element(i.size) < 4.0e-3 || kernel.min_element(i.size) < 3.0e-4) }
+/// Pieces inside one part that hold to nothing.
+priv fn loose_pieces(s: Scene, islands: [Island]) -> Vec<Finding> {
+    let list = [i.clone() for i in islands if i.parts.is_empty() && !i.pieces.is_empty()]
+    let out: Vec<Finding> = []
+    for group in families(["${i.pieces[0].0}" for i in list]) {
+        let family = [list[k].clone() for k in group]
+        family.sort_by { a, b => unwrap.f64_total_cmp(DVec3.length(b.size), DVec3.length(a.size)) }
+        let part = family[0].pieces[0].0
+        let name = s.name(part)
+        let n = 0u64
+        for i in family { n += i.pieces[0].1 }
+        let message = "$n of the ${s.shells(part)} separate pieces in `$name` ${if n == 1 { "is" } else { "are" }} not joined to anything."
+        let gap = family[0].nearest
+        if gap is .Some((o, g)) { message.push(" The gap to ${if o == part { "the rest of it" } else { "`${s.name(o)}`" }} is ${length(g.distance)}.") }
+        // Which they are, or one is fixed only to meet the next.
+        let first = ["${told_size(family[i].size)} at ${spot(family[i].at)}" for i in 0..std.num.min(family.len(), TOLD)]
+        let more = if family.len() > TOLD { ", and ${family.len() - TOLD} smaller" } else { "" }
+        message.push(" Loose: ${std.text.join(first, ", ")}$more.")
+        let crumbs = for i in family { if !is_crumb(i) { break false } } else { true }
+        let fix = if crumbs { "They look like crumbs left by a cut. Make the tool a little larger so it removes them." }
+            else if gap is .Some((o, g)) { "Move ${if n == 1 { "it" } else { "one of them" }} by ${spot(g.to - g.from)} so that it reaches into ${if o == part { "the rest" } else { "`${s.name(o)}`" }}." }
+            else { "Move ${if n == 1 { "it" } else { "each" }} until it reaches into the rest." }
+        out.push(Finding.new(Level.Warning, "loose_pieces", message).with_fix(fix).about([name]).placed(.Some(family[0].at)))
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Meeting {
+    small: u64
+    large: u64
+    overlap: Overlap
+    level: Level
+}
+priv fn overlaps(s: Scene, contacts: Contacts) -> Vec<Finding> {
+    let (sunk, rest): (Vec<Meeting>, Vec<Meeting>) = ([], [])
+    for pair in contacts.pairs {
+        let (a, b) = (pair.parts[0], pair.parts[1])
+        let .Some(o) = pair.overlap else { continue }
+        if s.intended(a, b) { continue }
+        let (small, large) = if volume_of_part(s, a) < volume_of_part(s, b) { (a, b) } else { (b, a) }
+        let shared = (o.volume ?? 0.0) / kernel.max(volume_of_part(s, small), 1.0e-300)
+        // Sinking a fixed part a little into its neighbour is ordinary practice.
+        let level = if !s.rigid(a, b) { if is_pinned(s, a, b, o.at) { Level.Warning } else { Level.Problem } }
+            else if shared < 0.3 && o.depth < thinnest(s, small) { Level.Note } else { Level.Warning }
+        let row = Meeting { small, large, overlap: o, level }
+        if level == .Note { sunk.push(row) } else { rest.push(row) }
+    }
+    let key = |r: Meeting| -> str { "${rank_of(r.level)}\n${family_of(s, r.small)}\n${r.large}" }
+    let groups: Vec<Vec<Meeting>> = [[rest[k] for k in g] for g in families([key(r) for r in rest])]
+    // One line for every fixed part that is merely sunk in.
+    if sunk.len() > 3 { groups.push(sunk) } else { for g in families([key(r) for r in sunk]) { groups.push([sunk[k] for k in g]) } }
+    let out: Vec<Finding> = []
+    for family in groups {
+        let worst = family[0]
+        for r in family { if r.overlap.depth >= worst.overlap.depth { worst = r } }
+        let who = once([s.name(r.small) for r in family])
+        let into = once([s.name(r.large) for r in family])
+        let (total, sizes, sound) = (0.0f64, 0.0f64, true)
+        for r in family {
+            if r.overlap.volume is .Some(v) { total += v } else { sound = false }
+            sizes += volume_of_part(s, r.small)
+        }
+        let (reach, share) = if who.len() == 1 { ("reaches", "shares") } else { ("reach", "share") }
+        let message = "${names(who)} $reach ${between_lengths([r.overlap.depth for r in family])} into ${names(into)}"
+        if sound && total > 0.0 {
+            message.push(" and $share ${told_volume(total)}")
+            if total / kernel.max(sizes, 1.0e-300) > 0.95 { message.push(", all of it") }
+        }
+        let (a, b) = (s.name(worst.small), s.name(worst.large))
+        let fix = if worst.level == .Note { "Nothing to do if it is meant to sink in. Add `$b` to its `touches` to say so." }
+            else { "Move `$a` out or cut its shape from `$b`. If they are meant to overlap, add `$b` to the `touches` of `$a`." }
+        out.push(Finding.new(worst.level, "parts_overlap", "$message.").with_fix(fix).about(who).about(into).placed(.Some(worst.overlap.at)))
+    }
+    out
+}
+/// One joint apart and overlapping at its axis, as a hinge pin does.
+@deterministic
+priv fn is_pinned(s: Scene, a: u64, b: u64, at: DVec3) -> bool {
+    let between = s.between(a, b)
+    if between.len() != 1 { return false }
+    let j = between[0]
+    let .Some(joint) = s.model.parts[j].joint else { return false }
+    joint.kind != .Slider && DVec3.length(kernel.reject_from(s.world[j].inverse().point(at), joint.axis)) < s.items[j].diagonal * 0.15
+}
+priv fn afloat(contacts: Contacts) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in contacts.islands { for p in i.parts { out.push(p) } }
+    out
+}
+
+/// Members of a family that miss what their siblings touch.
+priv fn uneven(s: Scene, contacts: Contacts) -> Vec<Finding> {
+    let loose = afloat(contacts)
+    let solid = s.solid()
+    let out: Vec<Finding> = []
+    for group in families([family_of(s, i) for i in solid]) {
+        if group.len() < 3 { continue }
+        let family = [solid[k] for k in group]
+        for other in solid {
+            if family.contains(other) { continue }
+            let on = [i for i in family if contacts.touching(s, i, other)]
+            let off = [i for i in family if !on.contains(i)]
+            if on.len() < 2 || off.is_empty() || off.len() * 2 > on.len() { continue }
+            let (who, gaps): (Vec<str>, Vec<f64>) = ([], [])
+            let first: Option<(DVec3, DVec3)> = .None
+            for i in off {
+                if loose.contains(i) || s.intended(i, other) { continue }
+                let .Some((distance, g)) = space(s.bodies[s.items[i].body], s.bodies[s.items[other].body], place_of(s.world, i, other), s.size * 0.05) else { continue }
+                if !(distance > s.touch) { continue }
+                if first is .None { first = .Some((s.world[i].point(g.span.from), s.world[i].point(g.span.to))) }
+                who.push(s.name(i))
+                gaps.push(distance)
+            }
+            let .Some((from, to)) = first else { continue }
+            let what = s.name(other)
+            out.push(Finding.new(Level.Warning, "uneven_contact",
+                "${names(who)} ${if who.len() == 1 { "misses" } else { "miss" }} `$what` by ${between_lengths(gaps)}, but ${names([s.name(i) for i in on])} touch it.")
+                .with_fix("Move it by ${spot(to - from)} or make it as long as its siblings.")
+                .about(who).about([what]).placed(.Some((from + to) * 0.5)))
+        }
+    }
+    out
+}
+
+/// Gaps too small to be meant between parts that never move apart.
+priv fn near_misses(s: Scene, contacts: Contacts, told: Vec<str>) -> Vec<Finding> {
+    let loose = afloat(contacts)
+    let near: Vec<([u64; 2], Space)> = []
+    for c in contacts.pairs {
+        let (a, b) = (c.parts[0], c.parts[1])
+        let .Some(gap) = c.gap else { continue }
+        if c.overlap is .Some(_) { continue }
+        let limit = kernel.clamp(kernel.min(s.items[a].diagonal, s.items[b].diagonal) * 5.0e-3, 2.0e-4, 2.0e-3)
+        if !(gap.distance > s.touch && gap.distance <= limit && gap.facing) || !s.rigid(a, b) || family_of(s, a) == family_of(s, b) { continue }
+        if told.contains(s.name(a)) && told.contains(s.name(b)) || s.intended(a, b) || loose.contains(a) || loose.contains(b) { continue }
+        near.push((c.parts, gap))
+    }
+    let out: Vec<Finding> = []
+    for group in families(["${family_of(s, n.0[0])}\n${family_of(s, n.0[1])}" for n in near]) {
+        let (pair, gap) = near[group[0]]
+        let (a, b) = (s.name(pair[0]), s.name(pair[1]))
+        let gaps = between_lengths([near[k].1.distance for k in group])
+        let message = if group.len() == 1 { "`$a` and `$b` almost touch. The gap is $gaps." } else { "${group.len()} pairs such as `$a` and `$b` almost touch. The gaps are $gaps." }
+        let who: Vec<str> = []
+        for k in group { for i in near[k].0 { who.push(s.name(i)) } }
+        out.push(Finding.new(Level.Warning, "near_miss", message)
+            .with_fix("Move `$b` by ${spot(gap.from - gap.to)} to close it, or widen it to at least 3 mm if it is meant to show.")
+            .about(who).placed(.Some((gap.from + gap.to) * 0.5)))
+    }
+    out
+}
+
+priv fn flicker(s: Scene, contacts: Contacts) -> Vec<Finding> {
+    // An overlap that is already reported covers its own faces.
+    let all = [f for f in flush_faces(s) if contacts.depth(f.parts[0], f.parts[1]) == 0.0 || s.intended(f.parts[0], f.parts[1])]
+    let out: Vec<Finding> = []
+    for group in families(["${f.same}\n${family_of(s, f.parts[0])}\n${family_of(s, f.parts[1])}" for f in all]) {
+        let worst = all[group[0]]
+        let total = 0.0
+        let who: Vec<str> = []
+        for k in group {
+            if all[k].area >= worst.area { worst = all[k] }
+            total += all[k].area
+            for i in all[k].parts { who.push(s.name(i)) }
+        }
+        let (a, b) = (s.name(worst.parts[0]), s.name(worst.parts[1]))
+        let more = if group.len() == 1 { "" } else { " So do ${count(group.len() - 1, "other pair")} like them." }
+        let kind = if worst.same { " They share a material, so it shows only once they have textures." } else { "" }
+        let n = kernel.abs3(worst.normal)
+        let axis = if n.x >= n.y && n.x >= n.z { "x" } else if n.y >= n.z { "y" } else { "z" }
+        out.push(Finding.new(if worst.same { Level.Note } else { Level.Warning }, "flickering_faces", "`$a` and `$b` have ${told_area(total)} of faces in the same plane, which will flicker.$more$kind")
+            .with_fix("Move or resize `$b` by 1 mm along $axis, or cut one part from the other.")
+            .about(who).placed(.Some(worst.at)))
+    }
+    out
+}
+
+priv fn unseen(s: Scene, contacts: Contacts) -> Vec<Finding> {
+    // Fully inside one other part is more likely a mistake than a filling.
+    let inside = |i: u64| -> bool {
+        let least = volume_of_part(s, i) * 0.95
+        for c in contacts.pairs { if c.has(i) { if c.overlap is .Some(o) { if o.volume is .Some(v) { if v > least { return true } } } } }
+        false
+    }
+    let (sunk, covered): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in hidden_parts(s) { if inside(i) { sunk.push(i) } else { covered.push(i) } }
+    let out: Vec<Finding> = []
+    if !sunk.is_empty() { out.push(hidden_finding(s, sunk, Level.Warning, "inside another part, where nothing of it shows", "Move it out, or drop it.")) }
+    if !covered.is_empty() { out.push(hidden_finding(s, covered, Level.Note, "enclosed by other parts and cannot be seen from outside", "Drop it to save triangles, unless an opening will show it.")) }
+    out
+}
+priv fn hidden_finding(s: Scene, list: [u64], level: Level, message: str, fix: str) -> Finding {
+    let who = [s.name(i) for i in list]
+    let at: Option<DVec3> = if s.items[list[0]].bounds is .Some(b) { .Some(b.center()) } else { .None }
+    Finding.new(level, "hidden_part", "${names(who)} ${if who.len() == 1 { "is" } else { "are" }} $message.").with_fix(fix).about(who).placed(at)
+}

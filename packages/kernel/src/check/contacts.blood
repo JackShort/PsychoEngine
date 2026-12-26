@@ -1,0 +1,93 @@
+/// How parts meet when nothing moves: what holds together, what overlaps and what almost touches.
+namespace kernel.check
+
+/// The widest clearance that still counts as a joint holding its part.
+pub const CLEARANCE: f64 = 0.01
+
+@derive(Copy)
+pub struct Space {
+    /// Between the true surfaces, so a faceted roller still rests on its table.
+    pub distance: f64
+    /// In model space.
+    pub from: DVec3
+    pub to: DVec3
+    /// The surfaces look at each other across the gap.
+    pub facing: bool
+}
+@derive(Copy)
+pub struct Overlap {
+    pub depth: f64
+    pub at: DVec3
+    /// None when the solids are too damaged to intersect.
+    pub volume: Option<f64>
+}
+/// Two parts whose boxes come close, measured at rest.
+@derive(Copy)
+pub struct Contact {
+    /// Lower index first.
+    pub parts: [u64; 2]
+    pub gap: Option<Space>
+    pub overlap: Option<Overlap>
+}
+pub fn Contact.has(c: Contact, part: u64) -> bool { c.parts[0] == part || c.parts[1] == part }
+pub fn Contact.touching(c: Contact, s: Scene) -> bool { c.overlap is .Some(_) || c.within(s.touch) }
+/// Whether the gap is no wider than that.
+pub fn Contact.within(c: Contact, most: f64) -> bool { if c.gap is .Some(g) { g.distance <= most } else { false } }
+
+pub struct Contacts {
+    pub pairs: Vec<Contact>
+    /// Pieces that hold to nothing that stands on the ground.
+    pub islands: Vec<Island>
+}
+pub fn Contacts.pair(c: Contacts, a: u64, b: u64) -> Option<Contact> {
+    let (low, high) = (std.num.min(a, b), std.num.max(a, b))
+    let i = std.slice.partition_point(c.pairs, |p: Contact| -> bool { p.parts[0] < low || p.parts[0] == low && p.parts[1] < high })
+    if i < c.pairs.len() && c.pairs[i].parts == [low, high] { .Some(c.pairs[i]) } else { .None }
+}
+/// How deep two parts already are in each other.
+pub fn Contacts.depth(c: Contacts, a: u64, b: u64) -> f64 { if c.pair(a, b) is .Some(p) { if p.overlap is .Some(o) { return o.depth } }; 0.0 }
+pub fn Contacts.touching(c: Contacts, s: Scene, a: u64, b: u64) -> bool { if c.pair(a, b) is .Some(p) { p.touching(s) } else { false } }
+
+/// Overlap shallower than this is contact.
+@deterministic
+pub fn slack_of(s: Scene, a: u64, b: u64) -> f64 { kernel.max(kernel.clamp(kernel.min(s.items[a].diagonal, s.items[b].diagonal) * 5.0e-4, 5.0e-5, 1.0e-3), s.touch) }
+
+pub fn contacts_of(s: Scene) -> Contacts {
+    let close = s.close(CLEARANCE)
+    let pairs = each(close.len(), 1, |i: u64| -> Contact { meet(s, close[i][0], close[i][1]) })
+    let islands = islands_of(s, pairs)
+    Contacts { pairs, islands }
+}
+
+/// Distance between two bodies' true surfaces. `place` takes `b` to `a`.
+@deterministic
+pub fn space(a: Body, b: Body, place: kernel.Affine, limit: f64) -> Option<(f64, Gap)> {
+    let .Some(gap) = a.gap(b, place, limit) else { return .None }
+    let way = gap.span.to - gap.span.from
+    let back = place.inverse()
+    let bulge = a.bulge(gap.triangles[0], gap.span.from, way) + b.bulge(gap.triangles[1], back.point(gap.span.to), back.vector(-way))
+    .Some((kernel.max(gap.span.distance - bulge, 0.0), gap))
+}
+
+priv fn meet(s: Scene, a: u64, b: u64) -> Contact {
+    let slack = slack_of(s, a, b)
+    let p = s.bodies[s.items[a].body]
+    let q = s.bodies[s.items[b].body]
+    let place = place_of(s.world, a, b)
+    let up = s.world[a]
+    let gap: Option<Space> = if space(p, q, place, CLEARANCE) is .Some((distance, g)) {
+        let facing = DVec3.dot(p.normals[g.triangles[0].to_u64()], place.matrix.vec(q.normals[g.triangles[1].to_u64()])) < -0.9
+        .Some(Space { distance, from: up.point(g.span.from), to: up.point(g.span.to), facing })
+    } else { .None }
+    let boxes = if s.items[a].bounds is .Some(x) { if s.items[b].bounds is .Some(y) { boxes_apart(x, y) < -slack } else { false } } else { false }
+    // An open mesh has no inside to be in.
+    let overlap: Option<Overlap> = .None
+    if boxes && p.closed && q.closed {
+        if depth_of(p, q, place, Ask { slack, enough: kernel.INFINITY, thorough: true }, Rub.none()) is .Some(d) {
+            let other = s.model.parts[b].solid.clone()
+            if place != kernel.Affine.IDENTITY { other.transform(place) }
+            overlap = .Some(Overlap { depth: d.depth, at: up.point(d.at), volume: (try kernel.csg.overlap_volume(s.model.parts[a].solid, other)).ok() })
+        }
+    }
+    Contact { parts: [a, b], gap, overlap }
+}

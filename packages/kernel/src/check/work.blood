@@ -1,0 +1,67 @@
+/// How much a check may spend on motion, and on what first.
+///
+/// The pairs of joints between two parts of a long chain grow with the fourth power of its length, so
+/// not every pose can be tried. Work is counted in looks at one pair of plain parts in one pose. Time
+/// is never read, and results count in the order of the tasks, so a machine's speed and its number of
+/// threads change nothing.
+namespace kernel.check
+
+/// What one check may spend. All of the example recipes stay far below it.
+pub const BUDGET: u64 = 3000000
+
+pub struct Purse {
+    pub left: u64
+    /// How far tasks that run side by side may overdraw it, at their worst.
+    slack: u64
+}
+pub fn Purse.new(budget: u64) -> Purse { Purse { left: budget, slack: budget / 8 } }
+pub fn Purse.pay(mut p: Purse, work: u64) { p.left = p.left.saturating_sub(work) }
+/// Do tasks in order until no more than `floor` is left, and return what was done. `most` is the most
+/// a task can cost. `of` says what it did.
+pub fn Purse.spend<R>(mut p: Purse, floor: u64, tasks: u64, most: u64 -> u64, of: u64 -> (R, u64)) -> Vec<R> {
+    let out: Vec<R> = []
+    while out.len() < tasks && p.left > floor {
+        let from = out.len()
+        let room = p.left - floor + p.slack
+        let n: u64 = 0
+        while from + n < tasks {
+            let cost = most(from + n)
+            if cost > room { break }
+            room -= cost
+            n += 1
+        }
+        for done in move each(std.num.max(n, 1u64), 1, |k: u64| -> (R, u64) { of(from + k) }) {
+            let (result, work) = move done
+            p.pay(work)
+            out.push(move result)
+        }
+    }
+    out
+}
+
+/// What the budget did not reach, in pairs of parts.
+pub struct Untested {
+    /// Pairs that joints can bring together.
+    pub pairs: u64
+    /// Those not tried through the range of every single joint, with every two joints, and with all
+    /// joints moving.
+    pub one: u64
+    pub two: u64
+    pub all: u64
+    /// Clips, with the pairs not followed through each.
+    pub clips: Vec<(u64, u64)>
+    /// The likeliest pair that was left out.
+    pub example: Option<[u64; 2]>
+}
+
+test "a purse pays for tasks in order and stops" {
+    let purse = Purse.new(1000)
+    // Far cheaper than feared, so all of the money is used in the end.
+    let done = purse.spend(400, 1000, |_t: u64| -> u64 { 100 }, |t: u64| -> (u64, u64) { (t, 2) })
+    assert done == [i for i in 0..done.len()]
+    assert done.len() >= 300 && done.len() <= 362
+    assert purse.left <= 400
+    assert purse.spend(400, 1000, |_t: u64| -> u64 { 1 }, |t: u64| -> (u64, u64) { (t, 1) }).is_empty()
+    let other = Purse.new(1000)
+    assert other.spend(0, 50, |_t: u64| -> u64 { 1 }, |t: u64| -> (u64, u64) { (t, 1) }).len() == 50
+}

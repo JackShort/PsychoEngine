@@ -1,0 +1,123 @@
+/// Whether a jointed model can be placed. A game shows its bodies one by one out of a single mesh, which
+/// has room for so many pieces. Also bones that move nothing, and skin that no bone reaches: in a still
+/// picture both look fine, and the first clip shows them.
+namespace kernel.check
+
+/// Pieces that a placed model with joints can have: one for each material of each body.
+pub const PIECES: u64 = 32
+/// A bone below this share everywhere does not visibly move anything.
+priv const FELT: f32 = 0.05f32
+/// Fewer loose points than this share of a part are not worth a word.
+priv const FEW: f64 = 0.01
+
+/// One line of the recipe with the parts that it makes, and the materials of each.
+priv struct Line {
+    /// One more than the line, or 0 for none.
+    at: u64
+    parts: Vec<(u64, u64)>
+}
+priv fn Line.spare(l: Line) -> u64 {
+    let sum = 0u64
+    for p in l.parts { sum += p.1.saturating_sub(1) }
+    sum
+}
+pub fn piece_finding(model: kernel.Model, doc: recipe.Doc) -> Option<Finding> {
+    let of = model.bodies()
+    let bodies = 0u64
+    for b in of { bodies = std.num.max(bodies, b + 1) }
+    if bodies < 2 { return .None }
+    // Fixed parts are joined to the part that carries them, unless a clip or a skeleton moves them.
+    let lead = [for i in 0..of.len() { if of[i] == b { break i } } else { b } for b in 0..bodies]
+    let apart = model.skeleton is .Some(_)
+    for c in model.clips { for t in c.tracks { if t.target is .Part(i) { if lead[of[i]] != i { apart = true } } } }
+    // The materials of each, 0 for none.
+    let used: Vec<Vec<u64>> = [[] for _ in 0..(if apart { of.len() } else { bodies })]
+    let known = [false for _ in used]
+    for i in 0..of.len() {
+        let p = model.parts[i]
+        // All further pieces of a part that stretches share those of the second.
+        if p.reach is .Some(r) { if r.run is .Some(run) { if run.piece > 1 { continue } } }
+        let k = if apart { i } else { of[i] }
+        known[k] = true
+        for x in p.paints() {
+            let m = if x is .Some(m) { m.to_u64() + 1 } else { 0u64 }
+            if !used[k].contains(m) { used[k].push(m) }
+        }
+    }
+    let total = 0u64
+    for k in 0..used.len() { if known[k] { total += std.num.max(used[k].len(), 1u64) } }
+    if total <= PIECES { return .None }
+    // The line of the recipe with the most to give. One in a loop makes many.
+    let line_of = |i: u64| -> u64 {
+        for p in doc.parts {
+            if p.name != model.parts[i].name { continue }
+            if p.node.to_u64() < doc.nodes.len() { if doc.nodes[p.node.to_u64()].line is .Some(l) { return l.to_u64() + 1 } }
+            break
+        }
+        0
+    }
+    let lines: Vec<Line> = []
+    for k in 0..used.len() {
+        if !known[k] { continue }
+        let first = if apart { k } else { lead[k] }
+        if !apart && model.parts[first].joint is .None && model.parts[first].reach is .None { continue }
+        let at = line_of(first)
+        let old: Option<u64> = for i in 0..lines.len() { if lines[i].at == at { break .Some(i) } } else { .None }
+        if old is .Some(i) { lines[i].parts.push((first, used[k].len())) } else { lines.push(Line { at, parts: [(first, used[k].len())] }) }
+    }
+    if lines.is_empty() { return .None }
+    let best = 0u64
+    for i in 1..lines.len() {
+        let (own, old) = (lines[i].spare(), lines[best].spare())
+        if own > old || own == old && lines[i].at < lines[best].at { best = i }
+    }
+    let worst = lines[best]
+    let list = [model.parts[p.0].name.clone() for p in worst.parts]
+    let (most, sum) = (0u64, 0u64)
+    for p in worst.parts { most = std.num.max(most, p.1); sum += p.1 }
+    let one = list.len() == 1
+    let at = if worst.at > 0 { "Line ${worst.at - 1}: " } else { "" }
+    let message = "$at${names(list)} ${if one { "makes" } else { "make" }} $sum of the model's $total pieces, and a model with joints can only be placed with $PIECES. Each material of each moving part is a piece. Parts that do not move share theirs."
+    let above = total - PIECES
+    let fix = if worst.spare() >= above && most > 1 {
+        let left = std.num.max(most.saturating_sub((above + list.len() - 1) / list.len()), 1u64)
+        "Paint ${if one { "it" } else { "each" }} with $left instead of $most materials${if one { "" } else { " here" }}."
+    } else { "Save $above pieces: use fewer materials on moving parts, and drop joints that nobody will use." }
+    .Some(Finding.new(Level.Warning, "too_many_pieces", message).with_fix(fix).about(list))
+}
+
+pub fn rig_findings(model: kernel.Model) -> Vec<Finding> {
+    let .Some(s) = model.skeleton else { return [] }
+    let most = [0.0f32 for _ in s.bones]
+    let weights = s.weights.entries_cloned()
+    for w in weights { for point in w.1 { for (bone, share) in point { if share > most[bone.to_u64()] { most[bone.to_u64()] = share } } } }
+    let out: Vec<Finding> = []
+    // A bone whose children do the work is a joint on purpose, such as a root.
+    let idle = [b for b in 0..most.len() if most[b] < FELT && !for c in s.bones { if c.parent == .Some(b) { break true } } else { false }]
+    if !idle.is_empty() {
+        let first = s.bones[idle[0]]
+        let one = idle.len() == 1
+        out.push(Finding.new(Level.Warning, "idle_bone", "${if one { "Bone" } else { "Bones" }} ${names([s.bones[b].name.clone() for b in idle])} ${if one { "moves" } else { "move" }} no part of the skin.")
+            .with_fix("Put `${first.name}` inside the shape it should bend, raise its `radius`, or remove it.").placed(.Some((first.head + first.tail) * 0.5)))
+    }
+    let rest = model.rest()
+    for (i, loose) in s.loose.entries_cloned() {
+        let part = model.parts[i]
+        let all = part.solid.points.len()
+        if loose.is_empty() || loose.len().to_f64() < FEW * all.to_f64() { continue }
+        // The middle of the loose area, moved onto the nearest of its points.
+        let at = |v: u32| -> DVec3 { rest[i].point(part.solid.points[v.to_u64()]) }
+        let middle = DVec3.ZERO
+        for v in loose { middle = middle + at(v) }
+        middle = kernel.over(middle, loose.len().to_f64())
+        let v = loose[0]
+        for w in loose { if kernel.distance(at(w), middle) < kernel.distance(at(v), middle) { v = w } }
+        let own: Option<Vec<[(u16, f32); 4]>> = for w in weights { if w.0 == i { break .Some(w.1.clone()) } } else { .None }
+        let .Some(own) = own else { continue }
+        if v.to_u64() >= own.len() { continue }
+        let near = s.bones[own[v.to_u64()][0].0.to_u64()].name
+        out.push(Finding.new(Level.Warning, "loose_skin", "${loose.len()} of ${count(all, "point")} of `${part.name}` have no bone inside them or near them. They follow `$near` stiffly.")
+            .with_fix("Add a bone through that place, or raise the `radius` of `$near`.").about([part.name.clone()]).placed(.Some(at(v))))
+    }
+    out
+}

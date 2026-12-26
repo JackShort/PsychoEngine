@@ -1,0 +1,121 @@
+/// Numbers and names as an agent reads them.
+namespace kernel.check
+
+/// Three significant digits without trailing zeros.
+pub fn digits(x: f64) -> str {
+    if x == 0.0 || !std.f64.is_finite(x) { return "0" }
+    let n = std.num.clamp(2 - std.f64.floor(pe_math.libm_log10(std.f64.abs(x))).to_i64(), 0i64, 9i64).to_u64()
+    let s = kernel.fixed(x, n)
+    if n > 0 { bare(s) } else { s.clone() }
+}
+/// Without the zeros at its end, and without a point there.
+priv fn bare(s: str) -> str {
+    let n = s.len()
+    while n > 0 && s[n - 1..n] == "0" { n -= 1 }
+    while n > 0 && s[n - 1..n] == "." { n -= 1 }
+    s[0..n].clone()
+}
+/// `12.5 mm` or `1.2 m`.
+pub fn length(x: f64) -> str { if std.f64.abs(x) < 0.9995 { "${digits(x * 1000.0)} mm" } else { "${digits(x)} m" } }
+pub fn told_volume(x: f64) -> str {
+    let v = std.f64.abs(x)
+    if v >= 1.0e-2 { "${digits(x)} m³" } else if v >= 1.0e-7 { "${digits(x * 1.0e6)} cm³" } else { "${digits(x * 1.0e9)} mm³" }
+}
+pub fn told_area(x: f64) -> str { if x >= 0.1 { "${digits(x)} m²" } else { "${digits(x * 1.0e4)} cm²" } }
+/// Metres to a tenth of a millimetre, as recipe code.
+pub fn spot(p: DVec3) -> str {
+    let n = |x: f64| -> str {
+        let s = bare(kernel.fixed(x + 0.0, 4))
+        if s == "-0" { "0" } else { s.clone() }
+    }
+    "[${n(p.x)}, ${n(p.y)}, ${n(p.z)}]"
+}
+pub fn told_size(p: DVec3) -> str { "${digits(p.x)} x ${digits(p.y)} x ${digits(p.z)} m" }
+/// `` `a`, `b` and `c` ``. Long lists end in a count.
+pub fn names(all: [str]) -> str {
+    let n = all.len()
+    if n > 5 { return "${std.text.join(["`${all[i]}`" for i in 0u64..4u64], ", ")} and ${n - 4} more" }
+    listed(["`$a`" for a in all])
+}
+/// `a, b and c`.
+pub fn listed(all: [str]) -> str {
+    let n = all.len()
+    if n < 2 { return if n == 1 { all[0].clone() } else { "" } }
+    "${std.text.join([all[k].clone() for k in 0..n - 1], ", ")} and ${all[n - 1]}"
+}
+/// One length, or the range when a group differs.
+pub fn between_lengths(all: [f64]) -> str {
+    let (low, high) = (kernel.INFINITY, 0.0f64)
+    for x in all {
+        low = kernel.min(low, x)
+        high = kernel.max(high, x)
+    }
+    let (a, b) = (length(low), length(high))
+    if a == b { a } else { "$a to $b" }
+}
+pub fn count(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+priv const SIDES: [str; 18] = [
+    "left", "right", "l", "r", "front", "back", "rear", "f", "b", "fl", "fr", "bl", "br", "rl", "rr", "top", "bottom", "mid"
+]
+priv fn is_side(word: str) -> bool { for s in SIDES { if s == word { break true } } else { false } }
+/// The words of a name.
+pub fn words(name: str) -> Vec<str> {
+    let out: Vec<str> = [""]
+    for c in std.text.chars(name) {
+        let one = ""
+        std.text.push_char(mut one, c)
+        if one == "." || one == "_" || one == "-" || one == " " { out.push("") } else { out[out.len() - 1].push(one) }
+    }
+    out
+}
+pub fn lower(s: str) -> str {
+    let out = ""
+    for c in std.text.chars(s) { std.text.push_char(mut out, if c < 128 { std.text.lower_char(c) } else { c }) }
+    out
+}
+/// The name a family of parts shares: `leg` for `leg.0`, `leg_left` and `leg.fl`. A lone word such as
+/// `top` stays itself.
+pub fn stem(name: str) -> str {
+    let kept: Vec<str> = []
+    for w in words(name) {
+        let n = w.len()
+        while n > 0 && w[n - 1..n] >= "0" && w[n - 1..n] <= "9" { n -= 1 }
+        let own = w[0..n].clone()
+        if own != "" && !is_side(lower(own)) { kept.push(own) }
+    }
+    if kept.is_empty() { name.clone() } else { std.text.join(kept, ".") }
+}
+/// Which of these keys are equal, in the order in which each comes first.
+pub fn families(keys: [str]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let known: Map<str, u64> = Map.new()
+    for i in 0..keys.len() {
+        if known.get_cloned(keys[i]) is .Some(k) { out[k].push(i); continue }
+        known.insert(keys[i].clone(), out.len())
+        out.push([i])
+    }
+    out
+}
+/// Each of them once, in their order.
+pub fn once(all: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in all { if !out.contains(x) { out.push(x.clone()) } }
+    out
+}
+
+test "numbers read well" {
+    assert length(0.0032) == "3.2 mm"
+    assert length(0.12345) == "123 mm"
+    assert length(1.0) == "1 m"
+    assert length(0.00004) == "0.04 mm"
+    assert digits(1234.5) == "1234"
+    assert told_volume(1.25e-5) == "12.5 cm³"
+    assert spot(DVec3.new(0.0, -0.00001, 0.0032)) == "[0, 0, 0.0032]"
+}
+test "families share a stem" {
+    for name in ["leg.0", "leg_left", "leg.fl", "leg3", "leg"] { assert stem(name) == "leg" }
+    assert stem("top") == "top"
+    assert stem("door.handle") == "door.handle"
+    assert names(["a", "b", "c"]) == "`a`, `b` and `c`"
+}

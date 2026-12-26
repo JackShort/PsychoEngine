@@ -1,0 +1,171 @@
+/// Findings about motion, one for each joint.
+namespace kernel.check
+
+/// The code of the note about poses that were not tried.
+pub const NOT_TESTED: str = "motion_not_tested"
+
+pub fn motion_findings(s: Scene, contacts: Contacts, budget: u64) -> Vec<Finding> {
+    let g = ground_of(s)
+    let (hits, missed) = find_clashes(s, contacts, g, budget)
+    let (one, more, clips): (Vec<Clash>, Vec<Clash>, Vec<Clash>) = ([], [], [])
+    for h in hits { if h.cause is .During { .. } { clips.push(h.clone()) } else if values_of(h).len() == 1 { one.push(h.clone()) } else { more.push(h.clone()) } }
+    let pick = |all: Vec<Clash>, group: Vec<u64>| -> Vec<Clash> { [all[k].clone() for k in group] }
+    let out: Vec<Finding> = []
+    for group in families(["${g.drives[values_of(h)[0].0].joint}" for h in one]) { out.push(one_joint(s, g.drives, pick(one, group))) }
+    for group in families([std.text.join(["${g.drives[v.0].joint}" for v in values_of(h)], " ") for h in more]) { out.push(several_joints(s, g.drives, pick(more, group))) }
+    for group in families(["${during_of(h).0}" for h in clips]) { out.push(one_clip(s, pick(clips, group))) }
+    if untested_note(s, missed) is .Some(f) { out.push(f) }
+    out
+}
+/// What there was no budget for. Silence would read as "it all clears".
+priv fn untested_note(s: Scene, missed: Untested) -> Option<Finding> {
+    let .Some(example) = missed.example else { return .None }
+    let (a, b) = (s.name(example[0]), s.name(example[1]))
+    let list: Vec<str> = []
+    for (n, how) in [(missed.one, "through the whole range of each joint"), (missed.two, "with every two joints moving"), (missed.all, "with all joints moving")] {
+        if n > 0 { list.push("$n of ${missed.pairs} pairs of parts $how") }
+    }
+    for k in 0..std.num.min(missed.clips.len(), 3u64) { list.push("${missed.clips[k].1} pairs through clip `${s.model.clips[missed.clips[k].0].name}`") }
+    if missed.clips.len() > 3 { list.push("pairs in ${missed.clips.len() - 3} more clips") }
+    .Some(Finding.new(Level.Note, NOT_TESTED
+        "There are too many ways to move this model to try them all, so the likeliest collisions came first. Not tested: ${std.text.join(list, ", ")}. One such pair is `$a` and `$b`.")
+        .with_fix("Join parts that never move on their own, or pose `$a` and `$b` where they come close and look.")
+        .about([a, b]))
+}
+priv fn values_of(h: Clash) -> Vec<(u64, f64)> { if h.cause is .Joints(v) { v.clone() } else { [] } }
+/// The clip of a collision, and when.
+priv fn during_of(h: Clash) -> (u64, f64) { if h.cause is .During { clip, time } { (clip, time) } else { (0, 0.0) } }
+/// A joint value in recipe units, with its unit.
+priv fn told_value(s: Scene, d: Drive, x: f64) -> str { if d.slide { length(x) } else { "${digits(kernel.round(s.units(d.joint, x) * 10.0) / 10.0)}°" } }
+/// The mover first, then what it runs into.
+priv fn sides_of(s: Scene, d: Drive, h: Clash) -> (u64, u64) {
+    let (a, b) = (h.parts[0], h.parts[1])
+    let (p, q) = (drives_part(s, d, a), drives_part(s, d, b))
+    if p && !(q && s.reaches(b)) { (s.first(a), s.first(b)) } else { (s.first(b), s.first(a)) }
+}
+priv fn meant(s: Scene, h: Clash) -> bool { s.intended(h.parts[0], h.parts[1]) }
+
+priv fn one_joint(s: Scene, drives: [Drive], move family: Vec<Clash>) -> Finding {
+    let family = move family
+    let begin = |h: Clash| -> f64 {
+        let v = values_of(h)[0]
+        std.f64.abs(v.1 - drives[v.0].rest())
+    }
+    family.sort_by { a, b =>
+        let (p, q) = (meant(s, a), meant(s, b))
+        if p != q { if q { .Less } else { .Greater } } else { unwrap.f64_total_cmp(begin(a), begin(b)) }
+    }
+    let first = family[0]
+    let (d, x) = values_of(first)[0]
+    let drive = drives[d]
+    let (m, o) = sides_of(s, drive, first)
+    let (mover, other, joint) = (s.name(m), s.name(o), s.name(drive.joint))
+    let total = kernel.max(drive.range[1] - drive.range[0], 1.0e-9)
+    let at_once = begin(first) < total * 0.02
+    let kind = if s.model.parts[drive.joint].joint is .Some(j) { j.kind } else { recipe.JointKind.Hinge }
+    let (verb, noun) = match kind {
+        .Slider => ("Sliding", "slides")
+        .Ball => ("Leaning", "leans")
+        _ => ("Turning", "turns")
+    }
+    let own = if mover == joint { "it" } else { "`$mover`" }
+    let toward = if drive.ball { " about ${spot(drive.axis)}" } else { "" }
+    let message = if at_once { "`$mover` runs into `$other` as soon as `$joint` $noun$toward ${if x < drive.rest() { "below" } else { "above" }} zero" }
+        else { "$verb `$joint` to ${told_value(s, drive, x)}$toward pushes $own into `$other`" }
+    message.push(", up to ${length(first.depth)} deep")
+    if std.f64.abs(first.worst[0] - x) > total * 0.02 { message.push(" at ${told_value(s, drive, first.worst[0])}") }
+    message.push(".")
+    let also: Vec<str> = []
+    for k in 1..family.len() {
+        let (_, p) = sides_of(s, drive, family[k])
+        let (e, y) = values_of(family[k])[0]
+        if s.name(p) == other && e == d && !(kernel.signum(y - x) * kernel.signum(y - drive.rest()) < 0.0) { continue }
+        let line = "`${s.name(p)}` at ${told_value(s, drives[e], y)}"
+        if !also.contains(line) && also.len() < 3 { also.push(line) }
+    }
+    if !also.is_empty() { message.push(" It also meets ${std.text.join(also, ", ")}.") }
+    let who: Vec<str> = [joint.clone()]
+    for h in family {
+        let (p, q) = sides_of(s, drive, h)
+        who.push(s.name(p))
+        who.push(s.name(q))
+    }
+    let found = Finding.new(if meant(s, first) { Level.Warning } else { Level.Problem }, "joint_collision", message)
+        .with_fix(way_out(s, drives, family, d, at_once, other)).about(who).placed(.Some(first.at))
+    if drive.ball { found } else { found.posed([(joint, s.units(drive.joint, x))]) }
+}
+priv fn way_out(s: Scene, drives: [Drive], family: [Clash], d: u64, at_once: bool, other: str) -> str {
+    let drive = drives[d]
+    let joint = s.name(drive.joint)
+    let (low, high) = (drive.range[0], drive.range[1])
+    // The free range on either side of rest.
+    let (from, to) = (low, high)
+    for h in family {
+        if meant(s, h) && !meant(s, family[0]) { continue }
+        let (e, x) = values_of(h)[0]
+        if e != d { continue }
+        if x >= drive.rest() { to = kernel.min(to, x) } else { from = kernel.max(from, x) }
+    }
+    if drive.endless { return "Make `$other` clear the whole turn of `$joint`, or move the pivot to the centre of what turns." }
+    if drive.ball {
+        let lean = kernel.max(std.f64.floor(s.units(drive.joint, kernel.min(to, -from))), 0.0)
+        return "Lower the lean limit of `$joint` to ${digits(lean)}, or shape `$other` so it clears."
+    }
+    if at_once && to - from < (high - low) * 0.1 {
+        let above = |h: Clash| -> bool { values_of(h)[0].1 > drive.rest() }
+        let mirrored = for h in family { if above(h) != above(family[0]) { break false } } else { true }
+        let turn = if drive.slide { "Slide" } else { "Turn" }
+        return if mirrored { "$turn `$joint` the other way by reversing its axis, or move its pivot to the outer edge that faces the opening." }
+            else { "Move the pivot of `$joint` so it clears `$other`, or leave a wider gap." }
+    }
+    // Stop a little early, on a round number.
+    let stop = |x: f64, up: bool| -> f64 {
+        let u = s.units(drive.joint, x)
+        if u == 0.0 { return 0.0 }
+        if x == low || x == high { return u }
+        let step: f64 = if drive.slide { 1.0e-3 } else { 1.0 }
+        kernel.round((if up { std.f64.ceil(u / step) } else { std.f64.floor(u / step) }) * step * 1.0e4) / 1.0e4 + 0.0
+    }
+    "Set the limits of `$joint` to [${trimmed(stop(from, true))}, ${trimmed(stop(to, false))}], or make room in `$other`."
+}
+/// As a recipe has it, to four places.
+priv fn trimmed(x: f64) -> str { kernel.short(kernel.round(x * 1.0e4) / 1.0e4 + 0.0) }
+
+priv fn several_joints(s: Scene, drives: [Drive], family: [Clash]) -> Finding {
+    let first = family[0]
+    let v = values_of(first)
+    let last = drives[v[v.len() - 1].0]
+    let (m, o) = sides_of(s, last, first)
+    let at = ["`${s.name(drives[x.0].joint)}` at ${told_value(s, drives[x.0], x.1)}" for x in v]
+    let more = if family.len() == 1 { "" } else { " ${family.len() - 1} more pairs of parts meet the same way." }
+    let alone = if v.len() == 2 { "Neither joint does this alone." } else { "No joint does this alone." }
+    let who = [s.name(drives[x.0].joint) for x in v]
+    for h in family { for i in h.parts { who.push(s.name(i)) } }
+    // Hinges that fold onto each other are common, and the game may never do it.
+    let found = Finding.new(Level.Note, "joints_collide"
+        "With ${std.text.join([at[k].clone() for k in 0..at.len() - 1], ", ")} and ${at[at.len() - 1]}, `${s.name(m)}` runs into `${s.name(o)}`, up to ${length(first.depth)} deep. $alone$more")
+        .with_fix("Tighten one joint's limits, or leave it if the game never moves ${if v.len() == 2 { "both" } else { "them all" }} that far.")
+        .about(who).placed(.Some(first.at))
+    // A ball leans two ways and has no single value.
+    let still = [x for x in v if !drives[x.0].ball]
+    if still.len() < v.len() && v.len() != 2 { return found }
+    found.posed([(s.name(drives[x.0].joint), s.units(drives[x.0].joint, x.1)) for x in still])
+}
+
+priv fn one_clip(s: Scene, family: [Clash]) -> Finding {
+    let k = 0u64
+    for i in 1..family.len() { if during_of(family[i]).1 < during_of(family[k]).1 { k = i } }
+    let first = family[k]
+    let (clip, time) = during_of(first)
+    let (a, b) = (s.name(first.parts[0]), s.name(first.parts[1]))
+    let others: Vec<str> = []
+    for h in family { for i in h.parts { others.push(s.name(i)) } }
+    others.sort()
+    others.dedup()
+    let more = if family.len() > 1 { " ${names(others)} are involved over the whole clip." } else { "" }
+    let all = for h in family { if !meant(s, h) { break false } } else { true }
+    Finding.new(if all { Level.Note } else { Level.Warning }, "clip_collision"
+        "At ${digits(time)} s of clip `${s.model.clips[clip].name}`, `$a` and `$b` are ${length(first.depth)} into each other.$more")
+        .with_fix("Change the keys around that time, or let one part finish before the other starts.")
+        .about([a, b]).about(others).placed(.Some(first.at))
+}

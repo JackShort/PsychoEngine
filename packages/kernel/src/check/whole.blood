@@ -1,0 +1,326 @@
+/// The model as one object: size, budgets, standing, balance and symmetry.
+namespace kernel.check
+
+/// A model that is `held` need not stand by itself.
+pub fn whole_findings(s: Scene, stats: [Stats], budget: recipe.DocBudget, held: bool) -> Vec<Finding> {
+    let .Some(b) = s.bounds else {
+        return [Finding.new(Level.Problem, "model_empty", "The model has no geometry.").with_fix("Return at least one part with a solid.")]
+    }
+    let out: Vec<Finding> = []
+    if scale_finding(b.size(), budget) is .Some(f) { out.push(f) }
+    for f in budget_findings(s, budget) { out.push(f.clone()) }
+    if !held {
+        if ground_finding(s, b) is .Some(f) { out.push(f) } else if balance_finding(s, stats, b) is .Some(f) { out.push(f) }
+    }
+    for f in side_findings(s) { out.push(f.clone()) }
+    if centre_finding(s) is .Some(f) { out.push(f) }
+    out
+}
+
+priv const UNITS: [(f64, str, str); 9] = [
+    (1000.0, "millimetres", "Write lengths with `mm(...)`")
+    (100.0, "centimetres", "Write lengths with `cm(...)`")
+    (39.37, "inches", "Multiply lengths by 0.0254")
+    (3.281, "feet", "Multiply lengths by 0.3048")
+    (10.0, "decimetres", "Divide lengths by 10")
+    (1.0e-3, "kilometres", "Multiply lengths by 1000")
+    (0.1, "tens of metres", "Multiply lengths by 10")
+    (0.01, "hundreds of metres", "Multiply lengths by 100")
+    (0.0254, "metres that were converted from inches twice", "Drop one conversion")
+]
+priv const SWAPS: [([u64; 3], str); 5] = [
+    ([2, 1, 0], "x and z"), ([1, 0, 2], "x and y"), ([0, 2, 1], "y and z"), ([1, 2, 0], "all three axes"), ([2, 0, 1], "all three axes")
+]
+/// Whether two sizes differ by less than a factor of e to the `by`.
+@deterministic
+priv fn alike_sizes(a: f64, b: f64, by: f64) -> bool { std.f64.abs(pe_math.libm_log(kernel.max(a, 1.0e-12) / kernel.max(b, 1.0e-12))) < by }
+
+priv fn scale_finding(got: DVec3, budget: recipe.DocBudget) -> Option<Finding> {
+    let .Some(asked) = budget.size else {
+        let most = kernel.max_element(got)
+        if most > 200.0 {
+            return .Some(Finding.new(Level.Warning, "wrong_size", "The model is ${length(most)} across.")
+                .with_fix("Recipes use metres. If the numbers are millimetres, write them as `mm(...)`. Otherwise set `budget.size` to confirm the size."))
+        }
+        if most < 5.0e-3 {
+            return .Some(Finding.new(Level.Warning, "wrong_size", "The whole model is only ${length(most)} across.")
+                .with_fix("Recipes use metres. Set `budget.size` to confirm the size, or scale the numbers up."))
+        }
+        return .None
+    }
+    let (have, want): ([f64; 3], [f64; 3]) = ([got.x, got.y, got.z], asked)
+    let ratio: [f64; 3] = [have[0] / kernel.max(want[0], 1.0e-9), have[1] / kernel.max(want[1], 1.0e-9), have[2] / kernel.max(want[2], 1.0e-9)]
+    // A budget is a round guess, so a quarter off is still what was meant.
+    if alike_sizes(ratio[0], 1.0, 0.3) && alike_sizes(ratio[1], 1.0, 0.3) && alike_sizes(ratio[2], 1.0, 0.3) { return .None }
+    let message = "The model is ${told_size(got)}, but `budget.size` asks for ${told_size(DVec3.new(want[0], want[1], want[2]))}."
+    let mean = pe_math.libm_cbrt(kernel.max(ratio[0], 1.0e-12) * kernel.max(ratio[1], 1.0e-12) * kernel.max(ratio[2], 1.0e-12))
+    if alike_sizes(ratio[0], mean, 0.25) && alike_sizes(ratio[1], mean, 0.25) && alike_sizes(ratio[2], mean, 0.25) {
+        for u in UNITS {
+            if alike_sizes(mean, u.0, 0.15) { return .Some(Finding.new(Level.Problem, "wrong_units", "$message The numbers look like ${u.1}.").with_fix("${u.2}. Recipes use metres.")) }
+        }
+    }
+    for swap in SWAPS {
+        let fits = for k in 0u64..3 { if !alike_sizes(have[swap.0[k]], want[k], 0.15) { break false } } else { true }
+        if fits {
+            return .Some(Finding.new(Level.Warning, "wrong_axis", "$message The sizes fit with ${swap.1} swapped.")
+                .with_fix("Y is up, X is the model's right and its front faces -Z. Turn the model by 90 degrees."))
+        }
+    }
+    let off = |k: u64| -> f64 { std.f64.abs(pe_math.libm_log(kernel.max(ratio[k], 1.0e-12))) }
+    let k: u64 = 0
+    for i in 1u64..3 { if off(i) >= off(k) { k = i } }
+    let axis = if k == 0 { "Width (x)" } else if k == 1 { "Height (y)" } else { "Depth (z)" }
+    // While the first parts are built, the model is only smaller than it will be.
+    let unfinished = kernel.max(ratio[0], kernel.max(ratio[1], ratio[2])) < 1.35
+    let level = if unfinished || alike_sizes(ratio[k], 1.0, 1.6) { Level.Warning } else { Level.Problem }
+    let fix = if unfinished { "Leave it if parts are still missing. Otherwise correct the measurements, or change `budget.size` if this size is right." }
+        else { "Correct the measurements, or change `budget.size` if this size is right." }
+    .Some(Finding.new(level, "wrong_size", "$message $axis is ${digits(ratio[k])} times what was asked.").with_fix(fix))
+}
+
+/// One thing that takes many triangles: a kind of surface on a part, or on all parts that share a name.
+priv struct Spender {
+    family: str
+    /// The first of those parts.
+    part: u64
+    kind: unwrap.SurfaceKind
+    count: u64
+}
+/// What the surfaces are, and how a recipe makes fewer triangles of them.
+priv fn told_kind(k: unwrap.SurfaceKind) -> (str, str) {
+    match k {
+        .Bevel => ("bevels", "Give bevels fewer `segments`, and leave out those that nobody sees.")
+        .Curved => ("round surfaces", "Lower `segments` on round shapes.")
+        .Free => ("free forms", "Give free forms a larger `size` in `even` and `displace`, or `reduce` them, and leave fine roughness to a material's `relief`.")
+        .Flat => ("flat faces", "Flat faces are divided by what meets them, so make round holes and joints there coarser, or a part of their own.")
+    }
+}
+/// The largest, at most three, the first one first.
+priv fn spenders(s: Scene) -> Vec<Spender> {
+    let all: Vec<Spender> = []
+    for i in 0..s.model.parts.len() {
+        let family = family_of(s, i)
+        let solid = s.model.parts[i].solid
+        for o in solid.owner {
+            let kind = solid.surfaces[o.to_u64()].kind
+            let k = all.len()
+            while k > 0 && !(all[k - 1].kind == kind && all[k - 1].family == family) { k -= 1 }
+            if k > 0 { all[k - 1].count += 1 } else { all.push(Spender { family: family.clone(), part: i, kind, count: 1 }) }
+        }
+    }
+    all.sort_by { a, b => if a.count != b.count { Ord.cmp(b.count, a.count) } else { Ord.cmp(a.part, b.part) } }
+    // What takes little is no cause, however long the list.
+    let least = if all.is_empty() { 0u64 } else { all[0].count / 8 }
+    let kept = [c.clone() for c in all if c.count >= least]
+    kept.truncate(3)
+    kept
+}
+
+priv fn budget_findings(s: Scene, budget: recipe.DocBudget) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let total = s.model.triangles()
+    if budget.triangles is .Some(most) {
+        if total > most.to_u64() {
+            let causes = spenders(s)
+            let list = ["the ${told_kind(c.kind).0} of `${c.family}` (${c.count}, ${kernel.fixed(100.0 * c.count.to_f64() / total.to_f64(), 0)} %)" for c in causes]
+            let ways = once([told_kind(c.kind).1.clone() for c in causes])
+            out.push(Finding.new(Level.Warning, "too_many_triangles", "$total triangles is over the budget of $most. Most are in ${listed(list)}.")
+                .with_fix("${std.text.join(ways, " ")} Or raise `budget.triangles`.").about([s.name(c.part) for c in causes]))
+        }
+    }
+    if budget.materials is .Some(most) {
+        let used: Vec<u32> = []
+        for p in s.model.parts { for x in p.paints() { if x is .Some(m) { used.push(m) } } }
+        used.sort()
+        used.dedup()
+        if used.len() > most.to_u64() {
+            let list = [s.model.materials[m.to_u64()].name.clone() for m in used if m.to_u64() < s.model.materials.len()]
+            out.push(Finding.new(Level.Warning, "too_many_materials", "The model uses ${count(used.len(), "material")}, over the budget of $most: ${names(list)}.")
+                .with_fix("Merge similar ones. Each material costs a draw call for every part that uses it."))
+        }
+    }
+    out
+}
+
+priv fn ground_finding(s: Scene, b: kernel.Bounds) -> Option<Finding> {
+    let (low, tall) = (b.min.y, b.size().y)
+    if std.f64.abs(low) <= kernel.clamp(tall * 5.0e-3, 1.0e-3, 0.01) { return .None }
+    let up = "Move every part by [0, ${digits(-low)}, 0]."
+    let foot = |i: u64| -> f64 { if s.items[i].bounds is .Some(b) { b.min.y } else { kernel.INFINITY } }
+    let solid = s.solid()
+    if solid.is_empty() { return .None }
+    let lowest = solid[0]
+    for i in solid { if foot(i) < foot(lowest) { lowest = i } }
+    let who = s.name(lowest)
+    let centred = std.f64.abs(b.center().y) < tall * 0.02
+    let (level, message) = if centred { (Level.Warning, "The model is centred on the ground, so its lower ${length(-low)} is buried.") }
+        else if low < 0.0 { (Level.Warning, "The model reaches ${length(-low)} below the ground at y = 0. `$who` is lowest.") }
+        // Lamps and signs hang on purpose.
+        else { (Level.Note, "The model hangs ${length(low)} above the ground at y = 0. `$who` is lowest.") }
+    let fix = if low > 0.0 { "$up For something that hangs or is held, write `budget({ held: true })`." } else { up }
+    .Some(Finding.new(level, "off_ground", message).with_fix(fix).about([who]).placed(.Some(DVec3.new(b.center().x, low, b.center().z))))
+}
+
+/// Volume and centre of mass of one part in model space.
+@deterministic
+pub fn mass_of(s: Scene, i: u64) -> (f64, DVec3) {
+    let solid = s.model.parts[i].solid
+    let origin = if solid.bounds() is .Some(b) { b.center() } else { DVec3.ZERO }
+    let (volume, moment) = (0.0f64, DVec3.ZERO)
+    for t in 0..solid.triangles.len() {
+        let own = solid.corners(t)
+        let (a, b, c) = (own[0] - origin, own[1] - origin, own[2] - origin)
+        let v = DVec3.dot(a, DVec3.cross(b, c)) / 6.0
+        volume += v
+        moment = moment + (a + b + c) * 0.25 * v
+    }
+    (volume, s.world[i].point(if std.f64.abs(volume) > 0.0 { origin + kernel.over(moment, volume) } else { origin }))
+}
+
+priv fn balance_finding(s: Scene, stats: [Stats], b: kernel.Bounds) -> Option<Finding> {
+    let (total, sum) = (0.0f64, DVec3.ZERO)
+    let parts = [i for i in s.solid() if stats[i].volume > 0.0]
+    for i in parts {
+        let heavy = kernel.kilograms(s.model, i)
+        total += heavy
+        sum = sum + mass_of(s, i).1 * heavy
+    }
+    if total <= 0.0 { return .None }
+    let centre = kernel.over(sum, total)
+    let reach = kernel.max(s.touch, b.size().y * 2.0e-3)
+    let feet: Vec<DVec2> = []
+    for i in s.solid() {
+        let .Some(own) = s.items[i].bounds else { continue }
+        if !(own.min.y <= b.min.y + reach) { continue }
+        for q in s.model.parts[i].solid.points {
+            let p = s.world[i].point(q)
+            if p.y <= b.min.y + reach { feet.push(DVec2.new(p.x, p.z)) }
+        }
+    }
+    let .Some((out, toward)) = outside_of(outline_of(feet), DVec2.new(centre.x, centre.z)) else { return .None }
+    if out <= kernel.max(b.size().x, b.size().z) * 0.01 { return .None }
+    let side = if std.f64.abs(toward.x) > std.f64.abs(toward.y) { if toward.x > 0.0 { "its right (+X)" } else { "its left (-X)" } }
+        else if toward.y > 0.0 { "its back (+Z)" } else { "its front (-Z)" }
+    .Some(Finding.new(Level.Warning, "tips_over"
+        "The centre of mass at ${spot(centre)} is ${length(out)} outside the base, so it would fall toward $side. Weights: ${kernel.told_weights(s.model, parts)}.")
+        .with_fix("Widen the base on that side or move weight back over it. If a part really weighs something else, state it in kilograms with `mass`. If it is held, or fixed to the ground or a wall, write `budget({ held: true })`.")
+        .placed(.Some(centre)))
+}
+/// Convex hull, counter-clockwise (Andrew, 1979).
+@deterministic
+priv fn outline_of(move p: Vec<DVec2>) -> Vec<DVec2> {
+    let all = move p
+    all.sort_by { a, b => match unwrap.f64_total_cmp(a.x, b.x) { .Equal => unwrap.f64_total_cmp(a.y, b.y), o => o } }
+    let p: Vec<DVec2> = []
+    for q in all { if p.is_empty() || p[p.len() - 1].x != q.x || p[p.len() - 1].y != q.y { p.push(q) } }
+    if p.len() < 3 { return p }
+    let half = |back: bool| -> Vec<DVec2> {
+        let out: Vec<DVec2> = []
+        for k in 0..p.len() {
+            let q = p[if back { p.len() - 1 - k } else { k }]
+            while out.len() > 1 && kernel.perp_dot(out[out.len() - 1] - out[out.len() - 2], q - out[out.len() - 1]) <= 0.0 { let _ = (try out.pop()).ok() }
+            out.push(q)
+        }
+        let _ = (try out.pop()).ok()
+        out
+    }
+    let lower = half(false)
+    for q in half(true) { lower.push(q) }
+    lower
+}
+/// How far a point lies outside a convex outline, and the way from it.
+@deterministic
+priv fn outside_of(base: [DVec2], p: DVec2) -> Option<(f64, DVec2)> {
+    let n = base.len()
+    if n == 0 { return .None }
+    let within = n > 2 && for i in 0..n { if !(kernel.perp_dot(base[(i + 1) % n] - base[i], p - base[i]) >= 0.0) { break false } } else { true }
+    if within { return .None }
+    let best: Option<DVec2> = .None
+    for i in 0..n {
+        let d = base[(i + 1) % n] - base[i]
+        let q = base[i] + d * kernel.clamp(DVec2.dot(p - base[i], d) / kernel.max(DVec2.dot(d, d), 1.0e-300), 0.0, 1.0)
+        if best is .Some(b) { if !(DVec2.length(q - p) < DVec2.length(b - p)) { continue } }
+        best = .Some(q)
+    }
+    let q = best ?? p
+    .Some((DVec2.length(q - p), p - q))
+}
+
+/// Words that name opposite sides, and whether they lie along Z and not X.
+priv const OPPOSITE: [(str, str, bool); 5] = [("left", "right", false), ("l", "r", false), ("front", "back", true), ("fl", "fr", false), ("bl", "br", false)]
+
+/// Two parts named as a left and right pair that are almost mirror images.
+priv fn side_findings(s: Scene) -> Vec<Finding> {
+    let .Some(all) = s.bounds else { return [] }
+    let named = [[lower(w) for w in words(s.name(i))] for i in 0..s.items.len()]
+    let solid = s.solid()
+    let out: Vec<Finding> = []
+    for a in solid {
+        for (one, two, deep) in OPPOSITE {
+            let k: Option<u64> = for k in 0..named[a].len() { if named[a][k] == one { break .Some(k) } } else { .None }
+            let .Some(k) = k else { continue }
+            let other = named[a].clone()
+            other[k] = two.clone()
+            let b: Option<u64> = for b in solid { if named[b] == other { break .Some(b) } } else { .None }
+            let .Some(b) = b else { continue }
+            let .Some(p) = s.items[a].bounds else { continue }
+            let .Some(q) = s.items[b].bounds else { continue }
+            // A mirror arm on one side moves the middle of the whole, and a model need not stand on
+            // the origin. One of the two is meant.
+            let across = |middle: DVec3| -> DVec3 {
+                let c = p.center()
+                if deep { c.z = 2.0 * middle.z - c.z } else { c.x = 2.0 * middle.x - c.x }
+                q.center() - c
+            }
+            let (here, there) = (across(DVec3.ZERO), across(all.center()))
+            let off = if DVec3.length(here) <= DVec3.length(there) { here } else { there }
+            let grow = q.size() - p.size()
+            let least = kernel.clamp(s.items[a].diagonal * 2.0e-3, 5.0e-4, 5.0e-3)
+            let bad = |v: DVec3| -> bool { kernel.max_element(kernel.abs3(v)) > least && DVec3.length(v) < s.size * 0.08 }
+            // A different size moves the centre too, so report it first.
+            if !bad(grow) && !bad(off) { continue }
+            let (me, twin) = (s.name(b), s.name(a))
+            let what = if bad(grow) { "is not the same size as `$twin`. The difference is ${spot(grow)}" } else { "is not opposite `$twin`. It is off by ${spot(off)}" }
+            out.push(Finding.new(Level.Warning, "uneven_sides", "`$me` $what metres.")
+                .with_fix("Build one side and `mirror` it, or move `$me` by ${spot(-off)}.").about([me, twin]).placed(.Some(q.center())))
+        }
+    }
+    out
+}
+
+/// One part slightly off the centre line that everything else keeps.
+priv fn centre_finding(s: Scene) -> Option<Finding> {
+    let .Some(all) = s.bounds else { return .None }
+    let (who, centres, sizes): (Vec<u64>, Vec<DVec3>, Vec<DVec3>) = ([], [], [])
+    for i in s.solid() {
+        let .Some(b) = s.items[i].bounds else { continue }
+        who.push(i)
+        centres.push(b.center())
+        sizes.push(b.size())
+    }
+    if who.len() < 4 { return .None }
+    let (even, odd): (u64, Vec<u64>) = (0, [])
+    for i in 0..who.len() {
+        let c = centres[i]
+        let twin = for j in 0..who.len() {
+            if j != i && DVec3.length(centres[j] - DVec3.new(-c.x, c.y, c.z)) < 5.0e-4 && DVec3.length(sizes[i] - sizes[j]) < 5.0e-4 { break true }
+        } else { false }
+        let x = std.f64.abs(c.x)
+        if x < 1.0e-4 || twin { even += 1 } else if x > 5.0e-4 && x < all.size().x * 0.012 { odd.push(i) }
+    }
+    if odd.len() != 1 || even + 1 < who.len() { return .None }
+    let (name, c) = (s.name(who[odd[0]]), centres[odd[0]])
+    .Some(Finding.new(Level.Note, "uneven_sides", "`$name` sits ${length(std.f64.abs(c.x))} off the centre line. Every other part is symmetric about it.")
+        .with_fix("Move it by [${digits(-c.x)}, 0, 0] if it should be centred.").about([name]).placed(.Some(c)))
+}
+
+test "a base is a convex outline" {
+    let p = |x: f64, y: f64| -> DVec2 { DVec2.new(x, y) }
+    let base = outline_of([p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0), p(0.0, 1.0), p(0.5, 0.5), p(0.5, 0.0)])
+    assert base.len() == 4
+    assert outside_of(base, p(0.2, 0.9)) is .None
+    let (d, way) = outside_of(base, p(1.5, 0.5)) ?? (0.0, DVec2.ZERO)
+    assert std.f64.abs(d - 0.5) < 1.0e-12 && way.x > 0.0
+    // Two feet in a line hold nothing beside them.
+    assert outside_of(outline_of([p(0.0, 0.0), p(1.0, 0.0)]), p(0.5, 0.2)) is .Some(_)
+}

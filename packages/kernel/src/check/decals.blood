@@ -1,0 +1,70 @@
+/// Decals that a picture would show cut off or not at all.
+namespace kernel.check
+
+/// Less than this share on the surface shows as cut off.
+priv const WHOLE: f64 = 0.93
+
+pub fn decal_findings(model: kernel.Model) -> Vec<Finding> {
+    let world = model.rest()
+    let out: Vec<Finding> = []
+    for i in 0..model.parts.len() {
+        let p = model.parts[i]
+        for d in p.decals {
+            let look = d.look
+            let name = if look.text is .Some(t) { "The decal \"$t\" on `${p.name}`" } else if look.image is .Some(t) { "The decal \"$t\" on `${p.name}`" } else { "The ${(look.sign ?? recipe.Sign.Stripe).name()} on `${p.name}`" }
+            let own = kernel.finish.half(look, .None)
+            let at: Option<DVec3> = .Some(world[i].point(d.frame.point))
+            let .Some(seat) = kernel.finish.seat(p.solid, d.frame, own) else {
+                out.push(Finding.new(Level.Warning, "decal_misses", "$name lands on nothing, so it does not show. No face of `${p.name}` near its spot looks that way.")
+                    .with_fix("Move its `at` onto the face it belongs to, and point it the way that face looks.").about([p.name.clone()]).placed(at))
+                continue
+            }
+            if material_below(p, seat.frame) is .Some(m) {
+                if m.to_u64() < model.materials.len() {
+                    let look = model.materials[m.to_u64()]
+                    if look.shared is .Some(id) {
+                        out.push(Finding.new(Level.Warning, "decal_on_shared", "$name lies on \"${look.name}\", which the project's material `$id` draws, so it does not show.")
+                            .with_fix("Put it on a thin plate with a material that the recipe makes, or paint the face below it with one.").about([p.name.clone()]).placed(at))
+                        continue
+                    }
+                }
+            }
+            if seat.on >= WHOLE { continue }
+            // The largest size that fits here.
+            let fits: Option<f64> = for k in [0.85f64, 0.7, 0.55, 0.4, 0.25] {
+                if kernel.finish.seat(p.solid, d.frame, own * k) is .Some(s) { if s.on >= WHOLE { break .Some(k) } }
+            } else { .None }
+            let fix = if fits is .Some(k) {
+                let high = kernel.short(fitted(look.size[1] * k))
+                if look.size[0] > 0.0 { "Use size: [${kernel.short(fitted(look.size[0] * k))}, $high], or move it further from the edge." } else { "Use size: $high, or move it further from the edge." }
+            } else { "Move it to the middle of a larger face." }
+            out.push(Finding.new(Level.Warning, "decal_cropped", "$name is ${length(own.x * 2.0)} wide and ${length(own.y * 2.0)} high, and ${kernel.fixed((1.0 - seat.on) * 100.0, 0)}% of it hangs over an edge or a hole, where it is cut off.")
+                .with_fix(fix).about([p.name.clone()]).placed(at))
+        }
+    }
+    out
+}
+/// The material that lies nearest below the middle of a decal.
+@deterministic
+priv fn material_below(p: kernel.Part, f: kernel.Frame) -> Option<u32> {
+    let best: Option<(f64, u64)> = .None
+    for t in 0..p.solid.triangles.len() {
+        let (c, n) = (p.solid.corners(t), p.solid.normal(t))
+        let slope = DVec3.dot(n, f.normal)
+        if !kernel.is_finite(n) || slope < 0.25 { continue }
+        let far = DVec3.dot(c[0] - f.point, n) / slope
+        if best is .Some(b) { if !(std.f64.abs(far) < b.0) { continue } }
+        let q = f.point + f.normal * far
+        let inside = for k in 0u64..3 { if !(DVec3.dot(DVec3.cross(c[(k + 1) % 3] - c[k], q - c[k]), n) >= -1.0e-9) { break false } } else { true }
+        if inside { best = .Some((std.f64.abs(far), p.solid.owner[t].to_u64())) }
+    }
+    let .Some(b) = best else { return .None }
+    p.paint(b.1)
+}
+/// Two digits, rounded down, so that it surely fits.
+@deterministic
+priv fn fitted(x: f64) -> f64 {
+    let n = std.f64.floor(pe_math.libm_log10(kernel.max(std.f64.abs(x), 1.0e-9))).to_i64() - 1
+    let step = if n < 0 { 1.0 / kernel.powi(10.0, (-n).to_u32()) } else { kernel.powi(10.0, n.to_u32()) }
+    kernel.round(std.f64.floor(x / step) * step * 1.0e6) / 1.0e6
+}

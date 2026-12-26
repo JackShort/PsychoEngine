@@ -1,0 +1,370 @@
+/// Follow contacts from the ground up. What cannot be reached floats. Loose pieces inside one part are
+/// followed too, because a union of shapes that miss each other still makes one part.
+namespace kernel.check
+
+/// Islands measured in full. A model with more has one mistake in common.
+priv const FULL: u64 = 48
+
+/// Pieces that touch each other and nothing that leads to the ground.
+pub struct Island {
+    /// Parts that float whole, largest first.
+    pub parts: Vec<u64>
+    /// Parts of which only some pieces float, with how many.
+    pub pieces: Vec<(u64, u64)>
+    pub at: DVec3
+    pub size: DVec3
+    /// Share of its part's volume, for a single loose piece.
+    pub share: f64
+    pub nearest: Option<(u64, Space)>
+}
+
+/// Sets of numbers that belong together. Each is named by its lowest.
+priv struct Joined { up: Vec<u64> }
+priv fn Joined.find(j: Joined, i: u64) -> u64 {
+    let i = i
+    while j.up[i] != i { i = j.up[i] }
+    i
+}
+priv fn Joined.join(mut j: Joined, a: u64, b: u64) {
+    let (p, q) = (j.find(a), j.find(b))
+    let low = std.num.min(p, q)
+    j.up[std.num.max(p, q)] = low
+    j.up[a] = low
+    j.up[b] = low
+}
+
+/// One connected shell of one part.
+@derive(Copy)
+priv struct Shell {
+    part: u64
+    /// Negative for the wall of a closed hollow.
+    volume: f64
+    bounds: kernel.Bounds
+}
+priv fn volume_of_part(s: Scene, i: u64) -> f64 { std.f64.abs(s.model.parts[i].solid.volume()) }
+
+priv fn islands_of(s: Scene, pairs: [Contact]) -> Vec<Island> {
+    let first: Vec<u64> = []
+    let pieces: Vec<Shell> = []
+    for i in 0..s.items.len() {
+        first.push(pieces.len())
+        if !s.items[i].again { for p in shells_of(s, i) { pieces.push(p) } }
+    }
+    let all = Joined { up: [i for i in 0..pieces.len()] }
+    let solid = s.solid()
+    for i in solid {
+        if s.shells(i) < 2 { continue }
+        hollows(pieces, first[i], first[i] + s.shells(i), mut all)
+        join_parts(s, i, i, s.touch, first, mut all)
+    }
+    // Fixed neighbours first. What they leave apart is judged on its own.
+    let fixed = [s.rigid(c.parts[0], c.parts[1]) for c in pairs]
+    for k in 0..pairs.len() { if fixed[k] { join_pair(s, pairs[k], first, mut all) } }
+    let own = Joined { up: all.up.clone() }
+    for k in 0..pairs.len() { if !fixed[k] { join_pair(s, pairs[k], first, mut all) } }
+    for i in 0..solid.len() {
+        for j in i + 1..solid.len() {
+            let (a, b) = (solid[i], solid[j])
+            if !s.intended(a, b) { continue }
+            for k in 0..s.shells(a) { all.join(first[a] + k, first[b]) }
+            for k in 0..s.shells(b) { all.join(first[a], first[b] + k) }
+        }
+    }
+    let roots = [all.find(i) for i in 0..pieces.len()]
+    let held = held_groups(s, pieces, roots)
+    let loose = [r for r in roots if !held.contains(r)]
+    loose.sort()
+    loose.dedup()
+    loose.truncate(FULL)
+    let stray = [g.clone() for g in stray_pieces(s, pieces, first, own) if !for k in g.1 { if loose.contains(roots[k]) { break true } } else { false }]
+    stray.truncate(FULL)
+    let marks: Vec<Vec<u64>> = []
+    for g in stray {
+        let mine = Vec.filled(pieces.len(), 1u64)
+        for k in g.1 { mine[k] = 0 }
+        marks.push(mine)
+    }
+    each(loose.len() + stray.len(), 1, |i: u64| -> Island {
+        if i < loose.len() { describe(s, pieces, first, roots, loose[i], .None) } else { describe(s, pieces, first, marks[i - loose.len()], 0, .Some(stray[i - loose.len()].0)) }
+    })
+}
+priv fn join_pair(s: Scene, c: Contact, first: [u64], mut all: Joined) {
+    let (a, b) = (c.parts[0], c.parts[1])
+    let reach = holding(s, a, b)
+    if s.shells(a) == 1 && s.shells(b) == 1 {
+        if c.overlap is .Some(_) || c.within(reach) { all.join(first[a], first[b]) }
+    } else { join_parts(s, a, b, reach, first, mut all) }
+}
+/// How far apart two parts may be and still hold each other.
+@deterministic
+priv fn holding(s: Scene, a: u64, b: u64) -> f64 {
+    // A moving part needs room, so a gap here is what holds it.
+    if s.rigid(a, b) { s.touch } else { kernel.clamp(kernel.min(s.items[a].diagonal, s.items[b].diagonal) * 0.02, 2.0e-3, CLEARANCE) }
+}
+priv fn lowest(s: Scene) -> f64 { (if s.bounds is .Some(b) { b.min.y } else { 0.0 }) + kernel.max(s.touch, 5.0e-4) }
+
+/// Pieces of one part that are apart from the rest of it, though something else touches them. A fixed
+/// neighbour or the ground can hold a piece. Across a joint only a piece on the axis stays held, as two
+/// wheels on one axle do. A hasp that rests on the box hovers once its lid opens. A `touches` that
+/// another piece already fulfils excuses nothing.
+priv fn stray_pieces(s: Scene, pieces: [Shell], first: [u64], own: Joined) -> Vec<(u64, Vec<u64>)> {
+    let ground = lowest(s)
+    let out: Vec<(u64, Vec<u64>)> = []
+    let solid = s.solid()
+    for i in solid {
+        if s.shells(i) < 2 { continue }
+        // By the lowest piece of each group.
+        let roots: Vec<u64> = []
+        for k in first[i]..first[i] + s.shells(i) { roots.push(own.find(k)) }
+        roots.sort()
+        roots.dedup()
+        if roots.len() < 2 { continue }
+        let groups = [[k for k in first[i]..first[i] + s.shells(i) if own.find(k) == r] for r in roots]
+        let volume = |g: Vec<u64>| -> f64 {
+            let sum = 0.0
+            for k in g { sum += std.f64.abs(pieces[k].volume) }
+            sum
+        }
+        let (whole, most, largest) = (0.0f64, 0.0f64, 0u64)
+        for g in 0..groups.len() {
+            let v = volume(groups[g])
+            whole += v
+            if v > most { most = v; largest = roots[g] }
+        }
+        let above: Vec<u64> = []
+        let at = s.model.parts[i].parent
+        while at is .Some(p) {
+            above.push(p)
+            at = s.model.parts[p].parent
+        }
+        let held: Vec<u64> = [largest]
+        for j in solid {
+            if j == i { continue }
+            let declared = s.model.parts[i].touches.contains(s.model.parts[j].name)
+            let rigid = s.rigid(i, j)
+            if !declared && (rigid || !above.contains(j)) { continue }
+            let with = Joined { up: own.up.clone() }
+            join_parts(s, i, j, holding(s, i, j), first, mut with)
+            let other = [with.find(first[j] + k) for k in 0..s.shells(j)]
+            let touching = [g for g in 0..groups.len() if other.contains(with.find(roots[g]))]
+            if touching.is_empty() && declared {
+                for g in 0..groups.len() { if rigid || on_axis(s, i, pieces, groups[g]) { held.push(roots[g]) } }
+            } else if above.contains(j) {
+                for g in touching { if rigid || on_axis(s, i, pieces, groups[g]) { held.push(roots[g]) } }
+            }
+        }
+        for g in 0..groups.len() {
+            let stands = above.is_empty() && volume(groups[g]) > whole * 0.02 && for k in groups[g] { if pieces[k].bounds.min.y <= ground { break true } } else { false }
+            if !held.contains(roots[g]) && !stands { out.push((i, groups[g].clone())) }
+        }
+    }
+    out
+}
+/// Whether the axis of a part's joint runs through the box around these pieces, by slabs.
+@deterministic
+priv fn on_axis(s: Scene, i: u64, pieces: [Shell], group: [u64]) -> bool {
+    let .Some(j) = s.model.parts[i].joint else { return false }
+    if j.kind == .Slider || group.is_empty() { return false }
+    let b = pieces[group[0]].bounds
+    for k in group { b = b.union(pieces[k].bounds) }
+    let way = s.world[i].vector(j.axis)
+    let at = s.world[i].translation
+    let (p, q) = (b.min - at, b.max - at)
+    let (enter, leave) = (-kernel.INFINITY, kernel.INFINITY)
+    for (w, x, y) in [(way.x, p.x, q.x), (way.y, p.y, q.y), (way.z, p.z, q.z)] {
+        let over = 1.0 / w
+        enter = kernel.max(enter, kernel.min(x * over, y * over))
+        leave = kernel.min(leave, kernel.max(x * over, y * over))
+    }
+    enter <= leave
+}
+
+@deterministic
+priv fn shells_of(s: Scene, i: u64) -> Vec<Shell> {
+    let b = s.bodies[s.items[i].body]
+    let zero = kernel.Bounds { min: DVec3.ZERO, max: DVec3.ZERO }
+    let out: Vec<Shell> = Vec.filled(b.shells, Shell { part: i, volume: 0.0, bounds: zero })
+    let begun = Vec.filled(b.shells, false)
+    for t in 0..b.triangles.len() {
+        let own = b.corners(t.to_u32())
+        let c: [DVec3; 3] = [s.world[i].point(own[0]), s.world[i].point(own[1]), s.world[i].point(own[2])]
+        let k = b.shell[t].to_u64()
+        out[k].volume += DVec3.dot(c[0], DVec3.cross(c[1], c[2])) / 6.0
+        let box = kernel.Bounds { min: kernel.min3(kernel.min3(c[0], c[1]), c[2]), max: kernel.max3(kernel.max3(c[0], c[1]), c[2]) }
+        out[k].bounds = if begun[k] { box.union(out[k].bounds) } else { box }
+        begun[k] = true
+    }
+    out
+}
+/// The wall of a closed hollow belongs to the piece around it.
+@deterministic
+priv fn hollows(pieces: [Shell], from: u64, to: u64, mut all: Joined) {
+    for i in from..to {
+        if !(pieces[i].volume < 0.0) { continue }
+        let b = pieces[i].bounds
+        let around: Option<u64> = .None
+        for j in from..to {
+            let o = pieces[j].bounds
+            if !(pieces[j].volume > 0.0) || !holds_low(o.min, b.min) || !holds_low(b.max, o.max) { continue }
+            if around is .Some(k) { if !(pieces[j].volume < pieces[k].volume) { continue } }
+            around = .Some(j)
+        }
+        if around is .Some(j) { all.join(i, j) }
+    }
+}
+/// Whether no coordinate of the first is larger.
+@deterministic
+priv fn holds_low(a: DVec3, b: DVec3) -> bool { a.x <= b.x && a.y <= b.y && a.z <= b.z }
+
+/// Join the pieces of two parts, or of one, that come within `reach`.
+priv fn join_parts(s: Scene, a: u64, b: u64, reach: f64, first: [u64], mut all: Joined) {
+    let ids = [k for k in first[a]..first[a] + s.shells(a)]
+    if a != b { for k in first[b]..first[b] + s.shells(b) { ids.push(k) } }
+    // Which of these pieces are joined already, by the first of each group.
+    let roots = [all.find(i) for i in ids]
+    let state = [for q in 0..roots.len() { if roots[q] == r { break q } } else { 0u64 } for r in roots]
+    for l in links_between(s, a, b, reach, Joined { up: state }) { all.join(ids[l[0]], ids[l[1]]) }
+}
+/// The pieces that `join_parts` finds together, numbered through both parts.
+priv fn links_between(s: Scene, a: u64, b: u64, reach: f64, move known: Joined) -> Vec<[u64; 2]> {
+    let known = move known
+    let out: Vec<[u64; 2]> = []
+    let after: u64 = if a == b { 0 } else { s.shells(a) }
+    let p = s.bodies[s.items[a].body]
+    let q = s.bodies[s.items[b].body]
+    let place = place_of(s.world, a, b)
+    let back = place.inverse()
+    let wide = reach + most_sag(p) + most_sag(q)
+    let walk = Walk.new(p, q, place, wide)
+    while walk.next(p, q) is .Some(pair) {
+        let (m, n) = (p.nodes[pair[0]], q.nodes[pair[1]])
+        if m.shell != NONE && n.shell != NONE && known.find(m.shell.to_u64()) == known.find(after + n.shell.to_u64()) { continue }
+        if m.count == 0 || n.count == 0 { walk.enter(p, q, pair); continue }
+        for i in m.first..m.first + m.count {
+            for j in n.first..n.first + n.count {
+                let (u, t) = (p.order[i].to_u64(), q.order[j].to_u64())
+                let (x, y) = (p.shell[u].to_u64(), after + q.shell[t].to_u64())
+                if known.find(x) == known.find(y) { continue }
+                let (f, g) = (p.faces[i], q.faces[j])
+                let far: [DVec3; 3] = [place.point(g.corners[0]), place.point(g.corners[1]), place.point(g.corners[2])]
+                let other = place.matrix.vec(g.normal)
+                // Most neighbours are too far apart, and that is quick to see.
+                if apart(f.corners, far, f.normal, other) > wide { continue }
+                let span = between(f.corners, far, f.normal, other)
+                let near = span.distance <= reach
+                if !near && span.distance <= wide {
+                    let way = span.to - span.from
+                    near = span.distance - (p.bulge(p.order[i], span.from, way) + q.bulge(q.order[j], back.point(span.to), back.vector(-way))) <= reach
+                }
+                if near {
+                    known.join(x, y)
+                    out.push([x, y])
+                }
+            }
+        }
+    }
+    if a == b { return out }
+    // A piece swallowed whole touches nothing, yet it is held.
+    for i in 0..p.heads.len() { if swallowed(q, back.point(p.points[p.heads[i].to_u64()])) is .Some(k) { out.push([i, after + k]) } }
+    for i in 0..q.heads.len() { if swallowed(p, place.point(q.points[q.heads[i].to_u64()])) is .Some(k) { out.push([after + i, k]) } }
+    out
+}
+@deterministic
+priv fn most_sag(b: Body) -> f64 {
+    let most = 0.0
+    for x in b.sag { most = kernel.max(most, x) }
+    most
+}
+/// The shell of a body that a point lies in.
+@deterministic
+priv fn swallowed(b: Body, at: DVec3) -> Option<u64> {
+    let .Some(box) = b.bounds() else { return .None }
+    if !b.closed || !holds_low(box.min, at) || !holds_low(at, box.max) { return .None }
+    if b.nearest(at, kernel.INFINITY) is .Some(near) { if near.signed < 0.0 { return .Some(b.shell[near.triangle.to_u64()].to_u64()) } }
+    .None
+}
+
+/// Groups that need no support: those on the ground with a part of their own, or the largest one when
+/// every group on the ground hangs from another part.
+@deterministic
+priv fn held_groups(s: Scene, pieces: [Shell], roots: [u64]) -> Vec<u64> {
+    let ground = lowest(s)
+    let own = Vec.filled(pieces.len(), false)
+    let sums = Vec.filled(pieces.len(), 0.0f64)
+    for i in 0..pieces.len() {
+        if s.model.parts[pieces[i].part].parent is .Some(_) { continue }
+        own[roots[i]] = true
+        sums[roots[i]] += std.f64.abs(pieces[i].volume)
+    }
+    let out: Vec<u64> = []
+    for i in 0..pieces.len() {
+        if !(pieces[i].bounds.min.y <= ground) || !own[roots[i]] || out.contains(roots[i]) { continue }
+        // A crumb of a larger part is not a support.
+        if std.f64.abs(pieces[i].volume) / kernel.max(volume_of_part(s, pieces[i].part), 1.0e-300) > 0.02 { out.push(roots[i]) }
+    }
+    if out.is_empty() && !pieces.is_empty() {
+        let best: Option<u64> = .None
+        for i in 0..pieces.len() {
+            if roots[i] != i { continue }
+            if best is .Some(b) { if !(sums[i] > sums[b]) { continue } }
+            best = .Some(i)
+        }
+        if best is .Some(b) { out.push(b) }
+    }
+    out
+}
+
+/// One side of a part: the pieces that belong to a group, or those that do not.
+priv fn side_of(s: Scene, first: [u64], roots: [u64], root: u64, part: u64, inside: bool) -> Option<Body> {
+    let b = s.bodies[s.items[part].body]
+    let keep = [(roots[first[part] + k] == root) == inside for k in 0..b.shells]
+    if !keep.contains(false) { return .Some(b.clone()) }
+    if !keep.contains(true) { return .None }
+    let own = s.model.parts[part].solid.clone()
+    own.retain(|t: u64, _c: [u32; 3]| -> bool { keep[b.shell[t].to_u64()] })
+    if own.is_empty() { .None } else { .Some(Body.new(own)) }
+}
+/// `within` looks for the nearest surface in that part alone.
+priv fn describe(s: Scene, pieces: [Shell], first: [u64], roots: [u64], root: u64, within: Option<u64>) -> Island {
+    let parts: Vec<u64> = []
+    let some: Vec<(u64, u64)> = []
+    let box: Option<kernel.Bounds> = .None
+    let share = 0.0
+    for i in 0..pieces.len() {
+        if roots[i] != root { continue }
+        let p = pieces[i]
+        box = .Some(if box is .Some(b) { b.union(p.bounds) } else { p.bounds })
+        if parts.contains(p.part) || for x in some { if x.0 == p.part { break true } } else { false } { continue }
+        let mine = 0u64
+        for j in 0..pieces.len() { if pieces[j].part == p.part && roots[j] == root { mine += 1 } }
+        share = std.f64.abs(p.volume) / kernel.max(volume_of_part(s, p.part), 1.0e-300)
+        if mine == s.shells(p.part) { parts.push(p.part) } else { some.push((p.part, mine)) }
+    }
+    parts.sort_by { a, b => match unwrap.f64_total_cmp(s.items[b].diagonal, s.items[a].diagonal) { .Equal => Ord.cmp(a, b), o => o } }
+    let .Some(all) = box else { return Island { parts, pieces: some, at: DVec3.ZERO, size: DVec3.ZERO, share, nearest: .None } }
+    // Whole bodies where possible, otherwise the pieces on one side.
+    let who = parts.clone()
+    for x in some { who.push(x.0) }
+    let (inside, of): (Vec<Body>, Vec<u64>) = ([], [])
+    for p in who { if side_of(s, first, roots, root, p, true) is .Some(b) { inside.push(b); of.push(p) } }
+    let others: Vec<(f64, u64)> = []
+    for p in s.solid() {
+        if parts.contains(p) || (within ?? p) != p { continue }
+        if s.items[p].bounds is .Some(b) { others.push((boxes_apart(b, all), p)) }
+    }
+    others.sort_by { a, b => match unwrap.f64_total_cmp(a.0, b.0) { .Equal => Ord.cmp(a.1, b.1), o => o } }
+    let nearest: Option<(u64, Space)> = .None
+    let limit = kernel.INFINITY
+    for (bound, o) in others {
+        if bound > limit { break }
+        let .Some(other) = side_of(s, first, roots, root, o, false) else { continue }
+        for k in 0..inside.len() {
+            let .Some((distance, g)) = space(inside[k], other, place_of(s.world, of[k], o), limit * (1.0 + 1.0e-9)) else { continue }
+            if !(distance < limit) { continue }
+            let up = s.world[of[k]]
+            nearest = .Some((o, Space { distance, from: up.point(g.span.from), to: up.point(g.span.to), facing: false }))
+            limit = distance
+        }
+    }
+    Island { parts, pieces: some, at: all.center(), size: all.size(), share, nearest }
+}

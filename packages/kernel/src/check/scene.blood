@@ -1,0 +1,161 @@
+/// A model prepared for measuring: one search tree for each solid, where every part rests, and which
+/// joints lie between two parts.
+namespace kernel.check
+
+pub struct Item {
+    /// Index into the scene's bodies. Parts with the same solid share one.
+    pub body: u64
+    /// At rest, in model space. None for an empty part.
+    pub bounds: Option<kernel.Bounds>
+    pub diagonal: f64
+    pub area: f64
+    /// Parts with joints from the model's root down to this part. One that reaches moves with those of
+    /// both its ends.
+    pub joints: Vec<u64>
+    paths: Vec<Vec<u64>>
+    /// Another piece of a part that stretches, which looks like the first.
+    pub again: bool
+}
+pub struct Scene {
+    pub model: kernel.Model
+    pub bodies: Vec<Body>
+    pub items: Vec<Item>
+    /// Part to model at rest.
+    pub world: Vec<kernel.Affine>
+    pub bounds: Option<kernel.Bounds>
+    pub size: f64
+    /// Parts closer than this are in contact.
+    pub touch: f64
+}
+
+/// What a body is made from. Equal keys give equal bodies.
+priv fn body_key(solid: kernel.Solid) -> (u64, u64) {
+    let h = std.hash.Blake3.new()
+    h.update(kernel.eval.little(solid.points.len()))
+    h.update(kernel.eval.little(solid.triangles.len()))
+    for p in solid.points { for x in [p.x, p.y, p.z] { h.update(kernel.eval.little(std.f64.to_bits(x))) } }
+    for t in 0..solid.triangles.len() {
+        let c = solid.triangles[t]
+        h.update(kernel.eval.little(c[0].to_u64() << 32 | c[1].to_u64()))
+        h.update(kernel.eval.little(c[2].to_u64() << 32 | solid.owner[t].to_u64()))
+    }
+    for s in solid.surfaces { h.update([if s.kind == .Flat { 0u8 } else { 1u8 }]) }
+    kernel.eval.name_of(h.finish())
+}
+
+pub fn Scene.new(model: kernel.Model) -> Scene {
+    let n = model.parts.len()
+    // Equal solids are measured once.
+    let keys = each(n, 1, |i: u64| -> (u64, u64) { body_key(model.parts[i].solid) })
+    let known: Map<(u64, u64), u64> = Map.new()
+    let (first, own): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..n {
+        if known.get_cloned(keys[i]) is .Some(k) { own.push(k); continue }
+        known.insert(keys[i], first.len())
+        own.push(first.len())
+        first.push(i)
+    }
+    let bodies = each(first.len(), 1, |k: u64| -> Body { Body.new(model.parts[first[k]].solid) })
+    let world = model.rest()
+    let paths = kernel.motion.paths(model.parts)
+    let items: Vec<Item> = Vec.with_capacity(n)
+    let all: Option<kernel.Bounds> = .None
+    for i in 0..n {
+        let p = model.parts[i]
+        let joints: Vec<u64> = []
+        for path in paths[i] { for j in path { joints.push(j) } }
+        joints.sort()
+        joints.dedup()
+        let bounds: Option<kernel.Bounds> = if p.solid.bounds() is .Some(b) { .Some(moved_bounds(b, world[i])) } else { .None }
+        if bounds is .Some(b) { all = .Some(if all is .Some(a) { a.union(b) } else { b }) }
+        let again = if p.reach is .Some(r) { if r.run is .Some(run) { run.piece > 0 } else { false } } else { false }
+        items.push(Item { body: own[i], bounds, diagonal: diagonal_of(bounds), area: p.solid.area(), joints, paths: paths[i].clone(), again })
+    }
+    let size = diagonal_of(all)
+    Scene { model: model.clone(), bodies, items, world, bounds: all, size, touch: kernel.clamp(size * 5.0e-5, 1.0e-5, 5.0e-4) }
+}
+@deterministic
+priv fn diagonal_of(b: Option<kernel.Bounds>) -> f64 { if b is .Some(x) { DVec3.length(x.size()) } else { 0.0 } }
+/// The least width of a part's box.
+@deterministic
+priv fn thinnest(s: Scene, i: u64) -> f64 { if s.items[i].bounds is .Some(b) { kernel.min_element(b.size()) } else { 0.0 } }
+
+pub fn Scene.name(s: Scene, i: u64) -> str { s.model.parts[i].name.clone() }
+pub fn Scene.is_empty(s: Scene, i: u64) -> bool { s.bodies[s.items[i].body].is_empty() }
+pub fn Scene.shells(s: Scene, i: u64) -> u64 { s.bodies[s.items[i].body].shells }
+/// Parts with a shape. Of one that stretches only the first piece, since the others slide over it.
+pub fn Scene.solid(s: Scene) -> Vec<u64> { [i for i in 0..s.items.len() if !s.is_empty(i) && !s.items[i].again] }
+/// The same with every piece.
+pub fn Scene.shown(s: Scene) -> Vec<u64> { [i for i in 0..s.items.len() if !s.is_empty(i)] }
+pub fn Scene.reaches(s: Scene, i: u64) -> bool { s.model.parts[i].reach is .Some(_) }
+/// The part that says what holds for all pieces of one that stretches.
+pub fn Scene.first(s: Scene, i: u64) -> u64 {
+    if s.model.parts[i].reach is .Some(r) { if r.run is .Some(run) { return run.first } }
+    i
+}
+/// Parts that lie in each other by design: pieces of one that stretches, and the halves of a ram.
+pub fn Scene.nested(s: Scene, a: u64, b: u64) -> bool {
+    let (a, b) = (s.first(a), s.first(b))
+    a == b || kernel.motion.halves(s.model.parts, a, b)
+}
+/// Either part says that meeting the other is intended.
+pub fn Scene.intended(s: Scene, a: u64, b: u64) -> bool {
+    s.model.parts[a].touches.contains(s.model.parts[s.first(b)].name) || s.model.parts[b].touches.contains(s.model.parts[s.first(a)].name) || s.nested(a, b)
+}
+/// Joints that change how the two parts sit relative to each other.
+pub fn Scene.between(s: Scene, a: u64, b: u64) -> Vec<u64> { kernel.motion.between(s.items[a].paths, s.items[b].paths) }
+/// One that reaches turns with the joints between its ends.
+pub fn Scene.rigid(s: Scene, a: u64, b: u64) -> bool { a == b || s.items[a].joints.is_empty() && s.items[b].joints.is_empty() || s.between(a, b).is_empty() }
+/// From `b`'s space to `a`'s.
+@deterministic
+pub fn place_of(world: [kernel.Affine], a: u64, b: u64) -> kernel.Affine { world[a].inverse().mul(world[b]) }
+/// Pairs of parts whose boxes come within `reach` at rest.
+@deterministic
+pub fn Scene.close(s: Scene, reach: f64) -> Vec<[u64; 2]> {
+    let out: Vec<[u64; 2]> = []
+    let solid = s.solid()
+    for k in 0..solid.len() {
+        let .Some(p) = s.items[solid[k]].bounds else { continue }
+        for l in k + 1..solid.len() { if s.items[solid[l]].bounds is .Some(q) { if boxes_apart(p, q) <= reach { out.push([solid[k], solid[l]]) } } }
+    }
+    out
+}
+/// Whether one of these parts stops a ray before `reach`.
+@deterministic
+pub fn Scene.blocked(s: Scene, from: DVec3, direction: DVec3, reach: f64, by: [u64]) -> bool {
+    for i in by {
+        let back = s.world[i].inverse()
+        if s.bodies[s.items[i].body].ray(back.point(from), back.vector(direction), 0.0, reach) is .Some(_) { return true }
+    }
+    false
+}
+/// A joint value in the recipe's units.
+@deterministic
+pub fn Scene.units(s: Scene, joint: u64, value: f64) -> f64 { kernel.round((if s.slides(joint) { value } else { kernel.degrees(value) }) * 1.0e4) / 1.0e4 }
+pub fn Scene.slides(s: Scene, joint: u64) -> bool { if s.model.parts[joint].joint is .Some(j) { j.kind == .Slider } else { false } }
+
+@deterministic
+pub fn moved_bounds(b: kernel.Bounds, m: kernel.Affine) -> kernel.Bounds {
+    let (c, h) = (m.point(b.center()), b.size() * 0.5f64)
+    let r = m.matrix
+    let half = kernel.abs3(r.x_axis) * h.x + kernel.abs3(r.y_axis) * h.y + kernel.abs3(r.z_axis) * h.z
+    kernel.Bounds { min: c - half, max: c + half }
+}
+/// Distance between two boxes, negative when they overlap on every axis.
+@deterministic
+pub fn boxes_apart(a: kernel.Bounds, b: kernel.Bounds) -> f64 {
+    let d = kernel.max3(a.min - b.max, b.min - a.max)
+    let most = kernel.max_element(d)
+    if most <= 0.0 { most } else { DVec3.length(kernel.max3(d, DVec3.ZERO)) }
+}
+
+/// `of` of each number below `n`, worked out side by side in groups of `grain`.
+pub fn each<R>(n: u64, grain: u64, of: u64 -> R) -> Vec<R> {
+    let slots: Vec<Option<R>> = [.None for _ in 0..n]
+    std.sync.SimPool.par_chunks_mut(mut slots.slice_mut(0, n), grain, |k: u64, mut part: [Option<R>]| {
+        for i in 0..part.len() { part[i] = .Some(of(k * grain + i)) }
+    })
+    let out: Vec<R> = Vec.with_capacity(n)
+    for s in move slots { if move s is .Some(r) { out.push(move r) } }
+    out
+}

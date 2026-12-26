@@ -1,0 +1,206 @@
+/// How far two solids reach into each other. Faces that only touch do not count, and neither do the
+/// flat facets of a pin inside a round hole.
+namespace kernel.check
+
+/// Point tests spent on one body before the deepest found is good enough.
+priv const PROBES: u64 = 600
+
+@derive(Copy)
+pub struct Depth {
+    /// How far the deepest point of either surface lies inside the other.
+    pub depth: f64
+    /// That point, in the first body's space.
+    pub at: DVec3
+}
+@derive(Copy)
+pub struct Ask {
+    /// Reach that still counts as touching.
+    pub slack: f64
+    /// Return as soon as something is deeper than this.
+    pub enough: f64
+    /// Also sample faces, which finds parts whose sides are all flush.
+    pub thorough: bool
+}
+/// Places where parts may rub, in the first body's space.
+pub struct Rub {
+    /// Around lines through a point: the point, the way and the radius.
+    pub lines: Vec<(DVec3, DVec3, f64)>
+    /// Around points.
+    pub pins: Vec<(DVec3, f64)>
+}
+pub fn Rub.none() -> Rub { Rub { lines: [], pins: [] } }
+@deterministic
+priv fn Rub.holds(r: Rub, p: DVec3) -> bool {
+    for l in r.lines { if DVec3.length(kernel.reject_from(p - l.0, l.1)) < l.2 { return true } }
+    for q in r.pins { if kernel.distance(p, q.0) < q.1 { return true } }
+    false
+}
+
+/// Where a face of the other body cuts an edge.
+@derive(Copy)
+priv struct Crossed {
+    /// Its ends, the lower point first.
+    edge: u64
+    /// Fraction of the way along.
+    at: f64
+    chord: f64
+}
+
+/// The deepest overlap over `ask.slack`. `place` takes `b` into `a`'s space.
+@deterministic
+pub fn depth_of(a: Body, b: Body, place: kernel.Affine, ask: Ask, rub: Rub) -> Option<Depth> {
+    let (on_a, on_b): (Vec<Crossed>, Vec<Crossed>) = ([], [])
+    let walk = Walk.new(a, b, place, 0.0)
+    while walk.next(a, b) is .Some(pair) {
+        let (m, n) = (a.nodes[pair[0]], b.nodes[pair[1]])
+        if m.count == 0 || n.count == 0 { walk.enter(a, b, pair); continue }
+        for j in n.first..n.first + n.count {
+            let t = b.order[j]
+            let c = b.corners(t)
+            let q: [DVec3; 3] = [place.point(c[0]), place.point(c[1]), place.point(c[2])]
+            let other = place.matrix.vec(b.normals[t.to_u64()])
+            for i in m.first..m.first + m.count {
+                let s = a.order[i]
+                let p = a.corners(s)
+                let own = a.normals[s.to_u64()]
+                // Both must straddle the other's plane, or they cannot cross.
+                if straddles(p, q[0], other, ask.slack) { cross_edges(a, s, p, q, other, ask.slack, mut on_a) }
+                if straddles(q, p[0], own, ask.slack) { cross_edges(b, t, q, p, own, ask.slack, mut on_b) }
+            }
+        }
+    }
+    let quiet = on_a.is_empty() && on_b.is_empty()
+    let first = search(a, b, place.inverse(), kernel.Affine.IDENTITY, ask, rub, quiet, on_a)
+    if first is .Some(d) { if d.depth > ask.enough { return first } }
+    let second = search(b, a, place, place, ask, rub, quiet, on_b)
+    let .Some(d) = first else { return second }
+    if second is .Some(e) { if e.depth >= d.depth { return second } }
+    first
+}
+@deterministic
+priv fn straddles(t: [DVec3; 3], from: DVec3, n: DVec3, slack: f64) -> bool {
+    let (x, y, z) = (DVec3.dot(t[0] - from, n), DVec3.dot(t[1] - from, n), DVec3.dot(t[2] - from, n))
+    (x > slack || y > slack || z > slack) && (x < -slack || y < -slack || z < -slack)
+}
+/// A closed mesh holds each edge once in each direction, so the rising one is enough.
+@deterministic
+priv fn cross_edges(b: Body, t: u32, corners: [DVec3; 3], target: [DVec3; 3], normal: DVec3, slack: f64, mut out: Vec<Crossed>) {
+    let ids = b.triangles[t.to_u64()]
+    for k in 0u64..3 {
+        let l = (k + 1) % 3
+        if ids[k] >= ids[l] { continue }
+        if pierce(corners[k], corners[l], target, normal, slack) is .Some(at) {
+            out.push(Crossed { edge: ids[k].to_u64() << 32 | ids[l].to_u64(), at, chord: b.chord(t, k) })
+        }
+    }
+}
+
+/// A place to test, and how much of a bore's facets to take off.
+@derive(Copy)
+priv struct Probe {
+    at: DVec3
+    chord: f64
+}
+/// A corner that lies inside, the deepest first.
+@derive(Copy, Eq)
+priv struct Sunk {
+    depth: u64
+    point: u32
+}
+impl Ord for Sunk {
+    fn cmp(a: Self, b: Self) -> Ordering { if a.depth != b.depth { Ord.cmp(a.depth, b.depth) } else { Ord.cmp(b.point, a.point) } }
+    fn unordered(a: Self) -> bool { false }
+}
+/// The deepest point of `b` in `other`. `into` goes from its space to the other's, `out` to the
+/// caller's. It is `quiet` when no edge of either body crosses a face of the other.
+@deterministic
+priv fn search(b: Body, other: Body, into: kernel.Affine, out: kernel.Affine, ask: Ask, rub: Rub, quiet: bool, move cuts: Vec<Crossed>) -> Option<Depth> {
+    let cuts = move cuts
+    let free = rub.lines.is_empty() && rub.pins.is_empty()
+    // `chord` is zero or less, as `Body.chord` tells it.
+    let probe = |p: DVec3, chord: f64| -> Option<f64> {
+        let .Some(near) = other.nearest(into.point(p), kernel.INFINITY) else { return .None }
+        // In a bore the true surface lies behind its flat facets.
+        let depth = -near.signed + kernel.min(other.sag[near.triangle.to_u64()], 0.0) + chord
+        if depth > ask.slack && (free || !rub.holds(out.point(p))) { .Some(depth) } else { .None }
+    }
+    let seeds: Vec<u32> = []
+    let spots: Vec<Probe> = []
+    cuts.sort_by { x, y => if x.edge != y.edge { Ord.cmp(x.edge, y.edge) } else { unwrap.f64_total_cmp(x.at, y.at) } }
+    let k: u64 = 0
+    while k < cuts.len() {
+        let end = k
+        while end < cuts.len() && cuts[end].edge == cuts[k].edge { end += 1 }
+        let (i, j) = ((cuts[k].edge >> 32).to_u32(), (cuts[k].edge & 0xffff_ffff).to_u32())
+        let (p, q) = (b.points[i.to_u64()], b.points[j.to_u64()])
+        let last = 0.0
+        for c in k..=end {
+            let next = if c < end { cuts[c].at } else { 1.0 }
+            if next - last > 1.0e-9 { spots.push(Probe { at: p + (q - p) * ((last + next) * 0.5), chord: cuts[k].chord }) }
+            last = next
+        }
+        seeds.push(i)
+        seeds.push(j)
+        k = end
+    }
+    if quiet || ask.thorough {
+        // One body may swallow the other, or their sides may be flush.
+        for p in b.cores { spots.push(Probe { at: p, chord: 0.0 }) }
+        for p in middles(b, other, into, ask.slack, if ask.thorough { 400 } else { 24 }) { spots.push(p) }
+        for h in b.heads { seeds.push(h) }
+    }
+    seeds.sort()
+    seeds.dedup()
+    let best: Option<Depth> = .None
+    let left = PROBES
+    // Spread the budget over a long list instead of testing only its start.
+    let step = std.num.max((spots.len() + PROBES - 1) / PROBES, 1u64)
+    let i: u64 = 0
+    while i < spots.len() {
+        let s = spots[i]
+        i += step
+        left = left.saturating_sub(1)
+        let .Some(d) = probe(s.at, s.chord) else { continue }
+        if best is .None || d > (best ?? Depth { depth: 0.0, at: DVec3.ZERO }).depth { best = .Some(Depth { depth: d, at: out.point(s.at) }) }
+        if d > ask.enough { return best }
+    }
+    // Climb from the crossing toward the deepest corner.
+    let seen: Map<u32, bool> = Map.new()
+    for s in seeds { seen.insert(s, true) }
+    let heap: std.BinaryHeap<Sunk> = std.BinaryHeap.new()
+    let next = seeds
+    left = std.num.max(left, PROBES / 4)
+    while true {
+        for i in next {
+            if left == 0 { return best }
+            left -= 1
+            let p = b.points[i.to_u64()]
+            let .Some(d) = probe(p, 0.0) else { continue }
+            if best is .None || d > (best ?? Depth { depth: 0.0, at: DVec3.ZERO }).depth { best = .Some(Depth { depth: d, at: out.point(p) }) }
+            if d > ask.enough { return best }
+            heap.push(Sunk { depth: std.f64.to_bits(d), point: i })
+        }
+        let .Some(top) = heap.pop() else { return best }
+        next = []
+        for j in b.neighbours(top.point) { if !seen.contains(j) { seen.insert(j, true); next.push(j) } }
+    }
+    best
+}
+/// Middles of faces and edges that lie within the other body's box.
+@deterministic
+priv fn middles(b: Body, other: Body, into: kernel.Affine, slack: f64, most: u64) -> Vec<Probe> {
+    let .Some(box) = other.bounds() else { return [] }
+    let out: Vec<Probe> = []
+    for t in b.reaching(into, box) {
+        let chord = kernel.min(kernel.min(kernel.min(0.0, b.chord(t, 0)), b.chord(t, 1)), b.chord(t, 2))
+        let c = b.corners(t)
+        for x in [kernel.over(c[0] + c[1] + c[2], 3.0), (c[0] + c[1]) * 0.5, (c[1] + c[2]) * 0.5, (c[2] + c[0]) * 0.5] {
+            let y = into.point(x)
+            if y.x > box.min.x + slack && y.y > box.min.y + slack && y.z > box.min.z + slack && y.x < box.max.x - slack && y.y < box.max.y - slack && y.z < box.max.z - slack {
+                out.push(Probe { at: x, chord })
+            }
+        }
+    }
+    let step = std.num.max((out.len() + most - 1) / most, 1u64)
+    [out[i] for i in 0..out.len() if i % step == 0]
+}

@@ -1,0 +1,90 @@
+/// Clips that push a joint past its limits. The clip plays all the same, so a picture looks right, but
+/// physics stops the joint where the limits say.
+namespace kernel.check
+
+/// Turns come from angles in degrees, so the last digits are dust.
+priv const DUST: f64 = 0.01
+
+pub fn clip_findings(doc: recipe.Doc) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    for clip in doc.clips {
+        if left_behind(doc, clip) is .Some(f) { out.push(f) }
+        for track in clip.tracks {
+            for p in doc.parts {
+                if p.name != track.part { continue }
+                if p.joint is .Some(j) { if beyond(clip, track, j) is .Some(f) { out.push(f) } }
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Parts that only the clip moves. A model with joints is several bodies when it is placed, physics
+/// moves those, and no clip plays.
+priv fn left_behind(doc: recipe.Doc, clip: recipe.DocClip) -> Option<Finding> {
+    if !for p in doc.parts { if p.joint is .Some(_) { break true } } else { false } { return .None }
+    let still = |name: str| -> bool {
+        for p in doc.parts { if p.name == name && p.joint is .None { return true } }
+        false
+    }
+    let parts = [t.part.clone() for t in clip.tracks if still(t.part)]
+    if parts.is_empty() { return .None }
+    let first = parts[0]
+    let more = if parts.len() > 1 { " and ${parts.len() - 1} more" } else { "" }
+    .Some(Finding.new(Level.Warning, "clip_left_behind"
+        "Only the clip `${clip.name}` moves `$first`$more, by no joint. Placed with physics this model plays no clip, so they stay where they are and may hang in the air when the parts around them leave.")
+        .with_fix("Give `$first` a joint, or make it a child of the part it goes with. A model that only plays its clips needs neither.").about(parts))
+}
+
+priv fn beyond(clip: recipe.DocClip, track: recipe.DocTrack, joint: recipe.DocJoint) -> Option<Finding> {
+    let .Some(limits) = joint.limits else { return .None }
+    let (low, high) = (if joint.kind == .Ball { 0.0f64 } else { limits[0] }, limits[1])
+    // The key that goes furthest out.
+    let past = |x: f64| -> f64 { kernel.max(low - x, x - high) }
+    let worst: Option<(f64, f64)> = .None
+    for k in track.keys {
+        let .Some(x) = key_reach(joint, k) else { continue }
+        if worst is .Some(w) { if past(x) < past(w.0) { continue } }
+        worst = .Some((x, k.time))
+    }
+    let .Some((value, time)) = worst else { return .None }
+    let slides = joint.kind == .Slider
+    if past(value) <= (if slides { DUST * 1.0e-3 } else { DUST }) { return .None }
+    let show = |x: f64| -> str { if slides { length(x) } else { "${digits(x)}°" } }
+    let verb = match joint.kind { .Slider => "slides", .Ball => "leans", _ => "turns" }
+    let part = track.part.clone()
+    let wider = if joint.kind == .Ball { "its lean to ${trimmed(value)}" } else { "the limits to [${trimmed(kernel.min(low, value))}, ${trimmed(kernel.max(high, value))}]" }
+    let found = Finding.new(Level.Warning, "clip_past_limits"
+        "Clip `${clip.name}` $verb `$part` to ${show(value)} at ${digits(time)} s, but its joint stops at ${show(if value > high { high } else { low })}. A game that drives the joint cannot follow.")
+        .with_fix("Keep `$part` between ${trimmed(low)} and ${trimmed(high)}, or widen $wider.").about([part.clone()])
+    .Some(if joint.kind == .Ball { found } else { found.posed([(part.clone(), value)]) })
+}
+
+/// How far a key moves the joint, in the units of its limits. None when it does not move the joint at
+/// all.
+@deterministic
+priv fn key_reach(joint: recipe.DocJoint, key: recipe.DocPoseKey) -> Option<f64> {
+    let axis = kernel.unit_or_zero(DVec3.new(joint.axis[0], joint.axis[1], joint.axis[2]))
+    if axis == DVec3.ZERO { return .None }
+    let turned: Option<kernel.Quat> = if key.rotate is .Some(r) { .Some(kernel.motion.bent(r)) } else { .None }
+    match joint.kind {
+        .Slider => {
+            if key.move_by is .Some(m) { return .Some((key.value ?? 0.0) + DVec3.dot(DVec3.new(m[0], m[1], m[2]), axis)) }
+            key.value
+        }
+        .Ball => {
+            // A value leans it about X and `rotate` any way, so ask how far both of them take its axis.
+            if turned is .None && key.value is .None { return .None }
+            let own = if key.value is .Some(v) { kernel.Quat.from_axis_angle(kernel.basis(axis).x_axis, kernel.radians(v)) } else { kernel.Quat.IDENTITY }
+            let both = (turned ?? kernel.Quat.IDENTITY).mul(own)
+            .Some(kernel.degrees(kernel.angle_between(both.vec(axis), axis)))
+        }
+        _ => {
+            let .Some(q) = turned else { return key.value }
+            // The share of the turn that goes about the joint's own axis.
+            let q = if q.w < 0.0 { q.negate() } else { q }
+            .Some((key.value ?? 0.0) + kernel.degrees(2.0 * pe_math.libm_atan2(DVec3.dot(DVec3.new(q.x, q.y, q.z), axis), q.w)))
+        }
+    }
+}

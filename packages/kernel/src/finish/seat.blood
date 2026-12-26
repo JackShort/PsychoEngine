@@ -1,0 +1,126 @@
+/// Where a decal really lies. A recipe gives a place near the surface and a rough direction. The decal
+/// goes onto the nearest face that looks that way and leans with it, so that it stays whole on a slant.
+namespace kernel.finish
+
+/// Below this many radians a decal keeps the direction it was given.
+priv const LEAN: f64 = 0.1
+/// Samples across and up.
+priv const ACROSS: u64 = 9
+priv const UP: u64 = 5
+
+/// How a decal lies.
+@derive(Copy)
+pub struct Seat {
+    pub frame: kernel.Frame
+    /// Share of it that has a surface under it.
+    pub on: f64
+}
+
+/// Width against height of a sign when only the height is given.
+pub fn aspect(s: recipe.Sign) -> f64 {
+    match s {
+        .Stripe | .Hazard => 6.0
+        // As a 32-bit number has it.
+        .Arrow => 0.6000000238418579
+        .Panel | .Vent => 1.5
+        _ => 1.0
+    }
+}
+/// Half the width and height of a decal. `image` is its picture's size.
+@deterministic
+pub fn half(look: recipe.DocDecal, image: Option<[u64; 2]>) -> DVec2 {
+    let (w, h) = (look.size[0], look.size[1])
+    let wide = if look.text is .Some(text) {
+        // A width given as well squeezes long words to fit.
+        let long = Line.new(text).width.to_f64() * h
+        if w > 0.0 { kernel.min(w, long) } else { long }
+    } else if w > 0.0 { w } else if look.image is .Some(_) {
+        if image is .Some(s) { h * s[0].to_f64() / s[1].to_f64() } else { h }
+    } else { h * aspect(look.sign ?? recipe.Sign.Stripe) }
+    DVec2.new(wide, h) * 0.5
+}
+/// How far below its plane a decal still reaches the surface.
+@deterministic
+pub fn depth_under(half: DVec2) -> f64 { kernel.max(half.x, half.y) * 0.8 }
+
+/// A face that looks a decal's way, near enough to matter.
+@derive(Copy)
+priv struct Under {
+    corners: [DVec3; 3]
+    normal: DVec3
+}
+@derive(Copy)
+priv struct Hit {
+    far: f64
+    normal: DVec3
+}
+/// How far the nearest one is along a line through `p`, from `low` to `high`, and which way it faces.
+@deterministic
+priv fn hit_under(faces: [Under], p: DVec3, way: DVec3, low: f64, high: f64) -> Option<Hit> {
+    let best: Option<Hit> = .None
+    for f in faces {
+        let slope = DVec3.dot(f.normal, way)
+        if slope < 0.25 { continue }
+        let t = DVec3.dot(f.corners[0] - p, f.normal) / slope
+        if t < low || t > high { continue }
+        if best is .Some(b) { if std.f64.abs(b.far) <= std.f64.abs(t) { continue } }
+        let q = p + way * t
+        let least = -1.0e-9 * kernel.max(DVec3.length_squared(f.corners[1] - f.corners[0]), 1.0e-6)
+        let inside = for k in 0u64..3 {
+            if !(DVec3.dot(DVec3.cross(f.corners[(k + 1) % 3] - f.corners[k], q - f.corners[k]), f.normal) >= least) { break false }
+        } else { true }
+        if inside { best = .Some(Hit { far: t, normal: f.normal }) }
+    }
+    best
+}
+/// Points spread evenly over a decal.
+@deterministic
+priv fn spread(f: kernel.Frame, half: DVec2) -> Vec<DVec3> {
+    let at = |i: u64, n: u64| -> f64 { (2 * i + 1).to_f64() / n.to_f64() - 1.0 }
+    [f.point + f.u * half.x * at(i % ACROSS, ACROSS) + f.v * half.y * at(i / ACROSS, UP) for i in 0..ACROSS * UP]
+}
+
+/// Lay a decal onto its part. None when no face near it looks its way.
+@deterministic
+pub fn seat(solid: kernel.Solid, frame: kernel.Frame, half: DVec2) -> Option<Seat> {
+    let whole = if solid.bounds() is .Some(b) { DVec3.length(b.size()) } else { 0.0 }
+    let far = kernel.max(kernel.max(half.x, half.y) * 2.0, whole * 0.15)
+    let wide = DVec2.length(half) * 1.5 + far
+    let faces: Vec<Under> = []
+    for t in 0..solid.triangles.len() {
+        let (c, n) = (solid.corners(t), solid.normal(t))
+        if !kernel.is_finite(n) || !(DVec3.dot(n, frame.normal) > 0.1) { continue }
+        let (low, high) = (kernel.min3(kernel.min3(c[0], c[1]), c[2]), kernel.max3(kernel.max3(c[0], c[1]), c[2]))
+        if DVec3.length(kernel.max3(kernel.max3(low - frame.point, frame.point - high), DVec3.ZERO)) < wide { faces.push(Under { corners: c, normal: n }) }
+    }
+    let f = frame
+    let first = hit_under(faces, f.point, f.normal, -far, far)
+    if first is .None {
+        // Its middle may lie over a hole.
+        for p in spread(f, half) {
+            let .Some(h) = hit_under(faces, p, f.normal, -far, far) else { continue }
+            if first is .Some(b) { if !(std.f64.abs(h.far) < std.f64.abs(b.far)) { continue } }
+            first = .Some(h)
+        }
+    }
+    let .Some(first) = first else { return .None }
+    let reach = depth_under(half)
+    if std.f64.abs(first.far) > reach * 0.25 { f.point = f.point + f.normal * first.far }
+    // Lean with what lies under all of it, so that a bevel under the middle does not decide alone.
+    for start in [first.normal, DVec3.ZERO] {
+        let leaned = if start == DVec3.ZERO { f } else { lean(f, start) }
+        let sum = DVec3.ZERO
+        for p in spread(leaned, half) { if hit_under(faces, p, leaned.normal, -reach, reach) is .Some(h) { sum = sum + h.normal } }
+        let n = kernel.unit_or_zero(sum)
+        if n != DVec3.ZERO && kernel.angle_between(n, f.normal) > LEAN { f = lean(f, n) }
+    }
+    let on = 0u64
+    for p in spread(f, half) { if hit_under(faces, p, f.normal, -reach, reach * 0.35) is .Some(_) { on += 1 } }
+    .Some(Seat { frame: f, on: on.to_f64() / (ACROSS * UP).to_f64() })
+}
+/// The frame turned to face along `n`, as upright as before.
+@deterministic
+priv fn lean(f: kernel.Frame, n: DVec3) -> kernel.Frame {
+    let turn = kernel.Quat.from_rotation_arc(f.normal, n)
+    kernel.Frame { point: f.point, normal: n, u: turn.vec(f.u), v: turn.vec(f.v) }
+}

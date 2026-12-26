@@ -1,0 +1,126 @@
+/// What the parts of a model weigh: what the recipe states, or else their volume in the materials that
+/// they show.
+namespace kernel
+
+/// Kilograms per cubic metre, by what a preset or a material is called.
+priv const DENSITIES: [(str, f64); 15] = [
+    ("steel iron stainless gunmetal chrome rust metal", 7800.0)
+    ("aluminium aluminum alloy", 2700.0)
+    ("titanium", 4500.0)
+    ("brass bronze", 8600.0)
+    ("copper", 8900.0)
+    ("silver", 10500.0)
+    ("gold", 19300.0)
+    ("glass stone concrete marble ceramic porcelain", 2400.0)
+    ("brick rooftile tile tiles", 2000.0)
+    ("plaster bone", 1700.0)
+    ("carbon", 1600.0)
+    ("rubber plastic leather skin", 1100.0)
+    ("wood oak walnut pine timber", 700.0)
+    ("fabric cloth foam cushion paper", 200.0)
+    ("foliage", 150.0)
+]
+/// What nothing is known about. A preset that is only a coat, such as paint, tells nothing either.
+priv const PLAIN: f64 = 700.0
+
+/// Something a part is made of.
+pub struct Stuff {
+    pub word: str
+    /// Kilograms per cubic metre.
+    pub density: f64
+    /// The share of the part's surface that it covers.
+    pub share: f64
+}
+
+/// The first word of a name that says what a thing is made of. `darkSteel_2` has three words, and
+/// `mousetrap` is not a mouse.
+pub fn known_stuff(name: str) -> Option<(str, f64)> {
+    let words: Vec<str> = [""]
+    let low = false
+    for c in std.text.chars(name) {
+        let letter = std.text.is_alphabetic(c)
+        let small = std.text.lower_char(c)
+        if !letter || small != c && low { words.push("") }
+        if letter { std.text.push_char(mut words[words.len() - 1], small) }
+        low = letter && std.text.upper_char(c) != c
+    }
+    for w in words { for row in DENSITIES { for own in row.0.split(" ") { if own == w { return .Some((w.clone(), row.1)) } } } }
+    .None
+}
+/// What one material weighs, and the word that told. The project's own material goes before the preset,
+/// and that before the name in the recipe.
+priv fn stuff_of(m: recipe.DocMaterial) -> (str, f64) {
+    if m.shared is .Some(id) { if known_stuff(id) is .Some(k) { return k } }
+    if m.preset is .Some(p) { if known_stuff(p) is .Some(k) { return k } }
+    known_stuff(m.name) ?? ("`${m.name}` as wood", PLAIN)
+}
+/// What a part is made of.
+@deterministic
+pub fn stuffs(model: Model, part: u64) -> Vec<Stuff> {
+    let p = model.parts[part]
+    // None goes before all others.
+    let shares: std.BTreeMap<u64, f64> = std.BTreeMap.new()
+    let whole = 0.0
+    for t in 0..p.solid.owner.len() {
+        let c = p.solid.corners(t)
+        let m = p.paint(p.solid.owner[t].to_u64())
+        let key = if m is .Some(i) { i.to_u64() + 1 } else { 0u64 }
+        shares.insert(key, (shares.get_cloned(key) ?? 0.0) + DVec3.length(DVec3.cross(c[1] - c[0], c[2] - c[0])))
+    }
+    let rows = shares.entries_cloned()
+    for r in rows { whole += r.1 }
+    if whole <= 0.0 { return [] }
+    let out: Vec<Stuff> = []
+    for r in rows {
+        let (word, density) = if r.0 > 0 && r.0 <= model.materials.len() { stuff_of(model.materials[r.0 - 1]) } else { ("no material, as wood", PLAIN) }
+        out.push(Stuff { word, density, share: r.1 / whole })
+    }
+    out
+}
+/// Kilograms per cubic metre of a part. Its materials count by the area that they cover.
+@deterministic
+pub fn density(model: Model, part: u64) -> f64 {
+    let all = stuffs(model, part)
+    if all.is_empty() { return PLAIN }
+    let sum = 0.0
+    for s in all { sum += s.density * s.share }
+    sum
+}
+/// Kilograms of a part at the size it was modelled.
+@deterministic
+pub fn kilograms(model: Model, part: u64) -> f64 { model.parts[part].mass ?? std.f64.abs(model.parts[part].solid.volume()) * density(model, part) }
+/// The middle of the mass of a solid, or of its box if it holds nothing.
+@deterministic
+pub fn centre_of_mass(solid: Solid) -> DVec3 {
+    let (six, sum) = (0.0f64, DVec3.ZERO)
+    for t in 0..solid.triangles.len() {
+        let c = solid.corners(t)
+        let v = DVec3.dot(c[0], DVec3.cross(c[1], c[2]))
+        six += v
+        sum = sum + over((c[0] + c[1] + c[2]) * v, 4.0)
+    }
+    if std.f64.abs(six) > 1.0e-15 { return over(sum, six) }
+    if solid.bounds() is .Some(b) { b.center() } else { DVec3.ZERO }
+}
+
+/// What the weight of some parts comes from, in a few words, heaviest first.
+pub fn told_weights(model: Model, parts: [u64]) -> str {
+    let stated = [i for i in parts if model.parts[i].mass is .Some(_)]
+    let others = [i for i in parts if model.parts[i].mass is .None]
+    if others.is_empty() { return "stated" }
+    let sums: std.BTreeMap<str, f64> = std.BTreeMap.new()
+    for i in others {
+        let volume = std.f64.abs(model.parts[i].solid.volume())
+        for s in stuffs(model, i) {
+            let key = "${s.word} ${short(s.density)}"
+            sums.insert(key.clone(), (sums.get_cloned(key) ?? 0.0) + s.density * s.share * volume)
+        }
+    }
+    let all = sums.entries_cloned()
+    all.sort_by { a, b => unwrap.f64_total_cmp(b.1, a.1) }
+    let first = std.text.join([all[i].0.clone() for i in 0..std.num.min(all.len(), 3u64)], ", ")
+    let from = if stated.is_empty() { "" } else if stated.len() == 1 { "stated for `${model.parts[stated[0]].name}`, else " }
+        else { "stated for `${model.parts[stated[0]].name}` and ${stated.len() - 1} more, else " }
+    let more = if all.len() > 3 { ", and ${all.len() - 3} more" } else { "" }
+    "$from$first kg/m³$more"
+}

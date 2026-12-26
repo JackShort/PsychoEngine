@@ -1,0 +1,146 @@
+/// Faces of two parts in one plane that look the same way. The renderer cannot tell which is in front,
+/// so they flicker. And parts nobody can see: if other parts that move with one stop every ray that
+/// leaves it, it is hidden.
+namespace kernel.check
+
+/// Planes closer than this fight for the same depth.
+priv const PLANE: f64 = 2.0e-4
+/// The largest shared pieces of two parts that are looked at.
+priv const PATCHES: u64 = 64
+/// Directions tried from a face to see whether anything shows it.
+priv const LOOKS: u64 = 32
+priv const SPOTS: u64 = 40
+priv const DIRECTIONS: u64 = 48
+
+@derive(Copy)
+pub struct Flush {
+    pub parts: [u64; 2]
+    pub area: f64
+    pub at: DVec3
+    pub normal: DVec3
+    /// Both show one plain material, so the flicker cannot be seen yet.
+    pub same: bool
+}
+/// One shared piece.
+@derive(Copy)
+priv struct Shared {
+    area: f64
+    at: DVec3
+    normal: DVec3
+    same: bool
+}
+
+pub fn flush_faces(s: Scene) -> Vec<Flush> {
+    let close = s.close(PLANE)
+    let out: Vec<Flush> = []
+    for f in each(close.len(), 1, |i: u64| -> Option<Flush> { flush_of(s, close[i][0], close[i][1]) }) { if f is .Some(x) { out.push(x) } }
+    out
+}
+priv fn material_of(s: Scene, i: u64, t: u32) -> Option<u32> {
+    let p = s.model.parts[i]
+    p.paint(p.solid.owner[t.to_u64()].to_u64())
+}
+@deterministic
+priv fn flush_of(s: Scene, a: u64, b: u64) -> Option<Flush> {
+    let p = s.bodies[s.items[a].body]
+    let q = s.bodies[s.items[b].body]
+    let place = place_of(s.world, a, b)
+    let .Some(all) = s.bounds else { return .None }
+    let pieces: Vec<Shared> = []
+    let walk = Walk.new(p, q, place, PLANE)
+    while walk.next(p, q) is .Some(pair) {
+        let (m, n) = (p.nodes[pair[0]], q.nodes[pair[1]])
+        if m.count == 0 || n.count == 0 { walk.enter(p, q, pair); continue }
+        for i in m.first..m.first + m.count {
+            for j in n.first..n.first + n.count {
+                let (f, g) = (p.faces[i], q.faces[j])
+                let other = place.matrix.vec(g.normal)
+                if DVec3.dot(f.normal, other) < 0.9999 { continue }
+                let y: [DVec3; 3] = [place.point(g.corners[0]), place.point(g.corners[1]), place.point(g.corners[2])]
+                let off = for c in f.corners { if std.f64.abs(DVec3.dot(c - y[0], other)) > PLANE { break true } } else { false }
+                if off { continue }
+                let .Some(patch) = shared_patch(f.corners, y, other) else { continue }
+                let at = s.world[a].point(patch.middle)
+                let normal = s.world[a].matrix.vec(other)
+                // Nobody sees the underside of what stands on the ground.
+                if normal.y < -0.99 && at.y - all.min.y < PLANE { continue }
+                pieces.push(Shared { area: patch.area, at, normal, same: material_of(s, a, p.order[i]) == material_of(s, b, q.order[j]) })
+            }
+        }
+    }
+    let least = kernel.max(kernel.min(s.items[a].area, s.items[b].area) * 5.0e-3, 1.0e-6)
+    let covers = |list: [Shared]| -> f64 {
+        let all = 0.0
+        for x in list { all += x.area }
+        all
+    }
+    if covers(pieces) <= least { return .None }
+    // Buried faces cannot flicker.
+    pieces.sort_by { x, y => unwrap.f64_total_cmp(y.area, x.area) }
+    pieces.truncate(PATCHES)
+    let seen = [x for x in pieces if shows(s, a, b, x.at, x.normal)]
+    let area = covers(seen)
+    if seen.is_empty() || !(area > least) { return .None }
+    .Some(Flush { parts: [a, b], area, at: seen[0].at, normal: seen[0].normal, same: seen[0].same })
+}
+/// Whether anyone could see this spot on the faces of `a` and `b`. Not when it lies inside another
+/// part, right behind one, or in a small sealed gap. The inside of a room or a chest counts as seen.
+@deterministic
+priv fn shows(s: Scene, a: u64, b: u64, at: DVec3, normal: DVec3) -> bool {
+    let solid = s.solid()
+    let out = at + normal * 1.0e-5
+    let others = [i for i in solid if i != a && i != b]
+    for i in others {
+        let .Some(box) = s.items[i].bounds else { continue }
+        let body = s.bodies[s.items[i].body]
+        if !body.closed || !holds_low(box.min, out) || !holds_low(out, box.max) { continue }
+        if body.nearest(s.world[i].inverse().point(out), kernel.INFINITY) is .Some(n) { if n.signed < 0.0 { return false } }
+    }
+    if s.blocked(at - normal * 1.0e-6, normal, 2.0e-3, others) { return false }
+    let fixed = [i for i in solid if i == a || i == b || s.rigid(a, i) && s.rigid(b, i)]
+    for k in 0..LOOKS {
+        let d = even_direction(k, LOOKS)
+        if !s.blocked(out, if DVec3.dot(d, normal) < 0.0 { -d } else { d }, s.size * 0.05, fixed) { return true }
+    }
+    false
+}
+
+pub fn hidden_parts(s: Scene) -> Vec<u64> {
+    let solid = s.solid()
+    let hidden = each(solid.len(), 1, |i: u64| -> bool { is_hidden(s, solid, solid[i]) })
+    [solid[i] for i in 0..solid.len() if hidden[i]]
+}
+@deterministic
+priv fn is_hidden(s: Scene, solid: [u64], i: u64) -> bool {
+    // Something hidden lies within the box of what hides it.
+    let .Some(own) = s.items[i].bounds else { return false }
+    let others = [o for o in solid if o == i || s.rigid(i, o)]
+    let around: Option<kernel.Bounds> = .None
+    for o in others { if o != i { if s.items[o].bounds is .Some(b) { around = .Some(if around is .Some(a) { a.union(b) } else { b }) } } }
+    let .Some(b) = around else { return false }
+    let room = DVec3.new(1.0e-9, 1.0e-9, 1.0e-9)
+    if !holds_low(b.min - room, own.min) || !holds_low(own.max, b.max + room) { return false }
+    let body = s.bodies[s.items[i].body]
+    let up = s.world[i]
+    let step = std.num.max((body.triangles.len() + SPOTS - 1) / SPOTS, 1u64)
+    let t: u64 = 0
+    while t < body.triangles.len() {
+        let c = body.corners(t.to_u32())
+        let n = up.matrix.vec(body.normals[t])
+        let from = up.point(kernel.over(c[0] + c[1] + c[2], 3.0)) + n * 1.0e-5
+        for k in 0..DIRECTIONS {
+            let d = even_direction(k, DIRECTIONS)
+            if !s.blocked(from, if DVec3.dot(d, n) < 0.0 { -d } else { d }, s.size * 2.0, others) { return false }
+        }
+        t += step
+    }
+    true
+}
+/// Even directions from the golden angle.
+@deterministic
+pub fn even_direction(k: u64, of: u64) -> DVec3 {
+    let y = 1.0 - (k.to_f64() + 0.5) / of.to_f64() * 2.0
+    let r = std.f64.sqrt(1.0 - y * y)
+    let a = k.to_f64() * 2.399963229728653
+    DVec3.new(kernel.cos(a) * r, y, kernel.sin(a) * r)
+}

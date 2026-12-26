@@ -1,0 +1,161 @@
+/// Measurements an agent can act on: holes, floating parts, overlaps through the whole joint motion,
+/// size and budget.
+///
+/// An agent sees still pictures and misses small gaps, so these numbers cover what a picture hides.
+/// Every finding says what was measured and one change that would fix it. A false alarm teaches an
+/// agent to stop reading, so each rule prefers silence when a shape could be deliberate, and `touches`
+/// on a part is always taken as "I meant that".
+namespace kernel.check
+
+/// Findings listed before the rest become one line.
+priv const MOST: u64 = 14
+
+@derive(Copy, Eq, Show)
+pub enum Level {
+    /// The model is broken or will misbehave.
+    Problem
+    /// Probably a mistake. The agent should look.
+    Warning
+    Note
+}
+priv fn rank_of(l: Level) -> u64 { match l { .Problem => 0, .Warning => 1, .Note => 2 } }
+pub fn level_name(l: Level) -> str { match l { .Problem => "problem", .Warning => "warning", .Note => "note" } }
+
+pub struct Finding {
+    pub level: Level
+    /// Stable identifier such as `parts_overlap`.
+    pub code: str
+    pub message: str
+    pub fix: str
+    pub parts: Vec<str>
+    /// Where to look, in model space. Previews mark it.
+    pub at: Option<[f64; 3]>
+    /// Joint values, in recipe units, that show the problem, by the names of the parts.
+    pub pose: Vec<(str, f64)>
+}
+pub fn Finding.new(level: Level, code: str, message: str) -> Finding { Finding { level, code: code.clone(), message: message.clone(), fix: "", parts: [], at: .None, pose: [] } }
+pub fn Finding.with_fix(move f: Finding, fix: str) -> Finding {
+    let f = move f
+    f.fix = fix.clone()
+    f
+}
+pub fn Finding.about(move f: Finding, names: [str]) -> Finding {
+    let f = move f
+    for n in names { if !f.parts.contains(n) { f.parts.push(n.clone()) } }
+    f
+}
+pub fn Finding.placed(move f: Finding, p: Option<DVec3>) -> Finding {
+    let f = move f
+    f.at = if p is .Some(q) { .Some([tidied(q.x, 1.0e5), tidied(q.y, 1.0e5), tidied(q.z, 1.0e5)]) } else { .None }
+    f
+}
+pub fn Finding.posed(move f: Finding, values: [(str, f64)]) -> Finding {
+    let f = move f
+    for v in values {
+        let old: Option<u64> = for i in 0..f.pose.len() { if f.pose[i].0 == v.0 { break .Some(i) } } else { .None }
+        if old is .Some(i) { f.pose[i] = (v.0.clone(), v.1) } else { f.pose.push((v.0.clone(), v.1)) }
+    }
+    f.pose.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    f
+}
+/// Rounded to a share of one, and never minus zero.
+@deterministic
+pub fn tidied(x: f64, by: f64) -> f64 { kernel.round(x * by) / by + 0.0 }
+
+pub struct Report {
+    /// No problems. Warnings do not clear it.
+    pub ok: bool
+    /// Worst first.
+    pub findings: Vec<Finding>
+    pub size: [f64; 3]
+    pub triangles: u64
+    pub parts: Vec<Row>
+}
+
+/// Findings of one level in the order an agent should take them. A wrong size or a broken part
+/// explains much of what follows it.
+priv const ORDER: [str; 34] = [
+    "model_empty", "part_empty", "part_open", "part_inside_out", "wrong_units", "wrong_axis", "wrong_size", "floating_part"
+    "joint_collision", "joints_collide", APART, TOO_LONG, NOT_TESTED, "clip_collision", "clip_past_limits", "clip_left_behind"
+    "parts_overlap", "loose_pieces", "uneven_contact", "near_miss", "flickering_faces", "off_ground", "tips_over", "uneven_sides"
+    "thin_wall", "hidden_part", "decal_misses", "decal_cropped", "loose_skin", "idle_bone", "too_many_pieces", "too_many_triangles"
+    "too_many_materials", "thin_triangles"
+]
+
+pub fn check(model: kernel.Model, doc: recipe.Doc) -> Report {
+    let s = Scene.new(model)
+    let stats = each_stats(s)
+    let contacts = contacts_of(s)
+    let findings = part_findings(s, stats)
+    for f in rest_findings(s, contacts) { findings.push(f.clone()) }
+    for f in motion_findings(s, contacts, BUDGET) { findings.push(f.clone()) }
+    for f in reach_findings(s) { findings.push(f.clone()) }
+    for f in whole_findings(s, stats, doc.budget, doc.is_held()) { findings.push(f.clone()) }
+    if piece_finding(model, doc) is .Some(f) { findings.push(f) }
+    for f in rig_findings(model) { findings.push(f.clone()) }
+    for f in clip_findings(doc) { findings.push(f.clone()) }
+    for f in decal_findings(model) { findings.push(f.clone()) }
+    let place = |f: Finding| -> u64 {
+        let own = for i in 0..ORDER.len() { if ORDER[i] == f.code { break i } } else { ORDER.len() }
+        rank_of(f.level) * 100 + own
+    }
+    findings.sort_by { a, b => Ord.cmp(place(a), place(b)) }
+    let ok = for f in findings { if f.level == .Problem { break false } } else { true }
+    let size = if s.bounds is .Some(b) { b.size() } else { DVec3.ZERO }
+    let near_five = |x: f64| -> f64 { kernel.round(x * 1.0e5) / 1.0e5 }
+    Report { ok, findings: shorten(move findings), size: [near_five(size.x), near_five(size.y), near_five(size.z)], triangles: model.triangles(), parts: rows_of(s, stats, contacts) }
+}
+
+/// Keep every problem's first mention and close the list with a count. What was not tested is always
+/// said.
+priv fn shorten(move findings: Vec<Finding>) -> Vec<Finding> {
+    if findings.len() <= MOST { return findings }
+    let kept = [f.clone() for f in findings if f.code == NOT_TESTED]
+    let others = [f.clone() for f in findings if f.code != NOT_TESTED]
+    let most = MOST - 1 - kept.len()
+    let out = [others[i].clone() for i in 0..std.num.min(most, others.len())]
+    let rest = [others[i].clone() for i in most..others.len()]
+    let list = ["${group.len()} ${rest[group[0]].code}" for group in families([f.code.clone() for f in rest])]
+    out.push(Finding.new(rest[0].level, "more_findings", "${rest.len()} more findings are not listed: ${std.text.join(list, ", ")}.").with_fix("Fix the ones above and check again."))
+    for f in kept { out.push(f.clone()) }
+    out
+}
+
+priv fn words_value(all: [str]) -> std.json.Value { std.json.Value.List { items: [std.json.Value.Str { value: a.clone() } for a in all].items } }
+priv fn number_value(x: f64) -> std.json.Value { std.json.Value.Number { value: std.json.Number { text: std.json.encode(x) } } }
+priv fn numbers_value(all: [f64]) -> std.json.Value { std.json.Value.List { items: [number_value(x) for x in all].items } }
+/// The keys and values of an object, in their order.
+priv struct Fields {
+    keys: Vec<str>
+    values: Vec<std.json.Value>
+}
+priv fn fields() -> Fields { Fields { keys: [], values: [] } }
+priv fn put(mut o: Fields, key: str, move value: std.json.Value) { o.keys.push(key.clone()); o.values.push(move value) }
+priv fn object_of(move o: Fields) -> std.json.Value {
+    let o = move o
+    std.json.Value.Object { keys: move o.keys.items, values: move o.values.items }
+}
+pub fn Finding.to_json(f: Finding) -> std.json.Value {
+    let o = fields()
+    put(mut o, "level", std.json.Value.Str { value: level_name(f.level) })
+    put(mut o, "code", std.json.Value.Str { value: f.code.clone() })
+    put(mut o, "message", std.json.Value.Str { value: f.message.clone() })
+    if f.fix != "" { put(mut o, "fix", std.json.Value.Str { value: f.fix.clone() }) }
+    if !f.parts.is_empty() { put(mut o, "parts", words_value(f.parts)) }
+    if f.at is .Some(p) { put(mut o, "at", numbers_value(p)) }
+    if !f.pose.is_empty() {
+        let pose = fields()
+        for v in f.pose { put(mut pose, v.0, number_value(v.1)) }
+        put(mut o, "pose", object_of(move pose))
+    }
+    object_of(move o)
+}
+pub fn Report.to_json(r: Report) -> std.json.Value {
+    let o = fields()
+    put(mut o, "ok", std.json.Value.Bool { value: r.ok })
+    put(mut o, "findings", std.json.Value.List { items: [f.to_json() for f in r.findings].items })
+    put(mut o, "size", numbers_value(r.size))
+    put(mut o, "triangles", std.json.Value.Number { value: std.json.Number { text: "${r.triangles}" } })
+    put(mut o, "parts", std.json.Value.List { items: [p.to_json() for p in r.parts].items })
+    object_of(move o)
+}

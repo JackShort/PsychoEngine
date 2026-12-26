@@ -1,0 +1,147 @@
+/// Parts that reach between two places: whether what lies between the two covers the whole way in every
+/// pose, and does not come out behind them.
+namespace kernel.check
+
+pub const APART: str = "reach_apart"
+pub const TOO_LONG: str = "reach_too_long"
+/// A gap or an overhang below this is no mistake, in metres.
+priv const LOOSE: f64 = 1.0e-3
+
+/// One way between two places, with the parts along it: first those that begin at the near end, then
+/// those that begin at the far one.
+priv struct Stretch {
+    near: Vec<u64>
+    far: Vec<u64>
+}
+priv fn stretches_of(s: Scene) -> Vec<Stretch> {
+    let parts = s.model.parts
+    let out: Vec<Stretch> = []
+    let same = |i: u64, k: u64| -> bool {
+        let .Some(p) = parts[i].reach else { return false }
+        let .Some(q) = parts[k].reach else { return false }
+        parts[i].parent == parts[k].parent && p.to == q.to && kernel.distance(p.from, q.from) < 1.0e-4 && kernel.distance(p.at, q.at) < 1.0e-4
+    }
+    for i in s.solid() {
+        if !s.reaches(i) { continue }
+        let near: Option<u64> = for k in 0..out.len() { if same(i, out[k].near[0]) { break .Some(k) } } else { .None }
+        if near is .Some(k) { out[k].near.push(i); continue }
+        let far: Option<u64> = for k in 0..out.len() { if kernel.motion.halves(parts, i, out[k].near[0]) { break .Some(k) } } else { .None }
+        if far is .Some(k) { out[k].far.push(i) } else { out.push(Stretch { near: [i], far: [] }) }
+    }
+    out
+}
+/// How a joint value is written in a recipe.
+priv fn told_moment(s: Scene, m: kernel.motion.Moment) -> str {
+    match m {
+        .During { name, time } => "at ${digits(time)} s of clip `$name`"
+        .Joints(all) => "with ${std.text.join(["`${s.name(x.0)}` at ${if s.slides(x.0) { length(x.1) } else { "${digits(s.units(x.0, x.1))}°" }}" for x in all], " and ")}"
+    }
+}
+/// How far from the values that joints start from.
+priv fn away(m: kernel.motion.Moment) -> f64 {
+    let .Joints(all) = m else { return kernel.INFINITY }
+    let sum = 0.0
+    for x in all { sum += std.f64.abs(x.1) }
+    sum
+}
+
+/// How far a part goes along its way, and how it stretches.
+priv struct Grown {
+    low: f64
+    high: f64
+    run: Option<kernel.motion.Run>
+}
+/// The far end when the two places are `d` apart.
+priv fn Grown.end(g: Grown, d: f64) -> f64 { if g.run is .Some(_) { kernel.max(g.high, d) } else { g.high } }
+/// One pose: how far the places are from each other, the widest gap, how far something comes out at
+/// either end, and the pose.
+priv struct Seen {
+    apart: f64
+    gap: f64
+    past: f64
+    when: kernel.motion.Moment
+}
+
+pub fn reach_findings(s: Scene) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    for w in stretches_of(s) { for f in stretch_findings(s, w) { out.push(f.clone()) } }
+    out
+}
+priv fn stretch_findings(s: Scene, w: Stretch) -> Vec<Finding> {
+    let parts = s.model.parts
+    let lead = w.near[0]
+    let .Some(r) = parts[lead].reach else { return [] }
+    let .Some(up) = parts[lead].parent else { return [] }
+    let grown = |i: u64| -> Grown {
+        let e = kernel.motion.extent(parts[i])
+        Grown { low: e[0], high: e[1], run: if parts[i].reach is .Some(x) { x.run } else { .None } }
+    }
+    let (near, far) = ([grown(i) for i in w.near], [grown(i) for i in w.far])
+    let all = w.near.clone()
+    for i in w.far { all.push(i) }
+    // An eye around its pin comes out behind it by its own width.
+    let way = kernel.unit_or_zero(r.way)
+    let thick = 0.0
+    for i in all { for q in parts[i].solid.points { thick = kernel.max(thick, DVec3.length(q - way * DVec3.dot(q, way))) } }
+    let eye = thick * 1.5 + LOOSE
+    let tail = |ends: Vec<Grown>| -> f64 {
+        let most = 0.0
+        for e in ends { most = kernel.max(most, -e.low) }
+        most
+    }
+    // Whatever the other side already has there hides it, and what stretches has no eye.
+    let past = |own: Vec<Grown>, other: f64, d: f64| -> f64 {
+        let most = 0.0
+        for e in own { most = kernel.max(most, e.high - d - kernel.max(other, if e.run is .Some(x) { x.pitch } else { eye })) }
+        most
+    }
+    let (seen, _) = kernel.motion.poses(parts, s.model.clips, up, r.to, |at: [kernel.Affine], m: kernel.motion.Moment| -> Option<Seen> {
+        let d = kernel.motion.apart(parts, lead, at)
+        let covered: Vec<[f64; 2]> = [[e.low, e.end(d)] for e in near]
+        for e in far { covered.push([d - e.end(d), d - e.low]) }
+        covered.sort_by { a, b => unwrap.f64_total_cmp(a[0], b[0]) }
+        let (to, gap) = (0.0f64, 0.0f64)
+        for c in covered {
+            gap = kernel.max(gap, c[0] - to)
+            to = kernel.max(c[1], to)
+        }
+        .Some(Seen { apart: d, gap: kernel.max(gap, d - to), past: kernel.max(past(near, tail(far), d), past(far, tail(near), d)), when: m.clone() })
+    })
+    let called = names([s.name(i) for i in all])
+    let several = all.len() > 1
+    let out: Vec<Finding> = []
+    for long in [false, true] {
+        let pick = |x: Seen| -> f64 { if long { x.past } else { x.gap } }
+        let (worst, first): (Option<u64>, Option<u64>) = (.None, .None)
+        for i in 0..seen.len() {
+            if !(pick(seen[i]) > LOOSE) { continue }
+            // The last of equals here, and the first there.
+            if worst is .None || !(pick(seen[i]) < pick(seen[worst ?? 0])) { worst = .Some(i) }
+            if first is .None || away(seen[i].when) < away(seen[first ?? 0].when) { first = .Some(i) }
+        }
+        let .Some(w) = worst else { continue }
+        let bad = seen[w]
+        let begin = seen[first ?? w]
+        let by = pick(bad)
+        let limit = if begin.when is .Joints(m) {
+            let list = [s.name(x.0) for x in m]
+            list.sort()
+            list.dedup()
+            if away(begin.when) > 1.0e-6 { ", or keep ${names(list)} short of that" } else { "" }
+        } else { "" }
+        let start = if begin.when == bad.when { "" } else { " It begins ${told_moment(s, begin.when)}." }
+        let found = if long {
+            Finding.new(Level.Warning, TOO_LONG, "$called ${if several { "come" } else { "comes" }} out ${length(by)} behind the far place ${told_moment(s, bad.when)}, where the two places are only ${length(bad.apart)} from each other.$start")
+                .with_fix("Make ${if several { "the longer one" } else { "it" }} ${length(by)} shorter$limit.")
+        } else if several {
+            Finding.new(Level.Problem, APART, "$called come apart by ${length(by)} ${told_moment(s, bad.when)}, where their two places are ${length(bad.apart)} from each other.$start")
+                .with_fix("Make one of them ${length(by + LOOSE)} longer$limit.")
+        } else {
+            Finding.new(Level.Problem, APART, "$called ends ${length(by)} short of `${s.name(r.to)}` ${told_moment(s, bad.when)}, where its two places are ${length(bad.apart)} from each other.$start")
+                .with_fix("Add `stretch: true`, or a second part that reaches back from the other place, as the rod of a ram does$limit.")
+        }
+        let told = found.about([s.name(i) for i in all])
+        out.push(if bad.when is .Joints(m) { told.posed([(s.name(x.0), s.units(x.0, x.1)) for x in m]) } else { told })
+    }
+    out
+}
