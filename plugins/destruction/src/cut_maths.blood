@@ -1,0 +1,227 @@
+/// What the parts of the cutter share: corners, places by their bits, and steps that `pe_math` lacks.
+///
+/// The files `cut_*.blood` turn a finished model into the pieces it breaks into. They take the same steps
+/// in the same order as `cook/breakable` of the Rust engine, so the same recipe gives the same pieces.
+namespace pe_destruction
+
+const CUT_NONE: u32 = 0xffff_ffffu32
+
+/// Names a place exactly. Both zeros are the same place.
+@derive(Copy, Eq, Ord, Hash)
+struct CutPoint { x: u32, y: u32, z: u32 }
+
+@inline @deterministic
+fn CutPoint.of(p: pe_math.Vec3) -> CutPoint {
+    CutPoint { x: std.f32.to_bits(p.x + 0.0f32), y: std.f32.to_bits(p.y + 0.0f32), z: std.f32.to_bits(p.z + 0.0f32) }
+}
+
+@inline @deterministic
+fn CutPoint.place(p: CutPoint) -> pe_math.Vec3 {
+    pe_math.Vec3 { x: std.f32.from_bits(p.x), y: std.f32.from_bits(p.y), z: std.f32.from_bits(p.z) }
+}
+
+/// A cube of a grid.
+@derive(Copy, Eq, Hash)
+struct CutGrid { x: i32, y: i32, z: i32 }
+
+/// The largest whole number that is not above `x`, or the end of what fits.
+@inline @deterministic
+fn cut_floor(x: f32) -> i32 {
+    pe_math.f32_clamp(std.f32.floor(x), -2147483648.0f32, 2147483520.0f32).to_i32()
+}
+
+@inline @deterministic
+fn CutGrid.of(p: pe_math.Vec3) -> CutGrid { CutGrid { x: cut_floor(p.x), y: cut_floor(p.y), z: cut_floor(p.z) } }
+
+@inline @deterministic
+fn cut_over(v: pe_math.Vec3, s: f32) -> pe_math.Vec3 { pe_math.Vec3 { x: v.x / s, y: v.y / s, z: v.z / s } }
+
+/// `v` with `s` added to each part.
+@inline @deterministic
+fn cut_shift(v: pe_math.Vec3, s: f32) -> pe_math.Vec3 { pe_math.Vec3 { x: v.x + s, y: v.y + s, z: v.z + s } }
+
+@inline @deterministic
+fn cut_same(a: pe_math.Vec3, b: pe_math.Vec3) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+
+/// Whether each part of `a` is below that of `b`.
+@inline @deterministic
+fn cut_below(a: pe_math.Vec3, b: pe_math.Vec3) -> bool { a.x < b.x && a.y < b.y && a.z < b.z }
+
+@inline @deterministic
+fn cut_normal_or(v: pe_math.Vec3, other: pe_math.Vec3) -> pe_math.Vec3 {
+    let r = 1.0f32 / v.length()
+    if std.f32.is_finite(r) && r > 0.0f32 { v.scale(r) } else { other }
+}
+
+/// Weighs both ends, as `glam::Vec3::lerp` does. `pe_math.Vec3.lerp` differs in the last bit.
+@inline @deterministic
+fn cut_between(a: pe_math.Vec3, b: pe_math.Vec3, t: f32) -> pe_math.Vec3 { a.scale(1.0f32 - t).add(b.scale(t)) }
+
+/// Some direction at a right angle to `v`, which has length 1.
+@inline @deterministic
+fn cut_aside(v: pe_math.Vec3) -> pe_math.Vec3 {
+    let sign = if (std.f32.to_bits(v.z) >> 31u32) == 1u32 { -1.0f32 } else { 1.0f32 }
+    let a = -1.0f32 / (sign + v.z)
+    let b = v.x * v.y * a
+    pe_math.Vec3 { x: b, y: sign + v.y * v.y * a, z: -v.y }
+}
+
+@inline @deterministic
+fn cut_aside_wide(v: pe_math.DVec3) -> pe_math.DVec3 {
+    let sign = if (std.f64.to_bits(v.z) >> 63u64) == 1u64 { -1.0 } else { 1.0 }
+    let a = -1.0 / (sign + v.z)
+    let b = v.x * v.y * a
+    pe_math.DVec3 { x: b, y: sign + v.y * v.y * a, z: -v.y }
+}
+
+/// Twice the area of a triangle, along its normal.
+@inline @deterministic
+fn cut_span(a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3) -> pe_math.Vec3 { b.sub(a).cross(c.sub(a)) }
+
+@inline @deterministic
+fn cut_pair(a: u32, b: u32) -> u64 { (a.to_u64() << 32u64) | b.to_u64() }
+
+/// Below this the square of twice the area, a triangle is a line.
+const CUT_FLAT: f32 = 1.0e-14f32
+
+/// One of the eight corners of a box.
+@inline @deterministic
+fn cut_box_corner(lo: pe_math.Vec3, hi: pe_math.Vec3, k: u64) -> pe_math.Vec3 {
+    pe_math.Vec3 {
+        x: if (k & 1u64) == 0u64 { lo.x } else { hi.x }
+        y: if ((k >> 1u64) & 1u64) == 0u64 { lo.y } else { hi.y }
+        z: if (k >> 2u64) == 0u64 { lo.z } else { hi.z }
+    }
+}
+
+/// Rounded to a thousandth, for the table.
+@inline @deterministic
+fn cut_milli(v: f32) -> f64 { std.f64.round(v.to_f64() * 1000.0) / 1000.0 }
+
+/// The group of `i`, whose members point at each other.
+@deterministic
+fn cut_root(mut parent: Vec<u32>, i: u32) -> u32 {
+    let at = i.to_u64()
+    while parent[at].to_u64() != at {
+        parent[at] = parent[parent[at].to_u64()]
+        at = parent[at].to_u64()
+    }
+    at.to_u32()
+}
+
+@deterministic
+fn cut_join(mut parent: Vec<u32>, a: u32, b: u32) {
+    let x = cut_root(mut parent, a)
+    let y = cut_root(mut parent, b)
+    parent[std.num.max(x, y).to_u64()] = std.num.min(x, y)
+}
+
+@derive(Copy)
+struct CutCorner {
+    p: pe_math.Vec3
+    n: pe_math.Vec3
+    paint: [f32; 4]
+    uv: [f32; 2]
+    tangent: pe_math.Vec4
+}
+
+@inline @deterministic
+priv fn cut_mixed(a: f32, b: f32, t: f32) -> f32 { if t == 0.5f32 { (a + b) * 0.5f32 } else { a + (b - a) * t } }
+
+@deterministic
+fn CutCorner.mix(c: CutCorner, o: CutCorner, t: f32) -> CutCorner {
+    CutCorner {
+        p: if t == 0.5f32 { c.p.add(o.p).scale(0.5f32) } else { cut_between(c.p, o.p, t) }
+        n: cut_between(c.n, o.n, t)
+        paint: [cut_mixed(c.paint[0u64], o.paint[0u64], t), cut_mixed(c.paint[1u64], o.paint[1u64], t), cut_mixed(c.paint[2u64], o.paint[2u64], t), cut_mixed(c.paint[3u64], o.paint[3u64], t)]
+        uv: [cut_mixed(c.uv[0u64], o.uv[0u64], t), cut_mixed(c.uv[1u64], o.uv[1u64], t)]
+        tangent: cut_between(c.tangent.truncate(), o.tangent.truncate(), t).extend(c.tangent.w)
+    }
+}
+
+@inline @deterministic
+priv fn cut_of_byte(b: i8) -> f32 { b.to_f32() / 127.0f32 }
+
+@deterministic
+fn CutCorner.read(v: art.ModelVertex) -> CutCorner {
+    CutCorner {
+        p: pe_math.Vec3.from_array(v.pos)
+        n: pe_math.Vec3.new(cut_of_byte(v.normal[0u64]), cut_of_byte(v.normal[1u64]), cut_of_byte(v.normal[2u64]))
+        paint: [v.color[0u64].to_f32() / 255.0f32, v.color[1u64].to_f32() / 255.0f32, v.color[2u64].to_f32() / 255.0f32, v.color[3u64].to_f32() / 255.0f32]
+        uv: v.uv
+        tangent: pe_math.Vec4.new(cut_of_byte(v.tangent[0u64]), cut_of_byte(v.tangent[1u64]), cut_of_byte(v.tangent[2u64]), cut_of_byte(v.tangent[3u64]))
+    }
+}
+
+@inline @deterministic
+priv fn cut_to_byte(v: f32) -> i8 { pe_math.f32_clamp(std.f32.round(v * 127.0f32), -127.0f32, 127.0f32).to_i8() }
+
+@inline @deterministic
+priv fn cut_to_color(v: f32) -> u8 { pe_math.f32_clamp(std.f32.round(v * 255.0f32), 0.0f32, 255.0f32).to_u8() }
+
+@deterministic
+fn CutCorner.write(c: CutCorner, joint: u16) -> art.ModelVertex {
+    let v = art.ModelVertex.new(c.p, c.n, pe_math.Vec2 { x: c.uv[0u64], y: c.uv[1u64] })
+    v.color = [cut_to_color(c.paint[0u64]), cut_to_color(c.paint[1u64]), cut_to_color(c.paint[2u64]), cut_to_color(c.paint[3u64])]
+    if c.tangent.w != 0.0f32 {
+        let t = cut_normal_or(c.tangent.truncate(), pe_math.Vec3.unit_x())
+        v.tangent = [cut_to_byte(t.x), cut_to_byte(t.y), cut_to_byte(t.z), if c.tangent.w < 0.0f32 { -127i8 } else { 127i8 }]
+    }
+    v.joints[0u64] = joint
+    v
+}
+
+@derive(Copy)
+struct CutTriangle {
+    corners: [CutCorner; 3]
+    /// The solid of the model it came from. `CUT_NONE` in rubble.
+    solid: u32
+    /// The model's piece, for its material
+    piece: u32
+    cell: u32
+}
+
+/// An edge without a neighbour, and the way that what closes it has to run.
+@derive(Copy)
+struct CutLink { from: CutPoint, to: CutPoint }
+
+/// The loops that open edges make. Each edge is in one loop at most. Those of two edges are left out.
+@deterministic
+fn cut_loops(links: Vec<CutLink>) -> Vec<Vec<pe_math.Vec3>> {
+    let out: Vec<Vec<pe_math.Vec3>> = []
+    // The links of a point follow each other, in the order in which they came.
+    let order: Vec<u64> = [i for i in 0u64..links.len()]
+    order.sort_by(|a: u64, b: u64| -> Ordering { if links[a].from < links[b].from { .Less } else if links[b].from < links[a].from { .Greater } else { .Equal } })
+    let slots: std.Map<CutPoint, u32> = std.Map.with_capacity<CutPoint, u32>(links.len())
+    let first: Vec<u64> = []
+    let left: Vec<u64> = []
+    for i in 0u64..order.len() {
+        let at = links[order[i]].from
+        if i == 0u64 || links[order[i - 1u64]].from != at {
+            slots.insert(at, first.len().to_u32())
+            first.push(i)
+            left.push(0u64)
+        }
+        left[left.len() - 1u64] += 1u64
+    }
+    for start in 0u64..first.len() {
+        while left[start] > 0u64 {
+            let path: Vec<CutPoint> = [links[order[first[start]]].from]
+            while true {
+                let .Some(slot) = slots.get_cloned(path[path.len() - 1u64]) else { break }
+                let s = slot.to_u64()
+                if left[s] == 0u64 { break }
+                left[s] -= 1u64
+                let to = links[order[first[s] + left[s]]].to
+                let k = 0u64
+                while k < path.len() && path[k] != to { k += 1u64 }
+                if k < path.len() {
+                    if path.len() - k > 2u64 { out.push([path[i].place() for i in k..path.len()]) }
+                    path.truncate(k)
+                }
+                path.push(to)
+            }
+        }
+    }
+    out
+}

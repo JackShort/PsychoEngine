@@ -1,0 +1,593 @@
+/// Which piece of a model a point belongs to.
+///
+/// The pieces are the cells around Voronoi sites: a jittered grid, staggered courses, a grid stretched
+/// along a grain, sites that crowd around some places, or rings and spokes. Space is bent by noise before
+/// a distance is measured, so the borders wander and still leave no gaps.
+namespace pe_destruction
+
+/// Cells of the grid around a model, of which it fills only some.
+const CUT_MOST_CELLS: u64 = 65_536u64
+
+/// Smooth noise in -1..1 on each axis.
+@deterministic
+priv fn cut_noise(seed: u32, p: pe_math.Vec3) -> pe_math.Vec3 {
+    let home = CutGrid.of(p)
+    let part = p.sub(pe_math.Vec3.new(std.f32.floor(p.x), std.f32.floor(p.y), std.f32.floor(p.z)))
+    let f = part.mul(part).mul(pe_math.Vec3.splat(3.0f32).sub(part.scale(2.0f32)))
+    let out = pe_math.Vec3.zero()
+    for i in 0i32..8i32 {
+        let (ox, oy, oz) = (i & 1i32, (i >> 1i32) & 1i32, i >> 2i32)
+        let wx = if ox == 1i32 { f.x } else { 1.0f32 - f.x }
+        let wy = if oy == 1i32 { f.y } else { 1.0f32 - f.y }
+        let wz = if oz == 1i32 { f.z } else { 1.0f32 - f.z }
+        let (x, y, z) = (home.x + ox, home.y + oy, home.z + oz)
+        let v = pe_math.Vec3.new(wreck_random(seed, x, y, z, 7u32), wreck_random(seed, x, y, z, 8u32), wreck_random(seed, x, y, z, 9u32))
+        out = out.add(v.scale(wx * wy * wz))
+    }
+    out.scale(2.0f32).sub(pe_math.Vec3.one())
+}
+
+/// Three numbers in -1..1 for a cell.
+@deterministic
+priv fn cut_throw(seed: u32, x: i32, y: i32, z: i32) -> pe_math.Vec3 {
+    pe_math.Vec3.new(
+        wreck_random(seed, x, y, z, 0u32) * 2.0f32 - 1.0f32,
+        wreck_random(seed, x, y, z, 1u32) * 2.0f32 - 1.0f32,
+        wreck_random(seed, x, y, z, 2u32) * 2.0f32 - 1.0f32,
+    )
+}
+
+/// The border between two cells. Without corners if they do not touch.
+struct CutFace {
+    /// The third cell along each side, or `CUT_NONE` where the grid ends
+    beside: Vec<u32>
+    /// The end of each side, among the cells
+    places: Vec<pe_math.Vec3>
+    /// The same in metres
+    corners: Vec<pe_math.Vec3>
+}
+
+fn CutFace.none() -> CutFace { CutFace { beside: [], places: [], corners: [] } }
+
+fn CutFace.is_none(f: CutFace) -> bool { f.corners.is_empty() }
+
+/// Towards the second cell.
+@deterministic
+fn CutFace.normal(f: CutFace) -> pe_math.Vec3 {
+    let o = f.corners[0u64]
+    let sum = pe_math.Vec3.zero()
+    for k in 1u64..f.corners.len() { sum = sum.add(f.corners[k - 1u64].sub(o).cross(f.corners[k].sub(o))) }
+    sum.normalize_or_zero()
+}
+
+struct CutCells {
+    origin: pe_math.Vec3
+    size: pe_math.Vec3
+    count: [i32; 3]
+    sites: Vec<pe_math.Vec3>
+    /// Whether the sites lie anywhere, with those of each cell of the grid in `buckets`. Otherwise each
+    /// cell has the one of its own number.
+    free: bool
+    buckets: Vec<Vec<u32>>
+    /// Whether space is stretched along a grain, and how
+    stretched: bool
+    stretch: pe_math.Mat3
+    back: pe_math.Mat3
+    seed: u32
+    /// Metres by which a break wanders off its plane
+    rough: f32
+}
+
+/// The two sites nearest to a point, with their squared distances in cells.
+@derive(Copy)
+priv struct CutNearest { first: u32, near: f32, second: u32, far: f32 }
+
+@inline @deterministic
+priv fn CutNearest.meet(mut n: CutNearest, site: u32, d: f32) {
+    if d < n.near {
+        n.second = n.first
+        n.far = n.near
+        n.first = site
+        n.near = d
+    } else if d < n.far {
+        n.second = site
+        n.far = d
+    }
+}
+
+@inline @deterministic
+priv fn cut_count(span: f32, piece: f32, most: f32) -> i32 {
+    pe_math.f32_clamp(std.f32.round(span / piece), 1.0f32, most).to_i32()
+}
+
+/// An empty grid over a box, or an error if it has too many cells.
+@deterministic
+priv fn CutCells.over(lo: pe_math.Vec3, hi: pe_math.Vec3, piece: pe_math.Vec3, most: f32, rough: f32, seed: u32) -> CutCells fails { DestructionError } {
+    let span = hi.sub(lo).max(pe_math.Vec3.splat(0.01f32))
+    let count = [cut_count(span.x, piece.x, most), cut_count(span.y, piece.y, most), cut_count(span.z, piece.z, most)]
+    // At most a million each, so their product fits.
+    let n = count[0u64].to_u64() * count[1u64].to_u64() * count[2u64].to_u64()
+    if n > CUT_MOST_CELLS { fail destr_err("a grid of $n cells is over the limit of $CUT_MOST_CELLS. Use larger pieces") }
+    CutCells {
+        origin: lo
+        size: span.div(pe_math.Vec3.new(count[0u64].to_f32(), count[1u64].to_f32(), count[2u64].to_f32()))
+        count
+        sites: []
+        free: false
+        buckets: []
+        stretched: false
+        stretch: pe_math.Mat3.identity()
+        back: pe_math.Mat3.identity()
+        seed
+        rough
+    }
+}
+
+/// An uneven grid.
+@deterministic
+fn CutCells.grid(lo: pe_math.Vec3, hi: pe_math.Vec3, piece: pe_math.Vec3, jitter: f32, rough: f32, seed: u32) -> CutCells fails { DestructionError } {
+    let c = CutCells.over(lo, hi, piece, 1.0e6f32, rough, seed)?
+    // An even grid has corners where eight cells meet, with no order among them.
+    let j = pe_math.f32_max(jitter, 0.02f32)
+    for z in 0i32..c.count[2u64] {
+        for y in 0i32..c.count[1u64] {
+            for x in 0i32..c.count[0u64] {
+                // Storeys break near their floors, so the grid stays straighter upwards.
+                let r = cut_throw(seed, x, y, z).scale(j).mul(pe_math.Vec3.new(1.0f32, 0.6f32, 1.0f32))
+                c.sites.push(cut_shift(pe_math.Vec3.new(x.to_f32(), y.to_f32(), z.to_f32()), 0.5f32).add(r))
+            }
+        }
+    }
+    c
+}
+
+/// Courses of blocks: straighter beds, and every other course moved by a share of a block.
+@deterministic
+fn CutCells.masonry(lo: pe_math.Vec3, hi: pe_math.Vec3, piece: pe_math.Vec3, stagger: f32, jitter: f32, rough: f32, seed: u32) -> CutCells fails { DestructionError } {
+    let c = CutCells.over(lo, hi, piece, 1.0e6f32, rough * 0.35f32, seed)?
+    let j = pe_math.f32_clamp(jitter, 0.015f32, 0.25f32)
+    let st = pe_math.f32_clamp(stagger, 0.0f32, 0.75f32)
+    let (wide, deep) = (c.count[0u64].to_f32(), c.count[2u64].to_f32())
+    for z in 0i32..c.count[2u64] {
+        for y in 0i32..c.count[1u64] {
+            let shift = if (y & 1i32) == 1i32 { st } else { 0.0f32 }
+            for x in 0i32..c.count[0u64] {
+                let r = cut_throw(seed, x, y, z)
+                let px = pe_math.f32_clamp(x.to_f32() + 0.5f32 + shift + r.x * j, 0.05f32, wide - 0.05f32)
+                let py = y.to_f32() + 0.5f32 + r.y * j * 0.2f32
+                let pz = pe_math.f32_clamp(z.to_f32() + 0.5f32 + shift * 0.5f32 + r.z * j, 0.05f32, deep - 0.05f32)
+                c.sites.push(pe_math.Vec3.new(px, py, pz))
+            }
+        }
+    }
+    c
+}
+
+/// The identity with `s` times the matrix of columns `a`, `b`, `c` added.
+@deterministic
+priv fn cut_stretch(g: pe_math.Vec3, s: f32) -> pe_math.Mat3 {
+    pe_math.Mat3.from_cols(
+        pe_math.Vec3.unit_x().add(g.scale(g.x).scale(s)),
+        pe_math.Vec3.unit_y().add(g.scale(g.y).scale(s)),
+        pe_math.Vec3.unit_z().add(g.scale(g.z).scale(s)),
+    )
+}
+
+@deterministic
+priv fn cut_is_plain(m: pe_math.Mat3) -> bool {
+    cut_same(m.x_axis, pe_math.Vec3.unit_x()) && cut_same(m.y_axis, pe_math.Vec3.unit_y()) && cut_same(m.z_axis, pe_math.Vec3.unit_z())
+}
+
+/// The box around a box that `m` moved.
+@deterministic
+priv fn cut_moved_box(m: pe_math.Mat3, lo: pe_math.Vec3, hi: pe_math.Vec3) -> [pe_math.Vec3; 2] {
+    let out = [pe_math.Vec3.splat(std.f32.MAX), pe_math.Vec3.splat(-std.f32.MAX)]
+    for k in 0u64..8u64 {
+        let q = m.mul_vec3(cut_box_corner(lo, hi, k))
+        out = [out[0u64].min(q), out[1u64].max(q)]
+    }
+    out
+}
+
+/// An uneven grid whose pieces are `elongation` times as long along `grain`, for wood.
+@deterministic
+fn CutCells.directional(lo: pe_math.Vec3, hi: pe_math.Vec3, piece: pe_math.Vec3, grain: pe_math.Vec3, elongation: f32, jitter: f32, rough: f32, seed: u32) -> CutCells fails { DestructionError } {
+    let g = cut_normal_or(grain, pe_math.Vec3.unit_y())
+    let e = pe_math.f32_clamp(elongation, 1.0f32, 16.0f32)
+    // Space gets shorter along the grain before a distance is measured, so pieces get longer.
+    let stretch = cut_stretch(g, 1.0f32 / e - 1.0f32)
+    let box = cut_moved_box(stretch, lo, hi)
+    let c = CutCells.grid(box[0u64], box[1u64], piece, jitter, rough, seed)?
+    c.stretched = !cut_is_plain(stretch)
+    c.stretch = stretch
+    c.back = cut_stretch(g, e - 1.0f32)
+    c
+}
+
+/// Cells around any places in the box.
+@deterministic
+priv fn CutCells.around(lo: pe_math.Vec3, hi: pe_math.Vec3, places: Vec<pe_math.Vec3>, piece: pe_math.Vec3, rough: f32, seed: u32) -> CutCells fails { DestructionError } {
+    let c = CutCells.over(lo, hi, piece, 32.0f32, rough, seed)?
+    c.free = true
+    c.buckets = [[] for _ in 0u64..(c.count[0u64] * c.count[1u64] * c.count[2u64]).to_u64()]
+    for i in 0u64..places.len() {
+        let q = places[i].sub(lo).div(c.size)
+        let at = c.clamped(q)
+        c.buckets[(at.x + c.count[0u64] * (at.y + c.count[1u64] * at.z)).to_u64()].push(i.to_u32())
+        c.sites.push(q)
+    }
+    c
+}
+
+/// A coarse grid, and many small pieces around `centers`.
+@deterministic
+fn CutCells.clustered(lo: pe_math.Vec3, hi: pe_math.Vec3, piece: pe_math.Vec3, centers: Vec<pe_math.Vec3>, spread: f32, pieces: u32, jitter: f32, rough: f32, seed: u32) -> CutCells fails { DestructionError } {
+    let coarse = CutCells.grid(lo, hi, piece.scale(1.45f32), jitter, rough, seed)?
+    let places: Vec<pe_math.Vec3> = [q.mul(coarse.size).add(coarse.origin) for q in coarse.sites]
+    let want = pieces.to_u64()
+    let more = std.num.min(std.num.max(if want > places.len() { want - places.len() } else { 0u64 }, centers.len() * 6u64), 1024u64)
+    let radius = pe_math.f32_max(spread, piece.min_element() * 0.5f32)
+    let (least, most) = (cut_shift(lo, 0.01f32), hi.sub(pe_math.Vec3.splat(0.01f32)))
+    for i in 0u64..more {
+        let at = i.to_i32()
+        let r = cut_throw(seed, at, 31i32, 17i32)
+        let far = pe_math.libm_pow_f32(wreck_random(seed, at, 31i32, 17i32, 3u32), 0.6f32) * radius
+        let p = centers[i % centers.len()].add(cut_normal_or(r, pe_math.Vec3.unit_x()).scale(far)).max(least).min(most)
+        if cut_is_apart(places, p, 1.0e-4f32) { places.push(p) }
+    }
+    CutCells.around(lo, hi, places, piece, rough, seed)?
+}
+
+@deterministic
+priv fn cut_is_apart(places: Vec<pe_math.Vec3>, p: pe_math.Vec3, least: f32) -> bool {
+    for i in 0u64..places.len() { if !(places[i].distance_squared(p) > least) { return false } }
+    true
+}
+
+/// Rings and spokes around `center`, at right angles to `axis`, as glass breaks.
+@deterministic
+fn CutCells.radial(lo: pe_math.Vec3, hi: pe_math.Vec3, center: pe_math.Vec3, axis: pe_math.Vec3, rings: u32, spokes: u32, jitter: f32, seed: u32) -> CutCells fails { DestructionError } {
+    let n = cut_normal_or(axis, pe_math.Vec3.unit_z())
+    let u = cut_aside(n)
+    let v = n.cross(u)
+    let span = hi.sub(lo).max(pe_math.Vec3.splat(0.01f32))
+    let widest = 0.25f32
+    let (from, to) = (std.f32.MAX, -std.f32.MAX)
+    for k in 0u64..8u64 {
+        let c = cut_box_corner(lo, hi, k).sub(center)
+        widest = pe_math.f32_max(widest, pe_math.libm_hypot(c.dot(u).to_f64(), c.dot(v).to_f64()).to_f32())
+        let d = c.dot(n)
+        from = pe_math.f32_min(from, d)
+        to = pe_math.f32_max(to, d)
+    }
+    let (ring_count, spoke_count) = (std.num.min(std.num.max(rings, 1u32), 32u32), std.num.min(std.num.max(spokes, 3u32), 64u32))
+    let (of_rings, of_spokes) = (ring_count.to_f32(), spoke_count.to_f32())
+    let pitch = pe_math.f32_clamp(widest / of_rings, 0.1f32, span.max_element())
+    let thick = pe_math.f32_max(to - from, 0.01f32)
+    let layers = pe_math.f32_clamp(std.f32.round(thick / (pitch * 1.5f32)), 1.0f32, 8.0f32)
+    let j = pe_math.f32_clamp(jitter, 0.01f32, 0.35f32)
+    let places: Vec<pe_math.Vec3> = []
+    for l in 0i32..layers.to_i32() {
+        let level = from + (l.to_f32() + 0.5f32) / layers * thick
+        let twist = l.to_f32() * 0.43f32
+        let off = pe_math.Vec3.new(
+            wreck_random(seed, l, 7i32, 13i32, 0u32) - 0.5f32,
+            wreck_random(seed, l, 7i32, 13i32, 1u32) - 0.5f32,
+            wreck_random(seed, l, 7i32, 13i32, 2u32) - 0.5f32,
+        ).scale(pitch * 0.08f32)
+        let hub = center.add(n.scale(level)).add(off)
+        places.push(hub.max(cut_shift(lo, 0.01f32)).min(hi.sub(pe_math.Vec3.splat(0.01f32))))
+        for r in 0i32..ring_count.to_i32() {
+            let rad = ((r.to_f32() + 0.55f32) / of_rings) * widest * 0.85f32
+            for s in 0i32..spoke_count.to_i32() {
+                let t = cut_throw(seed, r, s, l + 53i32)
+                let dr = t.x * j * (widest / of_rings) * 0.35f32
+                let da = t.y * j * (pe_math.TAU_F32 / of_spokes) * 0.3f32
+                let dz = t.z * (thick / layers) * 0.14f32
+                let angle = twist + (s.to_f32() + 0.5f32) / of_spokes * pe_math.TAU_F32 + da
+                let way = u.scale(pe_math.libm_cos_f32(angle)).add(v.scale(pe_math.libm_sin_f32(angle)))
+                let p = center.add(n.scale(level + dz)).add(way.scale(pe_math.f32_max(rad + dr, 0.02f32)))
+                    .max(cut_shift(lo, 0.02f32)).min(hi.sub(pe_math.Vec3.splat(0.02f32)))
+                if cut_is_apart(places, p, 1.0e-3f32) { places.push(p) }
+            }
+        }
+    }
+    CutCells.around(lo, hi, places, pe_math.Vec3.splat(pitch), 0.0f32, seed)?
+}
+
+/// The cell of the grid at a place among the cells, or the nearest one.
+@inline @deterministic
+priv fn CutCells.clamped(c: CutCells, q: pe_math.Vec3) -> CutGrid {
+    let g = CutGrid.of(q)
+    CutGrid {
+        x: std.num.min(std.num.max(g.x, 0i32), c.count[0u64] - 1i32)
+        y: std.num.min(std.num.max(g.y, 0i32), c.count[1u64] - 1i32)
+        z: std.num.min(std.num.max(g.z, 0i32), c.count[2u64] - 1i32)
+    }
+}
+
+/// The number of a column of the grid from `lo` on, for what lies on the ground.
+@deterministic
+fn CutCells.column(c: CutCells, lo: pe_math.Vec3, p: pe_math.Vec3) -> u32 {
+    let at = c.clamped(p.sub(lo).div(c.size))
+    (at.x + c.count[0u64] * at.z).to_u32()
+}
+
+@deterministic
+fn CutCells.grid_len(c: CutCells) -> u32 { (c.count[0u64] * c.count[1u64] * c.count[2u64]).to_u32() }
+
+/// How many cells hold a part of one of these solids, borders taken as straight.
+@deterministic
+fn CutCells.filled(c: CutCells, solids: Vec<CutSolid>) -> u64 {
+    if c.free { return c.sites.len() }
+    let held = Vec.filled<bool>(c.grid_len().to_u64(), false)
+    let n = 0u64
+    for i in 0u64..solids.len() {
+        let (lo, hi) = (solids[i].lo, solids[i].hi)
+        if c.stretched {
+            let moved = cut_moved_box(c.stretch, lo, hi)
+            lo = moved[0u64]
+            hi = moved[1u64]
+        }
+        // What only grazes a cell makes no piece of its own.
+        let inset = hi.sub(lo).scale(0.5f32).min(c.size.scale(0.15f32))
+        let from = c.clamped(lo.add(inset).sub(c.origin).div(c.size))
+        let to = c.clamped(hi.sub(inset).sub(c.origin).div(c.size))
+        for z in from.z..=to.z {
+            for y in from.y..=to.y {
+                for x in from.x..=to.x {
+                    let at = (x + c.count[0u64] * (y + c.count[1u64] * z)).to_u64()
+                    if !held[at] { n += 1u64 }
+                    held[at] = true
+                }
+            }
+        }
+    }
+    n
+}
+
+/// The place of a point among the sites, in cells.
+@deterministic
+priv fn CutCells.bend(c: CutCells, p: pe_math.Vec3) -> pe_math.Vec3 {
+    let wide = cut_noise(c.seed ^ 0x51u32, cut_over(p, 2.3f32)).scale(0.65f32)
+    let fine = cut_noise(c.seed ^ 0xa7u32, cut_over(p, 0.71f32)).scale(0.35f32)
+    let warped = p.add(wide.add(fine).scale(c.rough))
+    let moved = if c.stretched { c.stretch.mul_vec3(warped) } else { warped }
+    moved.sub(c.origin).div(c.size)
+}
+
+@inline @deterministic
+priv fn CutCells.id(c: CutCells, x: i32, y: i32, z: i32) -> Option<u32> {
+    if x < 0i32 || y < 0i32 || z < 0i32 || x >= c.count[0u64] || y >= c.count[1u64] || z >= c.count[2u64] { return .None }
+    .Some((x + c.count[0u64] * (y + c.count[1u64] * z)).to_u32())
+}
+
+@deterministic
+priv fn CutCells.nearest(c: CutCells, p: pe_math.Vec3) -> CutNearest {
+    let q = c.bend(p)
+    let best = CutNearest { first: CUT_NONE, near: std.f32.MAX, second: CUT_NONE, far: std.f32.MAX }
+    if c.free && c.sites.len() <= 256u64 {
+        for i in 0u64..c.sites.len() { best.meet(i.to_u32(), c.sites[i].distance_squared(q)) }
+        return best
+    }
+    let home = c.clamped(q)
+    if c.free {
+        for reach in [2i32, 4i32] {
+            for z in (-reach)..=reach {
+                for y in (-reach)..=reach {
+                    for x in (-reach)..=reach {
+                        let .Some(at) = c.id(home.x + x, home.y + y, home.z + z) else { continue }
+                        for i in c.buckets[at.to_u64()] { best.meet(i, c.sites[i.to_u64()].distance_squared(q)) }
+                    }
+                }
+            }
+            if best.second != CUT_NONE { return best }
+        }
+        for i in 0u64..c.sites.len() { best.meet(i.to_u32(), c.sites[i].distance_squared(q)) }
+        return best
+    }
+    for z in -2i32..=2i32 {
+        for y in -2i32..=2i32 {
+            for x in -2i32..=2i32 {
+                let .Some(i) = c.id(home.x + x, home.y + y, home.z + z) else { continue }
+                best.meet(i, c.sites[i.to_u64()].distance_squared(q))
+            }
+        }
+    }
+    best
+}
+
+@deterministic
+fn CutCells.at(c: CutCells, p: pe_math.Vec3) -> u32 { c.nearest(p).first }
+
+/// The squared distance to a site. The lowest one owns the point.
+@deterministic
+fn CutCells.reach(c: CutCells, p: pe_math.Vec3, site: u32) -> f32 { c.sites[site.to_u64()].distance_squared(c.bend(p)) }
+
+/// Whether a border may cross a ball around a point, in metres.
+@deterministic
+fn CutCells.border(c: CutCells, p: pe_math.Vec3, radius: f32) -> bool {
+    let n = c.nearest(p)
+    if n.second == CUT_NONE { return false }
+    // The border is a plane between the two sites. Its slope turns cells into metres.
+    let slope = c.sites[n.second.to_u64()].sub(c.sites[n.first.to_u64()]).div(c.size)
+    if c.stretched { slope = c.stretch.transpose().mul_vec3(slope) }
+    (n.far - n.near) * 0.5f32 / pe_math.f32_max(slope.length(), 1.0e-6f32) < radius
+}
+
+/// Metres between breaks, along the axes that have any.
+@deterministic
+fn CutCells.pitch(c: CutCells) -> f32 {
+    let sizes = c.size.to_array()
+    let (some, all) = (std.f32.MAX, std.f32.MAX)
+    for k in 0u64..3u64 {
+        all = pe_math.f32_min(all, sizes[k])
+        if c.count[k] > 1i32 { some = pe_math.f32_min(some, sizes[k]) }
+    }
+    if some == std.f32.MAX { all } else { some }
+}
+
+/// The point that lies in the given place among the cells.
+@deterministic
+priv fn CutCells.unbend(c: CutCells, q: pe_math.Vec3) -> pe_math.Vec3 {
+    let straight = q.mul(c.size).add(c.origin)
+    let flat = if c.stretched { c.back.mul_vec3(straight) } else { straight }
+    let p = flat
+    for _ in 0u64..16u64 {
+        let off = c.bend(p).sub(q).mul(c.size)
+        let step = if c.stretched { c.back.mul_vec3(off) } else { off }
+        p = p.sub(step.scale(0.7f32))
+    }
+    // Where the noise folds, no point fits and the straight place will do.
+    if c.bend(p).sub(q).length() < 0.05f32 { p } else { flat }
+}
+
+/// Where four cells meet, the same in whatever order they are named.
+@deterministic
+priv fn CutCells.corner(c: CutCells, cells: [u32; 4]) -> Option<pe_math.Vec3> {
+    let four = cells
+    for i in 1u64..4u64 {
+        let j = i
+        while j > 0u64 && four[j - 1u64] > four[j] {
+            let one = four[j]
+            four[j] = four[j - 1u64]
+            four[j - 1u64] = one
+            j -= 1u64
+        }
+    }
+    let s = c.sites[four[0u64].to_u64()].as_dvec3()
+    let a = c.sites[four[1u64].to_u64()].as_dvec3().sub(s)
+    let b = c.sites[four[2u64].to_u64()].as_dvec3().sub(s)
+    let d = c.sites[four[3u64].to_u64()].as_dvec3().sub(s)
+    // The matrix with these three as its rows, and its inverse.
+    let m = pe_math.DMat3.from_cols(a, b, d).transpose()
+    let det = m.z_axis.dot(m.x_axis.cross(m.y_axis))
+    if !(std.f64.abs(det) > 1.0e-9) { return .None }
+    let over = 1.0 / det
+    let inverse = pe_math.DMat3.from_cols(
+        m.y_axis.cross(m.z_axis).scale(over),
+        m.z_axis.cross(m.x_axis).scale(over),
+        m.x_axis.cross(m.y_axis).scale(over),
+    ).transpose()
+    let half = pe_math.DVec3.new(a.length_squared(), b.length_squared(), d.length_squared()).scale(0.5)
+    .Some(s.add(inverse.mul_vec3(half)).as_vec3())
+}
+
+/// A corner of a border, and the cell beyond the side that begins there.
+@derive(Copy)
+priv struct CutRim { p: pe_math.DVec3, beyond: u32 }
+
+/// Takes away what of the border between two sites is nearer to a third.
+@deterministic
+priv fn CutCells.clip(c: CutCells, sa: pe_math.DVec3, third: u32, mut ring: Vec<CutRim>) {
+    if ring.len() < 3u64 { return }
+    let sc = c.sites[third.to_u64()].as_dvec3()
+    let next = Vec.with_capacity<CutRim>(ring.len() + 1u64)
+    for k in 0u64..ring.len() {
+        let (p, q) = (ring[k], ring[(k + 1u64) % ring.len()])
+        let f = p.p.sub(sa).length_squared() - p.p.sub(sc).length_squared()
+        let g = q.p.sub(sa).length_squared() - q.p.sub(sc).length_squared()
+        if f <= 0.0 { next.push(p) }
+        if (f <= 0.0) != (g <= 0.0) {
+            next.push(CutRim { p: p.p.add(q.p.sub(p.p).scale(f / (f - g))), beyond: if f <= 0.0 { third } else { p.beyond } })
+        }
+    }
+    ring = move next
+}
+
+/// The border between two cells: a polygon that turns to the left seen from the second cell.
+@deterministic
+fn CutCells.face(c: CutCells, a: u32, b: u32) -> CutFace {
+    // Exact enough that all borders that end in one corner see the same cells there.
+    let (sa, sb) = (c.sites[a.to_u64()].as_dvec3(), c.sites[b.to_u64()].as_dvec3())
+    let n = sb.sub(sa).normalize_or_zero()
+    if n.x == 0.0 && n.y == 0.0 && n.z == 0.0 { return CutFace.none() }
+    let middle = sa.add(sb).scale(0.5)
+    let u = cut_aside_wide(n)
+    let v = n.cross(u)
+    let far = 2.0 * std.num.max(std.num.max(c.count[0u64], c.count[1u64]), c.count[2u64]).to_f64() + 8.0
+    let ring: Vec<CutRim> = []
+    for s in [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]] {
+        ring.push(CutRim { p: middle.add(u.scale(s[0u64]).add(v.scale(s[1u64])).scale(far)), beyond: CUT_NONE })
+    }
+    if c.free {
+        for i in 0u64..c.sites.len() {
+            let third = i.to_u32()
+            if third != a && third != b { c.clip(sa, third, mut ring) }
+        }
+    } else {
+        let (hx, hy, hz) = (std.f64.floor(middle.x).to_i32(), std.f64.floor(middle.y).to_i32(), std.f64.floor(middle.z).to_i32())
+        for z in -3i32..=3i32 {
+            for y in -3i32..=3i32 {
+                for x in -3i32..=3i32 {
+                    let .Some(third) = c.id(hx + x, hy + y, hz + z) else { continue }
+                    if third != a && third != b { c.clip(sa, third, mut ring) }
+                }
+            }
+        }
+    }
+    if ring.len() < 3u64 { return CutFace.none() }
+    let out = CutFace.none()
+    for k in 0u64..ring.len() {
+        let next = ring[(k + 1u64) % ring.len()]
+        // The corner after side k
+        let (d, e) = (ring[k].beyond, next.beyond)
+        let q = next.p.as_vec3()
+        if d != CUT_NONE && e != CUT_NONE && d != e {
+            if c.corner([a, b, d, e]) is .Some(exact) { q = exact }
+        }
+        out.beside.push(d)
+        out.places.push(q)
+        out.corners.push(c.unbend(q))
+    }
+    out
+}
+
+/// How far along a side of a face a point lies.
+@deterministic
+fn CutCells.along(c: CutCells, f: CutFace, side: u64, p: pe_math.Vec3) -> f32 {
+    let from = f.places[(side + f.places.len() - 1u64) % f.places.len()]
+    c.bend(p).sub(from).dot(f.places[side].sub(from).normalize_or_zero())
+}
+
+@deterministic
+fn CutCells.len(c: CutCells) -> u32 { c.sites.len().to_u32() }
+
+/// Cells that may touch a cell and come after it.
+@deterministic
+fn CutCells.after(c: CutCells, a: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if c.free {
+        let own = c.sites[a.to_u64()]
+        for b in (a.to_u64() + 1u64)..c.sites.len() {
+            if c.sites[b].distance_squared(own) < 36.0f32 { out.push(b.to_u32()) }
+        }
+        return out
+    }
+    let at = a.to_i32()
+    let (x, y, z) = (at % c.count[0u64], at / c.count[0u64] % c.count[1u64], at / c.count[0u64] / c.count[1u64])
+    for i in 0i32..125i32 {
+        if c.id(x + i % 5i32 - 2i32, y + i / 5i32 % 5i32 - 2i32, z + i / 25i32 - 2i32) is .Some(b) && b > a { out.push(b) }
+    }
+    out
+}
+
+/// Moves a point along `n` onto the border between two sites.
+@deterministic
+fn CutCells.settle(c: CutCells, start: pe_math.Vec3, n: pe_math.Vec3, a: u32, b: u32) -> pe_math.Vec3 {
+    let p = start
+    let small = n.scale(0.02f32)
+    for _ in 0u64..4u64 {
+        let g = c.gap(p, a, b)
+        let slope = (c.gap(p.add(small), a, b) - c.gap(p.sub(small), a, b)) / 0.04f32
+        if std.f32.abs(slope) < 1.0e-4f32 { break }
+        p = p.sub(n.scale(pe_math.f32_clamp(g / slope, -0.2f32, 0.2f32)))
+    }
+    if p.distance(start) > 1.5f32 * c.rough + 0.05f32 { start } else { p }
+}
+
+@inline @deterministic
+priv fn CutCells.gap(c: CutCells, p: pe_math.Vec3, a: u32, b: u32) -> f32 {
+    let q = c.bend(p)
+    c.sites[a.to_u64()].distance_squared(q) - c.sites[b.to_u64()].distance_squared(q)
+}

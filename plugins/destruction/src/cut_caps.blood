@@ -1,0 +1,654 @@
+/// Closes a cut solid, so that a broken wall shows what it is made of and not its hollow back.
+namespace pe_destruction
+
+/// How the faces of a break look.
+@derive(Copy)
+struct CutInside {
+    paint: Option<[f32; 4]>
+    uv: Option<[f32; 2]>
+    /// Whether an image lies on the model, which then runs across the break in metres. Without one the
+    /// place on the image is free for the material to read, and stays that of the solid.
+    flat: bool
+}
+
+@deterministic
+fn CutInside.place(s: CutInside, own: [f32; 2], p: pe_math.Vec3, u: pe_math.Vec3, v: pe_math.Vec3) -> [f32; 2] {
+    match s.uv {
+        .Some(uv) => uv
+        .None => if s.flat { [p.dot(u), p.dot(v)] } else { own }
+    }
+}
+
+/// The borders between cells that were asked for.
+priv struct CutFaces {
+    places: std.Map<u64, u32>
+    rows: Vec<CutFace>
+}
+
+@deterministic
+priv fn CutFaces.row(mut f: CutFaces, cells: CutCells, a: u32, b: u32) -> u64 {
+    let key = cut_pair(a, b)
+    if f.places.get_cloned(key) is .Some(at) { return at.to_u64() }
+    let at = f.rows.len()
+    f.places.insert(key, at.to_u32())
+    f.rows.push(cells.face(a, b))
+    at
+}
+
+/// One run of cuts along the surface of a solid, and the third cells at its ends.
+priv struct CutRun {
+    points: Vec<pe_math.Vec3>
+    closed: bool
+    third: [u32; 2]
+}
+
+@deterministic
+priv fn cut_runs(all: Vec<CutLine>) -> Vec<CutRun> {
+    let lines: Vec<CutLine> = [l for l in all if CutPoint.of(l.from) != CutPoint.of(l.to)]
+    // The lines that leave a point, in their order.
+    let first: std.Map<CutPoint, u32> = std.Map.new()
+    let next = Vec.filled<u32>(lines.len(), CUT_NONE)
+    let reached: std.Map<CutPoint, bool> = std.Map.new()
+    for back in 0u64..lines.len() {
+        let i = lines.len() - 1u64 - back
+        let at = CutPoint.of(lines[i].from)
+        next[i] = first.get_cloned(at) ?? CUT_NONE
+        first.insert(at, i.to_u32())
+        reached.insert(CutPoint.of(lines[i].to), true)
+    }
+    let used = Vec.filled<bool>(lines.len(), false)
+    let out: Vec<CutRun> = []
+    // Open runs begin where nothing arrives. What is left after them runs in circles.
+    let starts: Vec<u64> = [i for i in 0u64..lines.len() if !reached.contains(CutPoint.of(lines[i].from))]
+    for i in 0u64..lines.len() { starts.push(i) }
+    for start in starts {
+        if used[start] { continue }
+        let points = [lines[start].from]
+        let home = CutPoint.of(lines[start].from)
+        let now = start
+        let closed = false
+        while true {
+            used[now] = true
+            let end = lines[now].to
+            if CutPoint.of(end) == home {
+                closed = true
+                break
+            }
+            points.push(end)
+            let i = first.get_cloned(CutPoint.of(end)) ?? CUT_NONE
+            while i != CUT_NONE && used[i.to_u64()] { i = next[i.to_u64()] }
+            if i == CUT_NONE { break }
+            now = i.to_u64()
+        }
+        out.push(CutRun { points: move points, closed, third: [lines[start].third[0u64], lines[now].third[1u64]] })
+    }
+    out
+}
+
+@derive(Copy)
+priv struct CutDot {
+    p: pe_math.Vec3
+    /// Its place in the outlines, or `CUT_NONE`
+    ring: u32
+    /// The place where the straight side begins that it lies on, or `CUT_NONE`
+    line: u32
+}
+
+/// The next place in an outline, and whether the side to it runs inside the solid.
+@derive(Copy)
+priv struct CutNext { to: u32, inside: bool }
+
+/// A point of an outline, and whether the side after it runs inside the solid.
+@derive(Copy)
+priv struct CutStop { p: pe_math.Vec3, inside: bool }
+
+/// The outlines of a break. Those that end inside the solid are closed along the border of the cells,
+/// straight from corner to corner, so that all breaks that meet there agree.
+priv struct CutOutlines {
+    rings: Vec<Vec<CutDot>>
+    next: Vec<CutNext>
+}
+
+@deterministic
+priv fn CutOutlines.add(mut o: CutOutlines, points: Vec<CutStop>) {
+    if points.len() < 3u64 { return }
+    let first = o.next.len().to_u32()
+    let n = points.len().to_u32()
+    o.rings.push([CutDot { p: points[k].p, ring: first + k.to_u32(), line: CUT_NONE } for k in 0u64..points.len()])
+    for k in 0u64..points.len() { o.next.push(CutNext { to: first + (k.to_u32() + 1u32) % n, inside: points[k].inside }) }
+}
+
+@derive(Copy)
+priv enum CutSide {
+    Outline
+    Straight { line: u32 }
+    Free
+}
+
+@deterministic
+priv fn cut_is_on(next: Vec<CutNext>, d: CutDot, line: u32) -> bool {
+    d.line == line || d.ring == line || d.ring == next[line.to_u64()].to
+}
+
+/// What to do with the side between two dots: leave it, halve it straight, or let it wander.
+@deterministic
+priv fn cut_side(next: Vec<CutNext>, p: CutDot, q: CutDot) -> CutSide {
+    if p.line != CUT_NONE && cut_is_on(next, q, p.line) { return .Straight { line: p.line } }
+    if q.line != CUT_NONE && cut_is_on(next, p, q.line) { return .Straight { line: q.line } }
+    if p.ring != CUT_NONE && q.ring != CUT_NONE {
+        let ahead = next[p.ring.to_u64()]
+        if ahead.to == q.ring { return if ahead.inside { .Straight { line: p.ring } } else { .Outline } }
+        let back = next[q.ring.to_u64()]
+        if back.to == p.ring { return if back.inside { .Straight { line: q.ring } } else { .Outline } }
+    }
+    .Free
+}
+
+/// The solid that a break is in, with the triangles around it if it is closed.
+priv struct CutBody {
+    number: u32
+    solid: CutSolid
+    /// How far the corners of the cells lie out of it, in steps
+    known: std.Map<CutPoint, f32>
+}
+
+/// Whether a point lies inside a closed shell.
+@deterministic
+priv fn cut_within(shell: Vec<[pe_math.Vec3; 3]>, p: pe_math.Vec3) -> bool {
+    let way = pe_math.Vec3.new(0.5773f32, 0.6123f32, 0.5401f32)
+    let inside = false
+    for i in 0u64..shell.len() {
+        let t = shell[i]
+        let (u, v, o) = (t[1u64].sub(t[0u64]), t[2u64].sub(t[0u64]), p.sub(t[0u64]))
+        let h = way.cross(v)
+        let d = u.dot(h)
+        if std.f32.abs(d) < 1.0e-12f32 { continue }
+        let x = o.dot(h) / d
+        let k = o.cross(u)
+        let y = way.dot(k) / d
+        if x >= 0.0f32 && y >= 0.0f32 && x + y < 1.0f32 && v.dot(k) / d > 0.0f32 { inside = !inside }
+    }
+    inside
+}
+
+@deterministic
+priv fn cut_to_line(a: pe_math.Vec3, b: pe_math.Vec3, p: pe_math.Vec3) -> f32 {
+    let d = b.sub(a)
+    let t = pe_math.f32_clamp(p.sub(a).dot(d) / pe_math.f32_max(d.length_squared(), 1.0e-12f32), 0.0f32, 1.0f32)
+    p.sub(a).sub(d.scale(t)).length()
+}
+
+/// Metres from a point to a triangle.
+@deterministic
+priv fn cut_apart(t: [pe_math.Vec3; 3], p: pe_math.Vec3) -> f32 {
+    let n = cut_span(t[0u64], t[1u64], t[2u64]).normalize_or_zero()
+    let over = !cut_same(n, pe_math.Vec3.zero())
+    for k in 0u64..3u64 { over = over && t[(k + 1u64) % 3u64].sub(t[k]).cross(p.sub(t[k])).dot(n) >= 0.0f32 }
+    if over { return std.f32.abs(p.sub(t[0u64]).dot(n)) }
+    pe_math.f32_min(pe_math.f32_min(cut_to_line(t[0u64], t[1u64], p), cut_to_line(t[1u64], t[2u64], p)), cut_to_line(t[2u64], t[0u64], p))
+}
+
+/// How far a corner of the cells lies out of the solid, in steps.
+@deterministic
+priv fn CutBody.outside(mut b: CutBody, shell: Vec<[pe_math.Vec3; 3]>, step: f32, p: pe_math.Vec3) -> f32 {
+    let (lo, hi) = (cut_shift(b.solid.lo, -(step * 1.3f32)), cut_shift(b.solid.hi, step * 1.3f32))
+    if p.x < lo.x || p.y < lo.y || p.z < lo.z || p.x > hi.x || p.y > hi.y || p.z > hi.z { return std.f32.MAX }
+    let key = CutPoint.of(p)
+    if b.known.get_cloned(key) is .Some(far) { return far }
+    let out = 0.0f32
+    if b.solid.closed && !cut_within(shell, p) {
+        let least = std.f32.MAX
+        for i in 0u64..shell.len() { least = pe_math.f32_min(least, cut_apart(shell[i], p)) }
+        out = least / step
+    }
+    b.known.insert(key, out)
+    out
+}
+
+/// A side of the border of the cells, and how far along it a run ends or begins.
+@derive(Copy)
+priv struct CutPlace { side: u64, along: f32 }
+
+@deterministic
+priv fn cut_place(cells: CutCells, face: CutFace, p: pe_math.Vec3, third: u32) -> Option<CutPlace> {
+    if third == CUT_NONE { return .None }
+    for side in 0u64..face.beside.len() {
+        if face.beside[side] == third { return .Some(CutPlace { side, along: cells.along(face, side, p) }) }
+    }
+    .None
+}
+
+/// Sides to walk from the end of a run to a start, and the way along the last one. A way that leaves the
+/// solid is none. `own` is the run that it walks from, if it would close that.
+@deterministic
+priv fn cut_way(face: CutFace, from: CutPlace, to: CutPlace, own: Option<pe_math.Vec3>, shell: Vec<[pe_math.Vec3; 3]>, step: f32, mut body: CutBody) -> Option<CutPlace> {
+    let n = face.beside.len()
+    let round = if std.f32.abs(from.along - to.along) > 0.03f32 {
+        to.along < from.along
+    } else {
+        // Too close to tell by the place. A run that turns back on itself cuts a bite out of the whole
+        // face if it turns the wrong way, and is an island if not.
+        match own { .Some(turn) => turn.dot(face.normal()) < 0.0f32, .None => false }
+    }
+    let sides = if to.side == from.side && round { n } else { (to.side + n - from.side) % n }
+    // The surface is only known at its corners, so the tip of a cell may show through it unseen. A long
+    // way round has to have most of its corners inside.
+    let (near, far) = (0u64, 0u64)
+    for s in 0u64..sides {
+        let out = body.outside(shell, step, face.corners[(from.side + s) % n])
+        if out > 0.4f32 { near += 1u64 }
+        if out > 1.2f32 { far += 1u64 }
+    }
+    if far == 0u64 && (2u64 * sides <= n || near <= 1u64) { .Some(CutPlace { side: sides, along: to.along }) } else { .None }
+}
+
+/// The sum of the turns of a line around its first point.
+@deterministic
+priv fn cut_turn(points: Vec<CutStop>) -> pe_math.Vec3 {
+    let o = points[0u64].p
+    let sum = pe_math.Vec3.zero()
+    for k in 1u64..points.len() { sum = sum.add(points[k - 1u64].p.sub(o).cross(points[k].p.sub(o))) }
+    sum
+}
+
+@deterministic
+priv fn cut_outlines(cells: CutCells, face: CutFace, lines: Vec<CutLine>, inner: bool, shell: Vec<[pe_math.Vec3; 3]>, step: f32, mut body: CutBody) -> CutOutlines {
+    let runs = cut_runs(lines)
+    let open: Vec<u64> = []
+    let out = CutOutlines { rings: [], next: [] }
+    for i in 0u64..runs.len() {
+        if runs[i].closed { out.add([CutStop { p, inside: false } for p in runs[i].points]) } else { open.push(i) }
+    }
+    if inner && !face.is_none() { out.add([CutStop { p, inside: true } for p in face.corners]) }
+    while !open.is_empty() {
+        let run = open[open.len() - 1u64]
+        open.truncate(open.len() - 1u64)
+        let points: Vec<CutStop> = [CutStop { p, inside: false } for p in runs[run].points]
+        let begin = runs[run].third[0u64]
+        let third = runs[run].third[1u64]
+        while true {
+            let end = points[points.len() - 1u64].p
+            let leave = cut_place(cells, face, end, third)
+            // The run itself first, then the others.
+            let best: Option<CutPlace> = .None
+            let who = 0u64
+            for i in 0u64..(open.len() + 1u64) {
+                let start = if i == 0u64 { points[0u64].p } else { runs[open[i - 1u64]].points[0u64] }
+                let way: Option<CutPlace> = .None
+                if leave is .Some(from) {
+                    if cut_place(cells, face, start, if i == 0u64 { begin } else { runs[open[i - 1u64]].third[0u64] }) is .Some(to) {
+                        let turn: Option<pe_math.Vec3> = if i == 0u64 { .Some(cut_turn(points)) } else { .None }
+                        way = cut_way(face, from, to, turn, shell, step, mut body)
+                    }
+                }
+                let better = i == 0u64
+                if !better {
+                    if way is .Some(w) {
+                        better = match best { .Some(b) => w.side < b.side || w.side == b.side && w.along < b.along, .None => true }
+                    } else if best is .None {
+                        let old = if who == 0u64 { points[0u64].p } else { runs[open[who - 1u64]].points[0u64] }
+                        better = start.distance_squared(end) < old.distance_squared(end)
+                    }
+                }
+                if better {
+                    best = way
+                    who = i
+                }
+            }
+            points[points.len() - 1u64].inside = true
+            if best is .Some(way) && leave is .Some(from) {
+                for s in 0u64..way.side { points.push(CutStop { p: face.corners[(from.side + s) % face.corners.len()], inside: true }) }
+            }
+            if who == 0u64 { break }
+            let next = open[who - 1u64]
+            open[who - 1u64] = open[open.len() - 1u64]
+            open.truncate(open.len() - 1u64)
+            third = runs[next].third[1u64]
+            for p in runs[next].points { points.push(CutStop { p, inside: false }) }
+        }
+        // A sheet has no inside to show.
+        let length = 0.0f32
+        for k in 1u64..points.len() { if !points[k - 1u64].inside { length += points[k - 1u64].p.distance(points[k].p) } }
+        if body.solid.closed || points[points.len() - 1u64].p.distance(points[0u64].p) < 0.35f32 * length { out.add(points) }
+    }
+    out
+}
+
+/// The normal of an outline, as long as twice the area inside it.
+@deterministic
+priv fn cut_facing(ring: Vec<CutDot>) -> pe_math.Vec3 {
+    let o = ring[0u64].p
+    let sum = pe_math.Vec3.zero()
+    for k in 1u64..ring.len() { sum = sum.add(ring[k - 1u64].p.sub(o).cross(ring[k].p.sub(o))) }
+    sum
+}
+
+@deterministic
+priv fn cut_holds(ring: Vec<[f32; 2]>, p: [f32; 2]) -> bool {
+    let inside = false
+    for i in 0u64..ring.len() {
+        let (a, b) = (ring[i], ring[(i + 1u64) % ring.len()])
+        if (a[1u64] > p[1u64]) != (b[1u64] > p[1u64]) && p[0u64] < (b[0u64] - a[0u64]) * (p[1u64] - a[1u64]) / (b[1u64] - a[1u64]) + a[0u64] {
+            inside = !inside
+        }
+    }
+    inside
+}
+
+/// An outline laid flat, with the holes in it.
+priv struct CutSheet {
+    outline: Vec<CutDot>
+    plane: Vec<[f32; 2]>
+    axes: [pe_math.Vec3; 2]
+    normal: pe_math.Vec3
+    size: f32
+    holes: Vec<Vec<CutDot>>
+}
+
+@deterministic
+priv fn CutSheet.of(outline: Vec<CutDot>, normal: pe_math.Vec3) -> CutSheet {
+    let n = cut_normal_or(normal, pe_math.Vec3.unit_y())
+    let u = cut_aside(n)
+    let s = CutSheet { outline: outline.clone(), plane: [], axes: [u, n.cross(u)], normal: n, size: normal.length(), holes: [] }
+    s.plane = [[d.p.dot(s.axes[0u64]), d.p.dot(s.axes[1u64])] for d in outline]
+    s
+}
+
+@inline @deterministic
+priv fn CutSheet.flat(s: CutSheet, d: CutDot) -> [f32; 2] { [d.p.dot(s.axes[0u64]), d.p.dot(s.axes[1u64])] }
+
+@deterministic
+priv fn CutSheet.ears(s: CutSheet) -> Vec<[CutDot; 3]> {
+    let dots = s.outline.clone()
+    let starts: Vec<u64> = []
+    for h in 0u64..s.holes.len() {
+        starts.push(dots.len())
+        for d in s.holes[h] { dots.push(d) }
+    }
+    let plane = Vec.with_capacity<f64>(2u64 * dots.len())
+    for d in dots {
+        let at = s.flat(d)
+        plane.push(at[0u64].to_f64())
+        plane.push(at[1u64].to_f64())
+    }
+    let ids = pe_pcg.earcut(plane.view_of(), starts.view_of()) catch { _ => return [] }
+    [[dots[ids[3u64 * k]], dots[ids[3u64 * k + 1u64]], dots[ids[3u64 * k + 2u64]]] for k in 0u64..(ids.len() / 3u64)]
+}
+
+/// Triangles that use every side of the outlines once.
+@deterministic
+priv fn CutSheet.fill(s: CutSheet) -> Vec<[CutDot; 3]> {
+    let sides = s.outline.len()
+    for h in 0u64..s.holes.len() { sides += s.holes[h].len() }
+    if s.size > 1.0e-7f32 {
+        let ears = s.ears()
+        if ears.len() + 2u64 == sides + 2u64 * s.holes.len() { return ears }
+    }
+    // Too thin or too twisted for a plane. A fan is always closed.
+    let out: Vec<[CutDot; 3]> = []
+    for k in 2u64..s.outline.len() { out.push([s.outline[0u64], s.outline[k - 1u64], s.outline[k]]) }
+    for h in 0u64..s.holes.len() {
+        for k in 2u64..s.holes[h].len() { out.push([s.holes[h][0u64], s.holes[h][k - 1u64], s.holes[h][k]]) }
+    }
+    out
+}
+
+/// The outlines of a break as flat sheets with their holes. Each has its own direction, because a border
+/// that wanders also cuts off corners sideways.
+@deterministic
+priv fn cut_sheets(rings: Vec<Vec<CutDot>>) -> Vec<CutSheet> {
+    let ways: Vec<pe_math.Vec3> = [cut_facing(rings[i]) for i in 0u64..rings.len()]
+    let order: Vec<u64> = [i for i in 0u64..rings.len()]
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let (x, y) = (f32_total_order_key(ways[a].length_squared()), f32_total_order_key(ways[b].length_squared()))
+        if x > y { .Less } else if x < y { .Greater } else { .Equal }
+    })
+    let out: Vec<CutSheet> = []
+    if order.is_empty() { return out }
+    let main = ways[order[0u64]]
+    for r in order {
+        let n = ways[r]
+        // A hole runs the other way, and the smallest outline around it owns it.
+        let owner: Option<u64> = .None
+        if n.dot(main) < 0.0f32 {
+            for i in 0u64..out.len() {
+                let near = std.f32.abs(rings[r][0u64].p.sub(out[i].outline[0u64].p).dot(out[i].normal))
+                if !(n.dot(out[i].normal) < 0.0f32 && near * near < out[i].size && cut_holds(out[i].plane, out[i].flat(rings[r][0u64]))) { continue }
+                let less = match owner { .Some(o) => out[i].size < out[o].size, .None => true }
+                if less { owner = .Some(i) }
+            }
+        }
+        match owner {
+            .Some(i) => out[i].holes.push(rings[r].clone())
+            .None => out.push(CutSheet.of(rings[r], n))
+        }
+    }
+    out
+}
+
+/// Finds the breaks that never reach the surface of a thick solid, or only as a hole in it.
+@deterministic
+priv fn cut_find_deep(cells: CutCells, solids: Vec<CutSolid>, shells: Vec<Vec<[pe_math.Vec3; 3]>>, mut faces: CutFaces, mut cuts: Cuts) {
+    let thick: Vec<u32> = []
+    let least = cells.pitch() * 0.4f32
+    for s in 0u64..solids.len() {
+        if solids[s].closed && !shells[s].is_empty() && solids[s].hi.sub(solids[s].lo).min_element() > least { thick.push(s.to_u32()) }
+    }
+    if thick.is_empty() { return }
+    // A face that never meets the surface along a side is in the solid as a whole or not at all.
+    for a in 0u32..cells.len() {
+        for b in cells.after(a) {
+            let at = faces.row(cells, a, b)
+            if faces.rows[at].is_none() || faces.rows[at].beside.contains(CUT_NONE) { continue }
+            let all = faces.rows[at].corners.len()
+            for s in thick {
+                let i = s.to_u64()
+                let n = 0u64
+                for p in faces.rows[at].corners { if cut_below(solids[i].lo, p) && cut_below(p, solids[i].hi) { n += 1u64 } }
+                if 2u64 * n <= all { continue }
+                let key = CutBreak { solid: s, a, b }
+                let met = false
+                if cuts.places.get_cloned(key) is .Some(row) {
+                    for l in cuts.rows[row.to_u64()].lines { if l.third[0u64] != CUT_NONE || l.third[1u64] != CUT_NONE { met = true } }
+                }
+                if met { continue }
+                n = 0u64
+                for p in faces.rows[at].corners { if cut_within(shells[i], p) { n += 1u64 } }
+                if 2u64 * n <= all { continue }
+                let row = cuts.row(key)
+                cuts.rows[row].deep = true
+            }
+        }
+    }
+}
+
+/// Halves the sides of a triangle of a break that may be halved, down to `step`.
+@deterministic
+priv fn cut_refine_dots(cells: CutCells, next: Vec<CutNext>, key: CutBreak, normal: pe_math.Vec3, t: [CutDot; 3], step: f32, depth: u64, mut out: Vec<[pe_math.Vec3; 3]>) {
+    let all: [CutDot; 6] = [t[0u64], t[1u64], t[2u64], t[0u64], t[0u64], t[0u64]]
+    let halved = [false; 3]
+    if depth > 0u64 {
+        for k in 0u64..3u64 {
+            let (p, q) = (t[k], t[(k + 1u64) % 3u64])
+            if p.p.distance(q.p) <= step * 1.01f32 { continue }
+            let middle = p.p.add(q.p).scale(0.5f32)
+            match cut_side(next, p, q) {
+                .Outline => {}
+                .Straight { line } => {
+                    all[3u64 + k] = CutDot { p: middle, ring: CUT_NONE, line }
+                    halved[k] = true
+                }
+                .Free => {
+                    all[3u64 + k] = CutDot { p: cells.settle(middle, normal, key.a, key.b), ring: CUT_NONE, line: CUT_NONE }
+                    halved[k] = true
+                }
+            }
+        }
+    }
+    let ways = CutHalves.of([all[0u64].p, all[1u64].p, all[2u64].p, all[3u64].p, all[4u64].p, all[5u64].p], halved)
+    if ways.count == 0u64 {
+        out.push([t[0u64].p, t[1u64].p, t[2u64].p])
+        return
+    }
+    for i in 0u64..ways.count {
+        let w = ways.at[i]
+        cut_refine_dots(cells, next, key, normal, [all[w[0u64]], all[w[1u64]], all[w[2u64]]], step, depth - 1u64, mut out)
+    }
+}
+
+/// The faces of one break, for both sides of it.
+@deterministic
+priv fn cut_close_one(key: CutBreak, solid: CutSolid, inside: CutInside, main: pe_math.Vec3, faces: Vec<[pe_math.Vec3; 3]>, mut out: Vec<CutTriangle>) {
+    // One soft normal for each point, so the face keeps few vertices and simplifies well.
+    let known: std.Map<CutPoint, u32> = std.Map.with_capacity<CutPoint, u32>(faces.len())
+    let points: Vec<pe_math.Vec3> = []
+    let normals: Vec<pe_math.Vec3> = []
+    let ids: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(faces.len())
+    for i in 0u64..faces.len() {
+        let own = [0u32; 3]
+        for k in 0u64..3u64 {
+            let p = faces[i][k]
+            let place = CutPoint.of(p)
+            own[k] = known.get_cloned(place) ?? points.len().to_u32()
+            if own[k].to_u64() == points.len() {
+                known.insert(place, own[k])
+                points.push(p)
+                normals.push(pe_math.Vec3.zero())
+            }
+        }
+        let way = cut_span(faces[i][0u64], faces[i][1u64], faces[i][2u64])
+        for k in own { normals[k.to_u64()] = normals[k.to_u64()].add(way) }
+        ids.push(own)
+    }
+    let u = cut_aside(main)
+    let v = main.cross(u)
+    let paint = inside.paint ?? solid.paint
+    let corners: Vec<CutCorner> = [
+        CutCorner { p: points[k], n: cut_normal_or(normals[k], main), paint, uv: inside.place(solid.uv, points[k], u, v), tangent: u.extend(1.0f32) }
+        for k in 0u64..points.len()
+    ]
+    for i in ids {
+        let front = [corners[i[0u64].to_u64()], corners[i[1u64].to_u64()], corners[i[2u64].to_u64()]]
+        let back = [front[0u64], front[2u64], front[1u64]]
+        for k in 0u64..3u64 {
+            back[k].n = back[k].n.scale(-1.0f32)
+            back[k].tangent.w = -1.0f32
+        }
+        out.push(CutTriangle { corners: front, solid: key.solid, piece: solid.piece, cell: key.a })
+        out.push(CutTriangle { corners: back, solid: key.solid, piece: solid.piece, cell: key.b })
+    }
+}
+
+/// Adds the faces of every break, for both sides of it. Answers how many triangles had to fill holes
+/// afterwards.
+@deterministic
+fn cut_close(cells: CutCells, mut cuts: Cuts, solids: Vec<CutSolid>, inside: CutInside, step: f32, mut out: Vec<CutTriangle>) -> u64 {
+    let faces = CutFaces { places: std.Map.new(), rows: [] }
+    let is_cut = Vec.filled<bool>(solids.len(), false)
+    for r in 0u64..cuts.rows.len() {
+        let s = cuts.rows[r].key.solid.to_u64()
+        is_cut[s] = solids[s].closed
+    }
+    let shells: Vec<Vec<[pe_math.Vec3; 3]>> = [[] for _ in 0u64..solids.len()]
+    for i in 0u64..out.len() {
+        let t = out[i]
+        if is_cut[t.solid.to_u64()] { shells[t.solid.to_u64()].push([t.corners[0u64].p, t.corners[1u64].p, t.corners[2u64].p]) }
+    }
+    cut_find_deep(cells, solids, shells, mut faces, mut cuts)
+    let body = CutBody { number: CUT_NONE, solid: solids[0u64], known: std.Map.new() }
+    for r in cuts.in_order() {
+        let key = cuts.rows[r].key
+        let solid = solids[key.solid.to_u64()]
+        if body.number != key.solid { body = CutBody { number: key.solid, solid, known: std.Map.new() } }
+        let at = faces.row(cells, key.a, key.b)
+        let lines = cut_outlines(cells, faces.rows[at], cuts.rows[r].lines, cuts.rows[r].deep, shells[key.solid.to_u64()], step, mut body)
+        let small: Vec<[pe_math.Vec3; 3]> = []
+        let main = pe_math.Vec3.unit_y()
+        let sheets = cut_sheets(lines.rings)
+        for i in 0u64..sheets.len() {
+            if small.is_empty() { main = sheets[i].normal }
+            // Wide faces wander like their outline does. That is fine enough already.
+            for t in sheets[i].fill() { cut_refine_dots(cells, lines.next, key, sheets[i].normal, t, step, 14u64, mut small) }
+        }
+        cut_close_one(key, solid, inside, main, small, mut out)
+    }
+    let holes = cut_find_holes(out, is_cut)
+    let patches = 0u64
+    for h in 0u64..holes.len() {
+        let solid = solids[holes[h].solid.to_u64()]
+        let ring: Vec<CutDot> = [CutDot { p, ring: CUT_NONE, line: CUT_NONE } for p in holes[h].ring]
+        let sheet = CutSheet.of(ring, cut_facing(ring))
+        for t in sheet.fill() {
+            let look = CutCorner {
+                p: t[0u64].p, n: sheet.normal, paint: inside.paint ?? solid.paint, uv: inside.uv ?? solid.uv
+                tangent: sheet.axes[0u64].extend(1.0f32)
+            }
+            let corners = [look, look, look]
+            corners[1u64].p = t[1u64].p
+            corners[2u64].p = t[2u64].p
+            out.push(CutTriangle { corners, solid: holes[h].solid, piece: solid.piece, cell: holes[h].cell })
+            patches += 1u64
+        }
+    }
+    patches
+}
+
+struct CutHole { solid: u32, cell: u32, ring: Vec<pe_math.Vec3> }
+
+/// An edge of a triangle in a piece, from its lower to its higher point.
+@derive(Copy, Eq, Ord)
+struct CutBound { solid: u32, cell: u32, a: CutPoint, b: CutPoint, ahead: u32 }
+
+@inline @deterministic
+priv fn CutBound.is_beside(x: CutBound, y: CutBound) -> bool { x.solid == y.solid && x.cell == y.cell }
+
+/// The side of a triangle that begins at the corner `k`, or none if it has no length.
+@deterministic
+fn CutBound.of(t: CutTriangle, k: u64) -> Option<CutBound> {
+    let (a, b) = (CutPoint.of(t.corners[k].p), CutPoint.of(t.corners[(k + 1u64) % 3u64].p))
+    if a < b { return .Some(CutBound { solid: t.solid, cell: t.cell, a, b, ahead: 1u32 }) }
+    if b < a { return .Some(CutBound { solid: t.solid, cell: t.cell, a: b, b: a, ahead: 0u32 }) }
+    .None
+}
+
+/// The holes that are left in the pieces of closed solids. Where the borders of more than two cells nearly
+/// touch, the faces between them may disagree about a sliver.
+@deterministic
+priv fn cut_find_holes(triangles: Vec<CutTriangle>, is_cut: Vec<bool>) -> Vec<CutHole> {
+    let edges: Vec<CutBound> = []
+    for i in 0u64..triangles.len() {
+        if !is_cut[triangles[i].solid.to_u64()] { continue }
+        for k in 0u64..3u64 { if CutBound.of(triangles[i], k) is .Some(e) { edges.push(e) } }
+    }
+    cut_holes(mut edges)
+}
+
+/// The outlines that close the pieces which these edges are of, where some have no neighbour.
+@deterministic
+fn cut_holes(mut edges: Vec<CutBound>) -> Vec<CutHole> {
+    edges.sort_unstable()
+    let out: Vec<CutHole> = []
+    let links: Vec<CutLink> = []
+    let from = 0u64
+    while from < edges.len() {
+        let e = edges[from]
+        let to = from
+        let ahead = 0u64
+        while to < edges.len() && edges[to].is_beside(e) && edges[to].a == e.a && edges[to].b == e.b {
+            ahead += edges[to].ahead.to_u64()
+            to += 1u64
+        }
+        let back = to - from - ahead
+        // What fills the hole runs against what is there.
+        for _ in back..ahead { links.push(CutLink { from: e.b, to: e.a }) }
+        for _ in ahead..back { links.push(CutLink { from: e.a, to: e.b }) }
+        if to == edges.len() || !edges[to].is_beside(e) {
+            if !links.is_empty() {
+                for ring in cut_loops(links) { out.push(CutHole { solid: e.solid, cell: e.cell, ring: ring.clone() }) }
+                links.clear()
+            }
+        }
+        from = to
+    }
+    out
+}

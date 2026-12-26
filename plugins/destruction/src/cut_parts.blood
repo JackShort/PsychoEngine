@@ -1,0 +1,370 @@
+/// Puts what lies in one cell together into pieces, and finds what holds them.
+namespace pe_destruction
+
+@derive(Copy)
+struct CutPart {
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    /// Cubic metres of material, not of the space it encloses
+    volume: f32
+    /// Whether it stands on the ground
+    foot: bool
+    /// Whether it is part of the ground and never falls
+    lies: bool
+}
+
+@inline @deterministic
+fn CutPart.middle(p: CutPart) -> pe_math.Vec3 { p.lo.add(p.hi).scale(0.5f32) }
+
+/// Two pieces, the lower one first, and the area in square metres where they meet.
+@derive(Copy)
+struct CutTouch { a: u32, b: u32, area: f32 }
+
+struct CutParts {
+    /// The piece of each triangle
+    of: Vec<u32>
+    parts: Vec<CutPart>
+    joins: Vec<CutTouch>
+}
+
+/// What one solid leaves in one cell. It moves together.
+@derive(Copy)
+priv struct CutAtom {
+    solid: u32
+    cell: u32
+    material: u16
+    area: f32
+    volume: f32
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+}
+
+/// Sums of areas by pairs of numbers.
+priv struct CutSums { sums: std.Map<u64, f32> }
+
+@deterministic
+priv fn CutSums.add(mut s: CutSums, key: u64, area: f32) {
+    let at = s.sums.ensure(key, 0.0f32)
+    let all = s.sums.values_view_mut()
+    all[at] += area
+}
+
+/// In the order of their pairs.
+@deterministic
+priv fn CutSums.sorted(s: CutSums) -> Vec<CutTouch> {
+    let keys: Vec<u64> = [k for k in s.sums.keys_view()]
+    keys.sort_unstable()
+    [CutTouch { a: (k >> 32u64).to_u32(), b: (k & 0xffff_ffffu64).to_u32(), area: s.sums.get_cloned(k) ?? 0.0f32 } for k in keys]
+}
+
+/// The atoms in each cube of a grid that triangles pass through.
+priv struct CutCubes {
+    first: std.Map<CutGrid, u32>
+    lists: Vec<Vec<u32>>
+}
+
+/// Marks the cubes under dots that lie about `size` apart on a triangle.
+@deterministic
+priv fn CutCubes.mark(mut c: CutCubes, t: CutTriangle, atom: u32, size: f32, cube: f32, shift: f32) {
+    let o = t.corners[0u64].p
+    let (u, v) = (t.corners[1u64].p.sub(o), t.corners[2u64].p.sub(o))
+    let longest = pe_math.f32_max(pe_math.f32_max(u.length(), v.length()), v.sub(u).length())
+    let n = pe_math.f32_clamp(std.f32.ceil(longest / size), 1.0f32, 64.0f32)
+    let steps = n.to_u32()
+    for i in 0u32..=steps {
+        for j in 0u32..=(steps - i) {
+            let p = o.add(u.scale(i.to_f32() / n)).add(v.scale(j.to_f32() / n))
+            let key = CutGrid.of(cut_shift(cut_over(p, cube), shift))
+            let at = (c.first.get_cloned(key) ?? c.lists.len().to_u32()).to_u64()
+            if at == c.lists.len() {
+                c.first.insert(key, at.to_u32())
+                c.lists.push([])
+            }
+            if !c.lists[at].contains(atom) { c.lists[at].push(atom) }
+        }
+    }
+}
+
+/// `ground` is the first cell of what lies on the ground, `base` the height up to which a piece that
+/// begins there stands on it.
+@deterministic
+fn CutParts.gather(triangles: Vec<CutTriangle>, solids: Vec<CutSolid>, materials: Vec<u16>, size: f32, base: f32, ground: u32) -> CutParts {
+    let number: std.Map<u64, u32> = std.Map.new()
+    let atoms: Vec<CutAtom> = []
+    let of = Vec.with_capacity<u32>(triangles.len())
+    for n in 0u64..triangles.len() {
+        let t = triangles[n]
+        let i = number.get_cloned(cut_pair(t.solid, t.cell)) ?? atoms.len().to_u32()
+        if i.to_u64() == atoms.len() {
+            number.insert(cut_pair(t.solid, t.cell), i)
+            atoms.push(CutAtom {
+                solid: t.solid, cell: t.cell, material: materials[t.piece.to_u64()], area: 0.0f32, volume: 0.0f32
+                lo: pe_math.Vec3.splat(std.f32.MAX), hi: pe_math.Vec3.splat(-std.f32.MAX)
+            })
+        }
+        let a = atoms[i.to_u64()]
+        let (p, q, r) = (t.corners[0u64].p, t.corners[1u64].p, t.corners[2u64].p)
+        a.area += cut_span(p, q, r).length() * 0.5f32
+        a.lo = a.lo.min(p.min(q).min(r))
+        a.hi = a.hi.max(p.max(q).max(r))
+        atoms[i.to_u64()] = a
+        of.push(i)
+    }
+    let count = atoms.len()
+    let signed = Vec.filled<f64>(count, 0.0)
+    for n in 0u64..triangles.len() {
+        // Measured from its own corner, so that large coordinates cancel.
+        let i = of[n].to_u64()
+        let o = atoms[i].lo
+        let t = triangles[n]
+        let (p, q, r) = (t.corners[0u64].p.sub(o).as_dvec3(), t.corners[1u64].p.sub(o).as_dvec3(), t.corners[2u64].p.sub(o).as_dvec3())
+        signed[i] += p.dot(q.cross(r)) / 6.0
+    }
+    for i in 0u64..count {
+        let a = atoms[i]
+        let span = a.hi.sub(a.lo).max(pe_math.Vec3.splat(0.02f32))
+        // A sheet counts as a thin plate.
+        let own = if solids[a.solid.to_u64()].closed { std.f64.abs(signed[i]).to_f32() } else { a.area * 0.06f32 }
+        atoms[i].volume = pe_math.f32_min(own, span.x * span.y * span.z)
+    }
+
+    // Atoms meet where they share a cube. Two grids, half a cube apart, see what one border hides.
+    let meets = CutSums { sums: std.Map.new() }
+    for shift in [0.0f32, 0.5f32] {
+        let cubes = CutCubes { first: std.Map.new(), lists: [] }
+        for n in 0u64..triangles.len() { cubes.mark(triangles[n], of[n], size * 0.6f32, size, shift) }
+        for l in 0u64..cubes.lists.len() {
+            for k in 0u64..cubes.lists[l].len() {
+                for j in (k + 1u64)..cubes.lists[l].len() {
+                    let (a, b) = (cubes.lists[l][k], cubes.lists[l][j])
+                    meets.add(cut_pair(std.num.min(a, b), std.num.max(a, b)), size * size * 0.5f32)
+                }
+            }
+        }
+    }
+    let touch = meets.sorted()
+
+    // Within a cell, what touches and is of the same material is one piece.
+    let parent: Vec<u32> = [i.to_u32() for i in 0u64..count]
+    for t in touch {
+        let (a, b) = (atoms[t.a.to_u64()], atoms[t.b.to_u64()])
+        if a.cell == b.cell && a.material == b.material { cut_join(mut parent, t.a, t.b) }
+    }
+    // A group has the number of its first atom.
+    let group = Vec.with_capacity<u64>(count)
+    for i in 0u64..count { group.push(cut_root(mut parent, i.to_u32()).to_u64()) }
+    let weight = Vec.filled<f32>(count, 0.0f32)
+    for i in 0u64..count { weight[group[i]] += atoms[i].volume + atoms[i].area * 0.01f32 }
+    // The heaviest group of each material in a cell.
+    let main: std.Map<u64, f32> = std.Map.new()
+    for i in 0u64..count {
+        let key = cut_pair(atoms[i].cell, atoms[i].material.to_u32())
+        main.insert(key, pe_math.f32_max(main.get_cloned(key) ?? 0.0f32, weight[group[i]]))
+    }
+    let total = 0.0f32
+    for g in 0u64..count { if group[g] == g { total += weight[g] } }
+    let average = total / std.num.max(main.len(), 1u64).to_f32()
+
+    // A crumb that a border cut off goes with the neighbour it touches most. Each material counts for
+    // itself, so that windows and beams stay apart from the heavier walls.
+    let material_sum: Vec<f32> = []
+    let material_count: Vec<u32> = []
+    for i in 0u64..count {
+        let m = atoms[i].material.to_u64()
+        while material_sum.len() <= m {
+            material_sum.push(0.0f32)
+            material_count.push(0u32)
+        }
+        material_sum[m] += weight[group[i]]
+        material_count[m] += 1u32
+    }
+    let own = Vec.filled<bool>(count, false)
+    let owned = 0u64
+    for i in 0u64..count {
+        let w = weight[group[i]]
+        let m = atoms[i].material.to_u64()
+        let usual = pe_math.f32_min(material_sum[m] / std.num.max(material_count[m], 1u32).to_f32(), average)
+        let most = main.get_cloned(cut_pair(atoms[i].cell, atoms[i].material.to_u32())) ?? 0.0f32
+        if w >= 0.3f32 * most && w >= 0.12f32 * usual && !own[group[i]] {
+            own[group[i]] = true
+            owned += 1u64
+        }
+    }
+    if owned == 0u64 {
+        let best = 0u64
+        for g in 0u64..count { if group[g] == g && weight[g] >= weight[best] { best = g } }
+        own[best] = true
+    }
+    let sides = CutSums { sums: std.Map.new() }
+    for t in touch {
+        let (x, y) = (group[t.a.to_u64()], group[t.b.to_u64()])
+        if x == y || (atoms[x].cell >= ground) != (atoms[y].cell >= ground) || atoms[x].material != atoms[y].material { continue }
+        sides.add(cut_pair(x.to_u32(), y.to_u32()), t.area)
+        sides.add(cut_pair(y.to_u32(), x.to_u32()), t.area)
+    }
+    let beside = sides.sorted()
+    let home = Vec.filled<u32>(count, CUT_NONE)
+    for g in 0u64..count { if own[g] { home[g] = g.to_u32() } }
+    while true {
+        // Crumbs of crumbs find their way in later rounds.
+        let found: Vec<CutTouch> = []
+        let at = 0u64
+        while at < beside.len() {
+            let g = beside[at].a
+            let near = CUT_NONE
+            let most = 0.0f32
+            while at < beside.len() && beside[at].a == g {
+                let e = beside[at]
+                if home[e.b.to_u64()] != CUT_NONE && (near == CUT_NONE || e.area >= most) {
+                    near = home[e.b.to_u64()]
+                    most = e.area
+                }
+                at += 1u64
+            }
+            if home[g.to_u64()] == CUT_NONE && near != CUT_NONE { found.push(CutTouch { a: g, b: near, area: most }) }
+        }
+        if found.is_empty() { break }
+        for f in found { home[f.a.to_u64()] = f.b }
+    }
+
+    // What touches nothing stays with the nearest piece.
+    let low = Vec.filled<pe_math.Vec3>(count, pe_math.Vec3.splat(std.f32.MAX))
+    let high = Vec.filled<pe_math.Vec3>(count, pe_math.Vec3.splat(-std.f32.MAX))
+    for i in 0u64..count {
+        low[group[i]] = low[group[i]].min(atoms[i].lo)
+        high[group[i]] = high[group[i]].max(atoms[i].hi)
+    }
+    for g in 0u64..count {
+        if group[g] != g || home[g] != CUT_NONE { continue }
+        let c = low[g].add(high[g]).scale(0.5f32)
+        let (near, gap, other) = (CUT_NONE, 0.0f32, false)
+        for o in 0u64..count {
+            if !own[o] { continue }
+            let far = c.distance_squared(c.max(low[o]).min(high[o]))
+            let is_other = (atoms[o].cell >= ground) != (atoms[g].cell >= ground)
+            if near == CUT_NONE || (other && !is_other) || (other == is_other && far < gap) {
+                near = o.to_u32()
+                gap = far
+                other = is_other
+            }
+        }
+        home[g] = near
+    }
+    let index = Vec.filled<u32>(count, CUT_NONE)
+    let parts: Vec<CutPart> = []
+    for g in 0u64..count {
+        if !own[g] { continue }
+        index[g] = parts.len().to_u32()
+        parts.push(CutPart { lo: pe_math.Vec3.splat(std.f32.MAX), hi: pe_math.Vec3.splat(-std.f32.MAX), volume: 0.0f32, foot: false, lies: false })
+    }
+    let part: Vec<u32> = [index[home[group[i]].to_u64()] for i in 0u64..count]
+    for i in 0u64..count {
+        let at = part[i].to_u64()
+        let p = parts[at]
+        p.lo = p.lo.min(atoms[i].lo)
+        p.hi = p.hi.max(atoms[i].hi)
+        p.volume += atoms[i].volume
+        p.lies = p.lies || atoms[i].cell >= ground
+        parts[at] = p
+    }
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        p.volume = pe_math.f32_max(p.volume, 0.001f32)
+        p.foot = p.lies || p.lo.y <= base
+        parts[i] = p
+    }
+    let joins = CutSums { sums: std.Map.new() }
+    for t in touch {
+        let (x, y) = (part[t.a.to_u64()], part[t.b.to_u64()])
+        if x != y { joins.add(cut_pair(std.num.min(x, y), std.num.max(x, y)), t.area) }
+    }
+    CutParts { of: [part[i.to_u64()] for i in of], parts: move parts, joins: joins.sorted() }
+}
+
+struct CutClusters {
+    /// The cluster of each piece at each level, the finest first
+    of: Vec<Vec<u32>>
+    /// The highest level at which the two pieces of each join are apart
+    joins: Vec<u8>
+    counts: Vec<u32>
+}
+
+/// The highest level at which two rows differ, counted from 1, or 0.
+@deterministic
+fn cut_level_between(a: Vec<u32>, b: Vec<u32>, levels: u64) -> u8 {
+    for back in 0u64..levels {
+        let l = levels - 1u64 - back
+        if a[l] != b[l] { return (l + 1u64).to_u8() }
+    }
+    0u8
+}
+
+/// Clusters of pieces that hang together, each level coarser than the one before by `scale`.
+@deterministic
+fn CutClusters.build(parts: Vec<CutPart>, joins: Vec<CutTouch>, pitch: f32, levels: u64, scale: f32) -> CutClusters {
+    let n = parts.len()
+    let out = CutClusters { of: [[] for _ in 0u64..n], joins: Vec.filled<u8>(joins.len(), 0u8), counts: [] }
+    if levels == 0u64 || n == 0u64 { return out }
+    let beside: Vec<Vec<u64>> = [[] for _ in 0u64..n]
+    for j in joins {
+        beside[j.a.to_u64()].push(j.b.to_u64())
+        beside[j.b.to_u64()].push(j.a.to_u64())
+    }
+    let origin = pe_math.Vec3.splat(std.f32.MAX)
+    for p in parts { origin = origin.min(p.lo) }
+    // The powers of the scale, each made as the Rust engine makes it.
+    let square = scale * scale
+    let powers = [scale, square, scale * square, square * square]
+    for level in 0u64..levels {
+        let step = pe_math.f32_max(pitch * powers[level], 0.1f32)
+        let bucket: Vec<CutGrid> = []
+        for p in parts {
+            let g = CutGrid.of(cut_over(p.middle().sub(origin), step))
+            // What lies on the ground has a layer of its own, so it never joins a wall.
+            if p.lies { g.y = -2147483648i32 }
+            bucket.push(g)
+        }
+        let assigned = Vec.filled<u32>(n, CUT_NONE)
+        let count = 0u32
+        for start in 0u64..n {
+            if assigned[start] != CUT_NONE { continue }
+            assigned[start] = count
+            let queue = [start]
+            let cursor = 0u64
+            while cursor < queue.len() {
+                let u = queue[cursor]
+                cursor += 1u64
+                for v in beside[u] {
+                    if assigned[v] != CUT_NONE { continue }
+                    if bucket[v] == bucket[start] || (level > 0u64 && out.of[v][level - 1u64] == out.of[start][level - 1u64]) {
+                        assigned[v] = count
+                        queue.push(v)
+                    }
+                }
+            }
+            count += 1u32
+        }
+        // A cluster of the level below that lies in two buckets goes to the lower one as a whole.
+        if level > 0u64 {
+            let lowest = Vec.filled<u32>(n, CUT_NONE)
+            for i in 0u64..n {
+                let child = out.of[i][level - 1u64].to_u64()
+                lowest[child] = std.num.min(lowest[child], assigned[i])
+            }
+            let renamed = Vec.filled<u32>(n, CUT_NONE)
+            count = 0u32
+            for i in 0u64..n {
+                let raw = lowest[out.of[i][level - 1u64].to_u64()].to_u64()
+                if renamed[raw] == CUT_NONE {
+                    renamed[raw] = count
+                    count += 1u32
+                }
+                assigned[i] = renamed[raw]
+            }
+        }
+        for i in 0u64..n { out.of[i].push(assigned[i]) }
+        out.counts.push(count)
+    }
+    for j in 0u64..joins.len() { out.joins[j] = cut_level_between(out.of[joins[j].a.to_u64()], out.of[joins[j].b.to_u64()], levels) }
+    out
+}

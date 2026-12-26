@@ -1,0 +1,211 @@
+/// Heaps of the model's own materials. They lie hidden in the ground until enough has come down.
+namespace pe_destruction
+
+@derive(Copy)
+struct CutMound {
+    at: pe_math.Vec3
+    radius: f32
+    /// Cubic metres when it is full
+    volume: f32
+}
+
+@derive(Copy)
+priv struct CutDice { seed: u32, heap: i32, turn: u32 }
+
+@deterministic
+priv fn CutDice.next(mut d: CutDice) -> f32 {
+    d.turn += 1u32
+    wreck_random(d.seed ^ 0x77u32, d.heap, 3i32, 11i32, d.turn)
+}
+
+@deterministic
+priv fn CutDice.between(mut d: CutDice, a: f32, b: f32) -> f32 { a + (b - a) * d.next() }
+
+@deterministic
+priv fn CutDice.spin(mut d: CutDice) -> pe_math.Quat {
+    let u = d.next()
+    let v = d.next() * pe_math.TAU_F32
+    let w = d.next() * pe_math.TAU_F32
+    let (a, b) = (std.f32.sqrt(1.0f32 - u), std.f32.sqrt(u))
+    pe_math.Quat.from_xyzw(a * pe_math.libm_sin_f32(v), a * pe_math.libm_cos_f32(v), b * pe_math.libm_sin_f32(w), b * pe_math.libm_cos_f32(w)).normalize()
+}
+
+/// The solids that a heap is made of, by the area they show.
+priv struct CutMix {
+    solids: Vec<CutSolid>
+    /// The sum of the areas up to each
+    sums: Vec<f32>
+}
+
+@deterministic
+priv fn CutMix.of(solids: Vec<CutSolid>) -> CutMix {
+    let out = CutMix { solids: [], sums: [] }
+    let total = 0.0f32
+    for s in solids {
+        if !s.closed { continue }
+        let e = s.hi.sub(s.lo)
+        total += e.x * e.y + e.y * e.z + e.z * e.x
+        out.solids.push(s)
+        out.sums.push(total)
+    }
+    out
+}
+
+@deterministic
+priv fn CutMix.pick(m: CutMix, at: f32) -> Option<CutSolid> {
+    if m.sums.is_empty() { return .None }
+    let want = at * m.sums[m.sums.len() - 1u64]
+    let (low, high) = (0u64, m.sums.len())
+    while low < high {
+        let middle = (low + high) / 2u64
+        if m.sums[middle] < want { low = middle + 1u64 } else { high = middle }
+    }
+    if low < m.solids.len() { .Some(m.solids[low]) } else { .None }
+}
+
+/// How high a heap of radius one stands at a distance from its middle.
+@deterministic
+priv fn cut_profile(r: f32) -> f32 { 0.42f32 * pe_math.libm_pow_f32(pe_math.f32_max(1.0f32 - r, 0.0f32), 1.25f32) }
+
+priv const HEAP_RINGS: u64 = 6u64
+priv const HEAP_SIDES: u64 = 18u64
+
+/// A heap at `at`, with what all its corners share.
+priv struct CutHeap {
+    at: pe_math.Vec3
+    radius: f32
+    bumps: Vec<f32>
+    dust: [f32; 4]
+    uv: [f32; 2]
+    /// Longer than wide, each in its own direction
+    long: f32
+    turn: pe_math.Quat
+    cell: u32
+}
+
+@deterministic
+priv fn CutHeap.point(h: CutHeap, ring: u64, side: u64) -> pe_math.Vec3 {
+    if ring == 0u64 { return pe_math.Vec3.new(0.0f32, cut_profile(0.0f32), 0.0f32).scale(h.radius) }
+    let bump = h.bumps[(ring - 1u64) * HEAP_SIDES + side % HEAP_SIDES]
+    let of_rings = HEAP_RINGS.to_f32()
+    let r = (ring.to_f32() + 0.45f32 * bump * (if ring < HEAP_RINGS { 1.0f32 } else { 0.0f32 })) / of_rings
+    let a = (side % HEAP_SIDES).to_f32() / HEAP_SIDES.to_f32() * pe_math.TAU_F32 + bump * 0.1f32
+    let high = if ring == HEAP_RINGS { -0.06f32 } else { cut_profile(r) + bump * 0.035f32 }
+    pe_math.Vec3.new(pe_math.libm_cos_f32(a) * r, high, pe_math.libm_sin_f32(a) * r).scale(h.radius)
+}
+
+@deterministic
+priv fn CutHeap.soil(h: CutHeap, ring: u64, side: u64) -> CutCorner {
+    let shade = 0.8f32 + 0.2f32 * h.bumps[(std.num.max(ring, 1u64) - 1u64) * HEAP_SIDES + side % HEAP_SIDES]
+    let p = h.point(ring, side)
+    let over = 1.0f32 / std.f32.sqrt(p.x * p.x + p.z * p.z)
+    let (x, z) = if std.f32.is_finite(over) && over > 0.0f32 { (p.x * over, p.z * over) } else { (0.0f32, 0.0f32) }
+    CutCorner {
+        p: h.at.add(p)
+        n: pe_math.Vec3.new(x * 0.5f32, 1.0f32, z * 0.5f32).normalize()
+        paint: [h.dust[0u64] * shade, h.dust[1u64] * shade, h.dust[2u64] * shade, h.dust[3u64]]
+        uv: h.uv
+        tangent: pe_math.Vec3.unit_x().extend(1.0f32)
+    }
+}
+
+@deterministic
+priv fn CutHeap.lay(h: CutHeap, v: pe_math.Vec3) -> pe_math.Vec3 {
+    h.turn.mul_vec3(pe_math.Vec3.new(v.x * h.long, v.y, v.z / h.long))
+}
+
+@deterministic
+priv fn CutHeap.laid(h: CutHeap, c: CutCorner) -> CutCorner {
+    CutCorner {
+        p: h.at.add(h.lay(c.p.sub(h.at)))
+        n: cut_normal_or(h.turn.mul_vec3(pe_math.Vec3.new(c.n.x / h.long, c.n.y, c.n.z * h.long)), pe_math.Vec3.unit_y())
+        paint: c.paint
+        uv: c.uv
+        tangent: cut_normal_or(h.lay(c.tangent.truncate()), pe_math.Vec3.unit_x()).extend(c.tangent.w)
+    }
+}
+
+@deterministic
+priv fn CutHeap.push(h: CutHeap, a: CutCorner, b: CutCorner, c: CutCorner, piece: u32, mut out: Vec<CutTriangle>) {
+    out.push(CutTriangle { corners: [h.laid(a), h.laid(b), h.laid(c)], solid: CUT_NONE, piece, cell: h.cell })
+}
+
+/// The corners of each side of a box, turned outwards.
+priv const HEAP_BOX: [[u64; 4]; 6] = [
+    [0u64, 4u64, 6u64, 2u64],
+    [1u64, 3u64, 7u64, 5u64],
+    [0u64, 1u64, 5u64, 4u64],
+    [2u64, 6u64, 7u64, 3u64],
+    [0u64, 2u64, 3u64, 1u64],
+    [4u64, 5u64, 7u64, 6u64],
+]
+
+/// Adds the heap with this number. The first heap is in the cell `cell`, and each has its own.
+@deterministic
+fn cut_heap(index: u32, seed: u32, at: pe_math.Vec3, radius: f32, solids: Vec<CutSolid>, cell: u32, mut out: Vec<CutTriangle>) -> CutMound {
+    let dice = CutDice { seed, heap: index.to_i32(), turn: 0u32 }
+    let mix = CutMix.of(solids)
+    let mound = CutMound { at, radius, volume: 0.42f32 * pe_math.TAU_F32 / 2.0f32 * (radius * (radius * radius)) * 2.0f32 / (2.25f32 * 3.25f32) }
+    let samples: Vec<CutSolid> = []
+    if mix.solids.is_empty() { return mound }
+    for _ in 0u64..24u64 { if mix.pick(dice.next()) is .Some(s) { samples.push(s) } }
+    let dust = [0.0f32; 4]
+    for s in samples { for k in 0u64..4u64 { dust[k] += s.paint[k] / samples.len().to_f32() } }
+    let common = samples[0u64]
+    let bumps = Vec.with_capacity<f32>(HEAP_RINGS * HEAP_SIDES)
+    for _ in 0u64..(HEAP_RINGS * HEAP_SIDES) { bumps.push(dice.between(-1.0f32, 1.0f32)) }
+    let long = dice.between(1.0f32, 1.3f32)
+    let half_turn = dice.next() * pe_math.TAU_F32 * 0.5f32
+    let turn = pe_math.Quat.from_xyzw(0.0f32, pe_math.libm_sin_f32(half_turn), 0.0f32, pe_math.libm_cos_f32(half_turn))
+    let h = CutHeap { at, radius, bumps: move bumps, dust, uv: common.uv, long, turn, cell: cell + index }
+    for side in 0u64..HEAP_SIDES {
+        h.push(h.soil(0u64, 0u64), h.soil(1u64, side + 1u64), h.soil(1u64, side), common.piece, mut out)
+        for ring in 1u64..HEAP_RINGS {
+            let (a, b) = (h.soil(ring, side), h.soil(ring, side + 1u64))
+            let (c, d) = (h.soil(ring + 1u64, side + 1u64), h.soil(ring + 1u64, side))
+            h.push(a, b, c, common.piece, mut out)
+            h.push(a, c, d, common.piece, mut out)
+        }
+    }
+    // Broken blocks and slabs, many small ones and a few large.
+    for i in 0u64..84u64 {
+        let .Some(s) = mix.pick(dice.next()) else { break }
+        let large = i % 12u64 == 0u64
+        let size = (if large { dice.between(0.22f32, 0.4f32) } else { dice.between(0.05f32, 0.17f32) }) * radius
+        let flat = dice.between(0.18f32, 0.6f32)
+        let half = pe_math.Vec3.new(size, size * flat, size * dice.between(0.35f32, 0.9f32)).scale(0.5f32)
+        let r = std.f32.sqrt(dice.next()) * (if large { 0.7f32 } else { 1.05f32 })
+        let a = dice.next() * pe_math.TAU_F32
+        let high = cut_profile(r) + dice.between(-0.02f32, 0.05f32)
+        let place = pe_math.Vec3.new(pe_math.libm_cos_f32(a) * r, high, pe_math.libm_sin_f32(a) * r).scale(radius)
+        let spin = dice.spin()
+        let shade = dice.between(0.7f32, 1.1f32)
+        let paint = [
+            pe_math.f32_min(s.paint[0u64] * shade, 1.0f32), pe_math.f32_min(s.paint[1u64] * shade, 1.0f32),
+            pe_math.f32_min(s.paint[2u64] * shade, 1.0f32), pe_math.f32_min(s.paint[3u64], 1.0f32),
+        ]
+        let corner = [pe_math.Vec3.zero(); 8]
+        for k in 0u64..8u64 {
+            let sign = cut_box_corner(pe_math.Vec3.splat(-1.0f32), pe_math.Vec3.one(), k)
+            let wx = dice.between(0.62f32, 1.0f32)
+            let wy = dice.between(0.7f32, 1.0f32)
+            let wz = dice.between(0.62f32, 1.0f32)
+            corner[k] = at.add(place).add(spin.mul_vec3(half.mul(sign).mul(pe_math.Vec3.new(wx, wy, wz))))
+        }
+        for f in 0u64..6u64 {
+            let ids = HEAP_BOX[f]
+            let q = [corner[ids[0u64]], corner[ids[1u64]], corner[ids[2u64]], corner[ids[3u64]]]
+            let n = cut_normal_or(q[2u64].sub(q[0u64]).cross(q[3u64].sub(q[1u64])), pe_math.Vec3.unit_y())
+            let tangent = cut_normal_or(q[1u64].sub(q[0u64]), pe_math.Vec3.unit_x()).extend(1.0f32)
+            let c = [
+                CutCorner { p: q[0u64], n, paint, uv: s.uv, tangent },
+                CutCorner { p: q[1u64], n, paint, uv: s.uv, tangent },
+                CutCorner { p: q[2u64], n, paint, uv: s.uv, tangent },
+                CutCorner { p: q[3u64], n, paint, uv: s.uv, tangent },
+            ]
+            h.push(c[0u64], c[1u64], c[2u64], s.piece, mut out)
+            h.push(c[0u64], c[2u64], c[3u64], s.piece, mut out)
+        }
+    }
+    mound
+}

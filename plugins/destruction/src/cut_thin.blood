@@ -1,0 +1,99 @@
+/// Takes away what the cut added and nobody sees: the small triangles along a break that lie in one plane,
+/// and the finest bumps of its faces.
+namespace pe_destruction
+
+/// All that a corner looks like, by its bits.
+@derive(Copy, Eq, Hash)
+priv struct CutLook { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64 }
+
+@inline @deterministic
+priv fn cut_two(a: f32, b: f32) -> u64 { (std.f32.to_bits(a + 0.0f32).to_u64() << 32u64) | std.f32.to_bits(b + 0.0f32).to_u64() }
+
+@deterministic
+priv fn CutLook.of(c: CutCorner) -> CutLook {
+    CutLook {
+        a: cut_two(c.p.x, c.p.y), b: cut_two(c.p.z, c.n.x), c: cut_two(c.n.y, c.n.z)
+        d: cut_two(c.uv[0u64], c.uv[1u64]), e: cut_two(c.paint[0u64], c.paint[1u64]), f: cut_two(c.paint[2u64], c.paint[3u64])
+    }
+}
+
+/// The triangles from `from` to `to`, simplified until they are `error` metres off. If `mixed`, their rim
+/// stays as it is.
+priv fn cut_simplify<M: art.MeshoptSeam>(simplifier: M, all: Vec<CutTriangle>, from: u64, to: u64, mixed: bool, error: f32, mut out: Vec<CutTriangle>) {
+    let known: std.Map<CutLook, u32> = std.Map.with_capacity<CutLook, u32>(to - from)
+    let corners: Vec<CutCorner> = []
+    let ids = Vec.with_capacity<u32>(3u64 * (to - from))
+    for i in from..to {
+        for k in 0u64..3u64 {
+            let c = all[i].corners[k]
+            let look = CutLook.of(c)
+            let id = known.get_cloned(look) ?? corners.len().to_u32()
+            if id.to_u64() == corners.len() {
+                known.insert(look, id)
+                corners.push(c)
+            }
+            ids.push(id)
+        }
+    }
+    let places = Vec.with_capacity<f32>(3u64 * corners.len())
+    let looks = Vec.with_capacity<f32>(9u64 * corners.len())
+    for i in 0u64..corners.len() {
+        let c = corners[i]
+        for x in c.p.to_array() { places.push(x) }
+        for x in c.n.to_array() { looks.push(x) }
+        for x in c.paint { looks.push(x) }
+        for x in c.uv { looks.push(x) }
+    }
+    // How many metres a change of one is worth in each.
+    let worth = [0.03f32, 0.03f32, 0.03f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.05f32, 0.05f32]
+    let locks = Vec.filled<u8>(corners.len(), 0u8)
+    let spec = art.MeshoptSimplifySpec {
+        target_index_count: 0u32
+        target_error: error
+        options: art.MESHOPT_OPT_ERROR_ABSOLUTE | (if mixed { art.MESHOPT_OPT_LOCK_BORDER } else { 0u32 })
+        vertex_stride: 12u32
+        vertex_count: corners.len().to_u32()
+        attribute_count: 9u32
+    }
+    let (left, _) = art.MeshoptSeam.simplify_with_attributes(simplifier, ids.view_of(), places.view_of(), looks.view_of(), worth, locks.view_of(), spec)
+    let like = all[from]
+    for t in 0u64..(left.len() / 3u64) {
+        out.push(CutTriangle {
+            corners: [corners[left[3u64 * t].to_u64()], corners[left[3u64 * t + 1u64].to_u64()], corners[left[3u64 * t + 2u64].to_u64()]]
+            solid: like.solid
+            piece: like.piece
+            cell: like.cell
+        })
+    }
+}
+
+/// `whole` marks the solids that were not cut. They stay as they are.
+fn cut_thin_out<M: art.MeshoptSeam>(simplifier: M, triangles: Vec<CutTriangle>, whole: Vec<Option<u32>>, error: f32) -> Vec<CutTriangle> {
+    let out = Vec.with_capacity<CutTriangle>(triangles.len())
+    let cut: Vec<CutTriangle> = []
+    for i in 0u64..triangles.len() {
+        let t = triangles[i]
+        if whole[t.solid.to_u64()] is .Some(_) { out.push(t) } else { cut.push(t) }
+    }
+    cut.sort_by(|a: CutTriangle, b: CutTriangle| -> Ordering {
+        if a.solid != b.solid { return if a.solid < b.solid { .Less } else { .Greater } }
+        if a.cell != b.cell { return if a.cell < b.cell { .Less } else { .Greater } }
+        if a.piece < b.piece { .Less } else if a.piece > b.piece { .Greater } else { .Equal }
+    })
+    // One material at a time. Where two of them meet in one body, the edge stays as it is.
+    let body = 0u64
+    while body < cut.len() {
+        let end = body
+        while end < cut.len() && cut[end].solid == cut[body].solid && cut[end].cell == cut[body].cell { end += 1u64 }
+        let mixed = cut[body].piece != cut[end - 1u64].piece
+        let from = body
+        while from < end {
+            let to = from
+            while to < end && cut[to].piece == cut[from].piece { to += 1u64 }
+            cut_simplify(simplifier, cut, from, to, mixed, error, mut out)
+            from = to
+        }
+        body = end
+    }
+    out
+}
