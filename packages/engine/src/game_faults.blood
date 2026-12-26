@@ -1,0 +1,76 @@
+/// What `qa.check` has found in a project, in the form and the order of `main`.
+namespace engine
+
+/// By severity, kind, place and message. Each is there only once.
+struct GameFaults {
+    rows: pe_codec.SortedMap<str>
+    /// How many things were looked at
+    checked: u64
+}
+
+fn GameFaults.new() -> GameFaults { GameFaults { rows: pe_codec.SortedMap.new<str>(), checked: 0u64 } }
+
+/// Something that is broken, or that this version cannot play.
+fn GameFaults.error(mut f: GameFaults, kind: str, target: str, message: str, hint: str) { f.add("0error", kind, target, message, hint) }
+
+/// Something that is probably wrong, or that nobody has checked.
+fn GameFaults.warning(mut f: GameFaults, kind: str, target: str, message: str, hint: str) { f.add("1warning", kind, target, message, hint) }
+
+fn GameFaults.info(mut f: GameFaults, kind: str, target: str, message: str, hint: str) { f.add("2info", kind, target, message, hint) }
+
+/// The number before the severity is its place in the order.
+priv fn GameFaults.add(mut f: GameFaults, severity: str, kind: str, target: str, message: str, hint: str) {
+    let row = empty_object()
+    set_member(mut row, "severity", text_value(severity[1u64..severity.len()]))
+    set_member(mut row, "kind", text_value(kind))
+    set_member(mut row, "target", text_value(target))
+    set_member(mut row, "message", text_value(message))
+    set_member(mut row, "hint", text_value(hint))
+    let _ = f.rows.insert("${severity}\n${kind}\n${target}\n${message}", std.json.encode<std.json.Value>(row))
+}
+
+fn GameFaults.len(f: GameFaults) -> u64 { f.rows.len() }
+
+/// Puts the verdict, the counts and the findings into an answer. Who wants the errors alone gets no
+/// other rows, but the verdict and the counts still speak of all, so nothing passes that has not.
+fn GameFaults.report(f: GameFaults, only_errors: bool, checks: std.json.Value, mut out: std.json.Value) {
+    let counts: [u64; 3] = [0u64; 3]
+    let kinds = pe_codec.SortedMap.new<u64>()
+    let issues = Vec.new<std.json.Value>()
+    for i in 0u64..f.rows.len() {
+        let .Some(key) = f.rows.key_at(i) else { continue }
+        let .Some(json) = f.rows.val_at_view(i) else { continue }
+        let parts = key.split("\n")
+        let rank = if parts[0u64].starts_with("0") { 0u64 } else if parts[0u64].starts_with("1") { 1u64 } else { 2u64 }
+        counts[rank] = counts[rank] + 1u64
+        let so_far = kinds.get_cloned(parts[1u64]) ?? 0u64
+        let _ = kinds.insert(parts[1u64].clone(), so_far + 1u64)
+        if rank == 0u64 || !only_errors { issues.push(object_value(json)) }
+    }
+    let by_kind = empty_object()
+    for i in 0u64..kinds.len() {
+        if kinds.key_at(i) is .Some(kind) { set_member(mut by_kind, kind, std.json.Value.from_u64(kinds.get_cloned(kind) ?? 0u64)) }
+    }
+    let summary = empty_object()
+    set_member(mut summary, "errors", std.json.Value.from_u64(counts[0u64]))
+    set_member(mut summary, "warnings", std.json.Value.from_u64(counts[1u64]))
+    set_member(mut summary, "info", std.json.Value.from_u64(counts[2u64]))
+    set_member(mut summary, "total", std.json.Value.from_u64(f.rows.len()))
+    set_member(mut summary, "byKind", move by_kind)
+    set_member(mut out, "verdict", text_value(if counts[0u64] > 0u64 { "fail" } else if counts[1u64] > 0u64 { "warn" } else { "pass" }))
+    set_member(mut out, "summary", move summary)
+    set_member(mut out, "checks", checks.to_owned())
+    set_member(mut out, "issues", list_value(move issues))
+}
+
+/// What stands at the end of this way of names, or an empty object.
+fn value_below(v: std.json.Value, way: [str]) -> std.json.Value {
+    if way.len() == 0u64 { return v.to_owned() }
+    match v.get_view(way[0u64]) { .Some(next) => value_below(next, way[1u64..way.len()]), .None => empty_object() }
+}
+
+/// Whether a list of names has this one.
+fn is_one_of(name: str, names: [str]) -> bool {
+    for i in 0u64..names.len() { if names[i] == name { return true } }
+    false
+}

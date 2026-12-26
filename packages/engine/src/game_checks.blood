@@ -1,0 +1,388 @@
+/// `qa.check`: whether a revision of the project is a whole game. It is read, started and played for a
+/// second. Everything that names something else is followed to what it names, since much of it would
+/// only be missing in the game: a sound, a clip, a button. The answer has the form of `main`. What
+/// this version cannot look at is a warning, so it is never taken for right.
+namespace engine
+
+/// How long `qa.check` plays: one second.
+pub const CHECKED_TICKS: u32 = 60u32
+
+/// What only a host can find out: whether the scripts compile, and whether the files of the assets are there.
+struct HostChecks {
+    faults: GameFaults
+    /// The scripts that the compiler has seen
+    compiled: std.Set<str>
+    /// Why it has not seen the others
+    why_not: str
+}
+
+fn HostChecks.none() -> HostChecks {
+    HostChecks { faults: GameFaults.new(), compiled: std.Set.new<str>(), why_not: "This check ran without the compiler." }
+}
+
+/// `qa.check` with the folder of the project and the compiler.
+fn EngineService.check_with_host(mut svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Execute)?
+    let revision = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    let p = svc.store.read_revision(revision)?
+    let host = HostChecks.none()
+    for i in 0u64..p.scripts.len() {
+        let .Some(id) = p.scripts.key_at(i) else { continue }
+        let .Some(source) = p.scripts.val_at_view(i) else { continue }
+        // `check_project` tells about one that leaves its bounds
+        if pe_script.validate_confinement(source) is .Err(_) { continue }
+        if Errands.try_script(source) is .Refused { code, message, .. } {
+            if code == "script_host_error" || code == "no_folder" {
+                host.why_not = message.clone()
+                continue
+            }
+            host.faults.error("script_compile_error", "script/${id}", "Script '${id}' does not compile. ${message}", "Repair the script with script.set.")
+        }
+        host.compiled.insert(id.to_owned())
+    }
+    if svc.folder is .Some(folder) {
+        for i in 0u64..p.assets.len() {
+            let .Some(id) = p.assets.key_at(i) else { continue }
+            let .Some(asset) = p.assets.val_at_view(i) else { continue }
+            if !is_hex_64(asset.digest) { continue }
+            let why = match Errands.run(folder.root, .Stored { digest: asset.digest.clone(), format: asset.format.clone() }) {
+                .Bytes { .. } => continue
+                .Refused { message, .. } => message.clone()
+                _ => "it is not in the project's folder"
+            }
+            host.faults.error("broken_asset_reference", "asset/${id}", "Asset '${id}' payload is missing or corrupted: ${why}", "Import the asset again with asset.import, or put its file back.")
+        }
+    }
+    svc.check_project(revision, args, host)
+}
+
+/// The same with all that shows without a host.
+fn EngineService.check_project(svc: EngineService, revision: str, args: std.json.Value, move host: HostChecks) -> Result<str, EngineFault> {
+    if j_opt_str(args, "level") is .Some(_) {
+        return .Err(EngineFault.new("not_ported", "This version cannot check a single level yet. Without `level` it checks the whole project."))
+    }
+    let p = svc.store.read_revision(revision)?
+    let game = value_or_empty(p.files, "game.json")
+    let HostChecks { faults, compiled, why_not } = move host
+
+    let words = pe_codec.SortedMap.new<Vec<ScriptWord>>()
+    for i in 0u64..p.scripts.len() {
+        if p.scripts.key_at(i) is .Some(id) && p.scripts.val_at_view(i) is .Some(source) { let _ = words.insert(id.to_owned(), script_words(source)) }
+    }
+
+    let played = svc.play_to_check(revision, mut faults)?
+    let before_references = faults.len()
+    check_parts(p, mut faults)
+    check_scripts(p, compiled, why_not, mut faults)
+    check_scene(p, game, mut faults)
+    check_clips(p, game, mut faults)
+    check_play_names(p, game, mut faults)
+    check_sounds(p, game, words, mut faults)
+    let references = counts_of(faults.checked, faults.len() - before_references)
+
+    let before_controls = faults.len()
+    let reading = svc.played_at(revision)?
+    let silent = world.Play.default()
+    let bindings = match reading.reading.project.game.play {
+        .Some(play) => check_controls(play.controls, p, game, words, mut faults)
+        .None => check_controls(silent.controls, p, game, words, mut faults)
+    }
+    let controls = counts_of(bindings, faults.len() - before_controls)
+
+    let before_interface = faults.len()
+    let used = check_interface(p, mut faults)
+    let screens = counts_of(used, faults.len() - before_interface)
+
+    let checks = empty_object()
+    set_member(mut checks, "play", move played)
+    set_member(mut checks, "references", move references)
+    set_member(mut checks, "controls", move controls)
+    set_member(mut checks, "ui", move screens)
+    let out = empty_object()
+    set_member(mut out, "revision", text_value(revision))
+    faults.report(!j_opt_bool(args, "includeWarnings", true), checks, mut out)
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+priv fn counts_of(checked: u64, issues: u64) -> std.json.Value {
+    let out = empty_object()
+    set_member(mut out, "checked", std.json.Value.from_u64(checked))
+    set_member(mut out, "issues", std.json.Value.from_u64(issues))
+    move out
+}
+
+/// Starts the project and plays it for a second.
+priv fn EngineService.play_to_check(svc: EngineService, revision: str, mut f: GameFaults) -> Result<std.json.Value, EngineFault> {
+    let ticks = 0u32
+    let digest = ""
+    let p = svc.played_at(revision)?
+    match p.start(.None) {
+        .Ok(started) => {
+            let run = move started
+            if run.step_n(CHECKED_TICKS) is .Err(why) {
+                f.error("script_fault", "tick ${run.state.tick + 1u32}", why, "Repair what this tick does. Every run stops here.")
+            }
+            ticks = run.state.tick
+            digest = run.digest()
+        }
+        .Err(stops) => {
+            for i in 0u64..stops.len() {
+                if stops[i].is_later() {
+                    f.error("not_playable_yet", stops[i].path, stops[i].message, "The project may be right. This version cannot play it until that is supported.")
+                    continue
+                }
+                let kind = if stops[i].path.starts_with("game.play.controls") { "control_binding_error" } else if stops[i].path == "game.rules" { "broken_script_reference" } else { "schema_validation" }
+                f.error(kind, stops[i].path, stops[i].message, "Repair the value.")
+            }
+        }
+    }
+    let out = empty_object()
+    set_member(mut out, "ticks", std.json.Value.from_u64(ticks.to_u64()))
+    set_member(mut out, "digest", text_value(digest))
+    .Ok(move out)
+}
+
+/// What the parts of the project say of themselves (`Project.issues_of`).
+priv fn check_parts(p: Project, mut f: GameFaults) {
+    for part in ["levels", "animation", "emitters", "materials", "assets"] {
+        let lines = p.issues_of(part)
+        for i in 0u64..lines.len() {
+            let kind = if part == "animation" { "broken_clip_reference" } else { "schema_validation" }
+            f.error(kind, part, lines[i], "Repair the value. project.validate says the same.")
+        }
+    }
+}
+
+priv fn check_scripts(p: Project, compiled: std.Set<str>, why_not: str, mut f: GameFaults) {
+    for i in 0u64..p.scripts.len() {
+        let .Some(id) = p.scripts.key_at(i) else { continue }
+        let .Some(source) = p.scripts.val_at_view(i) else { continue }
+        f.checked += 1u64
+        if pe_script.validate_confinement(source) is .Err(e) {
+            f.error("script_compile_error", "script/${id}", "Script '${id}' does not compile. ${e.reason}", "Repair the script with script.set.")
+            continue
+        }
+        // The one that the game was played with needs no compiler to be known
+        if compiled.contains(id) || id == p.game.rules { continue }
+        f.warning("script_unchecked", "script/${id}", "Nobody has compiled this script. ${why_not}", "Ask a service that has the folder of the project and the compiler.")
+    }
+    for i in 0u64..p.files.files.len() {
+        let .Some(path) = p.files.files.key_at(i) else { continue }
+        if path.starts_with("scripts/") && path.ends_with(".psy") {
+            f.warning("script_unchecked", path, "this version does not run scripts in this language", "Write it again as a .venom script.")
+        }
+        if path.starts_with("scenes/") && path != "scenes/${p.game.scene}.scene.json" {
+            f.warning("scene_unchecked", path, "this version checks only the scene that the game starts with", "Make it the scene of the game to have it checked.")
+        }
+    }
+}
+
+fn has_component(p: Project, entity: str, name: str) -> bool {
+    match p.find_entity_index(entity) { .Some(at) => p.scene.entities[at].components.contains(name), .None => false }
+}
+
+/// A component as a value, or an empty object.
+priv fn component_of(p: Project, at: u64, name: str) -> std.json.Value {
+    match p.scene.entities[at].components.get_view(name) { .Some(text) => object_value(text), .None => empty_object() }
+}
+
+/// The clips of a model, if its import has noted them.
+priv fn clips_of_model(p: Project, id: str) -> Option<Vec<str>> {
+    let .Some(asset) = p.assets.get_view(id) else { return .None }
+    let settings = object_value(asset.settings_json)
+    match settings.get_view("motion") { .Some(motion) => .Some(member_names(motion)), .None => .None }
+}
+
+/// The models, clips and behaviors that the entities name
+priv fn check_scene(p: Project, game: std.json.Value, mut f: GameFaults) {
+    let graphs = value_below(game, ["play", "animation", "graphs"])
+    let behaviors = value_below(game, ["play", "sdk", "behaviors"])
+    for i in 0u64..p.scene.entities.len() {
+        let id = p.scene.entities[i].id.clone()
+        f.checked += 1u64
+        for name in ["Prop", "Visual"] {
+            let .Some(asset) = j_opt_str(component_of(p, i, name), "asset") else { continue }
+            if !p.assets.contains(asset) {
+                f.error("broken_asset_reference", "entity/${id}/${name}.asset", "${name} on '${id}' references missing asset '${asset}'", "Import the asset with asset.import, or name another one.")
+            }
+        }
+        let visual = component_of(p, i, "Visual")
+        if j_opt_str(visual, "asset") is .Some(asset) && j_opt_str(visual, "clip") is .Some(clip) {
+            if clips_of_model(p, asset) is .Some(known) && !known.contains(clip) {
+                f.error("broken_clip_reference", "entity/${id}/Visual.clip", "Visual on '${id}' requests clip '${clip}', which is absent from model '${asset}'", "Use a clip of the model. asset.inspect lists them.")
+            }
+        }
+        if j_opt_str(value_below(visual, ["animation"]), "graph") is .Some(graph) && graphs.get_view(graph) is .None {
+            f.error("broken_clip_reference", "entity/${id}/Visual.animation.graph", "Visual on '${id}' references unknown animation graph '${graph}'", "Author the graph with animation.set or update Visual.animation.graph.")
+        }
+        let bindings = value_below(component_of(p, i, "Driver"), ["bindings"])
+        let .Object { keys, values } = bindings else { continue }
+        for k in 0u64..keys.len() {
+            f.checked += 1u64
+            let place = "entity/${id}/binding/${keys[k]}"
+            let module = j_opt_str(values[k], "module") ?? ""
+            if behaviors.get_view(module) is .None {
+                f.error("broken_behavior_reference", place, "Entity '${id}' binding '${keys[k]}' references unknown behavior '${module}'", "Declare the behavior in game.play.sdk.behaviors or fix binding.module.")
+            }
+            let controlled = value_below(values[k], ["controls"])
+            let .List { items } = controlled else { continue }
+            for n in 0u64..items.len() {
+                let other = items[n].as_str() ?? ""
+                if p.find_entity_index(other) is .None {
+                    f.error("broken_entity_reference", place, "Entity '${id}' binding '${keys[k]}' controls missing entity '${other}'", "Create the target actor or remove it from binding.controls.")
+                }
+            }
+        }
+    }
+}
+
+/// The clips that animation graphs and sequences name, and states that nothing leads to
+priv fn check_clips(p: Project, game: std.json.Value, mut f: GameFaults) {
+    let all = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..p.assets.len() {
+        let .Some(id) = p.assets.key_at(i) else { continue }
+        let .Some(clips) = clips_of_model(p, id) else { continue }
+        for k in 0u64..clips.len() { let _ = all.insert(clips[k].clone(), true) }
+    }
+    let graphs = value_below(game, ["play", "animation", "graphs"])
+    if graphs is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            f.checked += 1u64
+            // A graph with a fault is told by `check_parts`
+            let .Ok(clips) = check_graph(values[i]) else { continue }
+            let place = "animation.graphs/${keys[i]}"
+            for k in 0u64..clips.len() {
+                if !all.is_empty() && !all.contains(clips[k]) {
+                    f.error("broken_clip_reference", place, "Animation graph '${keys[i]}' references clip '${clips[k]}', not found in any project model asset", "Import the missing clip, or update the state or blend that names it.")
+                }
+            }
+            let entry = j_opt_str(values[i], "entry") ?? ""
+            let states = member_names(value_below(values[i], ["states"]))
+            let reached = reached_states(values[i], entry)
+            for k in 0u64..states.len() {
+                if reached.contains(states[k]) { continue }
+                f.warning("unreachable_animation_state", "${place}/${states[k]}", "Animation state '${states[k]}' in graph '${keys[i]}' is unreachable from entry '${entry}'", "Add a transition into this state or remove the unused state.")
+            }
+        }
+    }
+
+    let films = value_below(game, ["play", "sequences"])
+    let .Object { keys, values } = films else { return }
+    for i in 0u64..keys.len() {
+        f.warning("sequence_unchecked", "play.sequences/${keys[i]}", "this version checks only the clips and sounds of a sequence", "Watch it in the version before.")
+        let shots = value_below(values[i], ["shots"])
+        let .List { items } = shots else { continue }
+        for k in 0u64..items.len() {
+            let actors = value_below(items[k], ["actors"])
+            let ids = member_names(actors)
+            for n in 0u64..ids.len() {
+                let .Some(clip) = j_opt_str(value_below(actors, [ids[n].clone()]), "clip") else { continue }
+                let .Some(at) = p.find_entity_index(ids[n]) else { continue }
+                let .Some(asset) = j_opt_str(component_of(p, at, "Visual"), "asset") else { continue }
+                if clips_of_model(p, asset) is .Some(known) && !known.contains(clip) {
+                    f.error("broken_clip_reference", "play.sequences/${keys[i]}/actor/${ids[n]}", "Sequence '${keys[i]}' plays clip '${clip}' on '${ids[n]}', which is absent from model '${asset}'", "Use a clip of the model. asset.inspect lists them.")
+                }
+            }
+        }
+    }
+}
+
+/// The states of a graph that some way leads to from the first one
+priv fn reached_states(graph: std.json.Value, entry: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(entry.clone())
+    let ways = value_below(graph, ["transitions"])
+    let .List { items } = ways else { return out }
+    let next = 0u64
+    while next < out.len() {
+        let now = out[next].clone()
+        next += 1u64
+        for i in 0u64..items.len() {
+            let from = j_opt_str(items[i], "from") ?? ""
+            let to = j_opt_str(items[i], "to") ?? ""
+            if (from == now || from == "*") && !out.contains(to) { out.push(to) }
+        }
+    }
+    out
+}
+
+/// An entity that has to be there, with a `Body` where the game moves it out of the way.
+priv fn check_entity(p: Project, id: str, body: bool, place: str, whose: str, mut f: GameFaults) {
+    f.checked += 1u64
+    if p.find_entity_index(id) is .None {
+        f.error("broken_entity_reference", place, "${whose} references missing entity '${id}'", "Create the entity, or remove its name here.")
+    } else if body && !has_component(p, id, "Body") {
+        f.error("broken_entity_reference", place, "${whose} references entity '${id}', which has no Body component", "Give the entity a Body, or remove its name here.")
+    }
+}
+
+/// The scripts, plugins and entities that behaviors, paths and people of the game name
+priv fn check_play_names(p: Project, game: std.json.Value, mut f: GameFaults) {
+    let play = value_below(game, ["play"])
+    let plugins = value_below(game, ["pluginConfigs"])
+    let libraries = value_below(play, ["sdk", "libraries"])
+    if libraries is .Object { keys, values } {
+        for i in 0u64..keys.len() { check_script_name(p, values[i].as_str() ?? "", "sdk.libraries/${keys[i]}", "Gameplay library '${keys[i]}'", mut f) }
+    }
+    let behaviors = value_below(play, ["sdk", "behaviors"])
+    if behaviors is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let place = "sdk.behaviors/${keys[i]}"
+            check_script_name(p, j_opt_str(values[i], "script") ?? "", place, "Behavior '${keys[i]}'", mut f)
+            let wanted = value_below(values[i], ["plugins"])
+            let .List { items } = wanted else { continue }
+            for k in 0u64..items.len() {
+                let plugin = items[k].as_str() ?? ""
+                if plugins.get_view(plugin) is .None {
+                    f.error("broken_plugin_reference", place, "Behavior '${keys[i]}' references uninstalled plugin '${plugin}'", "Install the plugin or remove it from the behavior's plugins list.")
+                }
+            }
+        }
+    }
+
+    let blockers = value_below(play, ["navigation", "blockers"])
+    if blockers is .List { items } {
+        for i in 0u64..items.len() {
+            let id = items[i].as_str() ?? ""
+            check_entity(p, id, true, "navigation.blockers/${id}", "Navigation blocker", mut f)
+        }
+    }
+    let links = value_below(play, ["navigation", "links"])
+    if links is .List { items } {
+        for i in 0u64..items.len() {
+            let .Some(body) = j_opt_str(items[i], "body") else { continue }
+            let id = j_opt_str(items[i], "id") ?? ""
+            check_entity(p, body, true, "navigation.links/${id}", "Navigation link '${id}'", mut f)
+        }
+    }
+
+    let profiles = value_below(play, ["npc", "profiles"])
+    let agents = value_below(play, ["npc", "agents"])
+    if agents is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let place = "npc.agents/${keys[i]}"
+            check_entity(p, keys[i], false, place, "NPC agent", mut f)
+            let profile = j_opt_str(values[i], "profile") ?? ""
+            if profiles.get_view(profile) is .None {
+                f.error("broken_behavior_reference", place, "NPC agent '${keys[i]}' references missing profile '${profile}'", "Declare the profile in game.play.npc.profiles or fix agent.profile.")
+            }
+        }
+    }
+    let targets = member_names(value_below(play, ["npc", "targets"]))
+    for i in 0u64..targets.len() { check_entity(p, targets[i], false, "npc.targets/${targets[i]}", "NPC target", mut f) }
+
+    // The reader passes over these without a word
+    for part in ["params", "triggers"] {
+        if !member_names(value_below(play, [part.clone()])).is_empty() {
+            f.warning("play_unchecked", "play.${part}", "this version neither uses nor checks them", "Try them in the version before.")
+        }
+    }
+}
+
+priv fn check_script_name(p: Project, id: str, place: str, whose: str, mut f: GameFaults) {
+    f.checked += 1u64
+    if !p.scripts.contains(id) {
+        f.error("broken_script_reference", place, "${whose} references missing script '${id}'", "Install the script with script.set, or name another one.")
+    }
+}
