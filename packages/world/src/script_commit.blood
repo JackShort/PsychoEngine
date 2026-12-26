@@ -226,7 +226,17 @@ priv fn ScriptCommit.set_direct(mut c: ScriptCommit, row: pe.CommandRow) {
     }
 }
 
+priv fn ScriptPlan.carries_field(p: ScriptPlan, row: pe.CommandRow) fails { ScriptFault } {
+    if p.lacking_fields & (1u64 << row.field) != 0u64 {
+        fail script_fault("this version of the engine cannot change ${p.actors[row.target.index.to_u64()].id}.${pe.field_name(row.field)} yet")
+    }
+}
+priv fn ScriptPlan.carries(p: ScriptPlan, name: str) fails { ScriptFault } {
+    if p.misses(name) { fail script_fault("this version of the engine cannot carry out ${name} yet") }
+}
+
 priv fn ScriptCommit.set(mut c: ScriptCommit, plan: ScriptPlan, row: pe.CommandRow) fails { ScriptFault } {
+    plan.carries_field(row)?
     if c.has_set(row.target.index, row.field) {
         fail script_fault("conflicting_write ${plan.actors[row.target.index.to_u64()].id}.${pe.field_name(row.field)}")
     }
@@ -453,6 +463,7 @@ priv fn ScriptCommit.answer(mut c: ScriptCommit, plan: ScriptPlan, store: Script
     if r.op == pe.OP_PUT {
         if r.field >= pe.PUT_COUNT { fail script_fault("unknown output ${r.field}") }
         let text = input.text(r.data)
+        if text != "null" { plan.carries(pe.put_name(r.field))? }
         // Null is the same as no answer.
         c.puts[r.field.to_u64()] = if text == "null" { "" } else { text }
         return
@@ -462,6 +473,7 @@ priv fn ScriptCommit.answer(mut c: ScriptCommit, plan: ScriptPlan, store: Script
         fail script_fault("an answer for an actor that is not in the world")
     }
     let row = c.checked(plan, r, input.data.view_of())?
+    plan.carries_field(row)?
     c.set_direct(row)
 }
 
@@ -507,6 +519,7 @@ priv fn stable_key(k: str) -> str fails { ScriptFault } {
 /// The rest: what goes to the world as it is.
 priv fn ScriptCommit.effect<W: ScriptWorld>(mut c: ScriptCommit, plan: ScriptPlan, input: CommitInput, owner: u32, r: pe.CommandRow, world: W) fails { ScriptFault } {
     let op = r.op
+    plan.carries(pe.op_name(op))?
     if op == pe.OP_NPC { return c.person(plan, input, owner, r)? }
     if op == pe.OP_JOINT {
         plan.may_write(owner, "Body")?

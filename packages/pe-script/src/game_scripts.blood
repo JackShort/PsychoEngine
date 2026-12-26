@@ -75,7 +75,7 @@ pub fn script_namespace(name: str) -> str {
 /// Look over a file: whether it may run, and which functions and types it has.
 priv fn survey(file: GameFile, is_world: bool, is_behavior: bool) -> Result<Declared, str> {
     let list = tokens(file.text)
-    if confined(list) is .Some(x) { return .Err("${file.name}.venom:${x.line}: ${x.why}") }
+    if refused_in(list) is .Some(x) { return .Err("${file.name}.venom:${x.line}: ${x.why}") }
     let d = Declared { funcs: [], types: [] }
     let depth = 0u32
     for i in 0u64..list.len() {
@@ -285,20 +285,27 @@ pub fn compile_game(opts: CompileOptions, scripts: GameScripts) -> Result<Compil
     if (std.sys.Fs.exists(path) ?? false) { return .Ok(CompiledGame { path, cache_key: key, cache_hit: true }) }
     let id = script_namespace(opts.module_id)
     let root = "${opts.cache_dir}/games/${id}"
-    // Another program may compile the same game at this moment. The compiler gives way to the last one, so try
-    // again unless that one has made the same library.
-    let said = ""
-    for _ in 0u64..4u64 {
-        if (try write_workspace(root, opts.cache_dir, scripts, entry_text)).is_err() { return .Err("cannot write the scripts to ${root}") }
-        let cmd = game_command(opts, artifact_rt_prefix(path), "${opts.cache_dir}/db/${id}", path)
-        std.sys.in_dir(mut cmd, root)
-        let out = std.sys.Process.run_status(cmd) catch { _ => return .Err("cannot start the Venom compiler") }
-        if out.status is .Code { code } && code == 0 { return .Ok(CompiledGame { path, cache_key: key, cache_hit: false }) }
-        said = "${out.stdout}\n${out.stderr}"
-        if !said.contains("superseded by a newer owner") { break }
-        if (std.sys.Fs.exists(path) ?? false) { return .Ok(CompiledGame { path, cache_key: key, cache_hit: true }) }
+    // Two builds in one folder would mix up their scripts, so they take turns.
+    if (try std.sys.Fs.make_dir_all(root)).is_err() { return .Err("cannot write the scripts to ${root}") }
+    let turn = std.sys.Fs.lock_path("${root}/turn") catch { _ => return .Err("cannot lock ${root}") }
+    let why = build_game(opts, scripts, entry, entry_text, root, "${opts.cache_dir}/db/${id}", path)
+    turn.release()
+    match why {
+        .Some(e) => .Err(e)
+        .None => .Ok(CompiledGame { path, cache_key: key, cache_hit: false })
     }
-    .Err(own_words(said, entry))
+}
+
+/// Make the library, unless it was made while this one waited. The answer is what went wrong.
+priv fn build_game(opts: CompileOptions, scripts: GameScripts, entry: Entry, entry_text: str, root: str, db: str, path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if (std.sys.Fs.exists(path) ?? false) { return .None }
+    if (try write_workspace(root, opts.cache_dir, scripts, entry_text)).is_err() { return .Some("cannot write the scripts to ${root}") }
+    let cmd = game_command(opts, artifact_rt_prefix(path), db, path)
+    std.sys.in_dir(mut cmd, root)
+    let out = std.sys.Process.run_status(cmd) catch { _ => return .Some("cannot start the Venom compiler") }
+    if out.status is .Code { code } && code == 0 { return .None }
+    let why = own_words("${out.stdout}\n${out.stderr}", entry)
+    .Some(why)
 }
 
 priv fn game_key(opts: CompileOptions, scripts: GameScripts, entry: str) -> str {
