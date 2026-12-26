@@ -15,6 +15,10 @@ async function mountBuildRoute(page,origin,root,targetBuild,manifestSha256){
   if(sha(bytes)!==manifestSha256)throw Error('Replacement build seal changed')
   const manifest=JSON.parse(bytes)
   if(manifest.build!==targetBuild||manifest.schema!==1)throw Error('Wrong replacement build')
+  // A draft (crates/engine/src/live/draft.rs) has its world, and the rest is in the finished build that it stands on.
+  const base=manifest.base
+  if(base!==undefined&&!/^[0-9a-f]{20}$/.test(base))throw Error('Malformed replacement manifest')
+  const place=name=>base&&name!=='world.json'?path.join(root,'..','..','builds',base,'app-'+base,name):path.join(root,manifest.files[name].path)
   const files={}
   for(const [name,item] of Object.entries(manifest.files)){
     if(!accepted.test(name))continue
@@ -28,7 +32,7 @@ async function mountBuildRoute(page,origin,root,targetBuild,manifestSha256){
     const key=url.startsWith(prefix)?url.slice(prefix.length):''
     if(r.request().method()!=='GET'||!Object.hasOwn(files,key))return r.abort()
     try{
-      const data=await fs.readFile(path.join(root,manifest.files[key].path))
+      const data=await fs.readFile(place(key))
       if(data.byteLength!==files[key].bytes||sha(data)!==files[key].sha256)throw Error('Changed replacement data')
       return await r.fulfill({body:data,contentType:'application/octet-stream',headers:{
         'cache-control':'no-store','cross-origin-resource-policy':'same-origin','cross-origin-embedder-policy':'require-corp'}})

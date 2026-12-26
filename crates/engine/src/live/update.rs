@@ -939,6 +939,11 @@ fn same_pages(old: &Snapshot, from_build: &str, next: &Snapshot, build: &str) ->
 }
 
 fn resolve_manifest_file(snap: &Snapshot, build: &str, name: &str) -> Result<PathBuf> {
+    // A draft has its world, and the rest is in the finished build that it stands on.
+    if let Some(base) = snap.manifest.opt("base").filter(|_| name != "world.json") {
+        let engine = snap.path.ancestors().nth(2).context("misplaced draft")?;
+        return project::local(engine, &format!("builds/{base}/app-{base}/{name}"));
+    }
     if let Some(rel) = snap.manifest["files"][name]["path"].as_str() {
         return project::local(&snap.path, rel);
     }

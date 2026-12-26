@@ -408,14 +408,58 @@ test('objects are edited by hand like an agent edits them',{timeout:700_000},asy
       await press('Escape')
     })
 
+    const builds=path.join(work,'desks/.engine/builds')
+    /** Wait until the build of what the editor shows is on the drive. */
+    const finished=async build=>{
+      for(let i=0;i<400;i++){if(await fs.stat(path.join(builds,build)).catch(()=>null))return build;await delay(100)}
+      throw Error('No finished build '+build)
+    }
+
+    await t.test('a move shows before its build is finished, and the build has the same ID',async()=>{
+      const start=await finished((await settled()).liveBuild)
+      await choose('desk-3');await press('g','ArrowRight','Enter')
+      const shown=await settled(),{revision}=await pe('session.attach',{},sid)
+      assert.notEqual(shown.liveBuild,start);assert.equal(shown.liveRevision,revision)
+      // An agent that builds the same state gets a finished build, whoever is first.
+      const job=await pe('build.create',{revision,requestKey:key()},sid)
+      const mine=(await pe('job.wait',{job:job.id,timeoutMs:120000},sid)).result
+      assert.equal(mine.build,shown.liveBuild)
+      assert.equal((await pe('build.verify',{build:mine.build},sid)).build,mine.build)
+      const world=async build=>fs.readFile(path.join(builds,build,'app-'+build,'world.json'))
+      const draft=path.join(work,'desks/.engine/drafts',mine.build)
+      assert.deepEqual(await world(mine.build),await fs.readFile(path.join(draft,'app-'+mine.build,'world.json')))
+      await press('Escape')
+    })
+
+    await t.test('a move goes back if its build is not what was shown',async()=>{
+      const live=await finished((await settled()).liveBuild),from=(await stands('desk-3')).translation
+      const total=(await pe('revision.list',{limit:1},sid)).total
+      // One digest that the build has kept is wrong, so the draft gets the wrong ID.
+      const file=path.join(builds,live,'parts.b3'),bytes=await fs.readFile(file)
+      bytes[bytes.length-1]^=1;await fs.rm(file);await fs.writeFile(file,bytes)
+      await choose('desk-3');await press('g','ArrowRight','ArrowRight','Enter');await settled()
+      let s
+      for(let i=0;i<400;i++){s=await pe('runtime.selection',{attachment},sid);if(/taken back/.test(s.hand?.notice?.message))break;await delay(100)}
+      assert.match(s.hand?.notice?.message??'',/^"Moved Desk 3 .*" was taken back, because the project looks different once it is built/)
+      s=await settled()
+      near((await stands('desk-3')).translation,from,1e-6,'the desk is back')
+      const rows=(await pe('revision.list',{limit:2},sid))
+      assert.equal(rows.total,total+2);assert.match(rows.rows[0].message,/^Studio rollback after failed build of Moved Desk 3/)
+      assert.equal(s.liveRevision,s.headRevision);await finished(s.liveBuild)
+      // From now on every change waits for its build.
+      await choose('desk-3');await press('g','ArrowLeft','Enter')
+      s=await settled();assert.ok(await fs.stat(path.join(builds,s.liveBuild)));assert.equal(s.liveRevision,s.headRevision)
+      await press('Escape')
+    })
+
     await t.test('a damaged file never gets into the picture',async()=>{
-      const {revision}=await pe('session.attach',{},sid),live=(await settled()).liveBuild
+      const {revision}=await pe('session.attach',{},sid),live=await finished((await settled()).liveBuild)
       const moved=await pe('scene.patch',{base:revision,requestKey:key(),ops:[{op:'set',entity:'desk-3',component:'Transform',field:'translation',value:[2,.4,-1]}]},sid)
       const job=await pe('build.create',{revision:moved.revision,requestKey:key()},sid)
       const {build}=(await pe('job.wait',{job:job.id,timeoutMs:120000},sid)).result
       const apply=()=>pe('runtime.apply',{attachment,fromBuild:live,build,requestKey:key()},sid)
       const digests=async id=>JSON.parse(await fs.readFile(path.join(builds,id,'manifest.json'))).files
-      const builds=path.join(work,'desks/.engine/builds'),[old,next]=[await digests(live),await digests(build)]
+      const [old,next]=[await digests(live),await digests(build)]
       // The same length with one other byte. The file is a name of the one in other builds, so it is replaced.
       const damage=async name=>{
         const file=path.join(builds,build,'app-'+build,name),bytes=await fs.readFile(file),bad=Buffer.from(bytes)

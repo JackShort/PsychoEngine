@@ -298,6 +298,7 @@ fn complete(db:&Db,s:&Session,id:&str,lease:&str,steps:&pack::Steps)->Result<()>
     ensure!(!temp.exists(),"build staging area exists");
     let result=pack::export_incremental(&p,&db.root,&temp,web,previous_build(db),steps)?;
     let build=result.text("build")?;
+    if let Some(parts)=steps.parts.lock().expect("parts of a build").take(){parts.write(&temp)?;}
     let dest=output(db,build)?;
     let seal=pack::sha(&fs::read(temp.join("manifest.json"))?);
     let tx=transaction(&db.sql)?;

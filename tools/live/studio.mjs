@@ -183,7 +183,8 @@ export function installStudio() {
       toastEl.style.borderColor = isErr ? '#ff6464' : '#38e8ff'
       toastEl.classList.remove('hidden')
       clearTimeout(toastTimer)
-      toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 3200)
+      // Longer lines stay long enough to be read.
+      toastTimer = setTimeout(() => toastEl.classList.add('hidden'), Math.max(3200, msg.length * 60))
     }
 
     let feedState = {
@@ -251,6 +252,14 @@ export function installStudio() {
         if (!silentError) notify(msg, true)
         return { error: msg }
       } finally { if (changes) running-- }
+    }
+
+    // What the host finds out by itself, after its answer: that a build behind a change failed, for example.
+    globalThis.__studioTold = news => {
+      if (news.revision || news.build) edit.setMeta(news)
+      if (news.error) notify(news.error, true)
+      diffCache.clear()
+      if (edit.state().historyOpen) refreshFeed()
     }
 
     const refreshFeed = async () => {

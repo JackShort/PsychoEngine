@@ -157,6 +157,7 @@ export function createStudioBroker({
   getLiveState=()=>({build:config.build||null,revision:config.revision||null}),
   setLiveState=()=>{},
   ensureAttachment=null,
+  tell=()=>{},
 }={}){
   const undoStack=[]
   const redoStack=[]
@@ -269,17 +270,99 @@ export function createStudioBroker({
     return entry
   }
 
-  async function buildAndSwapRevision(nextRev,poseMode='preserve',expectedTick=null){
-    const live=getLiveState()
-    const key=nextKey('build')
-    const job=await runPe('build.create',{revision:nextRev,requestKey:key})
+  // A change of places or colours is shown as a draft at once, and its build is made behind it.
+  // The build has to get the ID that the draft has. If it doesn't, or can't be made, the change is
+  // taken back, and from then on every change waits for its build.
+  let drafts=true,behind=false
+  // What the game has shown since the last finished build, oldest first, and that build.
+  const unsure=[]
+  let sure=null
+  async function draftOf(revision){
+    if(!drafts||typeof ensureAttachment!=='function')return null
+    try{
+      const res=await runPe('runtime.draft',{fromBuild:getLiveState().build,revision})
+      return res?.draft?res.build:null
+    }catch{return null}
+  }
+  async function wholeBuild(revision){
+    const job=await runPe('build.create',{revision,requestKey:nextKey('build')})
     const waited=await runPe('job.wait',{job:job.id,timeoutMs:120000})
     if(waited.state!=='succeeded'){
       const err=new Error(waited.result?.error?.message||'Dev build failed')
       err.details=waited
       throw err
     }
-    const nextBuild=waited.result.build
+    return waited.result.build
+  }
+  async function buildBehind(){
+    if(behind)return
+    behind=true
+    while(unsure.length){
+      const last=unsure.at(-1)
+      let built
+      try{
+        const job=await runPe('build.create',{revision:last.revision,requestKey:nextKey('behind')})
+        do built=await runPe('job.wait',{job:job.id,timeoutMs:120000})
+        while(built.state==='queued'||built.state==='running')
+      }catch(e){built={state:'failed',result:{error:{message:String(e?.message||e)}}}}
+      // A finished build has taken its place meanwhile.
+      if(!unsure.includes(last)||built.state==='cancelled')continue
+      if(built.state==='succeeded'&&built.result.build===last.build){
+        unsure.splice(0,unsure.indexOf(last)+1)
+        sure={build:last.build,revision:last.revision}
+        continue
+      }
+      const why=built.state==='succeeded'?null:built.result?.error?.message||'Dev build failed'
+      await exclusive(()=>takeBackUnbuilt(last,why)).catch(e=>tell({error:String(e?.message||e)}))
+    }
+    behind=false
+  }
+  /** The build of `last` can't be made, or is not what the game shows. Nothing else changes meanwhile. */
+  async function takeBackUnbuilt(last,why){
+    // The changes before this one may have brought a finished build.
+    if(!unsure.includes(last))return
+    drafts=false
+    const shown=unsure.splice(0)
+    // Somebody has put another build into the game.
+    if(getLiveState().build!==shown.at(-1).build)return
+    const later=shown.filter(e=>e!==last)
+    const suspects=[last,...later.reverse()].flatMap(e=>[...e.takes].reverse())
+    const gone=[]
+    let applied=null,refused=null
+    for(const change of suspects){
+      const res=await revert(change.revision,`Studio rollback after failed build of ${change.what}`)
+      if(res.refused){refused=res.refused;break}
+      gone.push(change.what)
+      forget(change.revision,res.revision)
+      try{applied=await buildAndSwapRevision(res.revision);break}catch{}
+    }
+    if(!applied)applied=await swapTo(sure.build,sure.revision,'preserve')
+    const names=gone.map(what=>`"${what}"`).join(', '),were=gone.length>1?'were':'was'
+    const reason=why?`can't be built (${why})`:'looks different once it is built'
+    tell({...applied,error:gone.length
+      ?`${names} ${were} taken back, because the project ${reason}. From now on changes show once they are built.`
+      :`The newest state of the project ${reason}, so the game shows the one before.${refused?` The change can't be taken back: ${refused}`:''}`})
+  }
+  /** A change that is no longer in the project is no step for undo either. */
+  function forget(revision,by){
+    for(const stack of [undoStack,redoStack])for(let i=stack.length;i--;)
+      if((stack[i].toRev??stack[i].revertRev)===revision)stack.splice(i,1)
+    passed.add(revision);if(by)passed.add(by)
+  }
+
+  /** `takes` names the changes that go if the build behind a draft fails. */
+  async function buildAndSwapRevision(nextRev,poseMode='preserve',expectedTick=null,takes=[]){
+    const live={...getLiveState()}
+    const draft=await draftOf(nextRev)
+    const res=await swapTo(draft??await wholeBuild(nextRev),nextRev,poseMode,expectedTick)
+    if(!draft){unsure.length=0;return res}
+    if(!unsure.length)sure=live
+    unsure.push({build:draft,revision:nextRev,takes})
+    buildBehind()
+    return res
+  }
+  async function swapTo(nextBuild,nextRev,poseMode,expectedTick=null){
+    const live=getLiveState()
     if(typeof ensureAttachment==='function'){
       const preflight=await runPe('runtime.preflight',{fromBuild:live.build,build:nextBuild,poseMode})
       if(!preflight?.compatible){
@@ -316,10 +399,10 @@ export function createStudioBroker({
   }
 
   /** Show a new revision. If the game can't take it, the project gives it back. */
-  async function showOrTakeBack(revision,poseMode,{what,expectedTick=null}){
+  async function showOrTakeBack(revision,poseMode,{what,expectedTick=null,takes=[{revision,what}]}){
     const prevState={...getLiveState()}
     try{
-      return {applied:await buildAndSwapRevision(revision,poseMode,expectedTick)}
+      return {applied:await buildAndSwapRevision(revision,poseMode,expectedTick,takes)}
     }catch(swapErr){
       setLiveState(prevState)
       let rollbackRevision=null,rolledBack=false,rollbackError=null
@@ -363,18 +446,21 @@ export function createStudioBroker({
     const row=rows.find(r=>r.parent&&!passed.has(r.revision))
     return row&&{toRev:row.revision,what:plainMessage(row.message)}
   }
-  async function takeBack(revision,message){
+  async function revert(revision,message){
     const newest=async()=>(await runPe('session.attach',{})).revision
-    let reverted
-    for(let tries=0;!reverted;tries++){
+    for(let tries=0;;tries++){
       const base=await newest()
-      try{reverted=await runPe('revision.revert',{base,revision,message:message.slice(0,300),requestKey:nextKey('revert')})}
+      try{return await runPe('revision.revert',{base,revision,message:message.slice(0,300),requestKey:nextKey('revert')})}
       catch(e){
         // Somebody may have written in between. That is no conflict yet.
         if(tries<3&&await newest()!==base)continue
         return {refused:String(e?.message||e)}
       }
     }
+  }
+  async function takeBack(revision,message){
+    const reverted=await revert(revision,message)
+    if(reverted.refused)return reverted
     if(reverted?.unchanged)return {unchanged:true}
     const shown=await showOrTakeBack(reverted.revision,'preserve',{what:message.slice(0,120)})
     return {...shown,revision:reverted.revision}
@@ -397,7 +483,10 @@ export function createStudioBroker({
       changing=inProject
       return task
     }
-    const task=changing.then(()=>Promise.allSettled([...patches])).then(()=>act(req))
+    return exclusive(()=>act(req))
+  }
+  function exclusive(change){
+    const task=changing.then(()=>Promise.allSettled([...patches])).then(change)
     changing=task.catch(()=>{})
     return task
   }
@@ -476,7 +565,7 @@ export function createStudioBroker({
       const other=unshown.findIndex(e=>e.poseMode!==unshown[0].poseMode)
       const batch=unshown.splice(0,other<0?unshown.length:other),newest=batch.at(-1)
       let shown
-      try{shown=await showOrTakeBack(newest.revision,newest.poseMode,{what:newest.what})}
+      try{shown=await showOrTakeBack(newest.revision,newest.poseMode,{what:newest.what,takes:batch.map(({revision,what})=>({revision,what}))})}
       catch(e){shown={failed:{message:String(e?.message||e),rolledBack:false,rollbackError:'none was tried'}}}
       if(shown.applied)for(const e of batch)e.resolve({applied:{...shown.applied,revision:e.revision}})
       else{newest.resolve(shown);unshown.unshift(...batch.slice(0,-1))}
@@ -736,7 +825,7 @@ export function createStudioBroker({
         const head=(await runPe('session.attach',{})).revision
         const message=`Baked the poses of ${ops.length} object${ops.length===1?'':'s'}`
         const patched=await runPe('scene.patch',{base:head,ops,message,requestKey:nextKey('bake')})
-        const applied=await buildAndSwapRevision(patched.revision,'bakeSettled')
+        const applied=await buildAndSwapRevision(patched.revision,'bakeSettled',null,[{revision:patched.revision,what:message}])
         undoStack.push({toRev:patched.revision,what:message})
         redoStack.length=0
         return {...applied,count:ops.length}
@@ -1128,6 +1217,7 @@ const studioBroker=createStudioBroker({
   getLiveState:()=>({build:liveBuild,revision:liveRevision}),
   setLiveState:({build:b,revision:r})=>{if(b)liveBuild=b;if(r)liveRevision=r},
   ensureAttachment:config.editable&&config.controls&&config.engineBin&&config.session?ensureStudioAttachment:null,
+  tell:news=>page.evaluate(n=>globalThis.__studioTold?.(n),news).catch(()=>{}),
 })
 if(config.editable&&config.controls){
   await page.exposeFunction('__peStudioAction',req=>studioBroker.handleAction(req))
