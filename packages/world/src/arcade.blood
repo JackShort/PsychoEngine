@@ -88,6 +88,9 @@ pub struct Arcade {
     pub controls: ControlsState
     /// The sounds and events that the scripts of the running tick asked for.
     pub effects: StepEffects
+    /// The sounds that scripts started under a name, and how long each recording is
+    pub named_sounds: SoundTransport
+    pub sound_sources: SoundSources
     /// What they want changed about actors and the camera (`Arcade.wish_actor`, `.wish_camera`).
     pub wishes: TickWishes
     pub progress: TickProgress
@@ -125,6 +128,8 @@ pub fn Arcade.bare(
         ui_json: "{}"
         controls: ControlsState.default()
         effects: StepEffects.new()
+        named_sounds: SoundTransport.new()
+        sound_sources: SoundSources.none()
         wishes: TickWishes.new()
         progress: TickProgress.new(progress_limit(ResolvedBudgets.default().simulation))
         params: ParamStore.new()
@@ -151,10 +156,12 @@ priv fn clone_transform_map(m: pe_codec.SortedMap<Transform>) -> pe_codec.Sorted
 pub fn Arcade.clone_arcade(a: Arcade) -> Arcade {
     let out = a.clone_but_poses()
     out.poses = a.poses.clone_poses()
+    out.sound_sources = a.sound_sources.clone_sources()
     out
 }
 
-/// A copy without the poses, for a tick that may fail. That one takes them over and gives them back.
+/// A copy without the poses and the lengths of the sounds, for a tick that may fail. That one takes them over
+/// and gives them back.
 fn Arcade.clone_but_poses(a: Arcade) -> Arcade {
     Arcade {
         physics: a.physics.clone_physics()
@@ -170,6 +177,8 @@ fn Arcade.clone_but_poses(a: Arcade) -> Arcade {
         ui_json: a.ui_json.clone()
         controls: a.controls.clone_controls()
         effects: a.effects.clone_effects()
+        named_sounds: a.named_sounds.clone_transport()
+        sound_sources: SoundSources.none()
         wishes: a.wishes.clone_wishes()
         progress: a.progress.clone_progress()
         params: ParamStore.new()
@@ -306,6 +315,7 @@ pub fn Arcade.from_project(project: Project) -> Result<Arcade, str> {
     a.sdk_on = false
     a.poses = Poses.of(move names, move poses)
     a.locals = move locals
+    a.sound_sources = SoundSources.of_project(project)
     a.telemetry = move tel
     a.progress.most = progress_limit(budgets.simulation)
     if project.opening_lens() is .Some(lens) {
@@ -321,6 +331,11 @@ pub fn Arcade.from_project(project: Project) -> Result<Arcade, str> {
 /// the digest and going back ask for.
 pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.PluginStateStore, mut jb: JsonBuf) {
     jb.push_byte(123u8)
+    if !a.named_sounds.is_empty() {
+        jb.push_raw("\"sounds\":")
+        a.named_sounds.push_state(mut jb)
+        jb.push_byte(44u8)
+    }
     if a.walk_tick is .Some(tick) {
         // Nobody walks on behalf of a script yet, so the rest is that of `main` without walkers
         jb.push_raw("\"navigation\":{\"tick\":")
@@ -727,6 +742,9 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
         receipts.push(Receipt { tick, id: cmd.id.clone(), accepted: own, reason: if own { "accept" } else { "foreign" } })
     }
 
+    // The named sounds have gone on when a script looks at them.
+    a.named_sounds.advance(tick, false, mut events)?
+
     // 2. Fire due timers (world + active behaviors).
     let due = Vec.new<SdkTimer>()
     let kept = Vec.with_capacity<SdkTimer>(a.sdk.timers.len())
@@ -848,7 +866,7 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
     a.carry_out_camera()
 
     // What the scripts want heard and told stands in the log before anything the physics does.
-    a.effects.tell(tick, mut events)?
+    a.effects.tell(tick, a.sound_sources, mut a.named_sounds, mut events)?
 
     if a.walk_tick is .Some(_) { a.walk_tick = .Some(tick) }
 
@@ -933,7 +951,7 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
         return .Err(e.message())
     }
 
-    a.effects.tell(tick, mut events)?
+    a.effects.tell(tick, a.sound_sources, mut a.named_sounds, mut events)?
     a.last_steps_used = budget.used
 
     .Ok(move finish_out)

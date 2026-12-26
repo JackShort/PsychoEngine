@@ -1,0 +1,30 @@
+/// What a player gets to know about the named sounds of a game (`named_sounds.blood`).
+namespace pe_player_desktop
+
+test "a player follows the named sounds of its game" {
+    let game = r#"{"schema":1,"id":"t","name":"T","scene":"main","rules":"game","environment":{},"terrain":{},"play":{"audio":{"cues":{"hum":{"file":"river"}}}}}"#
+    let texts = world.ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", r#"{"schema":1,"scene":"main","entities":[{"id":"eye","name":"Camera","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}}]}"#)
+    let _ = texts.scripts.insert("game", "")
+    let _ = texts.assets.insert("river", r#"{"digest":"d","format":"wav","source":"assets/data/d.wav","license":"MIT","bytes":5,"settings":{"pcm":{"sampleRate":22050,"frames":5000}}}"#)
+    let read = world.read_project(texts)
+    assert read.issues.is_empty()
+    let .Ok(run) = world.Run.start(read.project, "", world.StillModule.new(), 1u32) else { assert false; return }
+    assert named_sounds(run.state.play.named_sounds).is_empty()
+
+    run.state.play.effects.order(r#"{"instance":"b","cue":"hum","loop":true,"rate":1.1,"gain":0.5,"bus":"ui","at":[1,2.5,-3]}"#)
+    run.state.play.effects.order(r#"{"instance":"a","cue":"hum"}"#)
+    assert run.step_n(3u32) is .Ok(3u32)
+    run.state.play.effects.order(r#"{"instance":"a","action":"pause"}"#)
+    assert run.step() is .Ok(_)
+
+    let rows = named_sounds(run.state.play.named_sounds)
+    assert rows.len() == 2u64 && rows[0u64].name == "a" && rows[1u64].name == "b" && rows[1u64].cue == "hum"
+    let a = rows[0u64].state
+    assert !a.playing && a.generation == 2u32 && a.revision == 2u32 && a.at is .None && a.bus is .None && a.gain == 1.0f64
+    // Three ticks of 404.25 frames each
+    let b = rows[1u64].state
+    assert b.playing && b.generation == 1u32 && b.tick == 4u32 && b.sample == 1212u64 && b.fraction == 0.75f64
+    assert b.source_rate == 22050u32 && b.frames == 5000u64 && b.speed == 1.1f64 && b.looping && b.gain == 0.5f64
+    assert b.bus == .Some(sound.Bus.Ui) && b.at == .Some([1.0f64, 2.5f64, -3.0f64])
+}
