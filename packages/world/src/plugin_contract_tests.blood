@@ -1,0 +1,316 @@
+/// Two plugins as other packages would bring them, and the set that a build writes for them
+/// (`plugin_contract.blood`). The set knows no more than the names of the two packages.
+namespace world
+
+// --- The first package: units of a game. It moves bodies, asks for water, and a script asks it.
+
+struct UnitsState {
+    moved: u32
+    push: f32
+    /// Water over the origin, seen in the last tick
+    depth: f32
+}
+
+@derive(Copy)
+struct UnitsSim<O> {}
+
+impl pe_plugin.PluginState for UnitsState {
+    fn snapshot(s: UnitsState) -> Vec<u8> {
+        let out = Vec.new<u8>()
+        out.push(s.moved.to_u8())
+        out
+    }
+
+    fn restore(mut s: UnitsState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        if bytes.len() != 1u64 { fail pe_plugin.PluginError.RestoreFailed { reason: "needs one byte" } }
+        s.moved = bytes[0u64].to_u32()
+    }
+}
+
+impl<O: PluginServices> WorldPlugin<UnitsState, O> for UnitsSim<O> {
+    fn id(_p: UnitsSim<O>) -> str { "units" }
+
+    fn optional_dependencies(_p: UnitsSim<O>) -> Vec<str> {
+        let out = Vec.new<str>()
+        out.push("tide")
+        out
+    }
+
+    fn start(_p: UnitsSim<O>, _project: Project, config_json: str, _seed: u32, _terrain: Terrain) -> UnitsState fails { pe_plugin.PluginError } {
+        let push = match config_json { "{\"push\":2}" => 2.0f32, "{}" => 1.0f32, _ => -1.0f32 }
+        if push < 0.0f32 { fail pe_plugin.PluginError.ValidationFailed { reason: "push needs a number" } }
+        UnitsState { moved: 0u32, push, depth: 0.0f32 }
+    }
+
+    fn pre_physics(
+        _p: UnitsSim<O>, mut state: UnitsState, at: PluginTick, _terrain: Terrain, others: O,
+        mut physics: Physics, mut _poses: pe_codec.SortedMap<ActorPose>,
+    ) fails { pe_plugin.PluginError } {
+        if PluginServices.water(others, pe_math.Vec3.zero(), at.tick.to_f32() * at.dt) is .Some(w) { state.depth = w.height }
+        for id in ["left", "right"] {
+            if physics.apply(id, .Velocity { v: [state.push, 0.0f32, 0.0f32] }) is .Err(why) {
+                fail pe_plugin.PluginError.ValidationFailed { reason: why }
+            }
+            state.moved += 1u32
+        }
+    }
+
+    fn query(
+        _p: UnitsSim<O>, state: UnitsState, method: str, _args_json: str, _at: PluginTick, _terrain: Terrain, _others: O,
+        _physics: Physics, _poses: pe_codec.SortedMap<ActorPose>,
+    ) -> str fails { pe_plugin.PluginError } {
+        if method == "moved" { return "${state.moved}" }
+        if method == "depth" { return "${state.depth}" }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: "units", method: method.clone() }
+    }
+}
+
+// --- The second package: water that rises.
+
+struct TideState { level: f32 }
+
+@derive(Copy)
+struct TideSim<O> {}
+
+impl pe_plugin.PluginState for TideState {
+    fn snapshot(s: TideState) -> Vec<u8> {
+        let out = Vec.new<u8>()
+        out.push(s.level.to_u8())
+        out
+    }
+
+    fn restore(mut s: TideState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        if bytes.len() != 1u64 { fail pe_plugin.PluginError.RestoreFailed { reason: "needs one byte" } }
+        s.level = bytes[0u64].to_f32()
+    }
+}
+
+impl pe_plugin.WaterField for TideState {
+    fn sample(f: TideState, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        let s = pe_plugin.WaterSurfaceSample.default()
+        s.height = f.level
+        .Some(s)
+    }
+}
+
+impl<O: PluginServices> WorldPlugin<TideState, O> for TideSim<O> {
+    fn id(_p: TideSim<O>) -> str { "tide" }
+
+    fn start(_p: TideSim<O>, _project: Project, _config_json: str, _seed: u32, _terrain: Terrain) -> TideState fails { pe_plugin.PluginError } {
+        TideState { level: 0.0f32 }
+    }
+
+    fn pre_physics(
+        _p: TideSim<O>, mut state: TideState, _at: PluginTick, _terrain: Terrain, _others: O,
+        mut _physics: Physics, mut _poses: pe_codec.SortedMap<ActorPose>,
+    ) fails { pe_plugin.PluginError } {
+        state.level += 1.0f32
+    }
+
+    fn command(
+        _p: TideSim<O>, mut state: TideState, method: str, _args_json: str, _at: PluginTick, _terrain: Terrain, _others: O,
+        mut _physics: Physics, mut _poses: pe_codec.SortedMap<ActorPose>,
+    ) -> str fails { pe_plugin.PluginError } {
+        if method != "drain" { fail pe_plugin.PluginError.UnknownMethod { plugin: "tide", method: method.clone() } }
+        state.level = 0.0f32
+        "null"
+    }
+}
+
+// --- What the build writes. A plugin more is a field, and a line or an arm in each function.
+
+struct Linked {
+    order: Vec<u64>
+    units: Option<UnitsState>
+    tide: Option<TideState>
+}
+
+fn Linked.new() -> Linked { Linked { order: Vec.new<u64>(), units: .None, tide: .None } }
+
+impl PluginServices for Linked {
+    fn has_water(s: Linked) -> bool { s.tide is .Some(_) }
+
+    fn water(s: Linked, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        match s.tide { .Some(state) => pe_plugin.WaterField.sample(state, point, seconds), .None => .None }
+    }
+}
+
+impl PluginSet for Linked {
+    fn start(_empty: Linked, project: Project, seed: u32, terrain: Terrain) -> Result<Linked, Vec<Issue>> {
+        let issues = Vec.new<Issue>()
+        let roll = PluginRoll.new()
+        roll.enter<UnitsState, Linked, UnitsSim<Linked>>(UnitsSim {}, project, mut issues)
+        roll.enter<TideState, Linked, TideSim<Linked>>(TideSim {}, project, mut issues)
+        let s = Linked.new()
+        s.order = roll.order(project, mut issues)
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+                0u64 => { s.units = start_plugin<UnitsState, Linked, UnitsSim<Linked>>(UnitsSim {}, project, seed, terrain, mut issues) }
+                1u64 => { s.tide = start_plugin<TideState, Linked, TideSim<Linked>>(TideSim {}, project, seed, terrain, mut issues) }
+                _ => {}
+            }
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn copy(s: Linked) -> Linked { Linked { order: s.order.clone(), units: s.units.clone(), tide: s.tide.clone() } }
+
+    fn run(
+        mut s: Linked, phase: pe_plugin.SimPhase, at: PluginTick, terrain: Terrain,
+        mut physics: Physics, mut poses: pe_codec.SortedMap<ActorPose>,
+    ) -> Result<(), str> {
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+                0u64 => {
+                    if std.mem.replace(mut s.units, Option<UnitsState>.None) is .Some(taken) {
+                        let own = move taken
+                        let plugin: UnitsSim<Linked> = UnitsSim {}
+                        let done = run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+                        s.units = .Some(move own)
+                        done?
+                    }
+                }
+                1u64 => {
+                    if std.mem.replace(mut s.tide, Option<TideState>.None) is .Some(taken) {
+                        let own = move taken
+                        let plugin: TideSim<Linked> = TideSim {}
+                        let done = run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+                        s.tide = .Some(move own)
+                        done?
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Ok(())
+    }
+
+    fn states(s: Linked) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.units is .Some(state) { out.put_state("units", state) }
+        if s.tide is .Some(state) { out.put_state("tide", state) }
+        out
+    }
+
+    fn query(
+        s: Linked, id: str, method: str, args_json: str, at: PluginTick, terrain: Terrain,
+        physics: Physics, poses: pe_codec.SortedMap<ActorPose>,
+    ) -> Result<str, str> {
+        let units: UnitsSim<Linked> = UnitsSim {}
+        if id == WorldPlugin.id(units) && s.units is .Some(state) {
+            return match try WorldPlugin.query(units, state, method, args_json, at, terrain, s, physics, poses) {
+                .Ok(answer) => .Ok(answer)
+                .Err(e) => .Err("${id}.${method}: ${e}")
+            }
+        }
+        let tide: TideSim<Linked> = TideSim {}
+        if id == WorldPlugin.id(tide) && s.tide is .Some(state) {
+            return match try WorldPlugin.query(tide, state, method, args_json, at, terrain, s, physics, poses) {
+                .Ok(answer) => .Ok(answer)
+                .Err(e) => .Err("${id}.${method}: ${e}")
+            }
+        }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn command(
+        mut s: Linked, id: str, method: str, args_json: str, at: PluginTick, terrain: Terrain,
+        mut physics: Physics, mut poses: pe_codec.SortedMap<ActorPose>,
+    ) -> Result<str, str> {
+        let tide: TideSim<Linked> = TideSim {}
+        if id == WorldPlugin.id(tide) {
+            if std.mem.replace(mut s.tide, Option<TideState>.None) is .Some(taken) {
+                let own = move taken
+                let done = try WorldPlugin.command(tide, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+                s.tide = .Some(move own)
+                return match done { .Ok(answer) => .Ok(answer), .Err(e) => .Err("${id}.${method}: ${e}") }
+            }
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+// --- The tests
+
+priv fn yard(configs: [(str, str)]) -> Project {
+    let g = Game.default("yard", "Yard")
+    for i in 0u64..configs.len() { let _ = g.plugin_configs.insert(configs[i].0.clone(), configs[i].1.clone()) }
+    Project.new(move g, SceneData.new("main"))
+}
+
+priv fn two_bodies() -> Physics {
+    let w = Physics.default()
+    let b = Body.default()
+    b.shape = .Sphere { radius: 0.5f32 }
+    for (id, x) in [("left", -2.0f32), ("right", 2.0f32)] {
+        let _ = w.insert(id, b, [x, 5.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    }
+    w
+}
+
+priv fn refusals(configs: [(str, str)]) -> str {
+    match PluginSet.start(Linked.new(), yard(configs), 1u32, Terrain.flat(0.0f32)) {
+        .Ok(_) => "started"
+        .Err(issues) => {
+            let out = ""
+            for i in 0u64..issues.len() { out = "${out}${issues[i].path}: ${issues[i].message}\n" }
+            out
+        }
+    }
+}
+
+test "a plugin from outside moves bodies, sees the water of another and answers by name" {
+    let ground = Terrain.flat(0.0f32)
+    let .Ok(set) = PluginSet.start(Linked.new(), yard([("units", "{\"push\":2}"), ("tide", "{}")]), 1u32, ground) else { assert false; return }
+    // The second field comes first, since the units want to run after the water
+    assert set.order[0u64] == 1u64 && set.order[1u64] == 0u64
+
+    let w = two_bodies()
+    let poses = pe_codec.SortedMap.new<ActorPose>()
+    let at = PluginTick.at(1u32, 1u32, -10.0f32)
+    assert PluginSet.run(mut set, .PrePhysics, at, ground, mut w, mut poses) is .Ok(())
+    for id in ["left", "right"] {
+        assert w.pose(id) is .Some(p) && p.velocity[0u64] == 2.0f32
+    }
+    assert PluginSet.query(set, "units", "moved", "null", at, ground, w, poses) == .Ok("2")
+    // It ran after the tide of the same tick
+    assert set.units is .Some(u) && u.depth == 1.0f32
+
+    assert PluginSet.query(set, "units", "sing", "null", at, ground, w, poses) is .Err(e) && e.starts_with("units.sing: ")
+    assert PluginSet.query(set, "crowds", "moved", "null", at, ground, w, poses) == .Err("inactive plugin crowds")
+    assert PluginSet.command(mut set, "tide", "drain", "null", at, ground, mut w, mut poses) == .Ok("null")
+    assert set.tide is .Some(t) && t.level == 0.0f32
+}
+
+test "a copy of the plugins is thrown away without a trace" {
+    let ground = Terrain.flat(0.0f32)
+    let .Ok(set) = PluginSet.start(Linked.new(), yard([("units", "{}"), ("tide", "{}")]), 1u32, ground) else { assert false; return }
+    let before = PluginSet.states(set).to_base64_json()
+    assert before == "{\"tide\":\"AA==\",\"units\":\"AA==\"}"
+
+    // No bodies are there, so the units fail after the tide has already risen
+    let staged = PluginSet.copy(set)
+    let w = Physics.default()
+    let poses = pe_codec.SortedMap.new<ActorPose>()
+    let failed = PluginSet.run(mut staged, .PrePhysics, PluginTick.at(7u32, 1u32, 0.0f32), ground, mut w, mut poses)
+    assert failed is .Err(why) && why.starts_with("plugin units.pre_physics at tick 7: ")
+    assert PluginSet.states(staged).to_base64_json() != before
+    // The one that failed is still in its place
+    assert staged.units is .Some(_)
+    assert PluginSet.states(set).to_base64_json() == before
+}
+
+test "only what the game names runs, and what is not there is an error with its place" {
+    assert refusals([]) == "started"
+    assert refusals([("tide", "{}")]) == "started"
+    assert refusals([("unit", "{}")]) == "game.pluginConfigs.unit: this build has no plugin of that name\n"
+    assert refusals([("unit", "false")]) == "started"
+    assert refusals([("unit", "{\"enabled\":false}")]) == "started"
+    assert refusals([("units", "{\"push\":\"far\"}")]).starts_with("game.pluginConfigs.units: the plugin did not start: ")
+
+    let .Ok(idle) = PluginSet.start(Linked.new(), yard([]), 1u32, Terrain.flat(0.0f32)) else { assert false; return }
+    assert idle.order.is_empty() && PluginSet.states(idle).is_empty()
+
+    assert PluginSet.start(NoPlugins {}, yard([]), 1u32, Terrain.flat(0.0f32)) is .Ok(_)
+    assert PluginSet.start(NoPlugins {}, yard([("units", "{}")]), 1u32, Terrain.flat(0.0f32)) is .Err(issues) && issues.len() == 1u64
+}
