@@ -1,0 +1,76 @@
+/// Saves that another version of the game wrote, and damaged ones.
+namespace pe_player_desktop
+
+fn row_of(o: OtherSave) -> str {
+    if o.damaged { "${o.slot} damaged" } else { "${o.slot} ${o.tick} ${o.build} ${o.refused}" }
+}
+
+fn rows_of(s: Saves) -> str needs { std.sys.Fs } {
+    let all = s.others()
+    let out = Vec.new<str>()
+    for i in 0u64..all.len() { out.push(row_of(all[i])) }
+    std.text.join(out, "; ")
+}
+
+test "saves of another version stay and are named" {
+    provide { std.sys.SystemFs } {
+        let data = fresh_saves("others")
+        let first = Saves.new("a/game", "first", "sim", SaveFolder.new(data))
+        assert save_at(mut first, "local", 9u64) == 1u64 && save_at(mut first, "camp.2", 30u64) == 1u64
+        std.test.assert_eq("its own", rows_of(first), "")
+        // Another game in the same folder is nobody's business.
+        let stranger = Saves.new("a", "x", "sim", SaveFolder.new(data))
+        assert save_at(mut stranger, "local", 1u64) == 1u64
+        let second = Saves.new("a/game", "second", "newer", SaveFolder.new(data))
+        assert opened_at(mut second, "local") == (0u64, false)
+        std.test.assert_eq("of the version before", rows_of(second), "camp.2 30 first false; local 9 first false")
+        // It is worth a try until it turns out not to fit. A later build tries again.
+        let found = second.openable("local")
+        let .Some(item) = found else { assert false; return }
+        assert item.played.tick == 9u64 && item.from == .Some("sim")
+        second.refuse("local", item)
+        assert second.openable("local") is .None && second.openable("camp.2") is .Some(_)
+        std.test.assert_eq("one refused", rows_of(second), "camp.2 30 first false; local 9 first true")
+        std.test.assert_eq("the note", SaveFolder.new(data).get("game.a/game.save-refused-v1") ?? "", "{\"build\":\"second\",\"saves\":[\"sim.1.local\"]}")
+        let third = Saves.new("a/game", "third", "newer", SaveFolder.new(data))
+        assert third.openable("local") is .Some(_)
+        // Under the same identity too, if the engine moves bodies in another way.
+        assert save_at(mut second, "own", 3u64) == 1u64
+        let own = second.openable("own")
+        let .Some(mine) = own else { assert false; return }
+        second.refuse("own", mine)
+        assert second.openable("own") is .None && opened_at(mut second, "own") == (3u64, false)
+        std.test.assert_eq("two refused", rows_of(second), "camp.2 30 first false; local 9 first true; own 3 second true")
+        // The version that wrote them still opens them.
+        assert opened_at(mut first, "local") == (9u64, false)
+        assert SaveFolder.new(data).set("game.a/game.save-v1.sim.0.local", "{")
+        assert opened_at(mut first, "local") == (0u64, false)
+        std.test.assert_eq("damaged for its version", rows_of(first), "own 3 second false; local damaged")
+        std.test.assert_eq("damaged for the next", rows_of(second), "camp.2 30 first false; own 3 second true; local damaged")
+        let _ = try std.sys.Fs.remove_tree(data)
+    }
+}
+
+test "the longest save of the other versions is tried first" {
+    provide { std.sys.SystemFs } {
+        let data = fresh_saves("longest")
+        let versions = ["one", "two", "three"]
+        let ticks: [u64; 3] = [20u64, 50u64, 50u64]
+        for i in 0u64..3u64 {
+            let s = Saves.new("game", versions[i], versions[i], SaveFolder.new(data))
+            assert save_at(mut s, "local", ticks[i]) == 1u64
+        }
+        let next = Saves.new("game", "four", "four", SaveFolder.new(data))
+        let order = ["two", "three", "one"]
+        for i in 0u64..3u64 {
+            let .Some(item) = next.openable("local") else { assert false; return }
+            assert item.from == .Some(order[i])
+            next.refuse("local", item)
+        }
+        assert next.openable("local") is .None
+        // Its own save comes before all others.
+        assert save_at(mut next, "local", 1u64) == 1u64
+        assert next.openable("local") is .Some(own) && own.played.tick == 1u64 && own.from == .None
+        let _ = try std.sys.Fs.remove_tree(data)
+    }
+}
