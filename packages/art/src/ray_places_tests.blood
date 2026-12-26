@@ -1,0 +1,149 @@
+namespace art
+
+/// Many cubes, of which some hide, some show and some leave.
+priv struct CubeField { model: RayModel, all: Vec<RayPlacement>, shows: Vec<bool>, roams: Vec<bool>, end: u32 }
+
+priv fn cube_placement(model: RayModel, world: pe_math.Mat4, tag: u32) -> RayPlacement {
+    RayPlacement { world, bounds: RayBox { lo: pe_math.Vec3.splat(-1.0f32), hi: pe_math.Vec3.one() }.transform(world), model: 0u32, end: model.rows.len().to_u32(), tint: pe_math.Vec3.one(), emission: 0.0f32, tag }
+}
+
+priv fn cube_spot(mut d: pe_math.Dice, wide: f32) -> pe_math.Mat4 {
+    let turn = pe_math.Quat.from_rotation_y(d.f(-3.0f32, 3.0f32))
+    pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.splat(d.f(0.3f32, 1.5f32)), turn, v3(d.f(-wide, wide), d.f(0.0f32, 20.0f32), d.f(-wide, wide)))
+}
+
+priv fn cube_field(mut d: pe_math.Dice, n: u32) -> CubeField {
+    let model = RayModel.build(ray_cube(pe_math.Vec3.zero(), 1.0f32, pe_math.Vec3.splat(0.5f32)))
+    let f = CubeField { all: [], shows: [], roams: [], end: model.rows.len().to_u32(), model: move model }
+    for i in 0u32..n {
+        f.all.push(cube_placement(f.model, cube_spot(mut d, 60.0f32), 1u32 + i))
+        f.shows.push(d.f(0.0f32, 1.0f32) < 0.5f32)
+        f.roams.push(i % 7u32 == 3u32)
+    }
+    f
+}
+
+/// The rows of the model, and a tree over the placements behind them.
+priv fn CubeField.rows(f: CubeField, tree: Vec<RayRow>) -> Vec<RayRow> {
+    let rows = f.model.rows.clone()
+    rows.append_copy(tree)
+    rows
+}
+
+/// The tree over those that show, made anew.
+priv fn CubeField.anew(f: CubeField) -> Vec<RayRow> {
+    let t = RayInstances.new()
+    t.plant([f.all[i] for i in 0u64..f.all.len() if f.shows[i]], f.end)
+    f.rows(t.rows)
+}
+
+/// The surface of all boxes that rays have to go through, for each of those that show.
+priv fn surface_of(rows: [RayRow]) -> f32 {
+    let sum = 0.0
+    let i = 0u64
+    while i < rows.len() {
+        let b = RayBox { lo: pe_math.Vec3.from_array([rows[i].lo[0u64], rows[i].lo[1u64], rows[i].lo[2u64]]), hi: pe_math.Vec3.from_array([rows[i].hi[0u64], rows[i].hi[1u64], rows[i].hi[2u64]]) }
+        sum += b.area().to_f64()
+        i += if rows[i].hi[3u64] == 0.0f32 { 1u64 } else { 3u64 }
+    }
+    sum.to_f32()
+}
+
+test "a tree with a place for everyone answers like one of those that show" {
+    let d = pe_math.Dice.new(11u32)
+    let f = cube_field(mut d, 700u32)
+    let t = RayPlaces.new()
+    t.plant(f.all, f.shows, f.roams, f.end)
+    // What the card has, which only hears of the rows that are said to be new.
+    let card = f.rows(t.rows)
+    let (met, whole, worst) = (0u64, 0u64, 0.0f32)
+    for round in 0u64..40u64 {
+        // A few change at first, and in the end hundreds leave for far places.
+        let wide = if round < 25u64 { 60.0f32 } else { 400.0f32 }
+        for _ in 0u64..(if round < 25u64 { 12u64 } else { 150u64 }) {
+            let i = d.f(0.0f32, 699.9f32).to_u64()
+            if d.f(0.0f32, 1.0f32) < 0.4f32 { t.hide(i); f.shows[i] = false; continue }
+            f.all[i] = cube_placement(f.model, cube_spot(mut d, wide), 1u32 + i.to_u32())
+            f.shows[i] = true
+            t.put(i, f.all[i])
+        }
+        t.fit()
+        for r in t.fresh { for k in r.from..r.to { card[f.end.to_u64() + k] = t.rows[k] }; whole += r.to - r.from }
+        assert card[f.end.to_u64()..] == t.rows.view_of()
+        let shown = 0u64
+        for s in f.shows { if s { shown += 1u64 } }
+        assert t.shown == shown && t.count() == 700u64 && t.rows.len() == 4u64 * 700u64 - 2u64
+        let fresh = f.anew()
+        for _ in 0u64..300u64 {
+            let (o, way) = (v3(d.f(-60.0f32, 60.0f32), d.f(0.0f32, 20.0f32), d.f(-60.0f32, 60.0f32)), any_way(mut d))
+            let one = trace_rays(card, f.end.to_u64(), card.len(), o, way, 1e-3f32, 500.0f32)
+            let other = trace_rays(fresh, f.end.to_u64(), fresh.len(), o, way, 1e-3f32, 500.0f32)
+            if one is .Some(a) {
+                let .Some(b) = other else { assert false; return }
+                assert a.t == b.t && a.tag == b.tag && a.normal == b.normal
+                met += 1u64
+            } else { assert other is .None }
+        }
+        // Those that left their neighbours do not spoil it for long.
+        let own = surface_of(t.rows)
+        let best = surface_of(fresh[f.end.to_u64()..])
+        worst = std.f32.max(worst, own / best)
+    }
+    assert worst < 3.2f32
+    assert met > 1000u64
+    assert whole < 40u64 * t.rows.len()
+}
+
+test "boxes that nobody shows are nowhere" {
+    let d = pe_math.Dice.new(12u32)
+    let f = cube_field(mut d, 50u32)
+    let t = RayPlaces.new()
+    t.plant(f.all, Vec.filled<bool>(50u64, false), f.roams, f.end)
+    assert t.shown == 0u64
+    let rows = f.rows(t.rows)
+    for _ in 0u64..200u64 {
+        // Straight along an axis, and to the corner where such boxes lie.
+        for way in [pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y(), pe_math.Vec3.splat(0.57735026f32), any_way(mut d)] {
+            assert trace_rays(rows, f.end.to_u64(), rows.len(), v3(d.f(-60.0f32, 60.0f32), 1.0f32, d.f(-60.0f32, 60.0f32)), way, 1e-3f32, 1e6f32) is .None
+        }
+    }
+    // One alone, as a tree has no other node then.
+    t.plant(f.all[0u64..1u64], [false], [false], f.end)
+    assert t.rows.len() == 3u64
+    t.put(0u64, f.all[0u64])
+    t.fit()
+    assert t.shown == 1u64 && t.fresh == [RowRange { from: 0u64, to: 3u64 }]
+    let from = f.all[0u64].bounds.center().add(v3(0.0f32, 50.0f32, 0.0f32))
+    assert !(trace_rays(f.rows(t.rows), f.end.to_u64(), f.end.to_u64() + 3u64, from, pe_math.Vec3.unit_y().neg(), 1e-3f32, 100.0f32) is .None)
+    // None at all
+    t.plant([], [], [], 0u32)
+    t.fit()
+    assert t.rows.is_empty() && t.fresh.is_empty()
+}
+
+test "a change in a large tree costs its way to the root, and no memory" {
+    let d = pe_math.Dice.new(13u32)
+    let f = cube_field(mut d, 20000u32)
+    let t = RayPlaces.new()
+    t.plant(f.all, f.shows, f.roams, f.end)
+    let read = t.rows.len()
+    // Many have changed at once, so that all lists are as long as they get.
+    for i in 0u64..100u64 { t.hide(i * 199u64) }
+    t.fit()
+    let (heap, copies) = (std.perf.heap_allocs(), std.perf.buffer_copies())
+    let most = 0u64
+    for i in 0u64..500u64 {
+        if i % 3u64 == 0u64 { t.hide(i * 37u64) } else {
+            let moved = f.all[i * 37u64]
+            moved.bounds.lo.x -= 0.5f32
+            t.put(i * 37u64, moved)
+        }
+        t.fit()
+        let n = 0u64
+        for r in t.fresh { n += r.to - r.from }
+        most = std.num.max(most, n)
+    }
+    assert (std.perf.heap_allocs() - heap, std.perf.buffer_copies() - copies) == (0u64, 0u64)
+    // A way has about twenty nodes, in as many blocks at most.
+    assert most <= 24u64 * 64u64 && most * 40u64 < read
+}

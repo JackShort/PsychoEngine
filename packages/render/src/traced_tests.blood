@@ -350,6 +350,69 @@ test "a refitted tree of instances answers like a new one" {
     assert met > 500u64
 }
 
+test "a tree with places for all answers like one of those that show, and the card gets what changed" {
+    let (d, g) = (pe_math.Dice.new(5u32), art.VisualStream.new())
+    let (l, frames) = crowd_of_boxes(mut d, mut g)
+    for i in 0u64..2000u64 { l.instances[i].active = i % 3u64 != 0u64; l.instances[i].roams = i % 5u64 == 0u64 }
+    let base = 16u32
+    let (m, plain) = (assemble_trace([l], base), assemble_trace([l], base))
+    m.keep_places(base)
+    assert m.tree == 4u32 * 2000u32 - 2u32 && m.rows.len() == plain.rows.len()
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let buffer = k.buffer(.Geometry, "rows", (base.to_u64() + m.rows.len()) * 48u64, gpu.BUF_STORAGE)?
+    let card: Vec<u8> = Vec.filled<u8>(base.to_u64() * 48u64, 0u8)
+    card.append_copy(std.pod.slice_to_bytes<art.RayRow>(m.rows))
+    let met = 0u64
+    for round in 0u64..12u64 {
+        let updates: Vec<TraceUpdate> = []
+        for i in 0u64..2000u64 {
+            // Fewer change from round to round, and in the end nobody.
+            if d.f(0.0f32, 12.0f32) < round.to_f32() + 1.0f32 { continue }
+            let u = frames[round % 8u64][i]
+            u.active = d.f(0.0f32, 1.0f32) < 0.6f32
+            updates.push(u)
+        }
+        let _ = plain.refit_instances(base, updates)
+        if m.refit_instances(base, updates) {
+            let from = k.dev.stream.cmds.len()
+            m.send_tree(mut k.dev, buffer, base.to_u64())?
+            written_to(k, buffer, from, mut card)
+        }
+        assert m.placed == plain.placed
+        assert m.rows[0u64..m.tree.to_u64()] == m.tree_rows()
+        assert card.view_of()[base.to_u64() * 48u64..] == std.pod.slice_to_bytes<art.RayRow>(m.rows).view_of()
+        let (rows, others) = (rows_behind(base, m.rows), rows_behind(base, plain.rows))
+        for _ in 0u32..200u32 {
+            // Towards one of them, whether it shows or not
+            let to = m.placed[d.f(0.0f32, 1999.9f32).to_u64()].world.w_axis.truncate()
+            let along = art.vec3_normalize_or(at3(d.f(-1.0f32, 1.0f32), d.f(-1.0f32, 1.0f32), d.f(-1.0f32, 1.0f32)), pe_math.Vec3.unit_x())
+            let from = to.sub(along.scale(d.f(3.0f32, 40.0f32)))
+            let (a, b) = (meets(m, rows, base, from, along), meets(plain, others, base, from, along))
+            if a is .Some(a) {
+                let .Some(b) = b else { assert false; return }
+                assert a.tag == b.tag && a.t == b.t && a.emission == b.emission
+                met += 1u64
+            } else { assert b is .None }
+        }
+    }
+    assert met > 300u64
+    // With nobody there is no tree, and the first one to show brings it back.
+    let all: Vec<TraceUpdate> = [TraceUpdate { slot: i, world: pe_math.Mat4.identity(), tint: pe_math.Vec3.one(), emission: 0.0f32, active: false } for i in 0u32..2000u32]
+    assert m.refit_instances(base, all) && m.tree == 0u32 && !m.refit_instances(base, all)
+    all[7u64].active = true
+    assert m.refit_instances(base, all) && m.tree == 4u32 * 2000u32 - 2u32
+    let _ = plain.refit_instances(base, all)
+    let (rows, others) = (rows_behind(base, m.rows), rows_behind(base, plain.rows))
+    let around = 0u32
+    for k in 0u32..64u32 {
+        let from = at3((k % 8u32).to_f32() * 0.25f32 - 0.9f32, (k / 8u32).to_f32() * 0.25f32 - 0.9f32, 20.0f32)
+        let (a, b) = (meets(m, rows, base, from, at3(0.0f32, 0.0f32, -1.0f32)), meets(plain, others, base, from, at3(0.0f32, 0.0f32, -1.0f32)))
+        assert a == b
+        if a is .Some(hit) { around += 1u32; assert hit.tag == 2008u32 }
+    }
+    assert around > 0u32
+}
+
 /// The middle and the least of some times.
 priv fn middle_of(mut times: Vec<u64>) -> (u64, u64) {
     times.sort_u64()

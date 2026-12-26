@@ -255,6 +255,8 @@ pub struct TraceInstance {
     pub tag: u32
     /// Whether it may move, hide or change its tint
     pub dynamic: bool
+    /// Whether it can go far. The pieces of a building that breaks stay near it.
+    pub roams: bool = false
     /// Whether rays meet it
     pub active: bool
 }
@@ -400,6 +402,9 @@ pub struct TraceMesh {
     /// The tree of instances, the number of each placement in it if it shows, and the placements
     /// that the last updates changed
     priv top: art.RayInstances
+    /// The other tree, in which everyone has a place whether they show or not, once `keep_places` has made it
+    priv places: art.RayPlaces
+    priv keeps: bool = false
     priv rank: Vec<u32>
     priv moved: Vec<u32>
     priv planted: Vec<art.RayPlacement>
@@ -413,7 +418,7 @@ pub fn TraceMesh.empty() -> TraceMesh {
     TraceMesh {
         rows: [], model_rows: [], tree: 0u32, tree_capacity: 0u32, visual_offset: 0u64, dynamic_instances: 0u64
         triangles: 0u64, textured_triangles: 0u64, refused: 0u64, millis: 0.0, cooked: 0u64, covered: []
-        shapes: [], placed: [], top: art.RayInstances.new(), rank: [], moved: [], planted: [], surfaces: []
+        shapes: [], placed: [], top: art.RayInstances.new(), places: art.RayPlaces.new(), rank: [], moved: [], planted: [], surfaces: []
         uses: std.Map.new<u32, SlotUse>()
     }
 }
@@ -448,6 +453,7 @@ pub fn TraceMesh.empty() -> TraceMesh {
 /// go to the buffer at `base`.
 pub fn TraceMesh.refit_instances(mut m: TraceMesh, base: u32, updates: [TraceUpdate]) -> bool {
     if updates.is_empty() || m.placed.is_empty() { return false }
+    if m.keeps { return m.refit_places(base, updates) }
     m.moved.clear()
     // What shows or hides needs a new tree, what moves only new boxes.
     let anew = m.top.base != base || m.rank.len() != m.placed.len()
@@ -480,12 +486,74 @@ pub fn TraceMesh.refit_instances(mut m: TraceMesh, base: u32, updates: [TraceUpd
     true
 }
 
+/// Gives every instance a place in the tree for good, so that one that shows or hides needs no new tree. For a
+/// scene in which much comes and goes. Other rows than before hold the tree, and rays find the same.
+pub fn TraceMesh.keep_places(mut m: TraceMesh, base: u32) {
+    if m.placed.is_empty() { return }
+    let (all, shows, roams): (Vec<art.RayPlacement>, Vec<bool>, Vec<bool>) = ([], [], [])
+    for i in 0u64..m.placed.len() {
+        all.push(m.placed[i].placement(m.shapes[m.placed[i].model.to_u64()]))
+        shows.push(m.placed[i].active)
+        roams.push(m.placed[i].roams)
+    }
+    m.keeps = true
+    m.places.plant(all, shows, roams, base)
+    m.take_places()
+}
+
+/// Takes the changed rows of the tree.
+priv fn TraceMesh.take_places(mut m: TraceMesh) {
+    // Without anyone who shows there is nothing to walk through.
+    m.tree = if m.places.shown > 0u64 { m.places.rows.len().to_u32() } else { 0u32 }
+    if m.rows.is_empty() { return }
+    for r in m.places.fresh { for i in r.from..r.to { m.rows[i] = m.places.rows[i] } }
+}
+
+/// `refit_instances` in a tree in which everyone has a place.
+priv fn TraceMesh.refit_places(mut m: TraceMesh, base: u32, updates: [TraceUpdate]) -> bool {
+    let changed = false
+    for i in 0u64..updates.len() {
+        let at = m.visual_offset + updates[i].slot.to_u64()
+        if at >= m.placed.len() { continue }
+        let valid = updates[i].active && stands_up(updates[i].world)
+        if m.placed[at].active == valid && (!valid || m.placed[at].stays(updates[i])) { continue }
+        changed = true
+        m.placed[at].active = valid
+        if valid {
+            m.placed[at].world = updates[i].world
+            m.placed[at].tint = updates[i].tint
+            m.placed[at].emission = updates[i].emission
+            m.places.put(at, m.placed[at].placement(m.shapes[m.placed[at].model.to_u64()]))
+        } else {
+            m.places.hide(at)
+        }
+    }
+    if m.places.base != base { m.keep_places(base); return true }
+    if !changed { return false }
+    m.places.fit()
+    m.take_places()
+    true
+}
+
 /// The rows of the tree of instances.
-pub fn TraceMesh.tree_rows(m: TraceMesh) -> [art.RayRow] { m.top.rows.view_of() }
+pub fn TraceMesh.tree_rows(m: TraceMesh) -> [art.RayRow] { if m.keeps { m.places.rows.view_of() } else { m.top.rows.view_of() } }
+
+/// Sends the rows of the tree that the last change wrote to the card, where the first one is `first`.
+fn TraceMesh.send_tree(m: TraceMesh, mut d: pe_gpu_abi.GpuDevice, to: pe_gpu_abi.Buffer, first: u64) fails { pe_gpu_abi.AbiError } {
+    let row = art.RAY_ROW_BYTES
+    if !m.keeps {
+        d.queue_write_late(to, (first * row).to_u32(), m.tree_bytes())?
+        return
+    }
+    let all = m.tree_bytes()
+    for r in m.places.fresh { d.queue_write_late(to, ((first + r.from) * row).to_u32(), all[r.from * row..r.to * row])? }
+}
 
 /// Borrow the active top-level rows directly for the command stream. Copying
 /// these into an intermediate byte vector can cost several MiB per refit.
-fn TraceMesh.tree_bytes(m: TraceMesh) -> [u8] { std.pod.vec_as_bytes<art.RayRow>(m.top.rows) }
+fn TraceMesh.tree_bytes(m: TraceMesh) -> [u8] {
+    if m.keeps { std.pod.vec_as_bytes<art.RayRow>(m.places.rows) } else { std.pod.vec_as_bytes<art.RayRow>(m.top.rows) }
+}
 
 /// Builds the tree over the placements that show.
 priv fn TraceMesh.plant(mut m: TraceMesh, base: u32) {

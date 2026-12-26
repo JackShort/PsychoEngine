@@ -1,0 +1,318 @@
+/// The tree of all placed models of a scene in which much comes and goes.
+///
+/// `RayInstances` holds those that show, so each one that appears or goes needs a new tree of all. Here
+/// everyone has a leaf from the start, and one that does not show is a point that no ray gets to. A change
+/// writes the way from its leaf to the root.
+///
+/// There are two trees, and a ray walks through one after the other. Those that roam through the whole scene
+/// have the first, which is built anew when they have left their neighbours. The second can be much larger, as
+/// each piece of every building that may break is in it. Of that only the branches are built anew that have
+/// become the worst, a few in each picture, and all of it only when it has twice the surface that it had. All
+/// of this fits into the same rows, for a branch with so many leaves always has the same number of nodes.
+///
+/// Rays read the rows like those of `RayInstances`, and find the same.
+namespace art
+
+pub struct RayPlaces {
+    pub rows: Vec<RayRow>
+    /// The row where they begin
+    pub base: u32
+    /// How many show
+    pub shown: u64
+    /// The rows that the last `fit` or `plant` wrote, in order
+    pub fresh: Vec<RowRange>
+    /// The first of a branch has the first of its items in `order`
+    priv nodes: Vec<RayNode>
+    priv order: Vec<u32>
+    /// Where each item is, or was when it last showed
+    priv items: Vec<RayBox>
+    priv shows: Vec<bool>
+    /// The root of the second tree. The first has the node zero, if it has any.
+    priv standing: u64
+    /// The first row of each node, the node above it, which is itself for a root, and the node of each item
+    priv start: Vec<u32>
+    priv above: Vec<u32>
+    priv leaf: Vec<u32>
+    /// The surface of all boxes of a branch, and what that was when the branch was built
+    priv load: Vec<f64>
+    priv built: Vec<f64>
+    /// The surface of the second tree when all of it was built
+    priv whole: f64
+    /// A bit for each node to look at, and for each block of rows to be sent
+    priv marks: Vec<u64>
+    priv blocks: Vec<u64>
+    /// What a new branch is made of
+    priv bench: RayHierarchy
+    priv ids: Vec<u32>
+    priv boxes: Vec<RayBox>
+    priv kept: Vec<RayRow>
+}
+
+/// Leaves of a branch that is small enough to be built anew, and how many of all a picture may cost
+priv const RAY_PATCH: u64 = 256u64
+priv const RAY_PATCHES: u64 = 1024u64
+/// How much more surface the second tree may take on, branch by branch, before all of it is built anew
+priv const RAY_SPREAD: f64 = 2.0
+/// Rows that are sent together
+priv const RAY_BLOCK: u64 = 64u64
+/// Farther away than any ray goes, and near enough to be divided by the least direction
+priv const RAY_NOWHERE: f32 = 1e12f32
+
+pub fn RayPlaces.new() -> RayPlaces {
+    RayPlaces {
+        rows: [], base: 0u32, shown: 0u64, fresh: [], nodes: [], order: [], items: [], shows: [], standing: 0u64, start: [], above: [], leaf: [], load: [], built: [], whole: 0.0, marks: []
+        blocks: [], bench: RayHierarchy.new(), ids: [], boxes: [], kept: []
+    }
+}
+
+/// How many it has a leaf for.
+pub fn RayPlaces.count(t: RayPlaces) -> u64 { t.items.len() }
+
+@inline priv fn set_bit(mut bits: Vec<u64>, i: u64) { bits[i >> 6u64] |= 1u64 << (i & 63u64) }
+
+/// Builds both trees anew in the same memory. `shows` says who can be met, and `roams` who goes far.
+pub fn RayPlaces.plant(mut t: RayPlaces, placements: [RayPlacement], shows: [bool], roams: [bool], base: u32) {
+    let n = placements.len()
+    t.base = base
+    t.shown = 0u64
+    t.items.clear()
+    t.shows.clear()
+    for i in 0u64..n {
+        let b = placements[i].bounds
+        t.items.push(if b.valid() && std.f32.is_finite(b.area()) { b } else { RayBox { lo: pe_math.Vec3.zero(), hi: pe_math.Vec3.zero() } })
+        t.shows.push(shows[i])
+        if shows[i] { t.shown += 1u64 }
+    }
+    let far = 0u64
+    for i in 0u64..n { if roams[i] { far += 1u64 } }
+    let (one, other) = (nodes_of(far), nodes_of(n - far))
+    let count = one + other
+    let rows = count + 2u64 * n
+    t.standing = one
+    t.order = Vec.filled<u32>(n, 0u32)
+    t.leaf = Vec.filled<u32>(n, 0u32)
+    t.nodes = Vec.filled<RayNode>(count, RayNode { bounds: RayBox.empty(), first: 0u32, count: 0u32, escape: 0u32 })
+    t.above = Vec.filled<u32>(count, 0u32)
+    t.load = Vec.filled<f64>(count, 0.0)
+    t.built = Vec.filled<f64>(count, 0.0)
+    t.start = Vec.filled<u32>(count + 1u64, rows.to_u32())
+    t.rows = Vec.filled<RayRow>(rows, RayRow.zero())
+    t.marks = Vec.filled<u64>(count / 64u64 + 1u64, 0u64)
+    t.blocks = Vec.filled<u64>(rows / RAY_BLOCK / 64u64 + 1u64, 0u64)
+    t.start[0u64] = 0u32
+    t.start[one] = (one + 2u64 * far).to_u32()
+    for tree in [true, false] {
+        t.ids.clear()
+        t.boxes.clear()
+        t.kept.clear()
+        for i in 0u64..n {
+            if roams[i] != tree { continue }
+            t.ids.push(i.to_u32())
+            t.boxes.push(t.items[i])
+            t.kept.push(if shows[i] { inverse_row(placements[i].world) } else { RayRow.zero() })
+            t.kept.push(placements[i].look_row())
+        }
+        if t.ids.is_empty() { continue }
+        let root = if tree { 0u64 } else { one }
+        t.above[root] = root.to_u32()
+        t.grow(root, if tree { 0u64 } else { far })
+    }
+    t.whole = if one < count { t.built[one] } else { 0.0 }
+    for w in 0u64..t.blocks.len() { t.blocks[w] = 0u64 }
+    t.fresh.clear()
+    if rows > 0u64 { t.fresh.push(RowRange { from: 0u64, to: rows }) }
+}
+
+@inline priv fn nodes_of(leaves: u64) -> u64 { if leaves == 0u64 { 0u64 } else { 2u64 * leaves - 1u64 } }
+
+/// Finds the boxes of these nodes, a whole branch, from their items up.
+priv fn RayPlaces.measure(mut t: RayPlaces, from: u64, to: u64) {
+    let i = to
+    while i > from {
+        i -= 1u64
+        if t.nodes[i].count == 0u32 {
+            t.above[i + 1u64] = i.to_u32()
+            t.above[t.nodes[i + 1u64].escape.to_u64()] = i.to_u32()
+        }
+        t.nodes[i].bounds = t.around(i)
+        t.load[i] = t.weigh(i)
+        t.built[i] = t.load[i]
+        t.write(i)
+    }
+}
+
+/// The box of what a node holds. What does not show has none.
+@inline priv fn RayPlaces.around(t: RayPlaces, i: u64) -> RayBox {
+    let node = t.nodes[i]
+    if node.count == 0u32 {
+        let left = t.nodes[i + 1u64]
+        return left.bounds.union(t.nodes[left.escape.to_u64()].bounds)
+    }
+    let item = t.order[node.first.to_u64()].to_u64()
+    if t.shows[item] { t.items[item] } else { RayBox.empty() }
+}
+
+@inline priv fn RayPlaces.weigh(t: RayPlaces, i: u64) -> f64 {
+    let own = t.nodes[i].bounds.area().to_f64()
+    if t.nodes[i].count == 0u32 { own + t.load[i + 1u64] + t.load[t.nodes[i + 1u64].escape.to_u64()] } else { own }
+}
+
+@inline priv fn RayPlaces.write(mut t: RayPlaces, i: u64) {
+    let node = t.nodes[i]
+    let nowhere = pe_math.Vec3.splat(RAY_NOWHERE)
+    let b = if node.bounds.valid() { node.bounds } else { RayBox { lo: nowhere, hi: nowhere } }
+    t.rows[t.start[i].to_u64()] = node_row(b, t.base + t.start[node.escape.to_u64()], if node.count == 0u32 { 0.0f32 } else { 1.0f32 })
+}
+
+@inline priv fn RayPlaces.soil(mut t: RayPlaces, row: u64) { set_bit(mut t.blocks, row / RAY_BLOCK) }
+
+/// Says where an item is and that it shows. `fit` has to follow.
+@inline pub fn RayPlaces.put(mut t: RayPlaces, item: u64, p: RayPlacement) {
+    if !t.shows[item] { t.shows[item] = true; t.shown += 1u64 }
+    t.items[item] = p.bounds
+    let node = t.leaf[item].to_u64()
+    let at = t.start[node].to_u64()
+    t.rows[at + 1u64] = inverse_row(p.world)
+    t.rows[at + 2u64] = p.look_row()
+    t.soil(at + 1u64)
+    t.soil(at + 2u64)
+    set_bit(mut t.marks, node)
+}
+
+/// Nothing meets this item any more. `fit` has to follow.
+@inline pub fn RayPlaces.hide(mut t: RayPlaces, item: u64) {
+    if !t.shows[item] { return }
+    t.shows[item] = false
+    t.shown -= 1u64
+    set_bit(mut t.marks, t.leaf[item].to_u64())
+}
+
+/// Brings the boxes up to date with what `put` and `hide` said, and writes down which rows are new.
+pub fn RayPlaces.fit(mut t: RayPlaces) {
+    // What a node contains comes after it.
+    let w = t.marks.len()
+    while w > 0u64 {
+        w -= 1u64
+        while t.marks[w] != 0u64 {
+            let bit = 63u64 - t.marks[w].leading_zeros()
+            t.marks[w] ^= 1u64 << bit
+            t.renew(w * 64u64 + bit)
+        }
+    }
+    t.tidy()
+    t.fresh.clear()
+    for w in 0u64..t.blocks.len() {
+        while t.blocks[w] != 0u64 {
+            let bit = t.blocks[w].trailing_zeros()
+            t.blocks[w] &= t.blocks[w] - 1u64
+            let from = (w * 64u64 + bit) * RAY_BLOCK
+            let to = std.num.min(from + RAY_BLOCK, t.rows.len())
+            let last = t.fresh.len()
+            // A block between two others goes with them.
+            if last > 0u64 && t.fresh[last - 1u64].to + RAY_BLOCK >= from { t.fresh[last - 1u64].to = to } else { t.fresh.push(RowRange { from, to }) }
+        }
+    }
+}
+
+@inline priv fn RayPlaces.renew(mut t: RayPlaces, i: u64) {
+    let b = t.around(i)
+    let moves = b != t.nodes[i].bounds
+    t.nodes[i].bounds = b
+    let load = t.weigh(i)
+    if !moves && load == t.load[i] { return }
+    t.load[i] = load
+    if moves {
+        t.write(i)
+        t.soil(t.start[i].to_u64())
+    }
+    if t.above[i].to_u64() != i { set_bit(mut t.marks, t.above[i].to_u64()) }
+}
+
+@inline priv fn RayPlaces.excess(t: RayPlaces, i: u64) -> f64 { t.load[i] - t.built[i] }
+
+/// How many leaves the branch under a node has.
+@inline priv fn RayPlaces.leaves(t: RayPlaces, i: u64) -> u64 { (t.nodes[i].escape.to_u64() - i + 1u64) / 2u64 }
+
+/// Builds branches anew while the boxes have much more surface than they could.
+priv fn RayPlaces.tidy(mut t: RayPlaces) {
+    let most = RAY_LOOSE.to_f64()
+    if t.standing > 0u64 && t.load[0u64] > t.built[0u64] * most { t.graft(0u64) }
+    let root = t.standing
+    if root == t.nodes.len() { return }
+    // Those that went to other neighbours for good make every branch larger, however well it is built.
+    if t.built[root] > t.whole * RAY_SPREAD {
+        t.graft(root)
+        t.whole = t.built[root]
+        return
+    }
+    let left = RAY_PATCHES
+    while t.load[root] > t.built[root] * most {
+        // The way down leads to the small branch that has become the worst, unless a node on it has grown
+        // more by itself.
+        let i = root
+        while t.leaves(i) > RAY_PATCH {
+            let one = i + 1u64
+            let other = t.nodes[one].escape.to_u64()
+            let (a, b) = (t.excess(one), t.excess(other))
+            let own = t.excess(i) - a - b
+            if own > std.f64.max(a, b) { break }
+            i = if a >= b { one } else { other }
+        }
+        let n = t.leaves(i)
+        t.graft(i)
+        if n >= left { break }
+        left -= n
+    }
+}
+
+/// Builds the branch under a node anew over the same items.
+priv fn RayPlaces.graft(mut t: RayPlaces, i: u64) {
+    let (load, built) = (t.load[i], t.built[i])
+    let first = t.nodes[i].first.to_u64()
+    t.ids.clear()
+    t.boxes.clear()
+    t.kept.clear()
+    for k in first..first + t.leaves(i) {
+        let item = t.order[k].to_u64()
+        t.ids.push(item.to_u32())
+        t.boxes.push(t.items[item])
+        let at = t.start[t.leaf[item].to_u64()].to_u64()
+        t.kept.push(t.rows[at + 1u64])
+        t.kept.push(t.rows[at + 2u64])
+    }
+    t.grow(i, first)
+    let (more, better) = (t.load[i] - load, t.built[i] - built)
+    let k = i
+    while t.above[k].to_u64() != k {
+        k = t.above[k].to_u64()
+        t.load[k] += more
+        t.built[k] += better
+    }
+}
+
+/// Builds a branch from the node `i` on over `ids`, with their `boxes` and `kept` rows. The first of them comes to
+/// the place `first` of `order`.
+priv fn RayPlaces.grow(mut t: RayPlaces, i: u64, first: u64) {
+    t.bench.build(t.boxes, 1u64)
+    let count = t.bench.nodes.len()
+    let from = t.start[i]
+    let at = from
+    for k in 0u64..t.ids.len() { t.order[first + k] = t.ids[t.bench.order[k].to_u64()] }
+    for k in 0u64..count {
+        let node = t.bench.nodes[k]
+        t.start[i + k] = at
+        at += 1u32
+        if node.count > 0u32 {
+            let own = t.bench.order[node.first.to_u64()].to_u64()
+            t.leaf[t.ids[own].to_u64()] = (i + k).to_u32()
+            t.rows[at.to_u64()] = t.kept[own * 2u64]
+            t.rows[at.to_u64() + 1u64] = t.kept[own * 2u64 + 1u64]
+            at += 2u32
+        }
+        node.first += first.to_u32()
+        node.escape += i.to_u32()
+        t.nodes[i + k] = node
+    }
+    t.measure(i, i + count)
+    for block in from.to_u64() / RAY_BLOCK..(at.to_u64() + RAY_BLOCK - 1u64) / RAY_BLOCK { set_bit(mut t.blocks, block) }
+}
