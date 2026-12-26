@@ -1,0 +1,381 @@
+/// Buildings whose pieces are bodies in the physics of a game. The first test compares with digests of
+/// `main`, the others are its own tests (`wreck/tests.rs`) with the same limits.
+namespace pe_destruction
+
+/// Cubes of `side` metres with walls that make up a tenth of them, as a model that was cut
+priv fn town_blocks(n: [i32; 3], side: f32) -> std.json.Value {
+    let parts = Vec.new<std.json.Value>()
+    let shells = Vec.new<std.json.Value>()
+    let joins = Vec.new<std.json.Value>()
+    let h = side * 0.5f32
+    let middle = [(n[0u64] - 1i32).to_f32() * 0.5f32, (n[2u64] - 1i32).to_f32() * 0.5f32]
+    let steps: [[i32; 3]; 3] = [[1i32, 0i32, 0i32], [0i32, 1i32, 0i32], [0i32, 0i32, 1i32]]
+    for k in 0i32..n[2u64] {
+        for j in 0i32..n[1u64] {
+            for i in 0i32..n[0u64] {
+                let c = [(i.to_f32() - middle[0u64]) * side, (j.to_f32() + 0.5f32) * side, (k.to_f32() - middle[1u64]) * side]
+                let row = Vec.with_capacity<std.json.Value>(8u64)
+                for a in 0u64..3u64 { row.push(wide_number(c[a])) }
+                for _ in 0u64..3u64 { row.push(wide_number(h)) }
+                row.push(wide_number(side * side * side * 0.1f32))
+                row.push(ju32(if j == 0i32 { 1u32 } else { 0u32 }))
+                parts.push(jlist(move row))
+                shells.push(box_shell(c, [h, h, h]))
+                for s in 0u64..3u64 {
+                    let ni = i + steps[s][0u64]
+                    let nj = j + steps[s][1u64]
+                    let nk = k + steps[s][2u64]
+                    if ni >= n[0u64] || nj >= n[1u64] || nk >= n[2u64] { continue }
+                    let join = Vec.with_capacity<std.json.Value>(3u64)
+                    join.push(ji32(i + n[0u64] * (j + n[1u64] * k)))
+                    join.push(ji32(ni + n[0u64] * (nj + n[1u64] * nk)))
+                    join.push(wide_number(side * side * 0.2f32))
+                    joins.push(jlist(move join))
+                }
+            }
+        }
+    }
+    let matter = parse_json_str("[2320,0.75,0.12,0.64]") catch { DestructionError { .. } => jnull() }
+    let mound = Vec.with_capacity<std.json.Value>(5u64)
+    for x in [0.0f32, 0.0f32, 0.0f32, side * 1.5f32, 40.0f32] { mound.push(wide_number(x)) }
+    let mounds = Vec.with_capacity<std.json.Value>(1u64)
+    mounds.push(jlist(move mound))
+    let o = JObj.new()
+    o.put("version", ju32(1u32))
+    o.put("material", jstr("concrete"))
+    o.put("matter", move matter)
+    o.put("fit", jnull())
+    o.put("parts", jlist(move parts))
+    o.put("shells", jlist(move shells))
+    o.put("joins", jlist(move joins))
+    o.put("mounds", jlist(move mounds))
+    o.put("rubble", jf32(0.5f32))
+    o.build()
+}
+
+/// A body of the scene that does not move, on a layer of its own
+priv fn town_wall(half: [f32; 3]) -> world.Body {
+    let b = world.Body.default()
+    b.kind = .Static
+    b.layer = 4u32
+    b.shape = .Box { half_extents: half }
+    b
+}
+
+/// Four by six by four cubes of 4 m: 24 m high. `traits` follow the model in its component.
+priv fn town_tower(traits: str) -> Ruin fails { pe_plugin.PluginError } {
+    let e = ruin_entity("house", [100.0f32, 0.0f32, 50.0f32], "{\"model\":\"house.broken\"${traits}}")
+    e.transform.rotation = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    e.transform.scale = [1.0f32, 1.0f32, 1.0f32]
+    e.body = .Some(town_wall([6.0f32, 12.0f32, 6.0f32]))
+    let project = ruin_project("{}", [move e])
+    let cut = JObj.new()
+    cut.put("breakable", town_blocks([4i32, 6i32, 4i32], 4.0f32))
+    let _ = project.assets.insert("house.broken", ruin_asset(std.json.Value.encode(cut.build())))
+    Ruin.of(project, DRY)?
+}
+
+/// Whole ticks, with the physics between the two halves of the plugin's
+priv fn Ruin.live(mut r: Ruin, ticks: u32) fails { pe_plugin.PluginError } {
+    for _ in 0u32..ticks {
+        let tick = r.state.tick + 1u32
+        r.begin(tick)?
+        if r.physics.step_at(r.ground, -100.0f32, tick) is .Err(why) { fail stopped(why) }
+        r.finish(tick)?
+    }
+}
+
+/// How many entities a blow struck
+priv fn Ruin.blow(mut r: Ruin, target: Option<str>, point: [f32; 3], radius: f32, damage: f32) -> u64 {
+    let blow = Strike { from: point, to: point, radius, damage, impulse: .None, cause: 9u32 }
+    r.state.wrecks.strike(r.state.models, r.poses, r.ground, r.state.tick, target, blow).len()
+}
+
+priv fn Ruin.now(r: Ruin) -> WreckCondition fails { std.NotFound } {
+    let .Some(found) = r.state.wrecks.condition(r.state.models, "house") else { fail std.NotFound {} }
+    found
+}
+
+priv fn Ruin.told(r: Ruin, kind: BreakKind) -> u64 {
+    let n = 0u64
+    for i in 0u64..r.state.wrecks.log.rows.len() { if r.state.wrecks.log.rows[i].kind == kind { n += 1u64 } }
+    n
+}
+
+priv fn fnv_on(h: u64, bytes: [u8]) -> u64 {
+    let out = h
+    for i in 0u64..bytes.len() { out = (out ^ bytes[i].to_u64()).wrapping_mul(0x100_0000_01b3u64) }
+    out
+}
+
+/// FNV-1a over the names, places and speeds of all bodies, as `fall_compare.rs` makes it
+priv fn hash_of_bodies(w: world.Physics) -> str {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    for i in 0u64..w.entries.len() {
+        h = fnv_on(h, std.bytes.of_str(w.entries[i].id))
+        let p = w.entries[i].pose
+        let numbers = Vec.with_capacity<f32>(13u64)
+        for k in 0u64..3u64 { numbers.push(p.translation[k]) }
+        for k in 0u64..4u64 { numbers.push(p.rotation[k]) }
+        for k in 0u64..3u64 { numbers.push(p.velocity[k]) }
+        for k in 0u64..3u64 { numbers.push(p.angular_velocity[k]) }
+        for k in 0u64..numbers.len() {
+            let bits = std.f32.to_bits(numbers[k])
+            h = fnv_on(h, [(bits & 255u32).to_u8(), ((bits >> 8u32) & 255u32).to_u8(), ((bits >> 16u32) & 255u32).to_u8(), (bits >> 24u32).to_u8()])
+        }
+        h = fnv_on(h, [if p.sleeping { 1u8 } else { 0u8 }])
+    }
+    "${u32_hex8((h >> 32u64).to_u32())}${u32_hex8((h & 0xffff_ffffu64).to_u32())}"
+}
+
+/// Bodies, places and state of the plugin in every tenth tick, from `venom-scenes/fall/one.txt`. From tick
+/// 140 on `main` goes another way, because what is left of a building has a body of many solids there and
+/// one mesh here.
+priv const FALL_WITH_BODIES: [(u32, u64, str, str); 13] = [
+    (10u32, 28u64, "bc775b11696eab42", "7a7efd392a7792db"),
+    (20u32, 28u64, "465ae625941d2573", "12e5acfd2580ecb1"),
+    (30u32, 29u64, "ba4194817f536c5e", "dcd5e4a5a8bb52e3"),
+    (40u32, 29u64, "6fcd463d19e95f7d", "f544530835058834"),
+    (50u32, 27u64, "abcfc9d5472cab80", "3ba7f670ea4d8ef8"),
+    (60u32, 28u64, "2faac88917401430", "385a1432d83a0656"),
+    (70u32, 28u64, "d4149eaa303ddaf5", "7bff0ba862f9e64d"),
+    (80u32, 28u64, "38ff380e717b3b1a", "dd2e11fa752473dd"),
+    (90u32, 106u64, "cee70958a96bb16f", "7b7a7cc05021ea2a"),
+    (100u32, 103u64, "d2cb7079f6dc29b5", "9cbd366c2902523d"),
+    (110u32, 103u64, "bf164d3f59a47b0b", "97e1a6a26961ae9a"),
+    (120u32, 103u64, "8043230f0182d20b", "29d014ae661ba4fa"),
+    (130u32, 100u64, "5f6d8139c83bf3f3", "df183a4f038e8f89"),
+]
+
+test "pieces with bodies fall between crates as on main" {
+    let e = ruin_entity("house0", RUIN_PLACE, RUIN_PART)
+    e.body = .Some(town_wall([8.0f32, 13.0f32, 9.0f32]))
+    let r = Ruin.of(ruin_project("{}", [move e]), DRY)?
+    let loose = world.Body.default()
+    loose.shape = .Box { half_extents: [0.6f32, 0.5f32, 0.7f32] }
+    loose.mass = 300.0f32
+    for k in 0u32..24u32 {
+        let angle = k.to_f32() * 0.2618f32
+        let far = 13.0f32 + (k % 3u32).to_f32() * 2.5f32
+        let at = [97.3f32 + pe_math.libm_cos_f32(angle) * far, 0.5f32, 51.9f32 + pe_math.libm_sin_f32(angle) * far]
+        let id = if k < 10u32 { "crate0$k" } else { "crate$k" }
+        assert r.physics.insert(id, loose, at, [0.0f32, 0.0f32, 0.0f32, 1.0f32]) is .Ok(_)
+    }
+    let next = 0u64
+    for tick in 1u32..=130u32 {
+        if tower_blow(tick) is .Some(args) {
+            assert r.tell(tick, "strike", args)? == "{\"accepted\":true,\"code\":0,\"affected\":1,\"effective\":$tick}"
+        }
+        r.live(1u32)?
+        if FALL_WITH_BODIES[next].0 != tick { continue }
+        let (_, bodies, places, state) = FALL_WITH_BODIES[next]
+        // The bodies first: if there are more or fewer, nothing else can be equal
+        assert "$tick ${r.physics.entries.len()}" == "$tick $bodies"
+        assert "$tick places ${hash_of_bodies(r.physics)}" == "$tick places $places"
+        assert "$tick state ${ruin_mark(r.state)}" == "$tick state $state"
+        if tick < 130u32 { next += 1u64 }
+    }
+}
+
+test "a piece flies off, lands and then costs nothing" {
+    let r = town_tower("")?
+    let _ = r.blow(.Some("house"), [100.0f32, 14.0f32, 58.0f32], 2.0f32, 25.0f32)
+    r.live(1u32)?
+    assert r.now()?.broken && r.physics.entries.len() > 1u64
+    // Its own body is what is left of it, on the layer that it had.
+    let (known, at) = r.physics.find_body("house")
+    assert known
+    assert r.physics.entries[at].body.kind is .Static && r.physics.entries[at].body.layer == 4u32
+    assert r.physics.entries[at].body.shape is .Mesh { .. }
+    assert r.physics.piece_owner("house") == .Some("house")
+    let moving = world.PluginServices.pieces_version(r.state, "house", 0.0f32)
+    assert moving != world.PluginServices.pieces_version(r.state, "house", 1.0f32)
+
+    r.live(900u32)?
+    assert r.physics.entries.len() == 1u64
+    assert world.PluginServices.pieces_version(r.state, "house", 0.0f32) == world.PluginServices.pieces_version(r.state, "house", 1.0f32)
+    let .Some(w) = r.state.wrecks.live.get_view("house") else { assert false; return }
+    let .Some(def) = r.state.models.defs.get_view("house") else { assert false; return }
+    // Nothing hangs in the air or sank into the ground.
+    for i in 0u64..w.lies.len() {
+        let part = w.lies[i].part
+        let y = w.lies[i].motion.at(def.table.parts[part.to_u64()].center)[1u64]
+        assert "$part lies at $y: ${y >= 0.5f32 && y < 4.5f32}" == "$part lies at $y: true"
+    }
+    assert r.now()?.standing > 88u64
+    // Rubble in the way takes nothing off a blow to the building.
+    let health = r.now()?.health
+    let _ = r.blow(.Some("house"), [100.0f32, 1.0f32, 58.0f32], 14.0f32, 50.0f32)
+    assert std.f32.abs(r.now()?.health - health + 50.0f32) < 0.05f32
+}
+
+/// The whole ground floor goes: nothing carries the rest.
+priv fn Ruin.lose_ground_floor(mut r: Ruin) {
+    for x in [94.0f32, 98.0f32, 102.0f32, 106.0f32] {
+        for z in [44.0f32, 48.0f32, 52.0f32, 56.0f32] {
+            let _ = r.blow(.Some("house"), [x, 2.0f32, z], 1.0f32, 11.0f32)
+        }
+    }
+}
+
+test "what loses its support falls, and a worn out tower comes down" {
+    let r = town_tower(",\"collapse\":0")?
+    r.lose_ground_floor()
+    assert r.now()?.standing <= 82u64
+    r.live(60u32)?
+    assert r.now()?.standing < 40u64
+
+    let worn = town_tower(",\"collapse\":0.4")?
+    let _ = worn.blow(.Some("house"), [100.0f32, 12.0f32, 50.0f32], 30.0f32, 500.0f32)
+    worn.live(10u32)?
+    assert !worn.now()?.falling
+    let _ = worn.blow(.Some("house"), [100.0f32, 12.0f32, 50.0f32], 30.0f32, 200.0f32)
+    worn.live(4u32)?
+    assert worn.now()?.falling
+    let most = 0u64
+    for _ in 0u32..900u32 {
+        worn.live(1u32)?
+        if worn.physics.entries.len() > most { most = worn.physics.entries.len() }
+    }
+    // Pieces were bodies, and never more of them than the default allows
+    assert most > 10u64 && most <= 161u64
+    let end = worn.now()?
+    assert end.standing == 0u64 && end.moving == 0u64 && end.health == 0.0f32
+    assert worn.told(.Collapse) == 1u64 && worn.told(.Crumble) > 20u64 && worn.told(.Land) > 2u64
+    let .Some(w) = worn.state.wrecks.live.get_view("house") else { assert false; return }
+    let .Some(def) = worn.state.models.defs.get_view("house") else { assert false; return }
+    assert w.heaps[0u64].holds == 1.0f32 && w.heaps[0u64].shows == 1.0f32
+    for i in 0u64..w.lies.len() {
+        let at = w.lies[i].motion.at(def.table.parts[w.lies[i].part.to_u64()].center)
+        assert at[1u64] >= -0.5f32 && at[1u64] < 12.0f32
+        assert std.f32.sqrt(at[0u64] * at[0u64] + at[2u64] * at[2u64]) < 40.0f32
+    }
+}
+
+test "a shot goes through, and a repair takes the bodies away again" {
+    let r = town_tower("")?
+    let blow = Strike { from: [60.0f32, 14.0f32, 52.0f32], to: [140.0f32, 14.0f32, 52.0f32], radius: 1.0f32, damage: 60.0f32, impulse: .None, cause: 2u32 }
+    let _ = r.state.wrecks.strike(r.state.models, r.poses, r.ground, 0u32, .None, blow)
+    assert r.now()?.standing == 92u64
+    r.live(40u32)?
+    assert r.tell(41u32, "repair", r#"{"target":"house"}"#)?.contains("\"affected\":1")
+    assert r.physics.entries.len() == 1u64 && r.physics.entries[0u64].body.shape is .Box { .. }
+    assert world.PluginServices.pieces(r.state, "house", 1.0f32) is .None && r.now()?.health == 1000.0f32
+    r.live(5u32)?
+}
+
+test "a save goes on like the game, and more pieces than bodies still fall" {
+    let a = town_tower("")?
+    let _ = a.blow(.Some("house"), [100.0f32, 6.0f32, 58.0f32], 8.0f32, 420.0f32)
+    a.live(25u32)?
+    let save = pe_plugin.PluginState.snapshot(a.state)
+    assert save[4u64] == 3u8
+    let b = town_tower("")?
+    pe_plugin.PluginState.restore(mut b.state, save.view_of())?
+    assert pe_plugin.PluginState.snapshot(b.state) == save
+    b.physics = a.physics.clone_physics()
+    a.live(120u32)?
+    b.live(120u32)?
+    assert pe_plugin.PluginState.snapshot(a.state) == pe_plugin.PluginState.snapshot(b.state)
+    // Without its bodies it makes them anew.
+    let empty = town_tower("")?
+    b.physics = empty.physics.clone_physics()
+    b.live(2u32)?
+
+    // A few bodies for a whole tower: the rest falls by itself, and it ends all the same.
+    let few = town_tower("")?
+    few.state.config.loose_bodies = 3u32
+    assert few.tell(1u32, "collapse", r#"{"target":"house"}"#)?.contains("\"affected\":1")
+    for _ in 0u32..900u32 {
+        few.live(1u32)?
+        assert few.physics.entries.len() <= 4u64
+    }
+    assert few.now()?.moving == 0u64 && few.now()?.standing == 0u64
+}
+
+priv fn ramming_body(half: [f32; 3], mass: f32, speed: f32) -> world.Body {
+    let b = world.Body.default()
+    b.shape = .Box { half_extents: half }
+    b.mass = mass
+    b.velocity = [0.0f32, 0.0f32, speed]
+    b
+}
+
+test "a truck that rams a building breaks it, and a gentle bump does not" {
+    let level = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let gentle = town_tower("")?
+    assert gentle.physics.insert("crate", ramming_body([0.5f32, 0.5f32, 0.5f32], 50.0f32, -0.8f32), [100.0f32, 2.0f32, 57.1f32], level) is .Ok(_)
+    gentle.live(20u32)?
+    assert !gentle.now()?.broken && gentle.now()?.health == 1000.0f32
+
+    let truck = ramming_body([1.5f32, 1.2f32, 2.5f32], 4000.0f32, -22.0f32)
+    let rammed = town_tower("")?
+    assert rammed.physics.insert("truck", truck, [100.0f32, 4.0f32, 59.0f32], level) is .Ok(_)
+    rammed.live(25u32)?
+    assert rammed.now()?.broken && rammed.now()?.standing < 96u64 && rammed.now()?.health < 1000.0f32
+
+    let immune = town_tower(",\"impactDamage\":false")?
+    assert immune.physics.insert("truck", truck, [100.0f32, 4.0f32, 59.0f32], level) is .Ok(_)
+    immune.live(25u32)?
+    assert !immune.now()?.broken && immune.now()?.health == 1000.0f32
+}
+
+test "several pieces that fall together keep the openings between them" {
+    let r = town_tower(",\"collapse\":0")?
+    r.lose_ground_floor()
+    r.live(4u32)?
+    let .Some(w) = r.state.wrecks.live.get_view("house") else { assert false; return }
+    let seen = false
+    for i in 0u64..w.groups.len() {
+        let g = w.groups[i]
+        if g.parts.len() < 2u64 || g.parts.len() > 128u64 || !g.solid { continue }
+        let (known, at) = r.physics.find_body(g.body("house"))
+        assert known
+        if r.physics.entries[at].body.shape is .Compound { .. } { seen = true }
+    }
+    assert seen
+}
+
+test "pieces that overlap get one hull around all of them" {
+    // Side by side they keep their own shapes. Pushed into each other by more than what each shrinks by,
+    // the physics would refuse them, and a game must not stop for that.
+    let table = WreckTable.read(town_blocks([2i32, 1i32, 1i32], 4.0f32), pe_math.Mat4.identity())?
+    let traits = BreakableComponent.from_json(parse_json_str(RUIN_PART)?)?
+    let def = WreckDef { table: move table, traits: move traits, body: .None, seed: 1u32 }
+    let still = Motion.still()
+    let both = LumpGroup {
+        id: 1u32, parts: [0u32, 1u32], pivot: [0.0f32, 2.0f32, 0.0f32], at: still, was: still, mark: still
+        speed: [0.0f32, 0.0f32, 0.0f32], spin: [0.0f32, 0.0f32, 0.0f32]
+        solid: false, free: false, thrown: false, submerged: false, age: 0u32, quiet: 0u32
+    }
+    assert wreck_lump_shape(def, both) is .Compound { .. }
+    for i in 0u64..def.table.parts[1u64].points.len() { def.table.parts[1u64].points[i][0u64] -= 1.0f32 }
+    def.table.parts[1u64].center[0u64] -= 1.0f32
+    let .Convex { vertices, triangles: _ } = wreck_lump_shape(def, both) else { assert false; return }
+    // From -4 to 3 m, and as high and deep as before
+    let low = 0.0f32
+    let high = 0.0f32
+    for i in 0u64..vertices.len() {
+        low = pe_math.f32_min(low, vertices[i][0u64])
+        high = pe_math.f32_max(high, vertices[i][0u64])
+    }
+    assert std.f32.abs(low + 4.0f32) < 1.0e-5f32 && std.f32.abs(high - 3.0f32) < 1.0e-5f32
+}
+
+test "a game that says nothing about loose bodies starts, and its pieces are bodies" {
+    let quiet = RUIN_GAME.replace(",\"pluginConfigs\":{\"destruction\":{\"looseBodies\":0}}", "")
+    assert quiet.len() < RUIN_GAME.len()
+    let .Ok(run) = world.Run.start_with(written_game(quiet), "", world.StillModule.new(), OneRuin.new(), 7u32) else { assert false; return }
+    let most = 0u64
+    let marks = Vec.new<str>()
+    for tick in 1u32..=150u32 {
+        if tower_blow(tick) is .Some(args) { assert run.state.play.wish_plugin("world", "blow", "destruction", "strike", args) is .Ok(_) }
+        assert run.step() is .Ok(_)
+        let bodies = run.state.play.physics.entries.len()
+        if bodies > most { most = bodies }
+        marks.push(run.digest())
+    }
+    assert most > 20u64
+    // Back to a tick from which nothing more is struck: bodies and pieces go the same way again.
+    for tick in [130u32, 150u32] { assert run.seek(tick) == .Ok(marks[tick.to_u64() - 1u64].clone()) }
+}

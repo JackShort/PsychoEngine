@@ -78,35 +78,45 @@ struct Ruin {
     others: Flood
 }
 
-priv fn Ruin.of(project: world.Project, others: Flood) -> Ruin fails { pe_plugin.PluginError } {
+fn Ruin.of(project: world.Project, others: Flood) -> Ruin fails { pe_plugin.PluginError } {
     let ground = world.Terrain.flat(0.0f32)
     let plugin: Sim<Flood> = Sim {}
     let settings = project.game.plugin_configs.get_cloned("destruction") ?? "null"
     let poses = world.Poses.new()
+    let physics = world.Physics.default()
     for i in 0u64..project.scene.entities.len() {
         let e = project.scene.entities[i]
         let t = e.transform
+        if e.body is .Some(own) {
+            if physics.insert(e.id, own, t.translation, t.rotation) is .Err(why) { fail stopped(why) }
+        }
         poses.set(e.id, world.ActorPose.new(world.Presentation { translation: t.translation, rotation: t.rotation, scale: t.scale }))
     }
     let state = world.WorldPlugin.start(plugin, project, settings, 7u32, ground)?
-    Ruin { state: move state, physics: world.Physics.default(), poses: move poses, ground, others }
+    Ruin { state: move state, physics: move physics, poses: move poses, ground, others }
 }
 
-priv fn Ruin.tell(mut r: Ruin, tick: u32, method: str, args: str) -> str fails { pe_plugin.PluginError } {
+fn Ruin.tell(mut r: Ruin, tick: u32, method: str, args: str) -> str fails { pe_plugin.PluginError } {
     let plugin: Sim<Flood> = Sim {}
     let at = world.PluginTick.at(tick, 7u32, 0.0f32)
     world.WorldPlugin.command(plugin, mut r.state, method, args, at, r.ground, r.others, mut r.physics, mut r.poses)?
 }
 
-priv fn Ruin.ask(r: Ruin, method: str, args: str) -> str fails { pe_plugin.PluginError } {
+fn Ruin.ask(r: Ruin, method: str, args: str) -> str fails { pe_plugin.PluginError } {
     let plugin: Sim<Flood> = Sim {}
     let at = world.PluginTick.at(r.state.tick, 7u32, 0.0f32)
     world.WorldPlugin.query(plugin, r.state, method, args, at, r.ground, r.others, r.physics, r.poses)?
 }
 
-/// One tick as a run goes through it: with a copy of the state that gets the tables from the last one.
-/// The physics itself does not step, as in the runs of `main` that gave the digests.
-priv fn Ruin.pass(mut r: Ruin, tick: u32) fails { pe_plugin.PluginError } {
+/// One tick, in which the physics itself does not step, as in the runs of `main` without bodies
+fn Ruin.pass(mut r: Ruin, tick: u32) fails { pe_plugin.PluginError } {
+    r.begin(tick)?
+    r.finish(tick)?
+}
+
+/// What comes before the physics, as a run does it: with a copy of the state that gets the tables from
+/// the last one
+fn Ruin.begin(mut r: Ruin, tick: u32) fails { pe_plugin.PluginError } {
     let .Some(next) = world.PluginServices.without_tables(r.state) else { fail stopped("no copy") }
     if !next.models.defs.is_empty() { fail stopped("the tables were copied") }
     world.PluginServices.take_tables(mut next, mut r.state)
@@ -114,6 +124,12 @@ priv fn Ruin.pass(mut r: Ruin, tick: u32) fails { pe_plugin.PluginError } {
     let plugin: Sim<Flood> = Sim {}
     let at = world.PluginTick.at(tick, 7u32, 0.0f32)
     world.WorldPlugin.pre_physics(plugin, mut r.state, at, r.ground, r.others, mut r.physics, mut r.poses)?
+}
+
+/// What comes after the physics
+fn Ruin.finish(mut r: Ruin, tick: u32) fails { pe_plugin.PluginError } {
+    let plugin: Sim<Flood> = Sim {}
+    let at = world.PluginTick.at(tick, 7u32, 0.0f32)
     world.WorldPlugin.post_physics(plugin, mut r.state, at, r.ground, r.others, mut r.physics, mut r.poses)?
 }
 
@@ -333,8 +349,7 @@ test "what is wrong with a breakable entity is said in the words of main" {
 
 test "what this version cannot play yet is an issue with its place" {
     let with_settings = |settings: str| -> str { ruin_issues(ruin_project(settings, [ruin_entity("h", RUIN_PLACE, RUIN_PART)])) }
-    let bodies = "game.pluginConfigs.destruction.looseBodies: this version cannot give loose pieces a body yet. With 0 they fall without one\n"
-    assert with_settings("{}") == bodies && with_settings("true") == bodies
+    assert with_settings("{}") == "" && with_settings("null") == ""
     assert with_settings(r#"{"looseBodies":0,"assemblies":[{"id":"gate"}]}"#)
         == "game.pluginConfigs.destruction.assemblies: this version cannot play assemblies yet\n"
     assert with_settings(r#"{"looseBodies":0,"defaultWind":9}"#) == "game.pluginConfigs.destruction: destruction.defaultWind must be within [0, 4]\n"
@@ -463,8 +478,11 @@ priv const RUIN_SCENE: str = r#"{"schema":1,"scene":"main","entities":[{"id":"ca
 {"id":"house0","name":"house","components":{"Transform":{"translation":[97.3,0,51.9],"rotation":[0,0.28,0,0.96],"scale":[1.07,0.94,1.13]},"Visual":{"kind":"model","asset":"house","parts":[{"kind":"model","asset":"house.broken"}]},"PluginData":{"destruction.Breakable":{"model":"house.broken","collapse":0.35}}}}]}"#
 
 /// The same tower as `one_ruin`, read from the files of a game
-priv fn written_ruin() -> world.Project needs { std.test.Asserts } {
-    let texts = world.ProjectTexts.new(RUIN_GAME)
+priv fn written_ruin() -> world.Project needs { std.test.Asserts } { written_game(RUIN_GAME) }
+
+/// The tower in a game with these settings
+priv fn written_game(game: str) -> world.Project needs { std.test.Asserts } {
+    let texts = world.ProjectTexts.new(game)
     let _ = texts.scenes.insert("main", RUIN_SCENE.clone())
     let _ = texts.scripts.insert("game", "")
     let cut = JObj.new()
