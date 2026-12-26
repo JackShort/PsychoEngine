@@ -367,6 +367,30 @@ fn external(work: &Path, spec: &ClipSpec<'_>, watch: Watch) -> Result<Value> {
     }))
 }
 
+/// Whether an earlier movie can make way for a new one. On Windows a player that
+/// shows it mostly keeps it from that, which nobody should hear only after a long
+/// encoding.
+fn replaceable(dest: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE: u32 = 0x0001_0000;
+        match fs::OpenOptions::new().access_mode(DELETE).open(dest) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| kept(dest)),
+            _ => {}
+        }
+    }
+    let _ = dest;
+    Ok(())
+}
+
+fn kept(dest: &Path) -> String {
+    format!(
+        "{} cannot be replaced. If another program shows it, close it there and encode again. Masters are intact",
+        dest.display()
+    )
+}
+
 /// `watch` is called twice a second while an encoder runs. An error from it
 /// stops the encoder.
 pub fn encode_clip(
@@ -394,6 +418,7 @@ pub fn encode_clip(
     }
     let [p, q] = spec.fps;
     ensure!(p > 0 && q > 0, "invalid video frame rate");
+    replaceable(dest)?;
     let default = if fmt == "webm" {
         "webcodecs"
     } else if cfg!(target_os = "macos") && std::env::var_os("ENGINE_FFMPEG").is_none() {
@@ -520,8 +545,34 @@ pub fn encode_clip(
         "missing delivery output"
     );
     active()?;
-    fs::rename(src, dest)?;
+    fs::rename(src, dest).with_context(|| kept(dest))?;
     report["fps"] = json!(spec.fps);
     report["verified"] = json!(true);
     Ok(report)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn a_movie_that_another_program_shows_is_named_before_the_work() {
+        let dir = std::env::temp_dir().join(format!("pe-clip-kept-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let movie = dir.join("delivery.mp4");
+        replaceable(&movie).unwrap();
+        fs::write(&movie, "movie").unwrap();
+        replaceable(&movie).unwrap();
+        // Others may read it, or do anything with it.
+        for (share, free) in [(1, false), (7, true)] {
+            let shown = fs::OpenOptions::new().read(true).share_mode(share).open(&movie).unwrap();
+            let answer = replaceable(&movie).map_err(|e| format!("{e:#}"));
+            assert_eq!(answer.is_ok(), free, "{answer:?}");
+            assert!(answer.err().is_none_or(|e| e.contains("delivery.mp4") && e.contains("another program")));
+            drop(shown);
+        }
+        assert_eq!(fs::read(&movie).unwrap(), b"movie");
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
