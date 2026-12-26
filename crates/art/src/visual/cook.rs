@@ -1,4 +1,5 @@
 use super::*;
+use crate::scene::foundation;
 use std::collections::{BTreeMap, BTreeSet};
 use world::{Project, Visual};
 
@@ -127,6 +128,13 @@ impl Cook<'_> {
         {
             return Err("visual geometry or animation budget exceeded".into());
         }
+        // Lit copies share one table of coordinates, so they stay together.
+        let large = clusters && !own && foundation::weight(&data.stream) >= foundation::LARGE;
+        if large {
+            foundation::pad(self.base);
+        }
+        let ends = |s: &Stream| [s.vertices.len(), s.indices.len(), s.keys.len(), s.packed.len(), s.deltas.len(), 0].map(|n| n as u32);
+        let from = ends(self.base);
         data.model.vertex_base = if own { 0 } else { self.base.vertices.len() as u32 };
         data.model.vertex_count = data.stream.vertices.len() as u32;
         data.model.detail_vertex_count = data.detail.vertices.len() as u32;
@@ -175,6 +183,10 @@ impl Cook<'_> {
         self.base.vertices.extend(data.stream.vertices);
         self.base.deltas.extend(data.stream.deltas);
         let slot = self.catalog.models.len() as u32;
+        if large {
+            foundation::pad(self.base);
+            self.catalog.shares.push(foundation::Share { slot, from, to: ends(self.base) });
+        }
         self.catalog.models.push(data.model);
         self.known.insert(key, slot);
         Ok(slot)

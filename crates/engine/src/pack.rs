@@ -445,7 +445,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
        if entry.is_file(){ensure!(sha(&fs::read(&entry)?)==old["entry"]["sha256"],"index.html changed outside the build, export to a fresh path")}
    }
    let mut catalog=BTreeMap::new();let mut initial_bytes=0;let mut deferred_bytes=0;let mut savings=0;let mut direct_savings=0;let mut compressed_only_files=0u64;
-   let startup=|name:&str|name!=NOTICES&&name!="background.sky"&&!(planar&&(name=="scenery.json"||name=="world.sky"||name.starts_with("scenery/")||name.starts_with("materials/")))&&(!name.starts_with("scenery/")||name=="scenery/foundation.mesh")&&(!name.starts_with("materials/")||name=="materials/coarse.mat")&&!name.starts_with("audio/")&&!name.starts_with("levels/")&&!name.starts_with("stream/");
+   let startup=|name:&str|name!=NOTICES&&name!="background.sky"&&!(planar&&(name=="scenery.json"||name=="world.sky"||name.starts_with("scenery/")||name.starts_with("materials/")))&&(!name.starts_with("scenery/")||name.starts_with("scenery/foundation"))&&(!name.starts_with("materials/")||name=="materials/coarse.mat")&&!name.starts_with("audio/")&&!name.starts_with("levels/")&&!name.starts_with("stream/");
    let adopted=reuse.adopt(dest,&folder,&list,startup)?;
    // What the earlier build has and could not lend is tried once more, one by one.
    // The rest is made on all threads and reaches the drive together.
@@ -660,6 +660,11 @@ fn verify_layout(dest:&Path, hosted:Option<ExportOptions>, copies:bool, checked:
    }
    for required in ["main.mjs","runtime.mjs","player.js","player_bg.wasm","world.json","orders.psbc","scenery.json","scenery/foundation.mesh"]{
       ensure!(entries.contains_key(required),"build is missing {required}")
+   }
+   let scenery=read_logical(&local(dest,&folder)?,"scenery.json",entries.get("scenery.json"))?;
+   for part in art::scene::Manifest::parts(&scenery).unwrap_or_default(){
+      let file=format!("scenery/{}.mesh",part.name);
+      ensure!(entries.contains_key(&file),"build is missing {file} with the geometry of {}",part.models.join(", "));
    }
    if entries.values().any(|item|item["brotli"]["only"]==1){
       ensure!(entries.contains_key("transfer.mjs"),"compressed-only export requires transfer.mjs");
@@ -1261,8 +1266,9 @@ mod tests {
             ("player_bg.wasm", &wasm_bytes, true),
             ("world.json", br#"{"game":{},"scene":{"entities":[]}}"#, true),
             ("orders.psbc", b"psbc", true),
-            ("scenery.json", br#"{"pages":[],"materials":[],"actors":[]}"#, true),
+            ("scenery.json", br#"{"pages":[{"parts":[{"name":"foundation-aa","bytes":100000,"models":["tower"],"at":[]}]}],"materials":[],"actors":[]}"#, true),
             ("scenery/foundation.mesh", &small_mesh, true),
+            ("scenery/foundation-aa.mesh", &big_mesh[..100_000], true),
             ("scenery/bunker.mesh", &big_mesh, false),
             (NOTICES, b"Third-party notices\n", false),
         ];
@@ -1329,6 +1335,10 @@ mod tests {
         fs::create_dir_all(&app)?;
         export_native(&desktop, &app, &player, &NativeOptions::default())?;
         assert_eq!(fs::read(app.join("content/scenery/bunker.mesh"))?, big_mesh);
+        let mut without = native.clone();
+        without["files"].as_object_mut().unwrap().remove("scenery/foundation-aa.mesh");
+        let error = seal(&without).unwrap_err().to_string();
+        assert!(error.contains("scenery/foundation-aa.mesh") && error.contains("tower"), "{error}");
         // A build for browsers can't leave them out, and a changed file is found.
         native["target"] = json!("any");
         assert!(seal(&native).unwrap_err().to_string().contains("gzip digest"));
@@ -1340,14 +1350,15 @@ mod tests {
         fs::create_dir_all(&broken)?;
         assert!(export_native(&desktop, &broken, &player, &NativeOptions::default()).unwrap_err().to_string().contains("differs from the build"));
 
-        // 1. Threshold mode: only the deferred 120 KiB bunker mesh exceeds 60 KiB.
+        // 1. Threshold mode: only the deferred 120 KiB bunker mesh and the 100 KiB of the tower exceed 60 KiB.
         fs::create_dir_all(&capped)?;
         let (capped_proof, converted) = copy_export_with_options(
             &full,
             &capped,
             ExportOptions { compressed_only: false, max_file_bytes: Some(60_000), ..Default::default() },
         )?;
-        assert_eq!(converted, 1);
+        assert_eq!(converted, 2);
+        assert!(capped.join(format!("{folder}/scenery/foundation-aa.mesh.br")).is_file());
         assert_eq!(capped_proof["build"], build);
         let capped_manifest: Value = crate::project::json_file(capped.join("manifest.json"))?;
         let bunker = &capped_manifest["files"]["scenery/bunker.mesh"];
@@ -1377,8 +1388,8 @@ mod tests {
             &all_compressed,
             ExportOptions { compressed_only: true, max_file_bytes: None, ..Default::default() },
         )?;
-        assert_eq!(all_converted, 3);
-        for key in ["player_bg.wasm", "scenery/foundation.mesh", "scenery/bunker.mesh"] {
+        assert_eq!(all_converted, 4);
+        for key in ["player_bg.wasm", "scenery/foundation.mesh", "scenery/foundation-aa.mesh", "scenery/bunker.mesh"] {
             assert!(!all_compressed.join(format!("{folder}/{key}")).exists());
             assert!(all_compressed.join(format!("{folder}/{key}.br")).is_file());
         }
@@ -1397,7 +1408,7 @@ mod tests {
         assert_eq!(verify_originals(&all_compressed)?["manifestSha256"], sha(&fs::read(all_compressed.join("manifest.json"))?));
         let report = hosted()?;
         assert_eq!(report["hosted"]["omittedGzip"], omitted);
-        assert_eq!(report["hosted"]["compressedOnlyFiles"], 3);
+        assert_eq!(report["hosted"]["compressedOnlyFiles"], 4);
         assert_eq!(report["hosted"]["verifiedFiles"], copies.len());
         assert!(verify_hosted(&all_compressed,ExportOptions{compressed_only:false,max_file_bytes:Some(1024),..Default::default()}).is_err());
         let sidecar=all_compressed.join("index.html.gz");

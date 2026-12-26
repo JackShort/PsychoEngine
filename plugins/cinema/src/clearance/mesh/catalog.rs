@@ -16,7 +16,7 @@ fn pages(dir: &Path, scene: &Manifest) -> Result<Pages> {
     let total = scene
         .pages
         .iter()
-        .map(|p| p.bytes)
+        .map(|p| p.size())
         .fold(0usize, usize::saturating_add);
     ensure!(
         total <= MAX_PAGES,
@@ -26,8 +26,8 @@ fn pages(dir: &Path, scene: &Manifest) -> Result<Pages> {
     // Baked light has a page as well, and nothing in it to collide with.
     let light = scene.visuals.light.as_ref().map(|l| l.page);
     for page in scene.pages.iter().filter(|p| Some(p.id) != light) {
-        let name = project::local(dir, &format!("scenery/{}.mesh", page.name))?;
-        let data = Geometry::decode_for(page, &fs::read(name)?, true).map_err(anyhow::Error::msg)?;
+        let bytes = page.read(|name| anyhow::Ok(fs::read(project::local(dir, &format!("scenery/{name}.mesh"))?)?))?;
+        let data = Geometry::decode_for(page, &bytes, true).map_err(anyhow::Error::msg)?;
         if page.id == 0 {
             scene
                 .visuals
@@ -305,7 +305,7 @@ impl Survey {
             *reasons.entry(*reason).or_insert(0_usize) += 1;
         }
         result.summary = json!({"source":"sealed finest authored triangles","pages":data.len(),
-            "sealedBytes":scene.pages.iter().map(|s|s.bytes).sum::<usize>(),
+            "sealedBytes":scene.pages.iter().map(|s|s.size()).sum::<usize>(),
             "instances":result.placements.len(),"entities":indexed.len(),"uniqueMeshes":result.trees.len(),
             "closedMeshes":result.trees.iter().filter(|m|m.solid()).count(),
             "uniqueTriangles":result.trees.iter().map(|m|m.len()).sum::<usize>(),

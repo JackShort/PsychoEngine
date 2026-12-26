@@ -2056,10 +2056,9 @@ impl Runtime {
         let (scenery_text, base) = if planar {
             (r#"{"materials":[],"pages":[]}"#.to_string(), vec![])
         } else {
-            (
-                bundle.text("scenery.json")?,
-                bundle.read("scenery/foundation.mesh")?,
-            )
+            let text = bundle.text("scenery.json")?;
+            let base = crate::bundle::foundation(&parse(&text), "", |name| bundle.read(name))?;
+            (text, base)
         };
         let coarse = optional("materials/coarse.mat")?;
         let sky = optional("world.sky")?;
@@ -4033,7 +4032,7 @@ impl Runtime {
         }
         let scenery_text = target.text("scenery.json")?;
         let next_scenery = parse(&scenery_text);
-        let base = target.read("scenery/foundation.mesh")?;
+        let base = crate::bundle::foundation(&next_scenery, "", |name| target.read(name))?;
         let coarse = if target.has("materials/coarse.mat") {
             Some(target.read("materials/coarse.mat")?)
         } else {
@@ -4106,7 +4105,7 @@ impl Runtime {
         let world_text = target.text("world.json")?;
         let scenery_text = target.text("scenery.json")?;
         let next_scenery = parse(&scenery_text);
-        let base = target.read("scenery/foundation.mesh")?;
+        let base = crate::bundle::foundation(&next_scenery, "", |name| target.read(name))?;
         let coarse = if target.has("materials/coarse.mat") {
             Some(target.read("materials/coarse.mat")?)
         } else {

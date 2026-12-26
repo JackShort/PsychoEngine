@@ -187,7 +187,7 @@ function installLevels(compact){
     if(!stream){
       const prefix=scenes[id],raw=await fetchItem(prefix+'scenery.json',true),graph=JSON.parse(raw)
       const materials=graph.materials??[],none=new Uint8Array()
-      const prepared=await r.prepareLevel(g,id,raw,await fetchItem(prefix+'scenery/foundation.mesh'),
+      const prepared=await r.prepareLevel(g,id,raw,await fetchFoundation(prefix,graph.pages),
         materials.length?await fetchItem(prefix+'materials/coarse.mat'):none,
         JSON.parse(g.levelHeader()).environment.sky?.asset?await fetchItem(prefix+'world.sky'):none)
       shownLevel=null

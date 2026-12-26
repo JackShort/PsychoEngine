@@ -246,7 +246,9 @@ fn attach_build(&mut self,db:&Db,p:&Project,id:&str)->Result<()>{
                 let prefix=crate::levels::prefix(config,name);
                 let key=&format!("level:{name}");
                 self.edge(&c(&format!("{prefix}scenery.json")),key,"level resident scene");
-                self.edge(&c(&format!("{prefix}scenery/foundation.mesh")),key,"level resident geometry");
+                for file in files.keys().filter_map(|k|k.strip_prefix(&prefix)).filter(|k|k.starts_with("scenery/foundation")){
+                    self.edge(&c(&format!("{prefix}{file}")),key,"level resident geometry");
+                }
                 self.attach_scene(&dir,&active,id,&prefix,files)?;
             }
         }else{
@@ -279,7 +281,9 @@ fn attach_build(&mut self,db:&Db,p:&Project,id:&str)->Result<()>{
             let name=model.text("source")?;
             if !p.assets.contains_key(name){continue}
             let key=asset(name);
-            self.edge(base,&key,"resident model geometry");
+            let own=members(&s["pages"]).flat_map(|pg|members(&pg["parts"])).find(|part|members(&part["models"]).any(|m|m==name));
+            let own=own.and_then(|part|part["name"].as_str()).map(|file|c(&format!("scenery/{file}.mesh")));
+            self.edge(own.as_ref().unwrap_or(base),&key,"resident model geometry");
             self.edge(&c("scenery.json"),&key,"skeleton, bounds and material bindings");
             if let Some(pg)=members(&s["pages"]).find(|pg|pg["id"]==model["detail"]["page"]){
                 let path=format!("scenery/{}.mesh",pg.text("name")?);

@@ -342,7 +342,9 @@ pub(crate) fn cook_scope_with(p:&Project,level:Option<&str>,looks:Option<&world:
     }
     crate::surfaces::bake_with_models(root,p,&mut cooked.index,dir,visuals.materials)?;
     let mut pages=cooked.index.pages.iter().zip(std::mem::take(&mut cooked.pages))
-        .map(|(meta,geom)|(dir.join(format!("scenery/{}.mesh",meta.name)),geom)).collect::<Vec<_>>();
+        .map(|(meta,geom)|(&meta.name,geom))
+        .chain(cooked.index.pages[0].parts.iter().map(|part|&part.name).zip(std::mem::take(&mut cooked.parts)))
+        .map(|(name,geom)|(dir.join(format!("scenery/{name}.mesh")),geom)).collect::<Vec<_>>();
     one_each(&mut pages);
     if let Some(kept)=kept{kept.keep(&mut pages)?;}
     fresh(&pages)?;

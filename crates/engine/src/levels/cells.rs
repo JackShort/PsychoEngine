@@ -183,10 +183,12 @@ pub(super) fn index(
             &file,
             entries.and_then(|map| map.get(&file)),
         )?)?;
-        let mut foundation = vec![file, format!("{folder}scenery/foundation.mesh")];
+        let resident = index.foundation().collect::<Vec<_>>();
+        let mut foundation = vec![file];
+        foundation.extend(resident.iter().map(|page| format!("{folder}scenery/{page}.mesh")));
         let mut detail = vec![];
         for page in index.page_names() {
-            if page != "foundation" {
+            if !resident.contains(&page) {
                 detail.push(format!("{folder}scenery/{page}.mesh"));
             }
         }

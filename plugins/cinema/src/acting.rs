@@ -193,11 +193,9 @@ pub(super) fn foundation(
         .iter()
         .find(|p| p.id == 0)
         .context("missing foundation geometry")?;
-    let file = project::local(
-        meta.parent().context("missing scene folder")?,
-        "scenery/foundation.mesh",
-    )?;
-    let data = art::scene::Geometry::decode_for(page, &fs::read(file)?, true).map_err(anyhow::Error::msg)?;
+    let folder = meta.parent().context("missing scene folder")?;
+    let bytes = page.read(|name| anyhow::Ok(fs::read(project::local(folder, &format!("scenery/{name}.mesh"))?)?))?;
+    let data = art::scene::Geometry::decode_for(page, &bytes, true).map_err(anyhow::Error::msg)?;
     scene
         .visuals
         .validate_for(&data.visuals, true)

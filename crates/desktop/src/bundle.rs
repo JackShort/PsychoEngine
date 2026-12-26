@@ -20,6 +20,20 @@ pub fn page_file(scenery: &Value, prefix: &str, id: u32) -> Option<String> {
     Some(format!("{prefix}scenery/{}.mesh", pages[i]["name"].as_str()?))
 }
 
+/// The files of a foundation, one after the other as the renderer takes them. Each large model has one
+/// of its own.
+pub fn foundation(scenery: &Value, prefix: &str, read: impl Fn(&str) -> Res<Vec<u8>>) -> Res<Vec<u8>> {
+    let mut out = read(&format!("{prefix}scenery/foundation.mesh"))?;
+    let parts = scenery["pages"][0]["parts"].as_array().map_or(&[][..], |parts| parts);
+    out.reserve_exact(parts.iter().filter_map(|part| part["bytes"].as_u64()).sum::<u64>().min(1 << 32) as usize);
+    for part in parts {
+        let name = part["name"].as_str().ok_or("Invalid list of geometry")?;
+        let file = read(&format!("{prefix}scenery/{name}.mesh"));
+        out.append(&mut file.map_err(|e| format!("Geometry of {} • {e}", part["models"][0].as_str().unwrap_or("a model")))?);
+    }
+    Ok(out)
+}
+
 #[derive(Clone)]
 struct Packed {
     bytes: u64,
@@ -282,6 +296,21 @@ fn shown(path: &Path) -> String {
 
 #[cfg(test)]
 mod page_tests {
+    #[test]
+    fn a_foundation_is_read_from_all_its_files() {
+        let scenery = serde_json::json!({"pages": [{"name": "foundation", "parts": [
+            {"name": "foundation-aa", "bytes": 2, "models": ["office"]}, {"name": "foundation-bb", "bytes": 1, "models": ["tower"]}]}]});
+        let read = |name: &str| match name {
+            "cave/scenery/foundation.mesh" => Ok(b"base".to_vec()),
+            "cave/scenery/foundation-aa.mesh" => Ok(b"aa".to_vec()),
+            "cave/scenery/foundation-bb.mesh" => Ok(b"b".to_vec()),
+            _ => Err(format!("Missing file in this build • {name}")),
+        };
+        assert_eq!(super::foundation(&scenery, "cave/", read).unwrap(), b"baseaab");
+        assert_eq!(super::foundation(&serde_json::json!({}), "cave/", read).unwrap(), b"base");
+        let error = super::foundation(&scenery, "cave/", |name| if name.contains("-bb") { Err("changed".into()) } else { read(name) });
+        assert_eq!(error.unwrap_err(), "Geometry of tower • changed");
+    }
     #[test]
     fn a_page_is_found_by_its_id() {
         let scenery = serde_json::json!({"pages": [{"id": 0, "name": "foundation"}, {"id": 6, "name": "imports"},

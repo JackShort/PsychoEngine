@@ -120,6 +120,15 @@ export function installModelHooks(){
     if(bytes.byteLength!==file.bytes||hash!==file.sha256)throw Error('Replacement checksum mismatch '+name)
     return new Uint8Array(bytes)
   }
+  const readBase=async candidate=>{
+    const names=Object.keys(candidate.files).filter(name=>name.startsWith('scenery/foundation-')).sort()
+    // Each large model has a file named by its contents. The game holds those that did not change.
+    const [first]=scenery?.pages??[],have=new Map()
+    let at=first?.bytes
+    for(const {name,bytes} of first?.parts??[]){have.set('scenery/'+name+'.mesh',base.slice(at,at+bytes));at+=bytes}
+    const files=await Promise.all([read(candidate,'scenery/foundation.mesh'),...names.map(name=>have.get(name)??read(candidate,name))])
+    return names.length?new Uint8Array(await new Blob(files).arrayBuffer()):files[0]
+  }
   asset=function(name,module=false,signal){
     if(active&&!module&&(name.startsWith('materials/')||name.startsWith('scenery/')))return read(active,name,signal)
     return original(name,module,signal)
@@ -146,7 +155,7 @@ export function installModelHooks(){
     // Load and hash while the old model is still being drawn. The boundary
     // operation below is serialized with reset, seek, quality and draw calls.
     const [meta,foundation,maps]=await Promise.all([
-      read(candidate,'scenery.json'),read(candidate,'scenery/foundation.mesh'),
+      read(candidate,'scenery.json'),readBase(candidate),
       candidate.files['materials/coarse.mat']?read(candidate,'materials/coarse.mat'):null
     ])
     const description=text(meta)
@@ -192,7 +201,7 @@ export function installModelHooks(){
     const [worldBytes,metaBytes,foundation,maps,skyBytes]=await Promise.all([
       read(candidate,'world.json'),
       read(candidate,'scenery.json'),
-      read(candidate,'scenery/foundation.mesh'),
+      readBase(candidate),
       candidate.files['materials/coarse.mat']?read(candidate,'materials/coarse.mat'):null,
       candidate.files['world.sky']?read(candidate,'world.sky'):null,
     ])

@@ -335,8 +335,8 @@ pub(super) fn verify(root: &Path, entries: &serde_json::Map<String, Value>) -> R
             "level {name} scenery and entity labels disagree"
         );
         let mut required = vec![manifest, format!("{base}scenery/foundation.mesh")];
-        for page in &index.pages {
-            required.push(format!("{base}scenery/{}.mesh", page.name));
+        for page in index.page_names() {
+            required.push(format!("{base}scenery/{page}.mesh"));
         }
         if !index.materials.is_empty() {
             required.push(format!("{base}materials/coarse.mat"));

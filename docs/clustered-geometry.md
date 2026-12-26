@@ -177,6 +177,8 @@ A model that [can break](../plugins/destruction/BREAKABLE.md) has a second mesh 
 
 In a city of 541 breakable buildings and 82 different models of pieces, the foundation went from 27.0 to 8.3 million vertices and from 893 to 251 MB. The pool holds the rest as the views need it.
 
+The foundation is several files. `scenery/foundation.mesh` has the fixed scenery and the small models. Each model of which 256 KiB or more stay loaded has a file of its own, `scenery/foundation-{digest}.mesh`, and page 0 in `scenery.json` lists them with their models and places. So a change to one large model leaves the files of all others as they are, and a player that is running takes only the new one. The browser asks for all of them side by side, since the manifest already names them. The players put them together, and the result is the same to the bit as from one file. A large model begins on a border of 1,024 vertices, the size of a group of [packed vertices](packed-geometry.md), and fills up its last group. That costs it 9 KB on average.
+
 ### Captures
 
 The native preview worker fills the pool when it opens a scene. If pages are left over, it draws each view until the view asks for no more, and only then starts the warmup, as it does for [texture tiles](virtual-texturing.md). The result's `geometryPages` gives the extra `frames`, the `pages` loaded, `residentPages`, `missingPages`, `errorScale` and `settled`. An `errorScale` above 1 means that the view needed more than the pool holds and settled on coarser clusters. The field is absent when the pool holds the whole scene. With `backend: "browser"` a view gets its pages in the same way, but the result has no such field.
