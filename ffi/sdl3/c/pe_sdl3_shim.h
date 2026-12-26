@@ -76,6 +76,7 @@ extern "C" {
 #define PE_SDL_EV_DROP_FILE          25u
 #define PE_SDL_EV_AUDIO_DEV_REMOVED  26u
 #define PE_SDL_EV_WIN_DISPLAY_CHANGED 27u
+#define PE_SDL_EV_AUDIO_DEV_ADDED    28u
 
 /* Modifier bitmask in PeSdlEvent.mods. */
 #define PE_SDL_MOD_SHIFT   (1u << 0)
@@ -161,14 +162,17 @@ typedef struct PeSdlAudioStats {
     uint64_t pushed_frames;
     uint64_t consumed_frames;
     uint64_t underruns;
+    uint64_t calls;
     uint32_t queued_frames;
     uint32_t capacity_frames;
     uint32_t sample_rate;
     uint32_t channels;
     uint32_t active;
     uint32_t null_mode;
+    uint32_t asked_frames; /* what the device last asked for */
+    uint32_t spare_frames; /* what to keep on top of that */
 } PeSdlAudioStats;
-_Static_assert(sizeof(PeSdlAudioStats) == 48, "PeSdlAudioStats size");
+_Static_assert(sizeof(PeSdlAudioStats) == 64, "PeSdlAudioStats size");
 _Static_assert(_Alignof(PeSdlAudioStats) == 8, "PeSdlAudioStats align");
 
 typedef struct PeSdlLayoutReport {
@@ -235,10 +239,28 @@ int32_t  pe_sdl_clipboard_write(const uint8_t *text, size_t text_len);
 uint64_t pe_sdl_clipboard_read(uint8_t *out, size_t out_cap);
 int32_t  pe_sdl_error_box(const uint8_t *title, size_t title_len, const uint8_t *msg, size_t msg_len);
 
-/* Lock-Free SPSC RT Audio Stream Ring Buffer */
+/* Sound: a ring that one thread fills and a device empties (`pe_sound_ring.h`) */
+/* The rate of the default device, or 0 when there is none. This and `pe_sdl_audio_connect` start SDL's sound
+ * themselves, so that a computer without any still gets its window. */
+uint32_t pe_sdl_audio_device_rate(void);
+/* A ring, and with `null_mode` 0 a device that plays it at once. 0 when that fails. */
 uint64_t pe_sdl_audio_open(uint32_t sample_rate, uint32_t channels, uint32_t ring_frames, uint32_t null_mode);
+/* Lets the default device read the ring from the newest frame on, still paused. Not 0: there is none. */
+int32_t  pe_sdl_audio_connect(uint64_t handle);
+void     pe_sdl_audio_disconnect(uint64_t handle);
 uint64_t pe_sdl_audio_push_f32(uint64_t handle, const float *samples, size_t sample_count);
+/* Without a device: the frames as they are, and what a device would play. */
 uint64_t pe_sdl_audio_drain_null_f32(uint64_t handle, float *out_samples, size_t sample_count);
+int32_t  pe_sdl_audio_fill_null_f32(uint64_t handle, float *out_samples, size_t sample_count);
+/* The device goes on from this frame if it has not come so far. */
+int32_t  pe_sdl_audio_skip_to(uint64_t handle, uint64_t frame);
+/* For the thread that mixes: rests until the device has taken something, somebody wakes it or the time is up. */
+int32_t  pe_sdl_audio_wait(uint64_t handle, uint32_t ms);
+void     pe_sdl_audio_wake(uint64_t handle);
+/* Waits until so many frames are ready, `ms` at most. For whoever starts a device. */
+void     pe_sdl_audio_settle(uint64_t handle, uint32_t frames, uint32_t ms);
+/* Lets the calling thread go before ordinary ones. */
+int32_t  pe_sdl_audio_raise_thread(void);
 int32_t  pe_sdl_audio_set_paused(uint64_t handle, uint32_t paused);
 int32_t  pe_sdl_audio_stats(uint64_t handle, PeSdlAudioStats *out);
 void     pe_sdl_audio_close(uint64_t handle);

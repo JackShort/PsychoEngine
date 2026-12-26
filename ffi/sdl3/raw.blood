@@ -61,6 +61,7 @@ pub const EV_FINGER_CANCEL: u32     = 24u32
 pub const EV_DROP_FILE: u32         = 25u32
 pub const EV_AUDIO_DEV_REMOVED: u32 = 26u32
 pub const EV_WIN_DISPLAY_CHANGED: u32 = 27u32
+pub const EV_AUDIO_DEV_ADDED: u32   = 28u32
 
 /// The bits of `PeSdlWindowState.flags`
 pub const SEEN_COVERED: u32   = 1u32
@@ -151,12 +152,17 @@ pub struct PeSdlAudioStats {
     pub pushed_frames: u64
     pub consumed_frames: u64
     pub underruns: u64
+    /// How often the device has asked
+    pub calls: u64
     pub queued_frames: u32
     pub capacity_frames: u32
     pub sample_rate: u32
     pub channels: u32
     pub active: u32
     pub null_mode: u32
+    /// What the device last asked for, and what to keep on top of that
+    pub asked_frames: u32
+    pub spare_frames: u32
 }
 
 @repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
@@ -177,8 +183,10 @@ pub struct PeSdlLayoutReport {
     pub audio_align: u32
 }
 
+/// Shareable for the thread that mixes sound. It calls `audio_push_f32`, `audio_skip_to`, `audio_wait`,
+/// `audio_raise_thread` and `audio_stats`. Everything else belongs to the main thread, as SDL demands.
 @derive(abi.C)
-pub extern service Sdl3Raw {
+pub shareable extern service Sdl3Raw {
     fn version() -> i32 = "pe_sdl_version"
     fn was_initialized() -> u32 = "pe_sdl_was_initialized"
     fn init(flags: u32) -> i32 = "pe_sdl_init"
@@ -216,9 +224,18 @@ pub extern service Sdl3Raw {
     fn clipboard_read(mut out: [u8]) -> u64 = "pe_sdl_clipboard_read"
     fn error_box(title: [u8], msg: [u8]) -> i32 = "pe_sdl_error_box"
 
+    fn audio_device_rate() -> u32 = "pe_sdl_audio_device_rate"
     fn audio_open(sample_rate: u32, channels: u32, ring_frames: u32, null_mode: u32) -> u64 = "pe_sdl_audio_open"
     fn audio_push_f32(handle: u64, samples: [f32]) -> u64 = "pe_sdl_audio_push_f32"
     fn audio_drain_null_f32(handle: u64, mut out: [f32]) -> u64 = "pe_sdl_audio_drain_null_f32"
+    fn audio_fill_null_f32(handle: u64, mut out: [f32]) -> i32 = "pe_sdl_audio_fill_null_f32"
+    fn audio_connect(handle: u64) -> i32 = "pe_sdl_audio_connect"
+    fn audio_disconnect(handle: u64) = "pe_sdl_audio_disconnect"
+    fn audio_skip_to(handle: u64, frame: u64) -> i32 = "pe_sdl_audio_skip_to"
+    fn audio_wait(handle: u64, ms: u32) -> i32 = "pe_sdl_audio_wait"
+    fn audio_wake(handle: u64) = "pe_sdl_audio_wake"
+    fn audio_settle(handle: u64, frames: u32, ms: u32) = "pe_sdl_audio_settle"
+    fn audio_raise_thread() -> i32 = "pe_sdl_audio_raise_thread"
     fn audio_set_paused(handle: u64, paused: u32) -> i32 = "pe_sdl_audio_set_paused"
     fn audio_stats(handle: u64, mut out: PeSdlAudioStats) -> i32 = "pe_sdl_audio_stats"
     fn audio_close(handle: u64) = "pe_sdl_audio_close"

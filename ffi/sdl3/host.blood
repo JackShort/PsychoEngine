@@ -76,7 +76,8 @@ pub fn SdlSession.close(s: SdlSession) needs { Sdl3Raw } {
     }
 }
 
-/// Opaque handle to a lock-free SPSC RT audio output ring buffer backed by `SDL_AudioStream`.
+/// A ring of sound that one thread fills and a device empties, without locks (`c/pe_sound_ring.h`). It
+/// outlives devices: `connect` and `disconnect` change who listens.
 @derive(Copy, Eq, Show)
 pub struct AudioRing {
     pub handle: u64
@@ -101,6 +102,27 @@ pub fn AudioRing.drain_null_f32(r: AudioRing, mut out: [f32]) -> u64 needs { Sdl
     Sdl3Raw.audio_drain_null_f32(r.handle, mut out)
 }
 
+/// What a device would play now, with the fades at a cut and at a gap. Only without a device.
+pub fn AudioRing.fill_null_f32(r: AudioRing, mut out: [f32]) -> bool needs { Sdl3Raw } {
+    Sdl3Raw.audio_fill_null_f32(r.handle, mut out) == 0i32
+}
+
+/// Lets the system's default device listen from the newest frame on. It is paused until `set_paused(false)`.
+pub fn AudioRing.connect(r: AudioRing) -> bool needs { Sdl3Raw } { Sdl3Raw.audio_connect(r.handle) == 0i32 }
+
+pub fn AudioRing.disconnect(r: AudioRing) needs { Sdl3Raw } { Sdl3Raw.audio_disconnect(r.handle) }
+
+/// The device goes on from this frame if it has not come so far.
+pub fn AudioRing.skip_to(r: AudioRing, frame: u64) needs { Sdl3Raw } { let _ = Sdl3Raw.audio_skip_to(r.handle, frame) }
+
+/// Rests until the device has taken something, `wake` is called or the time is up. For the thread that mixes.
+pub fn AudioRing.wait(r: AudioRing, ms: u32) needs { Sdl3Raw } { let _ = Sdl3Raw.audio_wait(r.handle, ms) }
+
+pub fn AudioRing.wake(r: AudioRing) needs { Sdl3Raw } { Sdl3Raw.audio_wake(r.handle) }
+
+/// Waits until so many frames are ready, `ms` at most.
+pub fn AudioRing.settle(r: AudioRing, frames: u32, ms: u32) needs { Sdl3Raw } { Sdl3Raw.audio_settle(r.handle, frames, ms) }
+
 pub fn AudioRing.set_paused(r: AudioRing, paused: bool) -> bool needs { Sdl3Raw } {
     Sdl3Raw.audio_set_paused(r.handle, if paused { 1u32 } else { 0u32 }) == 0i32
 }
@@ -110,12 +132,15 @@ pub fn AudioRing.stats(r: AudioRing) -> Option<PeSdlAudioStats> needs { Sdl3Raw 
         pushed_frames: 0u64
         consumed_frames: 0u64
         underruns: 0u64
+        calls: 0u64
         queued_frames: 0u32
         capacity_frames: 0u32
         sample_rate: 0u32
         channels: 0u32
         active: 0u32
         null_mode: 0u32
+        asked_frames: 0u32
+        spare_frames: 0u32
     }
     if Sdl3Raw.audio_stats(r.handle, mut st) == 0i32 { .Some(st) } else { .None }
 }

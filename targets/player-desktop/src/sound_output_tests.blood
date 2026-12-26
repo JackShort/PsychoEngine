@@ -1,0 +1,66 @@
+/// The thread that mixes, without a device: it starts, hears what the game wants and ends.
+namespace pe_player_desktop
+
+fn quiet_plan() -> sound.SoundPlan {
+    match sound.SoundPlan.read("{\"reverb\":0,\"music\":{},\"ambient\":[]}") { .Ok(plan) => move plan, .Err(_) => sound.SoundPlan.new() }
+}
+
+/// Looks after the sound until the mix has come to a frame, for five seconds at most.
+fn wait_for_mix(mut s: SoundOutput, frame: u64) -> bool needs { pe.ffi.sdl3.Sdl3Raw } {
+    let start = std.perf.now_ns()
+    while s.health().frame < frame {
+        if std.perf.now_ns() > start + 5000000000u64 { return false }
+        s.tend(std.perf.now_ns())
+    }
+    true
+}
+
+test "without a device the mix goes on in its own thread, rests with the game and ends with it" {
+    provide { pe.ffi.sdl3.Sdl3Raw } {
+        let s = SoundOutput.open(.Silent, quiet_plan(), sound.SoundPrefs.new())
+        std.test.assert_eq("the state", s.state, "silent")
+        s.phase(.Playing, 0u32)
+        s.play("click")
+        assert s.conductor.voices.len() == 1u64
+        let from = s.health().frame
+        assert wait_for_mix(mut s, from + 24000u64)
+        // The mix has told that the click has ended.
+        let none: [sound.SoundNews; 0] = []
+        s.tick(1u32, sound.SoundScene.new(), none, false)
+        assert s.conductor.voices.is_empty()
+        assert s.health().longest_ms > 0.0f64
+        s.pause()
+        s.pause()
+        // The thread hears of it after 5 ms at most, unless the computer is busy.
+        let settled = false
+        for _ in 0u64..50u64 {
+            let before = s.health().frame
+            let until = std.perf.now_ns() + 20000000u64
+            while std.perf.now_ns() < until {}
+            if s.health().frame == before { settled = true }
+        }
+        assert settled
+        s.resume()
+        let after = s.health().frame
+        assert wait_for_mix(mut s, after + 4800u64)
+        // A device that goes changes nothing where there was none.
+        s.lose_device(std.perf.now_ns())
+        std.test.assert_eq("the state after", s.state, "silent")
+        SoundOutput.close(move s)
+    }
+}
+
+test "a run whose sound goes to a file needs no thread" {
+    provide { pe.ffi.sdl3.Sdl3Raw } {
+        let s = SoundOutput.open(.File, quiet_plan(), sound.SoundPrefs.new())
+        s.phase(.Playing, 0u32)
+        s.play("click")
+        assert wait_for_mix(mut s, 9600u64)
+        let file = s.wav()
+        assert file.len() > 9600u64 * 4u64 && file[0u64] == 82u8
+        let loud = false
+        for i in 44u64..file.len() { if file[i] != 0u8 { loud = true } }
+        assert loud
+        SoundOutput.close(move s)
+    }
+}

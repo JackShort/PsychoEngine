@@ -1,0 +1,371 @@
+/// The sound of the desktop player: what the game wants to be heard goes to a thread that mixes a little
+/// ahead, and the system's device takes it from there.
+///
+/// Who does what:
+/// - The game's thread owns the `Conductor`. It decides what plays and puts its orders into a box.
+/// - The mixing thread owns the `Booth`. It empties the box, mixes into the ring of `ffi/sdl3` and rests.
+///   It never waits for the game: where the box is taken, it looks again in the next round. A mix asks for
+///   no memory. Only a new sound may.
+/// - The device's thread is C and copies from the ring. No Venom code runs there, so it meets no lock and
+///   no memory of ours, whatever a mix costs.
+///
+/// Without a device the mix goes on by the clock, so that the music is where it should be when one comes.
+namespace pe_player_desktop
+
+@derive(Copy, Eq, Show)
+pub enum SoundMode {
+    /// The system's default device
+    Device
+    /// No device: the mix goes on by the clock, and nobody hears it.
+    Silent
+    /// No device and no thread: the mix is kept for [[SoundOutput.wav]].
+    File
+}
+
+/// How long to wait before the next look for a device
+priv const SOUND_RETRY_NS: u64 = 1000000000u64
+priv const SOUND_CHANGE_NS: u64 = 100000000u64
+/// A device that asked for nothing for so long has gone.
+priv const SOUND_STALL_NS: u64 = 2000000000u64
+
+/// What both threads read
+priv struct SoundDial {
+    pace: std.sync.Atomic<u32>
+    /// Frames that were mixed
+    frame: std.sync.Atomic<u64>
+    /// The longest time that a part took, in nanoseconds
+    longest: std.sync.Atomic<u64>
+    closing: std.sync.Atomic<bool>
+}
+
+/// The box between the game and the mix
+priv struct SoundBox {
+    orders: Vec<sound.Orders>
+    /// Voices that came to their end
+    ended: Vec<u64>
+}
+
+/// What the mixing thread owns
+priv struct SoundJob {
+    booth: sound.Booth
+    ring: pe.ffi.sdl3.AudioRing
+    dial: std.sync.Shared<SoundDial>
+    letters: std.sync.Shared<std.sync.Mutex<SoundBox>>
+}
+
+/// How the sound does, for those who measure
+@derive(Copy)
+pub struct SoundHealth {
+    /// How often the device found too little
+    pub gaps: u64
+    /// Frames that are mixed ahead
+    pub ahead: u64
+    /// The longest time that a part of 128 frames took to mix, in milliseconds
+    pub longest_ms: f64
+    pub frame: u64
+}
+
+pub struct SoundOutput {
+    pub mode: SoundMode
+    /// `running`, `silent`, `reconnecting`, or why nothing is heard
+    pub state: str
+    pub conductor: sound.Conductor
+    rate: f64
+    ring: pe.ffi.sdl3.AudioRing
+    dial: std.sync.Shared<SoundDial>
+    letters: std.sync.Shared<std.sync.Mutex<SoundBox>>
+    thread: Option<std.sys.Thread<()>>
+    /// The mix of a run that goes to a file. One, or none where a thread mixes.
+    here: Vec<sound.Booth>
+    tape: sound.Tape
+    ended: Vec<u64>
+    connected: bool
+    paused: bool
+    /// A device has gone. When another comes, the sound may have to move there.
+    unsure: bool
+    /// When to look for a device again
+    retry_at: Option<u64>
+    /// How often the device had asked, and when that last changed
+    calls: u64
+    called_at: u64
+}
+
+/// Starts the sound. It never fails: without a device the game goes on, and the sound comes with the first one.
+/// SDL has to be open, except for `.Silent` and `.File`.
+pub fn SoundOutput.open(mode: SoundMode, move plan: sound.SoundPlan, prefs: sound.SoundPrefs) -> SoundOutput needs { pe.ffi.sdl3.Sdl3Raw } {
+    let found = if mode == .Device { pe.ffi.sdl3.Sdl3Raw.audio_device_rate() } else { 0u32 }
+    let hz = if found == 0u32 { 48000u32 } else { found }
+    let rate = hz.to_f64()
+    let now = std.perf.now_ns()
+    let booth = sound.Booth.new(sound.Mixer.new(rate, plan.reverb.to_f32()))
+    // Room for a second
+    let ring = pe.ffi.sdl3.AudioRing.open_null(hz, 2u32, hz) ?? pe.ffi.sdl3.AudioRing { handle: 0u64, null_mode: true }
+    let dial = std.sync.Shared.new(SoundDial {
+            pace: std.sync.Atomic.new<u32>(sound.Pace.number(.Clock)), frame: std.sync.Atomic.new<u64>(0u64)
+            longest: std.sync.Atomic.new<u64>(0u64), closing: std.sync.Atomic.new<bool>(false)
+    })
+    let letters = std.sync.Shared.new_mutex<SoundBox>(SoundBox { orders: Vec.new<sound.Orders>(), ended: Vec.new<u64>() })
+    let here = Vec.new<sound.Booth>()
+    let state = "silent"
+    let thread: Option<std.sys.Thread<()>> = if mode == .File {
+        here.push(move booth)
+        .None
+    } else {
+        let job = SoundJob { booth: move booth, ring, dial: std.sync.Shared.share(dial), letters: std.sync.Shared.share(letters) }
+        match start_mixing(move job) {
+            .Ok(running) => .Some(move running)
+            .Err(why) => {
+                state = "unavailable: ${why}"
+                .None
+            }
+        }
+    }
+    let runs = thread is .Some(_)
+    let s = SoundOutput {
+        mode, state: move state, conductor: sound.Conductor.new(move plan, prefs, rate), rate, ring, dial: move dial, letters: move letters
+        thread: move thread, here: move here, tape: sound.Tape.new(now), ended: Vec.new<u64>()
+        connected: false, paused: false, unsure: false, retry_at: .None, calls: 0u64, called_at: now
+    }
+    if mode == .Device && runs { s.connect(now) }
+    move s
+}
+
+priv fn start_mixing(move job: SoundJob) -> Result<std.sys.Thread<()>, str> needs { pe.ffi.sdl3.Sdl3Raw } {
+    let started = provide { std.sys.Threads.Live } {
+        std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("sound") }, { move j => mix_until_closed(move j) })
+    }
+    match move started {
+        .Ok(thread) => .Ok(move thread)
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, error } = move failed
+            let SoundJob { dial, letters, .. } = move arg
+            std.sync.Shared.release(move dial)
+            std.sync.Shared.release_mutex(move letters)
+            .Err("no thread for the sound: ${error}")
+        }
+    }
+}
+
+/// The mixing thread
+priv fn mix_until_closed(move job: SoundJob) needs { pe.ffi.sdl3.Sdl3Raw } {
+    let SoundJob { booth, ring, dial, letters } = move job
+    let _ = pe.ffi.sdl3.Sdl3Raw.audio_raise_thread()
+    // This list and the one in the box change places, so both keep their memory.
+    let inbox = Vec.with_capacity<sound.Orders>(16u64)
+    while !std.sync.Shared.with(dial, { d => d.closing.load(.Acquire) }) {
+        let pace = sound.Pace.numbered(std.sync.Shared.with(dial, { d => d.pace.load(.Acquire) }))
+        let look = ring_look(ring)
+        let step = booth.next(pace, look, std.perf.now_ns())
+        if step.skip is .Some(frame) { ring.skip_to(frame) }
+        let _ = std.sync.Shared.try_with_mutex(letters, { mut box =>
+            std.mem.swap(mut box.orders, mut inbox)
+            booth.tell(mut box.ended)
+        })
+        for i in 0u64..inbox.len() { booth.take(mut inbox[i], look.written) }
+        inbox.clear()
+        if step.due {
+            let start = std.perf.now_ns()
+            booth.mix()
+            let took = std.perf.now_ns() - start
+            // Only this thread writes it.
+            if took > std.sync.Shared.with(dial, { d => d.longest.load(.Relaxed) }) {
+                std.sync.Shared.with(dial, { d => d.longest.store(took, .Relaxed) })
+            }
+            if step.push { let _ = ring.push_f32(booth.part) }
+        }
+        let frame = booth.mixer.frame
+        std.sync.Shared.with(dial, { d => d.frame.store(frame, .Release) })
+        if !step.due { if booth.rest_ms(pace) is .Some(ms) { ring.wait(ms) } }
+    }
+    std.sync.Shared.release(move dial)
+    std.sync.Shared.release_mutex(move letters)
+}
+
+priv fn ring_look(ring: pe.ffi.sdl3.AudioRing) -> sound.RingLook needs { pe.ffi.sdl3.Sdl3Raw } {
+    if ring.stats() is .Some(st) {
+        return sound.RingLook { written: st.pushed_frames, queued: st.queued_frames.to_u64(), asked: st.asked_frames.to_u64(), spare: st.spare_frames.to_u64() }
+    }
+    sound.RingLook { written: 0u64, queued: 0u64, asked: 0u64, spare: 0u64 }
+}
+
+priv fn SoundOutput.set_pace(mut s: SoundOutput, pace: sound.Pace) needs { pe.ffi.sdl3.Sdl3Raw } {
+    let n = pace.number()
+    std.sync.Shared.with(s.dial, { d => d.pace.store(n, .Release) })
+    s.ring.wake()
+}
+
+/// Lets the default device play, or remembers to look again in a second.
+priv fn SoundOutput.connect(mut s: SoundOutput, now: u64) needs { pe.ffi.sdl3.Sdl3Raw } {
+    s.unsure = false
+    if s.ring.connect() {
+        s.set_pace(.Device)
+        s.settle()
+        if s.ring.set_paused(false) {
+            s.connected = true
+            s.retry_at = .None
+            s.state = "running"
+            s.called_at = now
+            return
+        }
+    }
+    // The next call may forget the reason.
+    s.state = "unavailable: ${pe.ffi.sdl3.why_sdl_failed()}"
+    s.ring.disconnect()
+    s.set_pace(.Clock)
+    s.retry_at = .Some(now + SOUND_RETRY_NS)
+}
+
+/// Waits until the ring can serve the first request, 60 ms at most.
+priv fn SoundOutput.settle(s: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+    s.ring.settle(ring_look(s.ring).ahead(s.rate).to_u32(), 60u32)
+}
+
+/// Leaves the device and looks for one again soon. The music goes on meanwhile.
+pub fn SoundOutput.lose_device(mut s: SoundOutput, now: u64) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if s.mode != .Device || s.thread is .None { return }
+    s.ring.disconnect()
+    s.connected = false
+    s.unsure = false
+    s.state = "reconnecting"
+    s.retry_at = .Some(now + SOUND_CHANGE_NS)
+    s.set_pace(if s.paused { .Held } else { .Clock })
+}
+
+/// Hears of devices that come and go. SDL itself moves the sound when the system has a new default device.
+/// Where the last one had gone, not every system tells it, so the sound begins anew with the next one.
+pub fn SoundOutput.hear(mut s: SoundOutput, ev: pe.ffi.sdl3.PeSdlEvent) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if ev.kind == pe.ffi.sdl3.EV_AUDIO_DEV_REMOVED { s.unsure = true }
+    if ev.kind == pe.ffi.sdl3.EV_AUDIO_DEV_ADDED && (s.unsure || !s.connected) { s.lose_device(std.perf.now_ns()) }
+}
+
+/// Looks after the device, once in every turn of the player's loop.
+pub fn SoundOutput.tend(mut s: SoundOutput, now: u64) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if s.mode == .File {
+        s.look()
+        s.send()
+        let _ = s.tape.advance(mut s.here[0u64].mixer, now)
+        return
+    }
+    if s.mode != .Device || s.paused || s.thread is .None { return }
+    if s.connected {
+        let calls = if s.ring.stats() is .Some(st) { st.calls } else { 0u64 }
+        if calls != s.calls {
+            s.calls = calls
+            s.called_at = now
+        } else if now > s.called_at + SOUND_STALL_NS { s.lose_device(now) }
+        return
+    }
+    if s.retry_at is .Some(at) { if now >= at { s.connect(now) } }
+}
+
+/// Hears from the mix. Comes before every call of the conductor.
+priv fn SoundOutput.look(mut s: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+    let ended = std.mem.take(mut s.ended)
+    ended.clear()
+    let frame = 0u64
+    let owed = 0u64
+    if !s.here.is_empty() {
+        s.here[0u64].tell(mut ended)
+        frame = s.here[0u64].mixer.frame
+    } else {
+        std.sync.Shared.with_mutex(s.letters, { mut box => std.mem.swap(mut box.ended, mut ended) })
+        frame = std.sync.Shared.with(s.dial, { d => d.frame.load(.Acquire) })
+        if s.connected && !s.paused { owed = ring_look(s.ring).owed(s.rate) }
+    }
+    s.conductor.look(frame, frame + owed, ended)
+    s.ended = move ended
+}
+
+/// Hands over what the conductor has ordered, to be heard at once.
+priv fn SoundOutput.send(mut s: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if s.conductor.orders.is_empty() { return }
+    if !s.here.is_empty() {
+        let _ = s.here[0u64].mixer.obey(mut s.conductor.orders)
+        return
+    }
+    let orders = std.mem.replace(mut s.conductor.orders, sound.Orders.new())
+    // Nobody empties the box of a thread that never came.
+    if s.thread is .None { return }
+    std.sync.Shared.with_mutex(s.letters, { mut box => box.orders.push(std.mem.replace(mut orders, sound.Orders.new())) })
+    s.ring.wake()
+}
+
+/// What a tick lets us hear: where the listener is, and the events that it wrote into the log. `jumped` is
+/// true for a tick that does not follow the last one.
+pub fn SoundOutput.tick(mut s: SoundOutput, tick: u32, scene: sound.SoundScene, news: [sound.SoundNews], jumped: bool) needs { pe.ffi.sdl3.Sdl3Raw } {
+    s.look()
+    s.conductor.state(tick, scene, news, jumped)
+    s.send()
+}
+
+/// The menu, a run, a pause and so on
+pub fn SoundOutput.phase(mut s: SoundOutput, phase: sound.SoundPhase, tick: u32) needs { pe.ffi.sdl3.Sdl3Raw } {
+    s.look()
+    s.conductor.scene(phase, tick)
+    s.send()
+}
+
+/// A sound of the player's own, such as the click of a button
+pub fn SoundOutput.play(mut s: SoundOutput, cue: str) needs { pe.ffi.sdl3.Sdl3Raw } {
+    s.look()
+    s.conductor.play(cue)
+    s.send()
+}
+
+pub fn SoundOutput.set_prefs(mut s: SoundOutput, prefs: sound.SoundPrefs) needs { pe.ffi.sdl3.Sdl3Raw } {
+    s.look()
+    s.conductor.set_prefs(prefs)
+    s.send()
+}
+
+/// The game rests, for example because nobody sees its window.
+pub fn SoundOutput.pause(mut s: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if s.paused { return }
+    s.look()
+    s.conductor.suspend()
+    s.send()
+    s.paused = true
+    if s.connected { let _ = s.ring.set_paused(true) }
+    s.set_pace(.Held)
+    s.tape.rest(std.perf.now_ns())
+}
+
+pub fn SoundOutput.resume(mut s: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if !s.paused { return }
+    s.paused = false
+    let now = std.perf.now_ns()
+    s.tape.go_on(now)
+    s.set_pace(if s.connected { .Device } else { .Clock })
+    s.look()
+    s.conductor.resume()
+    s.send()
+    if s.connected {
+        s.settle()
+        s.called_at = now
+        if !s.ring.set_paused(false) { s.lose_device(now) }
+    }
+}
+
+pub fn SoundOutput.health(s: SoundOutput) -> SoundHealth needs { pe.ffi.sdl3.Sdl3Raw } {
+    let gaps = if s.ring.stats() is .Some(st) { st.underruns } else { 0u64 }
+    let longest = std.sync.Shared.with(s.dial, { d => d.longest.load(.Relaxed) })
+    let mixed = if !s.here.is_empty() { s.here[0u64].mixer.frame } else { std.sync.Shared.with(s.dial, { d => d.frame.load(.Acquire) }) }
+    SoundHealth { gaps, ahead: if s.connected { ring_look(s.ring).ahead(s.rate) } else { 0u64 }, longest_ms: longest.to_f64() / 1000000.0f64, frame: mixed }
+}
+
+/// The run so far as a WAV file, for `.File`
+pub fn SoundOutput.wav(s: SoundOutput) -> Vec<u8> { sound.wav_of(s.tape.samples, s.rate.to_u32()) }
+
+/// Ends the thread, then the device. Comes before SDL closes.
+pub fn SoundOutput.close(move s: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+    let SoundOutput { ring, dial, letters, thread, .. } = move s
+    std.sync.Shared.with(dial, { d => d.closing.store(true, .Release) })
+    ring.wake()
+    match move thread {
+        .Some(running) => std.sys.Thread.join(move running)
+        .None => {}
+    }
+    ring.close()
+    std.sync.Shared.release(move dial)
+    std.sync.Shared.release_mutex(move letters)
+}
