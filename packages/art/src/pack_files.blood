@@ -10,6 +10,7 @@
 namespace art
 
 /// Each kind of file has readers of its own, so that a large map does not hold up what is small.
+/// Pages of geometry have theirs too, see `PackFiles.ask_page`.
 @derive(Copy, Eq, Show)
 pub enum PackLane {
     /// Whole maps of a material: `materials/0-256.mat`
@@ -50,11 +51,13 @@ pub struct PackArrival {
 pub struct PackThreads {
     pub maps: u32
     pub tiles: u32
+    /// For pages of geometry
+    pub pages: u32 = 4u32
 }
 
 /// For a machine with so many cores.
 pub fn PackThreads.of(cores: u32) -> PackThreads {
-    PackThreads { maps: 4u32, tiles: std.num.max(cores / 2u32, 2u32) }
+    PackThreads { maps: 4u32, tiles: std.num.max(cores / 2u32, 2u32), pages: std.num.max(cores / 2u32, 2u32) }
 }
 
 priv struct PackJob {
@@ -73,19 +76,27 @@ pub linear struct PackReader {
     done: std.sync.Sink<PackArrival>
 }
 
-priv linear struct Lane {
-    jobs: std.sync.Channel<PackJob>
-    done: std.sync.Channel<PackArrival>
+/// A wish or its answer, by the number of its ticket.
+trait PackNumbered { fn number(x: Self) -> u64; }
+
+impl PackNumbered for PackJob { fn number(x: Self) -> u64 { x.id } }
+impl PackNumbered for PackArrival { fn number(x: Self) -> u64 { x.ticket.id } }
+
+/// Wishes of one kind on their way to the readers and back.
+linear struct Lane<J, A> {
+    jobs: std.sync.Channel<J>
+    done: std.sync.Channel<A>
     /// Wishes whose answer was not taken yet
     open: Vec<u64>
     /// Answers that needed no reader
-    refused: Vec<PackArrival>
+    refused: Vec<A>
 }
 
 pub linear struct PackFiles {
     manifest: PackManifest
-    maps: Lane
-    tiles: Lane
+    maps: Lane<PackJob, PackArrival>
+    tiles: Lane<PackJob, PackArrival>
+    pages: Lane<PageJob, PageArrival>
     next: u64
 }
 
@@ -181,15 +192,20 @@ pub fn with_pack_files<R>(move manifest: PackManifest, threads: PackThreads, bod
     let readers = std.sync.Channel.new<PackReader>(0u64)
     pack_seats(files, .Maps, threads.maps, readers)
     pack_seats(files, .Tiles, threads.tiles, readers)
+    let page_readers = std.sync.Channel.new<PageReader>(0u64)
+    page_seats(files, threads.pages, page_readers)
     let out = scope {
         let crew = fork { pack_crew(readers, threads.maps + threads.tiles) }
+        let pages = fork { page_crew(page_readers, threads.pages) }
         let out = body(mut files)
         files.finish()
         crew.join_ok()
+        pages.join_ok()
         out
     }
     PackFiles.close(move files)
     for r in move std.sync.Channel.into_vec(move readers) { PackReader.close(move r) }
+    for r in move std.sync.Channel.into_vec(move page_readers) { PageReader.close(move r) }
     out
 }
 
@@ -219,11 +235,11 @@ priv fn pack_unsent(move back: std.sync.SendError<PackReader>) {
     match move back { .Full { item } => PackReader.close(move item), .Closed { item } => PackReader.close(move item) }
 }
 
-priv fn Lane.new() -> Lane {
-    Lane { jobs: std.sync.Channel.new<PackJob>(0u64), done: std.sync.Channel.new<PackArrival>(0u64), open: [], refused: [] }
+priv fn Lane.new<J, A>() -> Lane<J, A> {
+    Lane { jobs: std.sync.Channel.new<J>(0u64), done: std.sync.Channel.new<A>(0u64), open: [], refused: [] }
 }
 
-priv fn Lane.close(move lane: Lane) {
+priv fn Lane.close<J, A>(move lane: Lane<J, A>) {
     let Lane { jobs, done, open: _, refused: _ } = move lane
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move done)
@@ -235,15 +251,15 @@ priv fn Lane.close(move lane: Lane) {
 
 /// Nothing is read before a reader runs.
 pub fn PackFiles.new(move manifest: PackManifest) -> PackFiles {
-    PackFiles { manifest, maps: Lane.new(), tiles: Lane.new(), next: 0u64 }
+    PackFiles { manifest, maps: Lane.new<PackJob, PackArrival>(), tiles: Lane.new<PackJob, PackArrival>(), pages: Lane.new<PageJob, PageArrival>(), next: 0u64 }
 }
 
 /// Another reader for a kind of file.
 pub fn PackFiles.reader(p: PackFiles, lane: PackLane) -> PackReader {
-    match lane { .Maps => p.maps.reader(), .Tiles => p.tiles.reader() }
+    match lane { .Maps => pack_reader(p.maps), .Tiles => pack_reader(p.tiles) }
 }
 
-priv fn Lane.reader(l: Lane) -> PackReader {
+priv fn pack_reader(l: Lane<PackJob, PackArrival>) -> PackReader {
     let jobs = l.jobs.with_receiver(|r| r.share())
     PackReader { jobs: move jobs, done: l.done.sink() }
 }
@@ -252,15 +268,18 @@ priv fn Lane.reader(l: Lane) -> PackReader {
 priv fn PackFiles.finish(mut p: PackFiles) {
     p.maps.withdraw_all()
     p.tiles.withdraw_all()
+    p.pages.withdraw_all()
     std.sync.Channel.close(p.maps.jobs)
     std.sync.Channel.close(p.tiles.jobs)
+    std.sync.Channel.close(p.pages.jobs)
 }
 
 /// What readers are left find nothing more to do.
 pub fn PackFiles.close(move p: PackFiles) {
-    let PackFiles { manifest: _, maps, tiles, next: _ } = move p
+    let PackFiles { manifest: _, maps, tiles, pages, next: _ } = move p
     Lane.close(move maps)
     Lane.close(move tiles)
+    Lane.close(move pages)
 }
 
 /// Whether the game has this file.
@@ -276,7 +295,13 @@ pub fn PackFiles.ask(mut p: PackFiles, lane: PackLane, name: str, work: PackWork
         .Some(pin) => .Some(PackJob { id, name: name.clone(), path: pack_path(p.manifest, name, pin), pin, work, held: .None })
         .None => .None
     }
-    match lane { .Maps => p.maps.put(id, name, move job), .Tiles => p.tiles.put(id, name, move job) }
+    match move job {
+        .Some(j) => match lane { .Maps => p.maps.put(id, move j), .Tiles => p.tiles.put(id, move j) }
+        .None => {
+            let answer = PackArrival { ticket: PackTicket { id }, name: name.clone(), bytes: .Err("Missing file in this build • ${name}"), file: [] }
+            match lane { .Maps => p.maps.refuse(id, move answer), .Tiles => p.tiles.refuse(id, move answer) }
+        }
+    }
     PackTicket { id }
 }
 
@@ -287,7 +312,7 @@ pub fn PackFiles.ask_held(mut p: PackFiles, lane: PackLane, name: str, move file
     p.next += 1u64
     let pin = PackPin { bytes: file.len(), sha256: [0u8; 32], sound: false, shared: false, only_packed: false }
     let job = PackJob { id, name: name.clone(), path: "", pin, work, held: .Some(file) }
-    match lane { .Maps => p.maps.put(id, name, .Some(job)), .Tiles => p.tiles.put(id, name, .Some(job)) }
+    match lane { .Maps => p.maps.put(id, move job), .Tiles => p.tiles.put(id, move job) }
     PackTicket { id }
 }
 
@@ -318,15 +343,17 @@ pub fn PackFiles.waiting(p: PackFiles, lane: PackLane) -> u64 {
     match lane { .Maps => p.maps.open.len(), .Tiles => p.tiles.open.len() }
 }
 
-priv fn Lane.put(mut l: Lane, id: u64, name: str, move job: Option<PackJob>) {
+fn Lane.put<J, A>(mut l: Lane<J, A>, id: u64, move job: J) {
     l.open.push(id)
-    match move job {
-        .Some(j) => { let _ = l.jobs.try_send(move j) }
-        .None => l.refused.push(PackArrival { ticket: PackTicket { id }, name: name.clone(), bytes: .Err("Missing file in this build • ${name}"), file: [] })
-    }
+    let _ = l.jobs.try_send(move job)
 }
 
-priv fn Lane.settle(mut l: Lane, id: u64) -> bool {
+fn Lane.refuse<J, A>(mut l: Lane<J, A>, id: u64, move answer: A) {
+    l.open.push(id)
+    l.refused.push(move answer)
+}
+
+priv fn Lane.settle<J, A>(mut l: Lane<J, A>, id: u64) -> bool {
     for i in 0u64..l.open.len() {
         if l.open[i] == id {
             let _ = l.open.remove(i) ?? id
@@ -336,22 +363,22 @@ priv fn Lane.settle(mut l: Lane, id: u64) -> bool {
     false
 }
 
-priv fn Lane.take(mut l: Lane, most: u64, mut out: Vec<PackArrival>) -> u64 {
+fn Lane.take<J, A: PackNumbered>(mut l: Lane<J, A>, most: u64, mut out: Vec<A>) -> u64 {
     let n = 0u64
     while n < most && !l.refused.is_empty() {
         let a = try { l.refused.remove(0u64)? } catch { std.NotFound { .. } => break }
-        if l.settle(a.ticket.id) { out.push(move a); n += 1u64 }
+        if l.settle(PackNumbered.number(a)) { out.push(move a); n += 1u64 }
     }
     while n < most {
         match l.done.try_recv() {
-            .Ok(a) => if l.settle(a.ticket.id) { out.push(move a); n += 1u64 }
+            .Ok(a) => if l.settle(PackNumbered.number(a)) { out.push(move a); n += 1u64 }
             .Err(_) => break
         }
     }
     n
 }
 
-priv fn Lane.wait(mut l: Lane, most: u64, nanoseconds: u64, mut out: Vec<PackArrival>) -> u64 {
+fn Lane.wait<J, A: PackNumbered>(mut l: Lane<J, A>, most: u64, nanoseconds: u64, mut out: Vec<A>) -> u64 {
     let begun = std.perf.now_ns()
     loop {
         let n = l.take(most, mut out)
@@ -359,7 +386,7 @@ priv fn Lane.wait(mut l: Lane, most: u64, nanoseconds: u64, mut out: Vec<PackArr
         let gone = std.perf.now_ns() - begun
         if gone >= nanoseconds { return 0u64 }
         match l.done.recv_timeout(nanoseconds - gone) {
-            .Ok(a) => if l.settle(a.ticket.id) {
+            .Ok(a) => if l.settle(PackNumbered.number(a)) {
                 out.push(move a)
                 return 1u64 + l.take(most - 1u64, mut out)
             }
@@ -368,18 +395,18 @@ priv fn Lane.wait(mut l: Lane, most: u64, nanoseconds: u64, mut out: Vec<PackArr
     }
 }
 
-priv fn Lane.withdraw(mut l: Lane, id: u64) -> bool {
+fn Lane.withdraw<J: PackNumbered, A>(mut l: Lane<J, A>, id: u64) -> bool {
     if !l.settle(id) { return false }
     // Whatever no thread has begun is taken back and queued again without it.
-    let back: Vec<PackJob> = []
+    let back: Vec<J> = []
     let _ = l.jobs.drain(mut back)
-    for j in move back { if j.id != id { let _ = l.jobs.try_send(move j) } }
+    for j in move back { if PackNumbered.number(j) != id { let _ = l.jobs.try_send(move j) } }
     true
 }
 
-priv fn Lane.withdraw_all(mut l: Lane) {
+fn Lane.withdraw_all<J, A>(mut l: Lane<J, A>) {
     l.open.clear()
     l.refused.clear()
-    let back: Vec<PackJob> = []
+    let back: Vec<J> = []
     let _ = l.jobs.drain(mut back)
 }

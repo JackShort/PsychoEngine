@@ -1,0 +1,279 @@
+/// Pages of geometry on their way from the disk to the card. The task that reads a page also checks
+/// it, unpacks it, and lays out its words, so that the thread that draws only copies them.
+///
+/// Port of `PageReader::read` in `crates/render/src/stream.rs`, and of the part of
+/// `Visuals::install` in `crates/render/src/visual.rs` that does not depend on where a page lies.
+namespace art
+
+/// What a page holds, which tells its reader what to make of it.
+@derive(Copy, Eq, Show)
+pub enum PageKind {
+    /// Baked light, whose bytes stay as they are
+    Light
+    /// Scenery of prototypes: a page before `CLUSTER_FIRST_PAGE`
+    Scenery
+    /// A model or a finer mesh of one, with plain indices
+    Model
+    /// Triangles of clustered models
+    Clusters
+}
+
+/// Triangles of a page that have to lie within a box.
+@derive(Copy, Eq, Show)
+pub struct PageSpan {
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    pub first: u32
+    pub count: u32
+}
+
+/// What is known of a page before it is read.
+pub struct PageWish {
+    pub kind: PageKind
+    /// Whether it may be as large as on a computer of its own, and not in a browser
+    pub native: bool
+    /// For `Clusters`, from `ClusterContents.spans`
+    pub spans: Vec<PageSpan> = []
+    /// For `Clusters`: whether a whole level lies in it. Only then its vertices are needed after
+    /// the checks, for `Cuts.tell_clumps`.
+    pub level: bool = false
+}
+
+/// A page whose words can go to the card. They are written as if its vertices began at block 0,
+/// and `CardPage.settle` moves them to where the page lies.
+pub struct CardPage {
+    /// `groups` are the packed vertices for the card. For `PageKind.Clusters` its `triangles` are
+    /// already in `words`, and its vertices and indices are left only for a whole level.
+    pub stream: VisualStream
+    /// The first block of each group of vertices
+    pub starts: Vec<u32>
+    /// For the index buffer. A page of clusters begins with the blocks of its runs.
+    pub words: Vec<u32>
+    /// The block that `words` counts from
+    base: u32
+    clusters: bool
+}
+
+pub enum PageBody {
+    Light(Vec<u8>)
+    Scenery(Geometry)
+    Model(CardPage)
+    Clusters(CardPage)
+}
+
+pub struct PageArrival {
+    pub ticket: PackTicket
+    pub page: u32
+    /// The page, or why it cannot be had
+    pub body: Result<PageBody, str>
+}
+
+priv struct PageJob {
+    id: u64
+    page: ScenePage
+    name: str
+    path: str
+    pin: PackPin
+    wish: PageWish
+}
+
+impl PackNumbered for PageJob { fn number(x: Self) -> u64 { x.id } }
+impl PackNumbered for PageArrival { fn number(x: Self) -> u64 { x.ticket.id } }
+
+/// One reader. It takes one page after the other.
+pub linear struct PageReader {
+    jobs: std.sync.Receiver<PageJob>
+    done: std.sync.Sink<PageArrival>
+}
+
+/// The boxes that the triangles of a page have to lie in.
+pub fn ClusterContents.spans(c: ClusterContents, groups: [ClusterGroup], page: u32, mut out: Vec<PageSpan>) {
+    let (from, to) = c.page(page)
+    for k in from..to {
+        let g = groups[c.rows[k][1u64].to_u64()]
+        let i = c.rows[k][2u64].to_u64()
+        let nodes = g.nodes.len()
+        if i < nodes {
+            let n = g.nodes[i]
+            out.push(PageSpan { min: n.min, max: n.max, first: n.geometry[1u64], count: n.geometry[2u64] })
+            if i < g.support.len() { out.push(PageSpan { min: n.min, max: n.max, first: g.support[i][0u64], count: g.support[i][1u64] }) }
+        } else {
+            let (min, max) = root_box(g)
+            let a = g.apex[i - nodes]
+            out.push(PageSpan { min, max, first: a.first, count: a.count })
+        }
+    }
+}
+
+/// The box around all roots. Whole levels tell of none of their own.
+priv fn root_box(g: ClusterGroup) -> ([f32; 3], [f32; 3]) {
+    let (min, max) = (g.nodes[0u64].min, g.nodes[0u64].max)
+    for r in 1u64..g.roots.to_u64() {
+        for k in 0u64..3u64 {
+            min[k] = pe_math.f32_min(min[k], g.nodes[r].min[k])
+            max[k] = pe_math.f32_max(max[k], g.nodes[r].max[k])
+        }
+    }
+    (min, max)
+}
+
+/// Whether a whole level of a model lies in the page.
+pub fn ClusterContents.holds_level(c: ClusterContents, groups: [ClusterGroup], page: u32) -> bool {
+    let (from, to) = c.page(page)
+    for k in from..to { if c.rows[k][2u64].to_u64() >= groups[c.rows[k][1u64].to_u64()].nodes.len() { return true } }
+    false
+}
+
+/// Lays out a page for the card.
+pub fn CardPage.of(move stream: VisualStream, clusters: bool) -> CardPage {
+    let s = move stream
+    if clusters { s.pack_page() } else { s.pack() }
+    let starts = pack_starts(s.groups.view_of())
+    let words: Vec<u32> = []
+    if clusters {
+        words = pack_run_heads(starts.view_of(), 0u32)
+        words.append_copy(s.triangles)
+        s.triangles = []
+    } else {
+        words = pack_card_indices(starts.view_of(), s.indices.view_of(), 0u32)
+    }
+    CardPage { stream: s, starts, words, base: 0u32, clusters }
+}
+
+/// Blocks of vertices and words of indices that it takes on the card.
+pub fn CardPage.size(p: CardPage) -> [u64; 2] { [p.stream.blocks(), p.words.len()] }
+
+/// Triangles of a page of clusters.
+pub fn CardPage.triangles(p: CardPage) -> u32 { (p.words.len() - p.starts.len()).to_u32() }
+
+/// Moves its words to where its vertices begin among the blocks of the card.
+@overflow(wrap)
+pub fn CardPage.settle(mut p: CardPage, block: u32) {
+    let step = block - p.base
+    let n = p.words.len()
+    if p.clusters { n = p.starts.len() } else { step = step << VISUAL_PACK_LOCAL_BITS }
+    let words = p.words.items.slice_mut(0u64, n)
+    for i in 0u64..n { words[i] += step }
+    p.base = block
+}
+
+/// Checks a page and makes of it what the wish says.
+pub fn page_body(page: ScenePage, move file: Vec<u8>, wish: PageWish) -> PageBody fails { ArtError } {
+    if wish.kind == .Light {
+        if file.len() != page.bytes || pe_codec.digest(file.view_of()) != page.digest { fail .InvalidData("invalid page of baked light") }
+        return .Light(file)
+    }
+    let g = Geometry.decode_for_owned(page, move file, wish.native)?
+    if wish.kind == .Scenery { return .Scenery(g) }
+    let Geometry { mesh: _, clusters: _, visuals: stream } = move g
+    if wish.kind == .Model { return .Model(CardPage.of(move stream, false)) }
+    for s in wish.spans { all_inside(s.min, s.max, s.first, s.count, stream.vertices.view_of(), stream.indices.view_of())? }
+    let out = CardPage.of(move stream, true)
+    if !wish.level {
+        out.stream.vertices = []
+        out.stream.indices = []
+    }
+    .Clusters(out)
+}
+
+priv fn page_answer(move job: PageJob) -> PageArrival needs { std.sys.Fs } {
+    let PageJob { id, page, name, path, pin, wish } = move job
+    let body: Result<PageBody, str> = match pack_file(name, path, pin) {
+        .Err(why) => .Err(why)
+        .Ok(file) => try { .Ok(page_body(page, move file, wish)?) } catch { e => .Err(pack_said(e)) }
+    }
+    PageArrival { ticket: PackTicket { id }, page: page.id, body }
+}
+
+/// Reads until the `PackFiles` is closed. For a task of its own.
+pub fn PageReader.run(move r: PageReader) needs { std.sys.Fs } {
+    loop {
+        let job = try { r.jobs.recv()? } catch { std.sync.ChannelClosed => break }
+        let _ = r.done.try_send(page_answer(move job))
+    }
+    PageReader.close(move r)
+}
+
+/// Reads the next page if one is wanted, and says whether one was. For a program without threads.
+pub fn PageReader.step(r: PageReader) -> bool needs { std.sys.Fs } {
+    match r.jobs.try_recv() {
+        .Ok(job) => { let _ = r.done.try_send(page_answer(move job)); true }
+        .Err(_) => false
+    }
+}
+
+pub fn PageReader.close(move r: PageReader) {
+    let PageReader { jobs, done } = move r
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move done)
+}
+
+priv fn page_reader_of(l: Lane<PageJob, PageArrival>) -> PageReader {
+    let jobs = l.jobs.with_receiver(|r| r.share())
+    PageReader { jobs: move jobs, done: l.done.sink() }
+}
+
+/// See `pack_crew`.
+priv fn page_crew(readers: std.sync.Channel<PageReader>, count: u32) needs { std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u32..count {
+            let t = fork { page_task(readers) }
+            tasks.push_linear(move t)
+        }
+        for t in move tasks { t.join_ok() }
+    }
+}
+
+priv fn page_seats(files: PackFiles, count: u32, readers: std.sync.Channel<PageReader>) {
+    for _ in 0u32..count {
+        match readers.try_send(files.page_reader()) { .Ok(_) => {}, .Err(back) => page_unsent(move back) }
+    }
+}
+
+priv fn page_task(readers: std.sync.Channel<PageReader>) needs { std.sys.Fs } {
+    match readers.try_recv() { .Ok(r) => PageReader.run(move r), .Err(_) => {} }
+}
+
+priv fn page_unsent(move back: std.sync.SendError<PageReader>) {
+    match move back { .Full { item } => PageReader.close(move item), .Closed { item } => PageReader.close(move item) }
+}
+
+// ---------------------------------------------------------------------------
+// The thread that draws
+// ---------------------------------------------------------------------------
+
+/// Another reader for pages.
+pub fn PackFiles.page_reader(p: PackFiles) -> PageReader { page_reader_of(p.pages) }
+
+/// Asks for a page of the catalogue without waiting. `prefix` is that of the level. Pages are begun
+/// in the order in which they were asked for.
+pub fn PackFiles.ask_page(mut p: PackFiles, page: ScenePage, prefix: str, move wish: PageWish) -> PackTicket {
+    let id = p.next
+    p.next += 1u64
+    let name = "${prefix}scenery/${page.name}.mesh"
+    match p.manifest.pin(name) {
+        .Some(pin) => {
+            let path = pack_path(p.manifest, name, pin)
+            p.pages.put(id, PageJob { id, page: page.clone(), name, path, pin, wish })
+        }
+        .None => p.pages.refuse(id, PageArrival { ticket: PackTicket { id }, page: page.id, body: .Err("Missing file in this build • ${name}") })
+    }
+    PackTicket { id }
+}
+
+/// Takes at most `most` pages to `out`, in the order in which they were ready, and says how many.
+/// Never waits.
+pub fn PackFiles.take_pages(mut p: PackFiles, most: u64, mut out: Vec<PageArrival>) -> u64 { p.pages.take(most, mut out) }
+
+/// Waits until there is a page or the time is over, then takes like `take_pages`.
+pub fn PackFiles.wait_pages(mut p: PackFiles, most: u64, nanoseconds: u64, mut out: Vec<PageArrival>) -> u64 { p.pages.wait(most, nanoseconds, mut out) }
+
+/// Drops a wish for a page, see `PackFiles.withdraw`.
+pub fn PackFiles.withdraw_page(mut p: PackFiles, ticket: PackTicket) -> bool { p.pages.withdraw(ticket.id) }
+
+/// Drops all wishes for pages, as for another level.
+pub fn PackFiles.withdraw_pages(mut p: PackFiles) { p.pages.withdraw_all() }
+
+/// Pages that were asked for and not taken yet.
+pub fn PackFiles.pages_waiting(p: PackFiles) -> u64 { p.pages.open.len() }

@@ -38,3 +38,37 @@ test "threads read the files of a game while another thread asks" {
         assert right
     }
 }
+
+test "threads read pages of geometry and lay them out" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/g/scenery")?
+        let list = "{\"schema\":1,\"build\":\"b\",\"files\":{"
+        let pages: Vec<art.ScenePage> = []
+        for id in 40u32..72u32 {
+            let g = art.Geometry.new()
+            for k in 0u32..3u32 * (id - 39u32) {
+                g.visuals.vertices.push(art.ModelVertex.new(pe_math.vec3(k.to_f32(), id.to_f32(), 0.0f32), pe_math.Vec3.unit_y(), pe_math.vec2(0.0f32, 0.0f32)))
+                g.visuals.indices.push(k)
+            }
+            let (page, file) = g.encode(id, "page ${id}", 0u32)
+            if id > 40u32 { list.push(",") }
+            list.push("\"scenery/${page.name}.mesh\":{\"bytes\":${file.len()},\"sha256\":\"${pe_codec.sha256(file)}\"}")
+            std.sys.Fs.write("/g/scenery/${page.name}.mesh", file)?
+            pages.push(page)
+        }
+        list.push("}}")
+        let m = art.PackManifest.read("/g", list)?
+        let right = art.with_pack_files(move m, art.PackThreads { maps: 1u32, tiles: 1u32, pages: 4u32 }, |mut p: art.PackFiles| {
+            for page in pages { let _ = p.ask_page(page, "", art.PageWish { kind: .Clusters, native: true }) }
+            let seen = 0u32
+            let got: Vec<art.PageArrival> = []
+            while p.pages_waiting() > 0u64 {
+                got.clear()
+                if p.wait_pages(3u64, 20000000000u64, mut got) == 0u64 { break }
+                for a in got { if a.body is .Ok(body) { if body is .Clusters(card) { if card.triangles() == a.page - 39u32 { seen += 1u32 } } } }
+            }
+            seen
+        })
+        assert right == 32u32
+    }
+}

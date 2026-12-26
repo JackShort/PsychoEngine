@@ -1,0 +1,134 @@
+namespace art
+
+priv fn sheet() -> VisualStream {
+    let s = VisualStream.new()
+    for i in 0u32..1500u32 {
+        let v = ModelVertex.zeroed()
+        v.pos = [(i % 23u32).to_f32() * 0.25f32, (i * 7u32 % 31u32).to_f32() * 0.125f32, (i * 13u32 % 17u32).to_f32() * 0.5f32]
+        v.uv = [(i % 5u32).to_f32() * 0.125f32, (i % 9u32).to_f32() * 0.0625f32]
+        s.vertices.push(v)
+    }
+    for k in 0u32..2700u32 { s.indices.push(k * 11u32 % 1500u32) }
+    s
+}
+
+priv fn words_digest(words: [u32]) -> str {
+    let b: Vec<u8> = []
+    for w in words { b.push_u32_le(w) }
+    pe_codec.digest(b)
+}
+
+test "the words of a page are those of the card, wherever it lies" {
+    // From a run of the Rust version at eddc118e with the same vertices and triangles, at block 77.
+    let c = CardPage.of(sheet(), true)
+    c.settle(5000u32)
+    c.settle(77u32)
+    assert c.size() == [36u64, 904u64] && c.triangles() == 900u32 && c.starts.len() == 4u64
+    std.test.assert_eq("blocks of clusters", words_digest(c.stream.groups), "5f9ef69aabb60528e33a7d4bcbf339b49a64d9da19260b97a70bb1cc07882a9c")
+    std.test.assert_eq("words of clusters", words_digest(c.words), "12a9db798f5207363dba8f3034fd638bd0ee95006b00274f8b1f224543b109c8")
+    let m = CardPage.of(sheet(), false)
+    m.settle(5000u32)
+    m.settle(77u32)
+    assert m.size() == [21u64, 2700u64]
+    std.test.assert_eq("blocks of a model", words_digest(m.stream.groups), "c91763bc6b261e49e8b9180c14656ed4596fadefa2f4ba767aec79ad869705ac")
+    std.test.assert_eq("words of a model", words_digest(m.words), "1fc0f21fc56fea548e5cd0b045a368fc07d05b4dddeccba2e954cb493b50c449")
+    c.settle(0u32)
+    assert c.words == CardPage.of(sheet(), true).words
+}
+
+/// A page of the scene with its file.
+priv fn page_file_of(id: u32, name: str, stream: VisualStream) -> (ScenePage, Vec<u8>) {
+    let g = Geometry.new()
+    g.visuals = stream.clone_stream()
+    // The digests above are of vertices without a normal, which no file may have.
+    for i in 0u64..g.visuals.vertices.len() {
+        let v = g.visuals.vertices[i]
+        g.visuals.vertices[i] = ModelVertex.new(pe_math.Vec3.from_array(v.pos), pe_math.Vec3.unit_y(), pe_math.vec2(v.uv[0u64], v.uv[1u64]))
+    }
+    let (page, file) = g.encode(id, name, 0u32)
+    page.name = name.clone()
+    (page, file)
+}
+
+priv fn listed_bytes(files: [(str, Vec<u8>)]) -> str {
+    let s = "{\"schema\":1,\"build\":\"b\",\"files\":{"
+    for i in 0u64..files.len() {
+        if i > 0u64 { s.push(",") }
+        s.push("\"${files[i].0}\":{\"bytes\":${files[i].1.len()},\"sha256\":\"${pe_codec.sha256(files[i].1)}\",\"type\":\"x\"}")
+    }
+    s.push("}}")
+    s
+}
+
+priv fn arrived(a: PageArrival) -> str {
+    match a.body {
+        .Err(why) => why.clone()
+        .Ok(body) => match body {
+            .Light(b) => "light ${b.len()}"
+            .Scenery(g) => "scenery ${g.visuals.vertices.len()}"
+            .Model(p) => "model ${p.words.len()} words, ${p.stream.vertices.len()} vertices"
+            .Clusters(p) => "clusters ${p.words.len()} words, ${p.stream.vertices.len()} vertices"
+        }
+    }
+}
+
+test "pages arrive checked and laid out, each as its kind" {
+    provide { std.sys.MemFs } {
+        let (page, file) = page_file_of(40u32, "forty", sheet())
+        let light = ScenePage { id: 41u32, name: "sun", digest: pe_codec.digest(std.bytes.of_str("rays")), vertex_count: 0u32, index_count: 0u32, visual_vertices: 0u32, visual_indices: 0u32, visual_blocks: 0u32, cluster_count: 0u32, bytes: 4u64, sphere: [0.0f32; 4], priority: 0u32, parts: [] }
+        std.sys.Fs.make_dir_all("/g/town/scenery")?
+        let files: Vec<(str, Vec<u8>)> = [("town/scenery/forty.mesh", file), ("town/scenery/sun.mesh", std.bytes.of_str("rays"))]
+        for i in 0u64..files.len() { std.sys.Fs.write("/g/${files[i].0}", files[i].1.clone())? }
+        let p = PackFiles.new(PackManifest.read("/g", listed_bytes(files))?)
+        let r = p.page_reader()
+        let box = PageSpan { min: [0.0f32; 3], max: [5.5f32, 3.75f32, 8.0f32], first: 0u32, count: 2700u32 }
+        let _ = p.ask_page(page, "town/", PageWish { kind: .Clusters, native: true, spans: [box] })
+        let _ = p.ask_page(page, "town/", PageWish { kind: .Clusters, native: true, spans: [box], level: true })
+        let _ = p.ask_page(page, "town/", PageWish { kind: .Model, native: true })
+        let gone = p.ask_page(page, "town/", PageWish { kind: .Model, native: true })
+        let tight = PageSpan { min: box.min, max: [5.25f32, 3.75f32, 8.0f32], first: 0u32, count: 2700u32 }
+        let _ = p.ask_page(page, "town/", PageWish { kind: .Clusters, native: true, spans: [tight] })
+        let long = PageSpan { min: box.min, max: box.max, first: 3u32, count: 2700u32 }
+        let _ = p.ask_page(page, "town/", PageWish { kind: .Clusters, native: true, spans: [long] })
+        let _ = p.ask_page(light, "town/", PageWish { kind: .Light, native: true })
+        light.digest = page.digest.clone()
+        let _ = p.ask_page(light, "town/", PageWish { kind: .Light, native: true })
+        let _ = p.ask_page(light, "", PageWish { kind: .Light, native: true })
+        page.visual_indices = 3u32
+        let _ = p.ask_page(page, "town/", PageWish { kind: .Scenery, native: true })
+        assert p.withdraw_page(gone) && !p.withdraw_page(gone)
+        assert p.pages_waiting() == 9u64
+        while r.step() {}
+        let out: Vec<PageArrival> = []
+        assert p.take_pages(4u64, mut out) == 4u64
+        assert p.take_pages(100u64, mut out) == 5u64 && p.pages_waiting() == 0u64
+        let said = [arrived(a) for a in out]
+        // The one that needs no reader is there first.
+        assert said[0u64] == "Missing file in this build • scenery/sun.mesh"
+        assert said[1u64] == "clusters 904 words, 0 vertices"
+        // Each run of 256 triangles has vertices of its own.
+        assert said[2u64] == "clusters 904 words, 2700 vertices"
+        assert said[3u64] == "model 2700 words, 1500 vertices"
+        assert said[4u64] == "cluster triangles outside declared bounds"
+        assert said[5u64] == "cluster index extent"
+        assert said[6u64] == "light 4" && said[7u64] == "invalid page of baked light"
+        assert said[8u64] == "invalid visual geometry counts"
+        PageReader.close(move r)
+        PackFiles.close(move p)
+    }
+}
+
+test "the boxes of a page are those of its nodes and levels" {
+    let node = |page: u32, x: f32| -> ClusterNode { ClusterNode { min: [x, 0.0f32, 0.0f32], max: [x + 1.0f32, 1.0f32, 2.0f32], error: 0.0f32, geometry: [page, 6u32, 9u32], children: [0u32; 2] } }
+    let g = ClusterGroup { slot: 0u32, piece: 0u32, materials: [], roots: 2u32, pixels: 1.0f32, nodes: [node(40u32, 3.0f32), node(41u32, 5.0f32), node(40u32, 9.0f32)], apex: [ClusterApex { page: 41u32, first: 12u32, count: 30u32, error: 1.0f32, closed: 0u32 }] }
+    let groups = [g]
+    let c = ClusterContents.new(groups)
+    let out: Vec<PageSpan> = []
+    c.spans(groups, 40u32, mut out)
+    assert out.len() == 2u64 && out[0u64].min[0u64] == 3.0f32 && out[1u64].min[0u64] == 9.0f32 && out[1u64].count == 9u32
+    assert !c.holds_level(groups, 40u32) && c.holds_level(groups, 41u32) && !c.holds_level(groups, 42u32)
+    out.clear()
+    c.spans(groups, 41u32, mut out)
+    // A level may lie anywhere within the boxes of all roots.
+    assert out.len() == 2u64 && out[1u64] == (PageSpan { min: [3.0f32, 0.0f32, 0.0f32], max: [6.0f32, 1.0f32, 2.0f32], first: 12u32, count: 30u32 })
+}
