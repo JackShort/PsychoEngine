@@ -8,7 +8,7 @@ Node.js, Playwright Core, and Chromium are provisioned separately. Demo games, e
 
 ## Architecture Summary
 
-- **Venom Workspace (`workspace.blood`):** 62 packages (zero `wasm-bindgen`). Its one Rust library is wgpu, `ffi/wgpu/native`, with the crates in `ffi/wgpu-crates.txt`.
+- **Venom Workspace (`workspace.blood`):** 63 packages (zero `wasm-bindgen`). Its one Rust library is wgpu, `ffi/wgpu/native`, with the crates in `ffi/wgpu-crates.txt`.
 - **Browser WebGPU Player (`player-web`, `wasm32-unknown-unknown`):** 30 packages (12 core, 15 runtime plugins, vendored `pkg/{abi,gpu}`), `0` C-FFI packages, `0` Rust crates, `0` host imports. See [web/THIRD-PARTY-NOTICES.txt](web/THIRD-PARTY-NOTICES.txt).
 - **Desktop Player (`player-desktop`):** 37 packages (13 core, 15 runtime plugins, vendored `pkg/*`, 5 isolated `ffi/*` shims). See [native/NATIVE-THIRD-PARTY-NOTICES.txt](native/NATIVE-THIRD-PARTY-NOTICES.txt).
 - **Native CLI & MCP Daemon (`pe`):** 44 packages (15 core, 22 plugins, vendored `pkg/{abi,gpu}`, 4 isolated `ffi/*` shims + `pe-script` dynamic loader).
@@ -36,6 +36,7 @@ For Windows releases shipping `dxcompiler.dll`, also verify Microsoft's shader c
 | Package | Changed port of | Uses | License | Notices |
 |---|---|---|---|---|
 | `packages/boolean` | [manifold-rust 0.19.10, a port of Manifold](https://github.com/larsbrubaker/manifold-rust) | tools | Apache-2.0 | [boolean-apache-2.0.txt](ported/boolean-apache-2.0.txt) |
+| `packages/overlay` | [i_overlay 4.5.2 with parts of i_float, i_shape and i_tree](https://github.com/iShape-Rust/iOverlay) | tools | MIT | [overlay-mit.txt](ported/overlay-mit.txt) |
 
 ### Venom Standard Library Upstream Attributions
 

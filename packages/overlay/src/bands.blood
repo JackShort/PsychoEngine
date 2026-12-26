@@ -1,0 +1,129 @@
+// A changed port of `split/solver_tree.rs` of i_overlay 4.5.2 and of `seg` of i_tree 0.18.0 by Nail
+// Sharipov. MIT: see LICENSE and NOTICE.
+
+/// Finds edges that meet with the help of 32 bands of equal height. The bands are the leaves of a
+/// binary tree, and an edge is kept at the fewest nodes that cover its heights.
+namespace overlay
+
+/// The number of the first leaf. The root is 0, and the nodes below `i` are `2 * i + 1` and the next.
+priv const FIRST_LEAF: u64 = 31
+
+@derive(Copy)
+struct Banded {
+    index: u64
+    edge: Edge
+    /// The nodes that keep it, as bits.
+    nodes: u64
+}
+
+@derive(Copy)
+struct Bands {
+    low: i64
+    /// The height of a band as a power of two.
+    power: i64
+}
+
+/// None if the edges are too low to be told apart.
+@deterministic
+fn Bands.new(segments: Vec<Segment>) -> Option<Bands> {
+    let (low, high) = segments[0].edge.heights()
+    for s in segments {
+        let (a, b) = s.edge.heights()
+        low = std.num.min(low, a)
+        high = std.num.max(high, b)
+    }
+    let last = (high.to_i64() - low.to_i64()).to_u64()
+    if last < 16 { return .None }
+    .Some(Bands { low: low.to_i64(), power: 59 - std.u64.leading_zeros(last).to_i64() })
+}
+
+/// The leaves from one height to another, as bits.
+@inline @overflow(wrap) @deterministic
+fn Bands.leaves(b: Bands, heights: (i32, i32)) -> u64 {
+    let from = ((heights.0.to_i64() - b.low) >> b.power).to_u64() + FIRST_LEAF
+    let to = ((heights.1.to_i64() - b.low) >> b.power).to_u64() + FIRST_LEAF
+    ((1u64 << (to - from + 1)) - 1) << from
+}
+
+/// The leaves and everything above them.
+@overflow(wrap) @deterministic
+priv fn nodes_above(leaves: u64) -> u64 {
+    let w = leaves
+    let left = 61u64
+    while true {
+        w |= ((w >> left | w >> (left + 1)) & 1) << (left >> 1)
+        if left == 1 { return w }
+        left -= 2
+    }
+    w
+}
+
+/// The fewest nodes that cover the leaves.
+@overflow(wrap) @deterministic
+priv fn nodes_over(leaves: u64) -> u64 {
+    let (w, out) = (leaves, 0u64)
+    let left = 61u64
+    while true {
+        let (a, b) = (w >> left & 1, w >> (left + 1) & 1)
+        let both = a & b
+        w |= both << (left >> 1)
+        out |= (a ^ both) << left | (b ^ both) << (left + 1)
+        if left == 1 { return if w & 1 == 1 { 1 } else { out } }
+        left -= 2
+    }
+    out
+}
+
+@deterministic
+priv fn split_by_bands(mut segments: Vec<Segment>, round: u64) {
+    let .Some(bands) = Bands.new(segments) else {
+        split_by_pairs(mut segments, round)
+        return
+    }
+    let round = round
+    let marks: Vec<Mark> = []
+    let kept: Vec<Vec<Banded>> = Vec.from_fn(63, |_: u64| -> Vec<Banded> { [] })
+    let again = true
+    while again && segments.len() > 2 {
+        again = false
+        marks.clear()
+        for i in 0..kept.len() { kept[i].clear() }
+        let radius = radius_of(round)
+        for i in 0..segments.len() {
+            let edge = segments[i].edge
+            let leaves = bands.leaves(edge.heights())
+            let nodes = nodes_above(leaves)
+            let left = nodes
+            while left != 0 {
+                let node = std.u64.trailing_zeros(left)
+                left &= left - 1
+                let k = 0u64
+                while k < kept[node].len() {
+                    let other = kept[node][k]
+                    if other.edge.b.x < edge.a.x {
+                        // It ends before this one starts, and all that follow start later still.
+                        let last = kept[node].len() - 1
+                        kept[node][k] = kept[node][last]
+                        kept[node].truncate(last)
+                        continue
+                    }
+                    k += 1
+                    // One that is kept at several nodes counts at the first of them.
+                    if std.u64.trailing_zeros(other.nodes & nodes) != node { continue }
+                    let rounded = if edge < other.edge { mark(i, other.index, edge, other.edge, mut marks, radius) }
+                        else { mark(other.index, i, other.edge, edge, mut marks, radius) }
+                    if rounded { again = true }
+                }
+            }
+            let nodes = nodes_over(leaves)
+            let left = nodes
+            while left != 0 {
+                kept[std.u64.trailing_zeros(left)].push(Banded { index: i, edge, nodes })
+                left &= left - 1
+            }
+        }
+        if marks.is_empty() { return }
+        apply(mut segments, mut marks)
+        round += 1
+    }
+}

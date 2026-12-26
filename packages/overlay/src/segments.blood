@@ -1,0 +1,96 @@
+// A changed port of `segm` of i_overlay 4.5.2 by Nail Sharipov. MIT: see LICENSE and NOTICE.
+
+/// The edges of all outlines in one list. Each one knows how often the outlines wind past it.
+namespace overlay
+
+/// How many more times an outline of each group runs along an edge from its lower to its higher end
+/// than back.
+@derive(Copy, Eq, Ord)
+struct Count {
+    subject: i32
+    clip: i32
+}
+
+@derive(Copy, Eq, Ord)
+struct Segment {
+    edge: Edge
+    count: Count
+}
+
+@inline @overflow(wrap) @deterministic
+fn Count.plus(a: Count, b: Count) -> Count { Count { subject: a.subject + b.subject, clip: a.clip + b.clip } }
+@inline @overflow(wrap) @deterministic
+fn Count.back(c: Count) -> Count { Count { subject: -c.subject, clip: -c.clip } }
+@inline @deterministic
+fn Count.is_none(c: Count) -> bool { c.subject == 0 && c.clip == 0 }
+
+/// The edge between two points, for outlines that run from `p` to `q`.
+@inline @deterministic
+fn Segment.new(p: Point, q: Point, count: Count) -> Segment {
+    if p < q { Segment { edge: Edge { a: p, b: q }, count } } else { Segment { edge: Edge { a: q, b: p }, count: count.back() } }
+}
+
+/// Add the edges of a closed ring, without points in the middle of a straight line and without
+/// spikes.
+@deterministic
+priv fn add_ring(mut out: Vec<Segment>, ring: [Point], count: Count) {
+    if ring.len() == 0 { return }
+    let p0 = ring[0]
+    let i = 1u64
+    while i < ring.len() && ring[i] == p0 { i += 1 }
+    if i >= ring.len() { return }
+    let p1 = ring[i]
+    i += 1
+    let first = p0
+    while i < ring.len() {
+        let p2 = ring[i]
+        i += 1
+        if turn(p0, p1, p2) != 0 {
+            p0 = p1
+            p1 = p2
+            break
+        }
+        p1 = p2
+    }
+    // The ring closes over the first two points that count.
+    let second = p0
+    for k in i..ring.len() + 2 {
+        let p2 = if k < ring.len() { ring[k] } else if k == ring.len() { first } else { second }
+        if turn(p0, p1, p2) == 0 {
+            p1 = p2
+            continue
+        }
+        out.push(Segment.new(p0, p1, count))
+        p0 = p1
+        p1 = p2
+    }
+    if p1 != p0 { out.push(Segment.new(p0, p1, count)) }
+}
+
+/// Sort the edges and make one of those that are equal. Edges that cancel each other out go.
+/// Equal edges are added up, so their order never matters.
+@deterministic
+priv fn sort_and_merge(mut list: Vec<Segment>) {
+    list.sort_unstable()
+    if list.len() < 2 { return }
+    let same = for i in 1..list.len() { if list[i].edge == list[i - 1].edge { break i } } else { 0 }
+    if same == 0 { return }
+    let to = same - 1
+    let last = list[to]
+    for i in same..list.len() {
+        if list[i].edge == last.edge {
+            last.count = last.count.plus(list[i].count)
+            continue
+        }
+        if !last.count.is_none() {
+            list[to] = last
+            to += 1
+        }
+        last = list[i]
+    }
+    if !last.count.is_none() {
+        list[to] = last
+        to += 1
+    }
+    list.truncate(to)
+}

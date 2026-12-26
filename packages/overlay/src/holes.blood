@@ -1,0 +1,77 @@
+// A changed port of `bind` of i_overlay 4.5.2 by Nail Sharipov. MIT: see LICENSE and NOTICE.
+
+/// Finds the outside ring to which each hole belongs. A line sweeps from left to right over all
+/// rings. The edge right below the first point of a hole belongs to its outside, or to another hole
+/// of the same outside.
+namespace overlay
+
+/// From this many outsides on, the sweep keeps its edges in a tree.
+priv const FEW_SHAPES: u64 = 32
+
+/// An edge of a ring: of the outside `owner / 2` if the number is even, else of the hole.
+@derive(Copy)
+struct Owned {
+    edge: Edge
+    owner: u64
+}
+
+/// The lower of the two edges at the first point of a ring, in the order of points.
+@deterministic
+priv fn first_edge(ring: Vec<Point>) -> Edge {
+    let n = ring.len()
+    let first = 0u64
+    for i in 1..n { if ring[i] < ring[first] { first = i } }
+    let one = Edge { a: ring[first], b: ring[(first + 1) % n] }
+    let two = Edge { a: ring[first], b: ring[(first + n - 1) % n] }
+    if one.under(two) > 0 { one } else { two }
+}
+
+@inline @deterministic
+priv fn order_owned(a: Owned, b: Owned) -> Ordering { if a.edge.a == b.edge.a { falling(a.edge.turn_to(b.edge)) } else { a.edge.a.cmp(b.edge.a) } }
+
+/// Add the edges of a ring that have the inside of the ring above them and lie between two places.
+/// Those of an outside run to the right, those of a hole are on its upper side.
+@deterministic
+priv fn add_owned(mut out: Vec<Owned>, ring: Vec<Point>, owner: u64, least: i32, most: i32) {
+    let n = ring.len()
+    // Backwards from the last point, and the edge that closes the ring last.
+    for k in 0..n {
+        let (b, a) = (ring[n - 1 - k], ring[(2 * n - 2 - k) % n])
+        if a.x < b.x && least < b.x && a.x <= most { out.push(Owned { edge: Edge { a, b }, owner }) }
+    }
+}
+
+/// Put every hole into its shape. `anchors` holds the first edge of each hole, sorted by its start.
+@deterministic
+priv fn give_holes(mut shapes: Vec<Shape>, move holes: Vec<Vec<Point>>, move anchors: Vec<Owned>) {
+    if shapes.is_empty() || holes.is_empty() { return }
+    if shapes.len() == 1 {
+        for h in move holes { shapes[0].rings.push(move h) }
+        return
+    }
+    anchors.sort_by(|a: Owned, b: Owned| -> Ordering { order_owned(a, b) })
+    let (least, most) = (anchors[0].edge.a.x, anchors[anchors.len() - 1].edge.a.x)
+    let edges: Vec<Owned> = []
+    for i in 0..shapes.len() { add_owned(mut edges, shapes[i].rings[0], 2 * i, least, most) }
+    for i in 0..holes.len() { add_owned(mut edges, holes[i], 2 * i + 1, least, most) }
+    edges.sort_by(|a: Owned, b: Owned| -> Ordering { order_owned(a, b) })
+
+    let home: Vec<u64> = Vec.filled(holes.len(), 0)
+    let scan = Scan.new<u64>(shapes.len() >= FEW_SHAPES, NONE)
+    let i = 0u64
+    for anchor in anchors {
+        let x = anchor.edge.a.x
+        while i < edges.len() && !(order_owned(edges[i], anchor) is .Greater) {
+            if edges[i].edge.b.x > x { scan.insert(edges[i].edge, edges[i].owner, x) }
+            i += 1
+        }
+        let owner = scan.below(anchor.edge, NONE)
+        // The outside of a hole further left is known already.
+        home[anchor.owner / 2] = if owner % 2 == 1 { home[owner / 2] } else { owner / 2 }
+    }
+    let i = 0u64
+    for h in move holes {
+        shapes[home[i]].rings.push(move h)
+        i += 1
+    }
+}

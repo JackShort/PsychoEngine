@@ -1,27 +1,292 @@
-/// Outlines that are joined, cut or grown.
+/// Outlines that are joined, cut or grown. The package `overlay` combines them on a grid of whole
+/// numbers. What comes back is matched to the input, so points keep their exact place and still know
+/// whether they lie on a curve.
 namespace kernel.profile
 
-priv fn missing(what: str) -> kernel.Fault { kernel.Fault.new("not_ported", "The $what of outlines is not ported yet.") }
-priv fn some_outline(items: Vec<Region>, what: str) fails { kernel.Fault } {
+/// An input point, with the directions around it if it lies on a curve.
+@derive(Copy)
+priv struct Known {
+    at: DVec2
+    turn: Option<(DVec2, DVec2)>
+    /// The next one in the same grid cell, or `LAST`.
+    next: u64
+}
+priv const LAST: u64 = 0xffff_ffff_ffff_ffff
+
+priv struct NamedEdge {
+    from: DVec2
+    to: DVec2
+    name: Option<str>
+}
+
+/// Where the input points were, by grid cell.
+priv struct Memory {
+    size: f64
+    points: Vec<Known>
+    /// The first point of each cell.
+    cells: Map<(i64, i64), u64>
+    /// Edges that the recipe named.
+    named: Vec<NamedEdge>
+}
+
+priv fn Memory.new(regions: [Region]) -> Memory {
+    let extent = 0.0
+    for r in regions { for p in r.points() { extent = kernel.max(extent, kernel.max(std.f64.abs(p.x), std.f64.abs(p.y))) } }
+    let m = Memory { size: kernel.max(extent * 1.0e-8, 1.0e-8), points: [], cells: Map.new<(i64, i64), u64>(), named: [] }
+    for all in regions {
+        for a in all.areas {
+            for r in a.rings {
+                for i in 0..r.len() {
+                    m.points.push(Known { at: r.points[i], turn: if r.smooth[i] { .Some(r.directions(i)) } else { .None }, next: LAST })
+                    if r.names[i].is_some() { m.named.push(NamedEdge { from: r.at(i), to: r.at(i + 1), name: r.names[i].clone() }) }
+                }
+            }
+        }
+    }
+    // From the last to the first, so that each cell lists its points in the order of the input.
+    for k in 0..m.points.len() {
+        let i = m.points.len() - 1 - k
+        let cell = m.cell(m.points[i].at)
+        m.points[i].next = m.cells.get(cell) ?? LAST
+        m.cells.insert(cell, i)
+    }
+    m
+}
+@inline @deterministic
+priv fn Memory.cell(m: Memory, p: DVec2) -> (i64, i64) { (kernel.round(p.x / m.size).to_i64(), kernel.round(p.y / m.size).to_i64()) }
+/// The first input point at this place that `accepts` takes.
+priv fn Memory.near(m: Memory, p: DVec2, accepts: |Known| -> bool) -> Option<Known> {
+    let (cx, cy) = m.cell(p)
+    for x in cx - 1..cx + 2 {
+        for y in cy - 1..cy + 2 {
+            let i = m.cells.get((x, y)) ?? LAST
+            while i != LAST {
+                let q = m.points[i]
+                if DVec2.length(q.at - p) <= m.size && accepts(q) { return .Some(q) }
+                i = q.next
+            }
+        }
+    }
+    .None
+}
+/// The name of the input edge that this one is a piece of.
+priv fn Memory.name(m: Memory, a: DVec2, b: DVec2) -> Option<str> {
+    if m.named.is_empty() { return .None }
+    let p = (a + b) * 0.5
+    let way = DVec2.normalize_or_zero(b - a)
+    for n in m.named {
+        let (e, long) = (DVec2.normalize_or_zero(n.to - n.from), DVec2.length(n.from - n.to))
+        let along = DVec2.dot(p - n.from, e)
+        if std.f64.abs(kernel.perp_dot(e, p - n.from)) <= m.size * 4.0 && along > 0.0 && along < long && std.f64.abs(kernel.perp_dot(e, way)) < 1.0e-3 {
+            return n.name.clone()
+        }
+    }
+    .None
+}
+/// A ring of the result, with its points, names and curves as the input had them.
+priv fn Memory.restore(m: Memory, move points: Vec<DVec2>) -> Ring {
+    let r = Ring.new(move points)
+    for i in 0..r.len() {
+        if m.near(r.points[i], |_: Known| -> bool { true }) is .Some(q) { r.points[i] = q.at }
+    }
+    for i in 0..r.len() { r.names[i] = m.name(r.at(i), r.at(i + 1)) }
+    r.simplify(m.size)
+    let same = |p: DVec2, q: DVec2| -> bool { DVec2.length(p - q) < 1.0e-3 }
+    for i in 0..r.len() {
+        let (a, b) = r.directions(i)
+        // A tool's outline runs the other way round the hole it leaves.
+        r.smooth[i] = m.near(r.points[i], |q: Known| -> bool {
+            match q.turn {
+                .Some((c, d)) => same(a, c) && same(b, d) || same(a, -d) && same(b, -c)
+                .None => false
+            }
+        }).is_some()
+    }
+    r
+}
+
+priv fn path(of: Region) -> Vec<Vec<DVec2>> {
+    let out: Vec<Vec<DVec2>> = []
+    for a in of.areas { for r in a.rings { out.push(r.points.clone()) } }
+    out
+}
+priv fn paths(regions: [Region]) -> Vec<Vec<DVec2>> {
+    let out: Vec<Vec<DVec2>> = []
+    for r in regions { for p in move path(r) { out.push(move p) } }
+    out
+}
+
+/// Lowest point first, then leftmost, so equal shapes get equal rings.
+@inline @deterministic
+priv fn low(p: DVec2) -> (i64, i64) {
+    let c = cell(p)
+    (c.y, c.x)
+}
+@inline @deterministic
+priv fn lower(a: (i64, i64), b: (i64, i64)) -> bool { a.0 < b.0 || a.0 == b.0 && a.1 < b.1 }
+priv fn order_low(a: Ring, b: Ring) -> Ordering {
+    let (p, q) = (low(a.points[0]), low(b.points[0]))
+    if lower(p, q) { .Less } else if lower(q, p) { .Greater } else { .Equal }
+}
+/// Start a ring at the lowest point where a surface ends, or at the lowest of all if none does.
+priv fn settle(mut r: Ring) {
+    let (first, is_end, least) = (0u64, false, (0i64, 0i64))
+    for i in 0..r.len() {
+        let (end, at) = (r.ends_surface(i), low(r.points[i]))
+        if i == 0 || end && !is_end || end == is_end && lower(at, least) {
+            first = i
+            is_end = end
+            least = at
+        }
+    }
+    r.start_at(first)
+}
+
+priv fn overlaid(subject: [Vec<DVec2>], clip: [Vec<DVec2>], rule: overlay.Rule, fill: overlay.Fill, memory: Memory) -> Region {
+    // Slivers thinner than the grid are rounding, not shape.
+    let solid = |r: Ring| -> bool { r.len() >= 3 && std.f64.abs(r.area()) > r.perimeter() * memory.size * 2.0 }
+    let areas: Vec<Area> = []
+    for shape in move overlay.combine(subject, clip, rule, fill) {
+        let outer = Ring.empty()
+        let holes: Vec<Ring> = []
+        let is_outer = true
+        for points in move shape {
+            let r = memory.restore(move points)
+            let keep = solid(r)
+            if is_outer {
+                if !keep { break }
+                if r.area() < 0.0 { r.reverse() }
+                settle(mut r)
+                outer = move r
+                is_outer = false
+            } else if keep {
+                if r.area() > 0.0 { r.reverse() }
+                settle(mut r)
+                holes.push(move r)
+            }
+        }
+        if is_outer { continue }
+        holes.sort_by(|a: Ring, b: Ring| -> Ordering { order_low(a, b) })
+        let rings: Vec<Ring> = [move outer]
+        for h in move holes { rings.push(move h) }
+        areas.push(Area { rings: move rings })
+    }
+    areas.sort_by(|a: Area, b: Area| -> Ordering { order_low(a.rings[0], b.rings[0]) })
+    Region { areas: move areas }
+}
+
+/// Solids need outlines whose edges bound one area each.
+priv fn pinched(from: Region) fails { kernel.Fault } {
+    let seen = Set.new<(i64, i64)>()
+    for p in from.points() {
+        if !seen.insert((kernel.round(p.x * 1.0e7).to_i64(), kernel.round(p.y * 1.0e7).to_i64())) {
+            fail kernel.Fault.new("outline_pinched", "Two parts of the outline touch at the single point [${show(p.x)}, ${show(p.y)}], which no solid can follow.")
+                .with_fix("move them until they overlap or stand clearly apart")
+        }
+    }
+}
+
+priv fn nothing(what: str, why: str, fix: str) -> kernel.Fault {
+    kernel.Fault.new("outline_empty", "The $what of these outlines is empty$why.").with_fix(fix)
+}
+priv fn some_outline(items: [Region], what: str) fails { kernel.Fault } {
     if items.is_empty() { fail kernel.Fault.new("no_items", "The outline $what has no items.").with_fix("give it at least one outline") }
 }
 
-priv fn union(move items: Vec<Region>) -> Region fails { kernel.Fault } {
+priv fn union(items: [Region]) -> Region fails { kernel.Fault } {
     some_outline(items, "union")?
-    if items.len() > 1 { fail missing("union") }
-    items[0].clone()
+    if items.len() == 1 { return items[0].clone() }
+    // An outline winds once round what it holds and not at all round its holes, so a point is in one
+    // of them where the sum is not zero. All go at once: one after another, a thousand holes would
+    // be read a thousand times.
+    let out = overlaid(paths(items), [], .Subject, .NonZero, Memory.new(items))
+    pinched(out)?
+    out
 }
-priv fn cut(from: Region, move tools: Vec<Region>) -> Region fails { kernel.Fault } {
-    if !tools.is_empty() { fail missing("cut") }
-    from.clone()
+
+priv fn cut(from: Region, tools: [Region]) -> Region fails { kernel.Fault } {
+    let out = from.clone()
+    if !tools.is_empty() {
+        let all: Vec<Region> = [from.clone()]
+        for t in tools { all.push(t.clone()) }
+        out = overlaid(path(from), paths(tools), .Difference, .NonZero, Memory.new(all))
+    }
+    if out.areas.is_empty() { fail nothing("cut", " because the tools cover all of it", "make the tools smaller or move them") }
+    pinched(out)?
+    out
 }
-priv fn intersect(move items: Vec<Region>) -> Region fails { kernel.Fault } {
+
+priv fn intersect(items: [Region]) -> Region fails { kernel.Fault } {
     some_outline(items, "intersection")?
-    if items.len() > 1 { fail missing("intersection") }
-    items[0].clone()
+    let memory = Memory.new(items)
+    let out = items[0].clone()
+    for i in 1..items.len() { out = overlaid(path(out), path(items[i]), .Intersect, .NonZero, memory) }
+    if out.areas.is_empty() { fail nothing("intersection", " because they do not overlap", "move them until they overlap") }
+    pinched(out)?
+    out
 }
-priv fn offset(from: Region, by: f64, _round: bool, mut _detail: Detail) -> Region fails { kernel.Fault } {
+
+/// Move every edge sideways. Loops that turn inside out wind the other way and are dropped, because
+/// only places that the outline winds around counter-clockwise count (Chen and McMains 2005,
+/// "Polygon Offsetting by Computing Winding Numbers").
+priv fn grown(from: Region, by: f64, round: bool, mut detail: Detail) -> Region {
+    let raw: Vec<Ring> = []
+    for a in from.areas { for r in a.rings { raw.push(moved_ring(r, by, round, mut detail)) } }
+    let all: Vec<Region> = [Region { areas: [Area { rings: move raw }] }]
+    overlaid(paths(all), [], .Subject, .Positive, Memory.new(all))
+}
+priv fn moved_ring(r: Ring, by: f64, round: bool, mut detail: Detail) -> Ring {
+    let n = r.len()
+    let out = Ring.empty()
+    for i in 0..n {
+        let p = r.at(i)
+        let (a, b) = r.directions(i)
+        // The solid is on the left, so out is to the right.
+        let (na, nb) = (-kernel.perp(a), -kernel.perp(b))
+        let turn = r.turn(i)
+        let mitre = p + (na + nb) * by / kernel.max(1.0 + DVec2.dot(na, nb), 1.0e-9)
+        let reach = std.f64.abs(by) * pe_math.libm_tan(std.f64.abs(turn) * 0.5)
+        if turn * by >= 0.0 {
+            if r.smooth[i] || std.f64.abs(turn) < 0.01 { out.push(mitre, r.smooth[i]) }
+                else if round {
+                    let pieces = detail.pieces(std.f64.abs(by), turn)
+                    for k in 0u32..pieces + 1 {
+                        let angle = turn * k.to_f64() / pieces.to_f64()
+                        out.push(p + rotated(DVec2.new(kernel.cos(angle), kernel.sin(angle)), na) * by, true)
+                    }
+                } else if std.f64.abs(turn) < 2.5 { out.push(mitre, false) }
+                else {
+                    // A mitre this sharp would shoot far out, so square it off.
+                    out.push(p + (na + a * kernel.signum(by)) * by, false)
+                    out.push(p + (nb - b * kernel.signum(by)) * by, false)
+                }
+        } else if reach < 0.5 * kernel.min(DVec2.length(p - r.at(i + n - 1)), DVec2.length(p - r.at(i + 1))) {
+            out.push(mitre, r.smooth[i])
+        } else {
+            out.push(p + na * by, false)
+            out.push(p, false)
+            out.push(p + nb * by, false)
+        }
+        // What the last of these points starts is the moved edge.
+        if !out.names.is_empty() { out.names[out.names.len() - 1] = r.names[i].clone() }
+    }
+    out
+}
+
+priv fn offset(from: Region, by: f64, round: bool, mut detail: Detail) -> Region fails { kernel.Fault } {
     finite("by", [by])?
-    if by != 0.0 { fail missing("offset") }
-    from.clone()
+    if by == 0.0 { return from.clone() }
+    let out = grown(from, by, round, mut detail)
+    if out.areas.is_empty() {
+        // The largest inset that leaves something, by halving.
+        let (least, most) = (0.0f64, std.f64.abs(by))
+        for _ in 0u32..30 {
+            let middle = (least + most) * 0.5
+            if grown(from, -middle, round, mut detail).areas.is_empty() { most = middle } else { least = middle }
+        }
+        fail kernel.Fault.new("offset_too_big", "An offset of ${show(by)} leaves nothing. This outline vanishes at about ${show(-least)}.")
+            .with_fix("`by: ${show(-std.f64.floor(least * 0.5 * 1.0e4) / 1.0e4)}`")
+    }
+    pinched(out)?
+    out
 }

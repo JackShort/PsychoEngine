@@ -1,0 +1,131 @@
+// A changed port of `split/solver.rs`, `split/solver_list.rs`, `split/line_mark.rs`,
+// `split/snap_radius.rs` and `core/solver.rs` of i_overlay 4.5.2 by Nail Sharipov. MIT: see LICENSE
+// and NOTICE.
+
+/// Splits edges where they meet, until they only share ends.
+///
+/// Three ways find the meetings: every pair in turn below 4,000 edges, bands below 16,001, columns
+/// above. A list that grows past 4,000 while it is split goes on with bands. All find the same
+/// pairs, and the marks are sorted before they are used, so the way does not show in the result.
+namespace overlay
+
+priv const MOST_PAIRED: u64 = 4000
+priv const MOST_BANDED: u64 = 16000
+
+/// A place where an edge is to be split.
+@derive(Copy, Eq, Ord)
+struct Mark {
+    index: u64
+    point: Point
+}
+
+/// The square of the distance for moving a crossing to an end. It doubles each time around, so that
+/// edges which bend towards others come to rest.
+@inline @overflow(wrap) @deterministic
+priv fn radius_of(round: u64) -> i64 { 1i64 << std.num.min(round, 60).to_i64() }
+
+@deterministic
+priv fn split(mut segments: Vec<Segment>) {
+    sort_and_merge(mut segments)
+    if segments.len() < MOST_PAIRED { split_by_pairs(mut segments, 0) }
+        else if segments.len() > MOST_BANDED { split_by_columns(mut segments) }
+        else { split_by_bands(mut segments, 0) }
+}
+
+@deterministic
+priv fn split_by_pairs(mut segments: Vec<Segment>, round: u64) {
+    let round = round
+    let marks: Vec<Mark> = []
+    let again = true
+    while again && segments.len() > 1 {
+        again = false
+        marks.clear()
+        let radius = radius_of(round)
+        let n = segments.len()
+        for i in 0..n - 1 {
+            let first = segments[i].edge
+            let (low, high) = first.heights()
+            for j in i + 1..n {
+                let second = segments[j].edge
+                if first.b.x < second.a.x { break }
+                if low > second.a.y && low > second.b.y || high < second.a.y && high < second.b.y { continue }
+                if mark(i, j, first, second, mut marks, radius) { again = true }
+            }
+        }
+        if marks.is_empty() { return }
+        apply(mut segments, mut marks)
+        round += 1
+        if again && segments.len() >= MOST_PAIRED {
+            split_by_bands(mut segments, round)
+            return
+        }
+    }
+}
+
+/// Note where two edges meet. True if the point had to be rounded. `first` comes before `second` in
+/// the order of edges.
+@deterministic
+priv fn mark(i: u64, j: u64, first: Edge, second: Edge, mut marks: Vec<Mark>, radius: i64) -> bool {
+    let .Some(c) = crossing(first, second, radius) else { return false }
+    match c.kind {
+        .Cross => {
+            marks.push(Mark { index: i, point: c.point })
+            marks.push(Mark { index: j, point: c.point })
+        }
+        .FirstEnds => marks.push(Mark { index: j, point: c.point })
+        .SecondEnds => marks.push(Mark { index: i, point: c.point })
+        .OneLine => mark_overlap(i, j, first, second, mut marks)
+    }
+    c.rounded
+}
+@deterministic
+priv fn mark_overlap(i: u64, j: u64, first: Edge, second: Edge, mut marks: Vec<Mark>) {
+    let inside = overlap(first, second)
+    if inside[0] { marks.push(Mark { index: j, point: first.a }) }
+    if inside[1] { marks.push(Mark { index: j, point: first.b }) }
+    if inside[2] { marks.push(Mark { index: i, point: second.a }) }
+    if inside[3] { marks.push(Mark { index: i, point: second.b }) }
+}
+
+/// Split the edges at the marks.
+@deterministic
+priv fn apply(mut segments: Vec<Segment>, mut marks: Vec<Mark>) {
+    marks.sort_unstable()
+    marks.dedup()
+    segments.reserve(marks.len())
+    let i = 0u64
+    while i < marks.len() {
+        let from = i
+        let index = marks[i].index
+        while i < marks.len() && marks[i].index == index { i += 1 }
+        let whole = segments[index]
+        order_along(mut marks, from, i, whole.edge)
+        let p = marks[from].point
+        segments[index] = Segment.new(whole.edge.a, p, whole.count)
+        for k in from + 1..i {
+            segments.push(Segment.new(p, marks[k].point, whole.count))
+            p = marks[k].point
+        }
+        segments.push(Segment.new(p, whole.edge.b, whole.count))
+    }
+    sort_and_merge(mut segments)
+}
+
+/// The marks of one edge are sorted by x and then by y. Where several share an x and the edge falls,
+/// they must run down.
+@deterministic
+priv fn order_along(mut marks: Vec<Mark>, from: u64, to: u64, edge: Edge) {
+    let start = from
+    while start < to {
+        let end = start + 1
+        while end < to && marks[end].point.x == marks[start].point.x { end += 1 }
+        if end > start + 1 {
+            let before = if start == from { edge.a.y } else { marks[start - 1].point.y }
+            let after = if end == to { edge.b.y } else { marks[end].point.y }
+            if before > after {
+                for k in 0..(end - start) / 2 { marks.swap(start + k, end - 1 - k) }
+            }
+        }
+        start = end
+    }
+}

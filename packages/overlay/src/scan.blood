@@ -1,0 +1,335 @@
+// A changed port of `key` of i_tree 0.18.0 by Nail Sharipov. MIT: see LICENSE and NOTICE.
+
+/// The edges that a line sweeping from left to right crosses at the moment, from low to high, each
+/// with a value.
+///
+/// A few edges are kept in a sorted list, many in a red-black tree. The two agree as long as every
+/// edge is clearly above or below what is asked for. Where an edge only touches it, they choose
+/// differently, so the kind is part of the result.
+namespace overlay
+
+/// No place in the tree.
+priv const NONE: u64 = 0xffff_ffff_ffff_ffff
+/// The place that stands in for a removed node while the tree is put in order.
+priv const GONE: u64 = 0
+
+@derive(Copy)
+struct Kept<V> {
+    edge: Edge
+    value: V
+}
+
+@derive(Copy)
+struct Knot<V> {
+    up: u64
+    left: u64
+    right: u64
+    red: bool
+    kept: Kept<V>
+}
+
+struct Scan<V> {
+    is_tree: bool
+    list: Vec<Kept<V>>
+    /// Where the first edge of the list ends.
+    first_end: i32
+    knots: Vec<Knot<V>>
+    free: Vec<u64>
+    root: u64
+}
+
+/// `none` is any value. It fills a place that is never read.
+fn Scan.new<V: std.Copy>(is_tree: bool, none: V) -> Scan<V> {
+    let point = Point { x: 0, y: 0 }
+    let gone = Knot<V> { up: NONE, left: NONE, right: NONE, red: true, kept: Kept<V> { edge: Edge { a: point, b: point }, value: none } }
+    Scan<V> { is_tree, list: [], first_end: std.i32.MAX, knots: [gone], free: [], root: NONE }
+}
+
+/// Add an edge, with the line at `x`. Edges that end at or before the line are dropped on the way.
+fn Scan.insert<V: std.Copy>(mut s: Scan<V>, edge: Edge, value: V, x: i32) {
+    let kept = Kept<V> { edge, value }
+    if s.is_tree {
+        s.insert_in_tree(kept, x)
+        return
+    }
+    s.drop_ended(x)
+    s.first_end = std.num.min(s.first_end, edge.b.x)
+    let (_, at) = s.find(|e: Edge| -> i64 { e.under(edge) })
+    let _ = try s.list.insert_copy(at, kept)
+}
+
+/// The value of the highest edge that is not above the point, or `none`.
+fn Scan.at_or_below<V: std.Copy>(mut s: Scan<V>, p: Point, move none: V) -> V {
+    let out = none
+    if s.is_tree {
+        let i = s.live_root(p.x)
+        while i != NONE {
+            let kept = s.knots[i].kept
+            let above = turn(kept.edge.a, p, kept.edge.b)
+            if above == 0 { return kept.value }
+            if above > 0 {
+                out = kept.value
+                i = s.live_right(i, p.x)
+            } else { i = s.live_left(i, p.x) }
+        }
+        return out
+    }
+    s.drop_ended(p.x)
+    let (found, at) = s.find(|e: Edge| -> i64 { turn(e.a, p, e.b) })
+    if found { return s.list[at].value }
+    if at > 0 { s.list[at - 1].value } else { none }
+}
+
+/// The value of the highest edge below another one, with the line at its start, or `none`.
+fn Scan.below<V: std.Copy>(mut s: Scan<V>, edge: Edge, move none: V) -> V {
+    let x = edge.a.x
+    let out = none
+    if s.is_tree {
+        let i = s.live_root(x)
+        while i != NONE {
+            let kept = s.knots[i].kept
+            if kept.edge.under(edge) > 0 {
+                out = kept.value
+                i = s.live_right(i, x)
+            } else { i = s.live_left(i, x) }
+        }
+        return out
+    }
+    s.drop_ended(x)
+    let (_, at) = s.find(|e: Edge| -> i64 { e.under(edge) })
+    if at > 0 { s.list[at - 1].value } else { none }
+}
+
+// ---------------------------------------------------------------------------
+// The list
+// ---------------------------------------------------------------------------
+
+/// Where something belongs in the list. `above` is positive for an edge that the thing lies above,
+/// and zero for one that it touches. Of several that it touches, this finds the one that Rust's
+/// `binary_search_by` finds.
+priv fn Scan.find<V: std.Copy>(s: Scan<V>, above: |Edge| -> i64) -> (bool, u64) {
+    let size = s.list.len()
+    if size == 0 { return (false, 0) }
+    let base = 0u64
+    while size > 1 {
+        let half = size / 2
+        if above(s.list[base + half].edge) >= 0 { base += half }
+        size -= half
+    }
+    let side = above(s.list[base].edge)
+    if side == 0 { (true, base) } else { (false, if side > 0 { base + 1 } else { base }) }
+}
+
+priv fn Scan.drop_ended<V: std.Copy>(mut s: Scan<V>, x: i32) {
+    if s.first_end > x { return }
+    let first = std.i32.MAX
+    let to = 0u64
+    for i in 0..s.list.len() {
+        let end = s.list[i].edge.b.x
+        if end > x {
+            first = std.num.min(first, end)
+            s.list.swap(to, i)
+            to += 1
+        }
+    }
+    s.list.truncate(to)
+    s.first_end = first
+}
+
+// ---------------------------------------------------------------------------
+// The tree
+// ---------------------------------------------------------------------------
+
+/// The root, after dropping the ones that have ended.
+priv fn Scan.live_root<V: std.Copy>(mut s: Scan<V>, x: i32) -> u64 {
+    while s.root != NONE && s.knots[s.root].kept.edge.b.x <= x { s.remove(s.root) }
+    s.root
+}
+priv fn Scan.live_left<V: std.Copy>(mut s: Scan<V>, i: u64, x: i32) -> u64 {
+    while true {
+        let next = s.knots[i].left
+        if next == NONE || s.knots[next].kept.edge.b.x > x { return next }
+        s.remove(next)
+    }
+    NONE
+}
+priv fn Scan.live_right<V: std.Copy>(mut s: Scan<V>, i: u64, x: i32) -> u64 {
+    while true {
+        let next = s.knots[i].right
+        if next == NONE || s.knots[next].kept.edge.b.x > x { return next }
+        s.remove(next)
+    }
+    NONE
+}
+
+priv fn Scan.insert_in_tree<V: std.Copy>(mut s: Scan<V>, kept: Kept<V>, x: i32) {
+    let i = s.live_root(x)
+    if i == NONE {
+        s.root = s.place(Knot<V> { up: NONE, left: NONE, right: NONE, red: false, kept })
+        return
+    }
+    while true {
+        let up = i
+        let is_left = kept.edge.under(s.knots[i].kept.edge) > 0
+        i = if is_left { s.live_left(i, x) } else { s.live_right(i, x) }
+        if i != NONE { continue }
+        let new = s.place(Knot<V> { up, left: NONE, right: NONE, red: true, kept })
+        if is_left { s.knots[up].left = new } else { s.knots[up].right = new }
+        if s.knots[up].red { s.mend_after_insert(new, up) }
+        return
+    }
+}
+priv fn Scan.place<V: std.Copy>(mut s: Scan<V>, move knot: Knot<V>) -> u64 {
+    if s.free.try_pop() is .Some(i) {
+        s.knots[i] = move knot
+        return i
+    }
+    s.knots.push(move knot)
+    s.knots.len() - 1
+}
+
+/// Both `n` and the one above it, `up`, are red.
+priv fn Scan.mend_after_insert<V: std.Copy>(mut s: Scan<V>, n: u64, up: u64) {
+    let (n, up) = (n, up)
+    while true {
+        let top = s.knots[up].up
+        if top == NONE {
+            s.knots[up].red = false
+            return
+        }
+        let is_left = s.knots[top].left == up
+        let other = if is_left { s.knots[top].right } else { s.knots[top].left }
+        if other != NONE && s.knots[other].red {
+            s.knots[up].red = false
+            s.knots[top].red = true
+            s.knots[other].red = false
+            let next = s.knots[top].up
+            if next == NONE || !s.knots[next].red { return }
+            n = top
+            up = next
+            continue
+        }
+        if is_left {
+            if n == s.knots[up].right {
+                s.turn_left(up)
+                up = n
+            }
+            s.turn_right(top)
+        } else {
+            if n == s.knots[up].left {
+                s.turn_right(up)
+                up = n
+            }
+            s.turn_left(top)
+        }
+        s.knots[up].red = false
+        s.knots[top].red = true
+        return
+    }
+}
+
+priv fn Scan.turn_right<V: std.Copy>(mut s: Scan<V>, i: u64) {
+    let (up, left) = (s.knots[i].up, s.knots[i].left)
+    let inner = s.knots[left].right
+    s.knots[left].right = i
+    if inner != NONE { s.knots[inner].up = i }
+    s.knots[i].left = inner
+    s.knots[i].up = left
+    s.hang(up, i, left)
+}
+priv fn Scan.turn_left<V: std.Copy>(mut s: Scan<V>, i: u64) {
+    let (up, right) = (s.knots[i].up, s.knots[i].right)
+    let inner = s.knots[right].left
+    s.knots[right].left = i
+    if inner != NONE { s.knots[inner].up = i }
+    s.knots[i].right = inner
+    s.knots[i].up = right
+    s.hang(up, i, right)
+}
+/// Put `new` in the place that `old` had under `up`.
+priv fn Scan.hang<V: std.Copy>(mut s: Scan<V>, up: u64, old: u64, new: u64) {
+    if new != NONE { s.knots[new].up = up }
+    if up == NONE { s.root = new }
+        else if s.knots[up].left == old { s.knots[up].left = new }
+        else { s.knots[up].right = new }
+}
+
+priv fn Scan.remove<V: std.Copy>(mut s: Scan<V>, i: u64) {
+    let gone = i
+    if s.knots[i].left != NONE && s.knots[i].right != NONE {
+        // The next higher one takes its place, and goes from where it was.
+        gone = s.knots[i].right
+        while s.knots[gone].left != NONE { gone = s.knots[gone].left }
+        s.knots[i].kept = s.knots[gone].kept
+    }
+    let (up, left, right) = (s.knots[gone].up, s.knots[gone].left, s.knots[gone].right)
+    let below = if left != NONE { left } else { right }
+    if below != NONE {
+        s.hang(up, gone, below)
+        s.mend_after_remove(below)
+    } else if up == NONE { s.root = NONE }
+        else if s.knots[gone].red { s.hang(up, gone, NONE) }
+        else {
+            s.knots[GONE].red = true
+            s.knots[GONE].left = NONE
+            s.knots[GONE].right = NONE
+            s.hang(up, gone, GONE)
+            s.mend_after_remove(GONE)
+            let above = s.knots[GONE].up
+            s.hang(above, GONE, NONE)
+        }
+    s.free.push(gone)
+}
+
+@inline
+priv fn Scan.is_black<V: std.Copy>(s: Scan<V>, i: u64) -> bool { i == NONE || !s.knots[i].red }
+priv fn Scan.beside<V: std.Copy>(s: Scan<V>, i: u64) -> u64 {
+    let up = s.knots[i].up
+    if s.knots[up].left == i { s.knots[up].right } else { s.knots[up].left }
+}
+
+priv fn Scan.mend_after_remove<V: std.Copy>(mut s: Scan<V>, i: u64) {
+    let n = i
+    while n != s.root {
+        let up = s.knots[n].up
+        let is_left = s.knots[up].left == n
+        let other = s.beside(n)
+        if s.knots[other].red {
+            s.knots[other].red = false
+            s.knots[up].red = true
+            if is_left { s.turn_left(up) } else { s.turn_right(up) }
+            other = s.beside(n)
+        }
+        if s.is_black(s.knots[other].left) && s.is_black(s.knots[other].right) {
+            s.knots[other].red = true
+            if s.knots[up].red {
+                s.knots[up].red = false
+                return
+            }
+            n = up
+            continue
+        }
+        // The outer one below `other` has to be red before the last turn.
+        if is_left && s.is_black(s.knots[other].right) {
+            s.redden(s.knots[other].left, other)
+            s.turn_right(other)
+            other = s.knots[up].right
+        } else if !is_left && s.is_black(s.knots[other].left) {
+            s.redden(s.knots[other].right, other)
+            s.turn_left(other)
+            other = s.knots[up].left
+        }
+        s.knots[other].red = s.knots[up].red
+        s.knots[up].red = false
+        let outer = if is_left { s.knots[other].right } else { s.knots[other].left }
+        if outer != NONE { s.knots[outer].red = false }
+        if is_left { s.turn_left(up) } else { s.turn_right(up) }
+        return
+    }
+}
+/// Make `black` black and `red` red.
+@inline
+priv fn Scan.redden<V: std.Copy>(mut s: Scan<V>, black: u64, red: u64) {
+    if black != NONE { s.knots[black].red = false }
+    s.knots[red].red = true
+}

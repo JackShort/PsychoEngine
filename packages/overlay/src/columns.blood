@@ -1,0 +1,193 @@
+// A changed port of `split/solver_fragment.rs`, `split/fragment.rs` and `split/grid_layout.rs` of
+// i_overlay 4.5.2 and of `int/rect.rs` of i_float 1.16.0 by Nail Sharipov. MIT: see LICENSE and
+// NOTICE.
+
+/// Finds edges that meet among very many: the plane is cut into columns, and only pieces of edges in
+/// the same column are compared.
+namespace overlay
+
+/// The part of an edge that lies in one column, with the box around that part.
+@derive(Copy)
+struct Piece {
+    index: u64
+    edge: Edge
+    left: i32
+    right: i32
+    low: i32
+    high: i32
+}
+
+/// An upright edge on the border between two columns.
+@derive(Copy)
+struct Upright {
+    index: u64
+    x: i32
+    low: i32
+    high: i32
+}
+
+struct Columns {
+    left: i32
+    /// The width of a column as a power of two.
+    power: i32
+    pieces: Vec<Vec<Piece>>
+    uprights: Vec<Upright>
+}
+
+/// None if the edges are too narrow to be cut into columns.
+@overflow(wrap) @deterministic
+fn Columns.new(segments: Vec<Segment>) -> Option<Columns> {
+    let left = segments[0].edge.a.x
+    let right = segments[0].edge.b.x
+    for s in segments { right = std.num.max(right, s.edge.b.x) }
+    let wide = right - left
+    if wide < 4 { return .None }
+    let most = (63 - std.u64.leading_zeros(segments.len()).to_i32()) >> 1
+    let log = 63 - std.u64.leading_zeros(wide.to_u64()).to_i32()
+    let power = if log > most { log - most } else { 1i32 }
+    let count = ((right - left) >> power).to_u64() + 1
+    .Some(Columns { left, power, pieces: Vec.from_fn(count, |_: u64| -> Vec<Piece> { [] }), uprights: [] })
+}
+@inline @overflow(wrap) @deterministic
+fn Columns.of(c: Columns, x: i32) -> u64 { ((x - c.left) >> c.power).to_u64() }
+/// Where a column starts.
+@inline @overflow(wrap) @deterministic
+fn Columns.start(c: Columns, column: u64) -> i32 { (column << c.power.to_u64()).to_i32() + c.left }
+
+@overflow(wrap) @deterministic
+fn Columns.add(mut c: Columns, index: u64, edge: Edge) {
+    let (low, high) = edge.heights()
+    let from = c.of(edge.a.x)
+    if edge.a.x == edge.b.x {
+        if from > 0 && edge.a.x == c.start(from) { c.uprights.push(Upright { index, x: edge.a.x, low, high }) }
+        c.pieces[from].push(Piece { index, edge, left: edge.a.x, right: edge.b.x, low, high })
+        return
+    }
+    let to = c.of(edge.b.x - 1)
+    let left = edge.a.x
+    if low == high {
+        for i in from..to {
+            let right = c.start(i + 1)
+            c.pieces[i].push(Piece { index, edge, left, right, low, high })
+            left = right
+        }
+        c.pieces[to].push(Piece { index, edge, left, right: edge.b.x, low, high })
+        return
+    }
+    if from >= to {
+        c.pieces[from].push(Piece { index, edge, left, right: edge.b.x, low, high })
+        return
+    }
+    let rises = edge.a.y <= edge.b.y
+    let (wide, tall) = ((edge.b.x - edge.a.x).to_u64(), (high - low).to_u64())
+    // The slope with as many places as fit into 64 bits.
+    let places = std.u64.leading_zeros(wide * tall)
+    let slope = (tall << places) / wide
+    let across = (c.start(from + 1) - edge.a.x).to_u64()
+    let at = edge.a.y
+    for i in from..to {
+        // The height at the border, rounded down and up, so that no box is too small.
+        let least = across * slope >> places
+        let most = least
+        while most * wide < tall * across { most += 1 }
+        let right = edge.a.x + across.to_i32()
+        if rises {
+            c.pieces[i].push(Piece { index, edge, left, right, low: at, high: edge.a.y + most.to_i32() })
+            at = edge.a.y + least.to_i32()
+        } else {
+            c.pieces[i].push(Piece { index, edge, left, right, low: edge.a.y - most.to_i32(), high: at })
+            at = edge.a.y - least.to_i32()
+        }
+        left = right
+        across += 1u64 << c.power.to_u64()
+    }
+    c.pieces[to].push(if rises { Piece { index, edge, left, right: edge.b.x, low: at, high: edge.b.y } }
+        else { Piece { index, edge, left, right: edge.b.x, low: edge.b.y, high: at } })
+}
+
+@deterministic
+priv fn split_by_columns(mut segments: Vec<Segment>) {
+    let .Some(columns) = Columns.new(segments) else {
+        split_by_bands(mut segments, 0)
+        return
+    }
+    let round = 0u64
+    let marks: Vec<Mark> = []
+    let again = true
+    while again && segments.len() > 2 {
+        again = false
+        marks.clear()
+        columns.uprights.clear()
+        for i in 0..columns.pieces.len() { columns.pieces[i].clear() }
+        for i in 0..segments.len() { columns.add(i, segments[i].edge) }
+        for i in 0..columns.pieces.len() {
+            if columns.pieces[i].len() < 2 { continue }
+            columns.pieces[i].sort_unstable_by(|a: Piece, b: Piece| -> Ordering { a.low.cmp(b.low) })
+            if mark_pieces(columns.pieces[i], mut marks, radius_of(round)) { again = true }
+        }
+        mark_uprights(columns, mut marks)
+        if marks.is_empty() { return }
+        apply(mut segments, mut marks)
+        round += 1
+    }
+}
+
+/// The pieces of one column, lowest first. True if a point had to be rounded.
+@deterministic
+priv fn mark_pieces(pieces: Vec<Piece>, mut marks: Vec<Mark>, radius: i64) -> bool {
+    let rounded = false
+    for i in 0..pieces.len() {
+        let a = pieces[i]
+        for j in i + 1..pieces.len() {
+            let b = pieces[j]
+            if a.high < b.low { break }
+            if a.left > b.right || a.right < b.left || a.low > b.high || a.high < b.low { continue }
+            let bent = if a.edge < b.edge { mark_piece(a, b, mut marks, radius) } else { mark_piece(b, a, mut marks, radius) }
+            if bent { rounded = true }
+        }
+    }
+    rounded
+}
+/// The same as `mark`, only for a point near both pieces. The others are found in their own column.
+@deterministic
+priv fn mark_piece(a: Piece, b: Piece, mut marks: Vec<Mark>, radius: i64) -> bool {
+    let .Some(c) = crossing(a.edge, b.edge, radius) else { return false }
+    if c.kind == .OneLine {
+        if a.is_near(a.edge.a, radius) || b.is_near(a.edge.a, radius) { mark_overlap(a.index, b.index, a.edge, b.edge, mut marks) }
+        return false
+    }
+    if !a.is_near(c.point, radius) || !b.is_near(c.point, radius) { return false }
+    if c.kind != .FirstEnds { marks.push(Mark { index: a.index, point: c.point }) }
+    if c.kind != .SecondEnds { marks.push(Mark { index: b.index, point: c.point }) }
+    c.rounded
+}
+@inline @overflow(wrap) @deterministic
+fn Piece.is_near(p: Piece, at: Point, radius: i64) -> bool {
+    let r = radius.to_i32()
+    p.left - r <= at.x && at.x <= p.right + r && p.low - r <= at.y && at.y <= p.high + r
+}
+
+/// An upright edge on a border is kept in the column on its right. Of the ends that lie on it, only
+/// those of edges in that same column are found. One that comes from the left and stops at the border
+/// is not, exactly as in the original: which edges are split decides the points of the result.
+@deterministic
+priv fn mark_uprights(columns: Columns, mut marks: Vec<Mark>) {
+    let i = 0u64
+    while i < columns.uprights.len() {
+        let x = columns.uprights[i].x
+        let ends: Vec<Point> = []
+        let column = columns.of(x)
+        if column < columns.pieces.len() {
+            for p in columns.pieces[column] { if p.edge.b.x == x { ends.push(p.edge.b) } }
+        }
+        ends.sort_unstable()
+        while i < columns.uprights.len() && columns.uprights[i].x == x {
+            let u = columns.uprights[i]
+            i += 1
+            for k in ends.view_of().partition_point(|p: Point| -> bool { p.y <= u.low })..ends.len() {
+                if ends[k].y >= u.high { break }
+                marks.push(Mark { index: u.index, point: ends[k] })
+            }
+        }
+    }
+}

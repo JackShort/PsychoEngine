@@ -1,0 +1,141 @@
+// A changed port of `build` and of `core/overlay_rule.rs`, `core/graph.rs` and `core/link.rs` of
+// i_overlay 4.5.2 by Nail Sharipov. MIT: see LICENSE and NOTICE.
+
+/// Which edges bound the result, and how they hang together.
+namespace overlay
+
+/// Where a point is inside the outlines of a group.
+@derive(Copy, Eq)
+pub enum Fill {
+    /// Where they wind around it at all.
+    NonZero
+    /// Where they wind around it counter-clockwise more often than clockwise.
+    Positive
+}
+
+/// What to keep.
+@derive(Copy, Eq)
+pub enum Rule {
+    /// Everything inside the first group.
+    Subject
+    /// What is inside both groups.
+    Intersect
+    /// What is inside the first group but not the second.
+    Difference
+}
+
+/// Bits for what lies on the two sides of an edge.
+priv const SUBJECT_ABOVE: u32 = 1
+priv const SUBJECT_BELOW: u32 = 2
+priv const CLIP_ABOVE: u32 = 4
+priv const CLIP_BELOW: u32 = 8
+
+/// From this many edges on, the sweep keeps its edges in a tree.
+priv const MOST_LISTED: u64 = 8000
+
+/// An edge between two nodes.
+@derive(Copy)
+struct Link {
+    edge: Edge
+    a: u64
+    b: u64
+    sides: u32
+}
+
+/// Points where links meet. The links of node `i` are `spokes` from `starts[i]` to `starts[i + 1]`.
+struct Graph {
+    links: Vec<Link>
+    starts: Vec<u64>
+    spokes: Vec<u64>
+}
+
+/// Whether the result lies above an edge with these sides.
+@inline @deterministic
+fn Rule.is_above(r: Rule, sides: u32) -> bool { r.holds(sides & (SUBJECT_ABOVE | CLIP_ABOVE)) }
+@inline @deterministic
+fn Rule.is_below(r: Rule, sides: u32) -> bool { r.holds((sides & (SUBJECT_BELOW | CLIP_BELOW)) >> 1) }
+@inline @deterministic
+priv fn Rule.holds(r: Rule, inside: u32) -> bool {
+    match r {
+        .Subject => inside & SUBJECT_ABOVE != 0
+        .Intersect => inside == SUBJECT_ABOVE | CLIP_ABOVE
+        .Difference => inside == SUBJECT_ABOVE
+    }
+}
+
+@inline @deterministic
+fn Fill.is_inside(f: Fill, times: i32) -> bool { if f == .NonZero { times != 0 } else { times > 0 } }
+
+/// What lies on both sides of every edge. A line sweeps from left to right and adds up how often the
+/// outlines wind around the places on it, from low to high.
+@deterministic
+priv fn sides_of(segments: Vec<Segment>, fill: Fill) -> Vec<u32> {
+    let none = Count { subject: 0, clip: 0 }
+    let out: Vec<u32> = Vec.filled(segments.len(), 0)
+    let scan = Scan.new<Count>(segments.len() >= MOST_LISTED, none)
+    let i = 0u64
+    let fan: Vec<u64> = []
+    while i < segments.len() {
+        let p = segments[i].edge.a
+        fan.clear()
+        while i < segments.len() && segments[i].edge.a == p {
+            fan.push(i)
+            i += 1
+        }
+        // From the lowest direction to the highest.
+        if fan.len() > 1 { fan.sort_by(|a: u64, b: u64| -> Ordering { falling(turn(p, segments[b].edge.b, segments[a].edge.b)) }) }
+        let sum = scan.at_or_below(p, none)
+        for k in fan {
+            let s = segments[k]
+            let below = sum
+            sum = below.plus(s.count)
+            out[k] = (if fill.is_inside(sum.subject) { SUBJECT_ABOVE } else { 0 }) | (if fill.is_inside(below.subject) { SUBJECT_BELOW } else { 0 })
+                | (if fill.is_inside(sum.clip) { CLIP_ABOVE } else { 0 }) | (if fill.is_inside(below.clip) { CLIP_BELOW } else { 0 })
+            if s.edge.a.x != s.edge.b.x { scan.insert(s.edge, sum, p.x) }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Ord)
+priv struct End {
+    point: Point
+    link: u64
+}
+
+/// The edges with the result on one side only, and the nodes between them.
+///
+/// The original sorts the ends without keeping equal ones in order. That order never shows: a walk
+/// around the result picks links by their direction, and no two links leave a node in the same one.
+@deterministic
+fn Graph.new(segments: Vec<Segment>, fill: Fill, rule: Rule) -> Graph {
+    let sides = sides_of(segments, fill)
+    let links: Vec<Link> = []
+    for i in 0..segments.len() {
+        if rule.is_above(sides[i]) != rule.is_below(sides[i]) { links.push(Link { edge: segments[i].edge, a: 0, b: 0, sides: sides[i] }) }
+    }
+    let ends: Vec<End> = Vec.with_capacity(links.len())
+    for i in 0..links.len() { ends.push(End { point: links[i].edge.b, link: i }) }
+    ends.sort_unstable()
+
+    // The links are sorted by their lower ends already, so the two lists only have to be merged.
+    let starts: Vec<u64> = [0]
+    let spokes: Vec<u64> = Vec.with_capacity(2 * links.len())
+    let (i, k) = (0u64, 0u64)
+    while i < links.len() || k < ends.len() {
+        let node = starts.len() - 1
+        let p = if i == links.len() { ends[k].point } else if k == ends.len() { links[i].edge.a } else { std.num.min(links[i].edge.a, ends[k].point) }
+        while i < links.len() && links[i].edge.a == p {
+            links[i].a = node
+            spokes.push(i)
+            i += 1
+        }
+        while k < ends.len() && ends[k].point == p {
+            links[ends[k].link].b = node
+            spokes.push(ends[k].link)
+            k += 1
+        }
+        starts.push(spokes.len())
+    }
+    Graph { links, starts, spokes }
+}

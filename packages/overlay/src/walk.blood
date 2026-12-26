@@ -1,0 +1,134 @@
+// A changed port of `core/extract.rs` and `core/nearest_vector.rs` of i_overlay 4.5.2 by Nail
+// Sharipov. MIT: see LICENSE and NOTICE.
+
+/// Walks around the result: along the links from node to node until a ring closes.
+namespace overlay
+
+/// An outside ring with the holes in it.
+struct Shape { rings: Vec<Vec<Point>> }
+
+/// The link of a node from which the walk starts: of those that leave the lower end of `link` and
+/// were not walked yet, the highest.
+@deterministic
+fn Graph.highest(g: Graph, link: u64, walked: Vec<bool>) -> u64 {
+    let node = g.links[link].a
+    let (from, to) = (g.starts[node], g.starts[node + 1])
+    if to - from == 2 {
+        let (i, k) = (g.spokes[from], g.spokes[from + 1])
+        let first = g.links[i].edge
+        return if turn(first.a, first.b, g.links[k].edge.b) > 0 { i } else { k }
+    }
+    let top = link
+    for at in from..to {
+        let i = g.spokes[at]
+        if i == link || turn(g.links[top].edge.a, g.links[top].edge.b, g.links[i].edge.b) > 0 || walked[i] { continue }
+        top = i
+    }
+    top
+}
+
+/// The link by which the walk goes on from a node: the next one around it, in the direction that
+/// keeps the ring as small as can be.
+@deterministic
+fn Graph.next(g: Graph, link: u64, node: u64, is_clockwise: bool, walked: Vec<bool>) -> u64 {
+    let (from, to) = (g.starts[node], g.starts[node + 1])
+    if to - from == 2 { return if g.spokes[from] == link { g.spokes[from + 1] } else { g.spokes[from] } }
+    let at = from
+    while at < to && walked[g.spokes[at]] { at += 1 }
+    // The original starts with the first link of all if none is left.
+    if at == to { return 0 }
+    let best = g.spokes[at]
+    let (center, target) = g.arm(link, node)
+    let way: i64 = if is_clockwise { 1 } else { -1 }
+    let (_, nearest) = g.arm(best, node)
+    let is_wide = span(center, target, nearest) * way >= 0
+    for k in at + 1..to {
+        let i = g.spokes[k]
+        if walked[i] { continue }
+        let (_, p) = g.arm(i, node)
+        let wide = span(center, target, p) * way >= 0
+        if if is_wide == wide { span(center, p, nearest) * way < 0 } else { is_wide } {
+            is_wide = wide
+            nearest = p
+            best = i
+        }
+    }
+    best
+}
+/// The point of a node, and the other end of one of its links.
+@inline @deterministic
+fn Graph.arm(g: Graph, link: u64, node: u64) -> (Point, Point) {
+    let l = g.links[link]
+    if l.a == node { (l.edge.a, l.edge.b) } else { (l.edge.b, l.edge.a) }
+}
+/// The cross product of the ways from `center` to `a` and to `b`.
+@inline @overflow(wrap) @deterministic
+priv fn span(center: Point, a: Point, b: Point) -> i64 {
+    (a.x.to_i64() - center.x.to_i64()) * (b.y.to_i64() - center.y.to_i64()) - (a.y.to_i64() - center.y.to_i64()) * (b.x.to_i64() - center.x.to_i64())
+}
+
+/// Walk one ring, beginning with `link`. An outside starts at the upper end of the link and a hole
+/// at the lower one.
+@deterministic
+priv fn ring_from(g: Graph, link: u64, is_hole: bool, mut walked: Vec<bool>) -> Vec<Point> {
+    let first = g.links[link]
+    let (start, node, last) = if is_hole { (first.edge.a, first.b, first.a) } else { (first.edge.b, first.a, first.b) }
+    let ring: Vec<Point> = [start]
+    walked[link] = true
+    let i = link
+    while node != last {
+        i = g.next(i, node, !is_hole, walked)
+        let l = g.links[i]
+        if l.a == node {
+            ring.push(l.edge.a)
+            node = l.b
+        } else {
+            ring.push(l.edge.b)
+            node = l.a
+        }
+        walked[i] = true
+    }
+    ring
+}
+
+/// All rings of the result: outsides counter-clockwise, each with its holes clockwise.
+@deterministic
+fn Graph.shapes(g: Graph, rule: Rule) -> Vec<Shape> {
+    let out: Vec<Shape> = []
+    let holes: Vec<Vec<Point>> = []
+    let anchors: Vec<Owned> = []
+    let sorted = true
+    let walked: Vec<bool> = Vec.filled(g.links.len(), false)
+    let link = 0u64
+    while link < g.links.len() {
+        if walked[link] {
+            link += 1
+            continue
+        }
+        let start = g.highest(link, walked)
+        let is_hole = rule.is_above(g.links[start].sides)
+        let ring = ring_from(g, start, is_hole, mut walked)
+        let changed = drop_middles(mut ring)
+        if ring.len() < 3 {
+            link += 1
+            continue
+        }
+        if !is_hole {
+            out.push(Shape { rings: [move ring] })
+            continue
+        }
+        let anchor = Edge { a: ring[0], b: ring[ring.len() - 1] }
+        if changed {
+            let lowest = first_edge(ring)
+            if lowest != anchor {
+                anchor = lowest
+                sorted = false
+            }
+        }
+        anchors.push(Owned { edge: anchor, owner: 2 * holes.len() + 1 })
+        holes.push(move ring)
+    }
+    if !sorted { anchors.sort_by(|a: Owned, b: Owned| -> Ordering { a.edge.a.cmp(b.edge.a) }) }
+    give_holes(mut out, move holes, move anchors)
+    out
+}

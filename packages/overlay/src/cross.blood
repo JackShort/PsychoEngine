@@ -1,0 +1,121 @@
+// A changed port of `split/cross_solver.rs` of i_overlay 4.5.2 and of `u128.rs` of i_float 1.16.0 by
+// Nail Sharipov. MIT: see LICENSE and NOTICE.
+
+/// Where two edges meet, as a point of the grid.
+namespace overlay
+
+@derive(Copy, Eq)
+enum Meeting {
+    /// Both edges pass through the point.
+    Cross
+    /// The point is an end of the first edge and splits the second.
+    FirstEnds
+    /// The point is an end of the second edge and splits the first.
+    SecondEnds
+    /// Both lie on one line.
+    OneLine
+}
+
+@derive(Copy)
+struct Crossing {
+    point: Point
+    kind: Meeting
+    /// True if the point is not exactly on both edges, so that they bend and may meet others anew.
+    rounded: bool
+}
+
+/// `radius` is the square of the distance within which a crossing moves to the end of an edge.
+@deterministic
+priv fn crossing(first: Edge, second: Edge, radius: i64) -> Option<Crossing> {
+    let a2 = sign(turn(first.a, first.b, second.a))
+    let b2 = sign(turn(first.a, first.b, second.b))
+    let a1 = sign(turn(second.a, second.b, first.a))
+    let b1 = sign(turn(second.a, second.b, first.b))
+    let on_line = 0u32
+    for s in [a2, b2, a1, b1] { if s == 0 { on_line += 1 } }
+    if on_line == 4 { return .Some(Crossing { point: Point { x: 0, y: 0 }, kind: .OneLine, rounded: false }) }
+    if on_line > 1 || a2 == b2 || a1 == b1 { return .None }
+    if on_line == 1 {
+        return .Some(if a2 == 0 { Crossing { point: second.a, kind: .SecondEnds, rounded: false } }
+            else if b2 == 0 { Crossing { point: second.b, kind: .SecondEnds, rounded: false } }
+            else if a1 == 0 { Crossing { point: first.a, kind: .FirstEnds, rounded: false } }
+            else { Crossing { point: first.b, kind: .FirstEnds, rounded: false } })
+    }
+    .Some(inner_crossing(first, second, radius))
+}
+
+/// The crossing of two edges that pass through each other between their ends.
+@deterministic
+priv fn inner_crossing(first: Edge, second: Edge, radius: i64) -> Crossing {
+    let p = crossing_point(first, second)
+    if turn(first.a, p, first.b) == 0 && turn(second.a, p, second.b) == 0 { return Crossing { point: p, kind: .Cross, rounded: false } }
+    // After rounding the edges may still share an end, so move to the nearest one.
+    let (a1, b1) = (distance_squared(first.a, p), distance_squared(first.b, p))
+    let (a2, b2) = (distance_squared(second.a, p), distance_squared(second.b, p))
+    if a1 <= radius || a2 <= radius || b1 <= radius || b2 <= radius {
+        if std.num.min(a1, b1) <= std.num.min(a2, b2) {
+            let end = if a1 < b1 { first.a } else { first.b }
+            // An end that is on the other edge already needs no move.
+            if turn(second.a, end, second.b) != 0 { return Crossing { point: end, kind: .FirstEnds, rounded: true } }
+        } else {
+            let end = if a2 < b2 { second.a } else { second.b }
+            if turn(first.a, end, first.b) != 0 { return Crossing { point: end, kind: .SecondEnds, rounded: true } }
+        }
+    }
+    Crossing { point: p, kind: .Cross, rounded: true }
+}
+
+/// Everything is measured from the start of the first edge, which keeps the products small.
+@overflow(wrap) @deterministic
+priv fn crossing_point(first: Edge, second: Edge) -> Point {
+    let (x, y) = (first.a.x.to_i64(), first.a.y.to_i64())
+    let (bx, by) = (first.b.x.to_i64() - x, first.b.y.to_i64() - y)
+    let (cx, cy) = (second.a.x.to_i64() - x, second.a.y.to_i64() - y)
+    let (dx, dy) = (second.b.x.to_i64() - x, second.b.y.to_i64() - y)
+    let (wide, tall) = (cx - dx, cy - dy)
+    let area = cx * dy - cy * dx
+    // The edges are not parallel, so neither division here is by zero.
+    if bx == 0 { return Point { x: x.to_i32(), y: (area / wide + y).to_i32() } }
+    if by == 0 { return Point { x: (-area / tall + x).to_i32(), y: y.to_i32() } }
+    let div = by * wide - bx * tall
+    let way = sign(div) * sign(area)
+    let u = share(size(bx), size(area), size(div))
+    let v = share(size(by), size(area), size(div))
+    Point { x: (sign(bx) * way * u.to_i64() + x).to_i32(), y: (sign(by) * way * v.to_i64() + y).to_i32() }
+}
+@inline @overflow(wrap) @deterministic
+priv fn size(x: i64) -> u64 { if x < 0 { (-x).to_u64() } else { x.to_u64() } }
+
+/// `a * b / by`. A product that fits in 64 bits is divided to the nearest whole number, a larger one
+/// is rounded down.
+@overflow(wrap) @deterministic
+priv fn share(a: u64, b: u64, by: u64) -> u64 {
+    let w = std.u64.mul_wide(a, b)
+    if w.hi == 0 {
+        let q = w.lo / by
+        return if w.lo - q * by >= (by + 1) >> 1 { q + 1 } else { q }
+    }
+    let (high, low, q) = (w.hi, w.lo, 0u64)
+    for _ in 0u64..64 {
+        let carry = high >> 63
+        high = high << 1 | low >> 63
+        low = low << 1
+        q = q << 1
+        if carry == 1 || high >= by {
+            high -= by
+            q |= 1
+        }
+    }
+    q
+}
+
+/// For two edges on one line: which ends of the first lie inside the second, then which ends of the
+/// second lie inside the first.
+@deterministic
+priv fn overlap(first: Edge, second: Edge) -> [bool; 4] {
+    let aa = sign(along(second.a, first.a, second.a, second.b))
+    let ab = sign(along(second.b, first.a, second.a, second.b))
+    let ba = sign(along(second.a, first.b, second.a, second.b))
+    let bb = sign(along(second.b, first.b, second.a, second.b))
+    [aa == -ab && aa != 0, ba == -bb && ba != 0, aa == -ba && aa != 0, ab == -bb && ab != 0]
+}

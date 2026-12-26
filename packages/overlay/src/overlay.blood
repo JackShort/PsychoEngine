@@ -1,0 +1,72 @@
+// A changed port of `float/overlay.rs` and `core/overlay.rs` of i_overlay 4.5.2 and of `adapter.rs`
+// and `float/rect.rs` of i_float 1.16.0 by Nail Sharipov. MIT: see LICENSE and NOTICE.
+
+/// Joins, cuts and intersects outlines. Everything happens on a grid of whole numbers, about 2^30
+/// steps wide, so the inside of the result is never in doubt.
+namespace overlay
+
+/// The grid: how many steps make one, what one step is, and the point at its middle.
+@derive(Copy)
+struct Grid {
+    scale: f64
+    step: f64
+    middle: DVec2
+}
+
+@deterministic
+fn Grid.around(subject: [Vec<DVec2>], clip: [Vec<DVec2>]) -> Grid {
+    let (low, high) = (DVec2.ZERO, DVec2.ZERO)
+    let is_first = true
+    for rings in [subject, clip] {
+        for ring in rings {
+            for p in ring {
+                if is_first {
+                    low = p
+                    high = p
+                    is_first = false
+                    continue
+                }
+                low = DVec2.new(if low.x > p.x { p.x } else { low.x }, if low.y > p.y { p.y } else { low.y })
+                high = DVec2.new(if high.x < p.x { p.x } else { high.x }, if high.y < p.y { p.y } else { high.y })
+            }
+        }
+    }
+    let (a, b) = ((high.x - low.x) * 0.5, (high.y - low.y) * 0.5)
+    let middle = DVec2.new(low.x + a, low.y + b)
+    let most = if a > b || std.f64.is_nan(b) { a } else { b }
+    if most == 0.0 { return Grid { scale: 1.0, step: 1.0, middle } }
+    let power = 29 - nearest(pe_math.libm_log2(most)).to_i64()
+    Grid { scale: power_of_two(power), step: power_of_two(-power), middle }
+}
+/// Half away from zero, as the original rounds: a number just below a half can come out one higher.
+@inline @deterministic
+priv fn nearest(x: f64) -> i32 { (x + std.f64.copysign(0.5, x)).to_i32() }
+/// Built from two halves, so that very small and very large ones come out as well.
+@deterministic
+priv fn power_of_two(n: i64) -> f64 {
+    let half = n / 2
+    std.f64.from_bits((1023 + half).to_u64() << 52) * std.f64.from_bits((1023 + n - half).to_u64() << 52)
+}
+@inline @deterministic
+fn Grid.point(g: Grid, p: DVec2) -> Point { Point { x: nearest((p.x - g.middle.x) * g.scale), y: nearest((p.y - g.middle.y) * g.scale) } }
+@inline @deterministic
+fn Grid.place(g: Grid, p: Point) -> DVec2 { DVec2.new(p.x.to_f64() * g.step + g.middle.x, p.y.to_f64() * g.step + g.middle.y) }
+
+/// Combine two groups of closed rings. The result is a list of shapes. Each is a list of rings: an
+/// outside, which turns counter-clockwise, and its holes, which turn clockwise.
+@deterministic
+pub fn combine(subject: [Vec<DVec2>], clip: [Vec<DVec2>], rule: Rule, fill: Fill) -> Vec<Vec<Vec<DVec2>>> {
+    let grid = Grid.around(subject, clip)
+    let segments: Vec<Segment> = []
+    for ring in subject { add_ring(mut segments, [grid.point(p) for p in ring], Count { subject: 1, clip: 0 }) }
+    for ring in clip { add_ring(mut segments, [grid.point(p) for p in ring], Count { subject: 0, clip: 1 }) }
+    if segments.is_empty() { return [] }
+    split(mut segments)
+    let out: Vec<Vec<Vec<DVec2>>> = []
+    for shape in Graph.new(segments, fill, rule).shapes(rule) {
+        let rings: Vec<Vec<DVec2>> = []
+        for ring in shape.rings { rings.push([grid.place(p) for p in ring]) }
+        out.push(move rings)
+    }
+    out
+}

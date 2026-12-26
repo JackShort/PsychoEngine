@@ -2,7 +2,7 @@
 
 The [MIT license](../LICENSE) covers the original engine, SDK, tools, templates, web host runtime (`web/*.mjs`), and all 22 first-party compiled Venom plugins (`plugins/*`). Copyright (c) 2026 John Osman-Short. Preserve the copyright and permission notice in copies or substantial portions of that software.
 
-`packages/boolean` is not covered by it. It is a changed port of a part of manifold-rust, which is itself a port of Manifold, and keeps their Apache-2.0 license: see its [`NOTICE`](../packages/boolean/NOTICE) and [`LICENSE`](../packages/boolean/LICENSE), and the copy of both in [`ported/`](ported/boolean-apache-2.0.txt). `portedPackages` in `third-party.json` lists such packages.
+`packages/boolean` is not covered by it. It is a changed port of a part of manifold-rust, which is itself a port of Manifold, and keeps their Apache-2.0 license: see its [`NOTICE`](../packages/boolean/NOTICE) and [`LICENSE`](../packages/boolean/LICENSE), and the copy of both in [`ported/`](ported/boolean-apache-2.0.txt). `packages/overlay` is not covered by it either. It is a changed port of parts of i_overlay, i_float, i_shape and i_tree and keeps their MIT license: see its [`NOTICE`](../packages/overlay/NOTICE) and [`LICENSE`](../packages/overlay/LICENSE), and the copy of both in [`ported/`](ported/overlay-mit.txt). `portedPackages` in `third-party.json` lists such packages.
 
 Your own game code, independent plugins, and imported assets keep their own terms. A license for the engine grants no rights to marketplace content. Check each asset's grant and retain its required credits separately.
 
