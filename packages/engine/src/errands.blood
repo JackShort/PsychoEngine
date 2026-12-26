@@ -1,4 +1,4 @@
-/// What the host does for the commands of plugins, which reach neither files nor programs. See [[pe_plugin.Ask]].
+/// What the host does for commands, which reach neither files nor programs themselves. For those of plugins see [[pe_plugin.Ask]].
 namespace engine
 
 pub service Errands {
@@ -6,13 +6,18 @@ pub service Errands {
     fn run(root: str, ask: pe_plugin.Ask) -> pe_plugin.Answer
     /// Store a file with the project.
     fn keep(root: str, file: pe_plugin.KeptFile) -> Result<(), EngineFault>
+    /// Write a revision into the files of the project, or go on with that if it did not end.
+    fn save(mut st: ProjectStore, mut to: ProjectFolder, revision: str) -> Result<FilesSaved, EngineFault>
 }
 
 /// A host without a folder, which knows only the records of its project.
 pub layer Errands.Folderless: Errands {
     fn run(_root: str, _ask: pe_plugin.Ask) -> pe_plugin.Answer { refusal(EngineFault.new("no_folder", "This project has no folder, so its files cannot be read.")) }
     fn keep(_root: str, _file: pe_plugin.KeptFile) -> Result<(), EngineFault> { .Err(EngineFault.new("no_folder", "This project has no folder to store files in.")) }
+    fn save(mut _st: ProjectStore, mut _to: ProjectFolder, _revision: str) -> Result<FilesSaved, EngineFault> { .Err(no_folder()) }
 }
+
+fn no_folder() -> EngineFault { EngineFault.new("no_folder", "This service has no folder of a project to save into. Start it with `--project DIR`.") }
 
 pub fn refusal(f: EngineFault) -> pe_plugin.Answer { .Refused { code: f.code.clone(), message: f.message.clone(), details: f.detail_json.clone() } }
 
@@ -59,8 +64,20 @@ pub fn keep_stored(root: str, file: pe_plugin.KeptFile) -> Result<(), EngineFaul
     .Ok(())
 }
 
+/// Puts a stored file where the project has it. Says whether it is there now.
+pub fn place_stored(root: str, digest: str, format: str) -> Result<bool, EngineFault> needs { std.sys.Fs } {
+    let path = resolve_project_path(root, canonical_asset_source(digest, format))?
+    if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } { return .Ok(true) }
+    let .Some(bytes) = read_stored(root, digest, format)? else { return .Ok(false) }
+    let failed = || EngineFault.new("io_error", "'$path' cannot be written")
+    if (try std.sys.Fs.make_dir_all(resolve_project_path(root, "assets/data")?)).is_err() { return .Err(failed()) }
+    if (try std.sys.Fs.write("$path.part", bytes)).is_err() { return .Err(failed()) }
+    if (try std.sys.Fs.rename("$path.part", path)).is_err() { return .Err(failed()) }
+    .Ok(true)
+}
+
 /// A host with the folder of its project, and with the words for the scripts of `libraries`.
-pub layer Errands.Folder(libraries: Vec<pe_script.ScriptLibrary>): Errands needs { std.sys.Fs, pe_script.LibraryScripts } {
+pub layer Errands.Folder(libraries: Vec<pe_script.ScriptLibrary>): Errands needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe_script.LibraryScripts } {
     fn run(root: str, ask: pe_plugin.Ask) -> pe_plugin.Answer {
         match ask {
             .Record { .. } => .Nothing
@@ -77,6 +94,12 @@ pub layer Errands.Folder(libraries: Vec<pe_script.ScriptLibrary>): Errands needs
         }
     }
     fn keep(root: str, file: pe_plugin.KeptFile) -> Result<(), EngineFault> { keep_stored(root, file) }
+    fn save(mut st: ProjectStore, mut to: ProjectFolder, revision: str) -> Result<FilesSaved, EngineFault> {
+        // The files must never be ahead of the history
+        write_store(to.handle, st, false, "")?
+        let goes_on = match to.unfinished { .Some(save) => save.revision == revision, .None => false }
+        if goes_on { finish_in_folder(mut st, mut to) } else { save_into_folder(mut st, mut to, revision) }
+    }
 }
 
 priv fn script_answer(done: Result<str, pe_script.LibraryScriptError>) -> pe_plugin.Answer {
