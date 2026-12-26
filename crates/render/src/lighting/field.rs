@@ -334,6 +334,10 @@ impl Field {
         let samples = level.updates(samples);
         let from = ((lo - margin - base) / level.step).ceil().as_ivec3().max(first) - first;
         let to = ((hi + margin - base) / level.step).floor().as_ivec3().min(first + size - 1) - first;
+        // Outside on any one axis leaves no samples on the other two.
+        if from.cmpgt(to).any() {
+            return;
+        }
         // The square of the distance along each axis, and the part of the slot.
         let strides = [1, size.x * size.z, size.x];
         let mut axes = [[(0f32, 0usize); MOST_CELLS]; 3];

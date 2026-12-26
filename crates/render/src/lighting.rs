@@ -510,6 +510,27 @@ fn remember(seen:&mut Vec<BoxProxy>,raw:&[BoxProxy],head:usize,tail:usize,moved:
 fn came_or_went(old:&[BoxProxy],now:&[BoxProxy])->Vec<BoxProxy>{
     if old.is_empty()||now.is_empty(){return [old,now].concat()}
     let key=|b:&BoxProxy|bytemuck::cast::<BoxProxy,[u32;12]>(*b);
+    // Changes at opposite ends can enclose a whole city. When the owners are
+    // ordered, omit complete identical runs before counting. No other run
+    // can hold the same box, so duplicate counts and result order stay exact.
+    let owner=|b:&BoxProxy|b.min[3].to_bits();
+    let together=|a:&BoxProxy,b:&BoxProxy|owner(a)==owner(b);
+    let (mut before,mut after)=(Vec::new(),Vec::new());
+    let (old,now)=if old.len().min(now.len())>=512&&old.is_sorted_by_key(owner)&&now.is_sorted_by_key(owner){
+        let mut a=old.chunk_by(together).peekable();
+        let mut b=now.chunk_by(together).peekable();
+        while let (Some(x),Some(y))=(a.peek(),b.peek()){
+            let order=owner(&x[0]).cmp(&owner(&y[0]));
+            let same=order.is_eq()&&x.len()==y.len()&&x.iter().zip(*y).all(|(a,b)|{
+                key(a).iter().zip(key(b)).fold(0,|d,(&a,b)|d|(a^b))==0
+            });
+            if !order.is_gt(){if !same{before.extend_from_slice(x)}a.next();}
+            if !order.is_lt(){if !same{after.extend_from_slice(y)}b.next();}
+        }
+        for block in a{before.extend_from_slice(block)}
+        for block in b{after.extend_from_slice(block)}
+        (&before[..],&after[..])
+    }else{(old,now)};
     let mut left=std::collections::HashMap::<_,isize>::with_capacity(old.len());
     for b in old{*left.entry(key(b)).or_default()+=1}
     let mut out=vec![];
@@ -1547,6 +1568,18 @@ impl Transport{
     assert_eq!(came_or_went(&twice,&all[..1]).len(),1);
     assert_eq!(came_or_went(&all[..1],&twice).len(),1);
     assert!(came_or_went(&all,&all).is_empty());
+ }
+ #[test]fn unchanged_owner_runs_do_not_hide_duplicates_or_reorder_changes(){
+    let mut old=(0..1200).map(|i|BoxProxy::bounds(Vec3::splat(i as f32),Vec3::ONE,Vec3::ONE,i/4,0.)).collect::<Vec<_>>();
+    old[301]=old[300];
+    let mut now=old[1..].to_vec();
+    now.remove(300);
+    now.insert(699,old[701]);
+    now.push(old[1199]);
+    let places=|items:Vec<BoxProxy>|items.iter().map(|p|p.min[0]as usize).collect::<Vec<_>>();
+    assert_eq!(places(came_or_went(&old,&now)),[701,1199,0,300]);
+    now.swap(40,70);
+    assert_eq!(places(came_or_went(&old,&now)),[701,1199,0,300]);
  }
  #[test]fn foliage_keeps_opacity_and_emission(){
     let mut leaf=BoxProxy::bounds(Vec3::ZERO,Vec3::ONE,Vec3::ONE,8,0.37);
