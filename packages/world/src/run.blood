@@ -172,14 +172,39 @@ pub fn Run.new<M: GameplayModule>(move initial_state: SimState, move module: M, 
 
 /// Builds a `Run<M>` directly from an authored `Project` and its compiled script/source bytes,
 /// storing the authored `template` for live hand-editing `swap_scene` / `BakeSettled` (`8aa169cd5`)
-/// and script bytes for `mentions` (`342480d83`).
+/// and script bytes for `mentions` (`342480d83`). It asks for nothing that a game needs, so a game
+/// starts with `Run.start`.
 pub fn Run.from_project<M: GameplayModule>(
     project: Project,
     script_source: str,
     move module: M,
 ) -> Result<Run<M>, str> {
+    run_of(project, script_source, move module, project.game.seed)
+}
+
+/// Starts the game of a project. It needs what a scene to look at can do without: `game.play` with
+/// the state that the script starts with, and a camera.
+pub fn Run.start<M: GameplayModule>(
+    project: Project,
+    script_source: str,
+    move module: M,
+    seed: u32,
+) -> Result<Run<M>, str> {
+    let .Some(play) = project.game.play else { return .Err("project requires game.play") }
+    let .Some(lens) = project.opening_lens() else { return .Err("a scripted world needs an opening Camera") }
+    if !lens.is_valid() { return .Err("camera requires distinct eye and target and FOV 5–155 degrees") }
+    if module.restore_state_json(play.state_json) is .Err(e) { return .Err(e.message()) }
+    run_of(project, script_source, move module, seed)
+}
+
+priv fn run_of<M: GameplayModule>(
+    project: Project,
+    script_source: str,
+    move module: M,
+    seed: u32,
+) -> Result<Run<M>, str> {
     let arc = Arcade.from_project(project)?
-    let sim = SimState.new(move arc, project.game.seed, project.game.tick_limit, 0u8)
+    let sim = SimState.new(move arc, seed, project.game.tick_limit, 0u8)
     let r = Run.new(move sim, move module, project.game.id)?
     r.template = .Some(project.clone_project())
     let sb: [u8] = script_source
