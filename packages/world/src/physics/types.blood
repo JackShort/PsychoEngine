@@ -815,9 +815,7 @@ pub fn Physics.insert(
     if !valid_id(id) || found || w.entries.len() >= limit {
         return .Err("Expected a unique body ID and at most ${limit} bodies, got \"${id}\"")
     }
-    if !bounded3(translation, MAX_POSITION) || !valid_rotation(rotation) {
-        return .Err("Expected finite world position within ±100 km and a unit XYZW quaternion")
-    }
+    check_transform(translation, rotation)?
     body_in.validate()?
     if body_in.ccd || w.holds_ccd {
         // Whichever of the two comes last is refused, so their order does not matter
@@ -874,12 +872,15 @@ pub fn Physics.insert(
 }
 
 /// Wakes a body as if something had just touched it.
+fn BodyEntry.wake(mut e: BodyEntry) {
+    e.quiet = 0u16
+    e.lift = .None
+    e.pose.sleeping = false
+}
+
 priv fn Physics.wake_body(mut w: Physics, id: str) {
     let (found, i) = w.find_body(id)
-    if !found { return }
-    w.entries[i].quiet = 0u16
-    w.entries[i].lift = .None
-    w.entries[i].pose.sleeping = false
+    if found { w.entries[i].wake() }
 }
 
 priv fn Physics.wake_joint(mut w: Physics, index: u64) {
@@ -921,135 +922,6 @@ pub fn Physics.set_joint_break(mut w: Physics, index: u64, break_force: Option<f
     if same { return .Ok(()) }
     w.config.joints[index] = move next
     w.wake_joint(index)
-    .Ok(())
-}
-
-pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), str> {
-    let (found, idx) = w.find_body(id)
-    if !found { return .Err("unknown physics body") }
-    match action {
-        .Velocity { v } => {
-            if !bounded3(v, MAX_SPEED) { return .Err("Physics velocity outside bounds") }
-            w.entries[idx].pose.velocity = zero3(v)
-            w.entries[idx].target = .None
-            w.entries[idx].controller = .None
-        }
-        .AngularVelocity { w: av } => {
-            if !bounded3(av, MAX_SPIN) { return .Err("Physics spin outside bounds") }
-            w.entries[idx].pose.angular_velocity = zero3(av)
-            w.entries[idx].target = .None
-            w.entries[idx].controller = .None
-        }
-        .Impulse { v } => {
-            if !bounded3(v, MAX_FORCE) { return .Err("Invalid force, torque or impulse") }
-            let dv = vec3_d(v).scale(1.0 / w.entries[idx].body.mass.to_f64())
-            let next_v = arr_f32(vec3_d(w.entries[idx].pose.velocity).add(dv))
-            if !bounded3(next_v, MAX_SPEED) { return .Err("Physics velocity outside bounds") }
-            w.entries[idx].pose.velocity = next_v
-        }
-        .AngularImpulse { w: aw } => {
-            if !bounded3(aw, MAX_FORCE) { return .Err("Invalid force, torque or impulse") }
-            if !w.entries[idx].body.lock_rotation {
-                let inv_i = inv_inertia_world(quat_d(w.entries[idx].pose.rotation), w.entries[idx].moments, w.entries[idx].body.inertia_orientation)
-                let dw = inv_i.mul_vec3(vec3_d(aw))
-                let next_w = arr_f32(vec3_d(w.entries[idx].pose.angular_velocity).add(dw))
-                if !bounded3(next_w, MAX_SPIN) { return .Err("Physics spin outside bounds") }
-                w.entries[idx].pose.angular_velocity = next_w
-            }
-        }
-        .Force { v } => {
-            if !bounded3(v, MAX_FORCE) { return .Err("Invalid force, torque or impulse") }
-            let next_f = arr_f32(vec3_d(w.entries[idx].force).add(vec3_d(v)))
-            if !bounded3(next_f, MAX_FORCE) { return .Err("Invalid force, torque or impulse") }
-            w.entries[idx].force = next_f
-        }
-        .Torque { w: tw } => {
-            if !bounded3(tw, MAX_FORCE) { return .Err("Invalid force, torque or impulse") }
-            if !w.entries[idx].body.lock_rotation {
-                let next_t = arr_f32(vec3_d(w.entries[idx].torque).add(vec3_d(tw)))
-                if !bounded3(next_t, MAX_FORCE) { return .Err("Invalid force, torque or impulse") }
-                w.entries[idx].torque = next_t
-            }
-        }
-        .Teleport { translation, rotation } => {
-            if !bounded3(translation, MAX_POSITION) {
-                return .Err("Physics position outside position bounds or not a number")
-            }
-            if !valid_rotation(rotation) { return .Err("invalid physics rotation") }
-            w.entries[idx].pose.translation = zero3(translation)
-            w.entries[idx].pose.rotation = unit_quat(rotation)
-            w.entries[idx].pose.grounded = false
-            w.entries[idx].pose.support = .None
-            w.entries[idx].pose.movement = .None
-            w.entries[idx].target = .None
-            w.entries[idx].controller = .None
-        }
-        .KinematicTarget { translation, rotation } => {
-            if !bounded3(translation, MAX_POSITION) {
-                return .Err("Physics position outside position bounds or not a number")
-            }
-            if !valid_rotation(rotation) { return .Err("invalid physics rotation") }
-            w.entries[idx].target = .Some((zero3(translation), unit_quat(rotation)))
-            w.entries[idx].controller = .None
-        }
-        .MoveAndSlide { request } => {
-            if !bounded3(request.displacement, MAX_POSITION) {
-                return .Err("Physics displacement outside bounds or not a number")
-            }
-            let req = CharacterMove {
-                displacement: zero3(request.displacement)
-                step_height: zero_f32(request.step_height)
-                snap_distance: zero_f32(request.snap_distance)
-                max_slope_degrees: zero_f32(request.max_slope_degrees)
-                carry: request.carry
-                carry_rotation: request.carry_rotation
-                local_space: request.local_space
-                max_slides: request.max_slides
-            }
-            if w.entries[idx].target is .Some((_, orient)) {
-                w.entries[idx].pose.rotation = orient
-                w.entries[idx].target = .None
-            }
-            w.entries[idx].controller = .Some(req)
-        }
-        .Frame { frame } => {
-            match frame {
-                .Some(fid) => {
-                    if fid == id { return .Err("Body cannot use itself as a reference frame") }
-                    if w.entries[idx].body.kind is .Static { return .Err("Static body cannot ride a reference frame") }
-                    let (ff, fi) = w.find_body(fid)
-                    if !ff { return .Err("Unknown reference frame body") }
-                    if w.entries[fi].pose.frame is .Some(_) {
-                        return .Err("Reference frame cannot itself ride another reference frame")
-                    }
-                    let tv = w.entries[fi].pose.velocity
-                    let tw = w.entries[fi].pose.angular_velocity
-                    w.entries[idx].pose.frame = .Some(fid.clone())
-                    w.entries[idx].frame_motion = .Some((tv, tw))
-                }
-                .None => {
-                    w.entries[idx].pose.frame = .None
-                    w.entries[idx].frame_motion = .None
-                }
-            }
-        }
-        .Enabled { enabled } => {
-            w.entries[idx].pose.enabled = enabled
-            w.entries[idx].pose.movement = .None
-            if !enabled {
-                w.entries[idx].pose.grounded = false
-                w.entries[idx].pose.support = .None
-                w.entries[idx].force = [0.0f32, 0.0f32, 0.0f32]
-                w.entries[idx].torque = [0.0f32, 0.0f32, 0.0f32]
-                w.entries[idx].target = .None
-                w.entries[idx].controller = .None
-            }
-        }
-        .Wake => {}
-    }
-    w.entries[idx].pose.sleeping = false
-    w.entries[idx].quiet = 0u16
-    w.entries[idx].lift = .None
     .Ok(())
 }
 

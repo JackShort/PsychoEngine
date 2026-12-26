@@ -70,6 +70,31 @@ priv fn at_rest(v: [f32; 3]) -> bool {
     v[0u64] == 0.0f32 && v[1u64] == 0.0f32 && v[2u64] == 0.0f32
 }
 
+fn check_transform(translation: [f32; 3], rotation: [f32; 4]) -> Result<(), str> {
+    if bounded3(translation, MAX_POSITION) && valid_rotation(rotation) { return .Ok(()) }
+    .Err("Expected finite world position within ±100 km and a unit XYZW quaternion")
+}
+
+/// Whether a body may move like this.
+fn Body.check_motion(b: Body, velocity: [f32; 3], spin: [f32; 3]) -> Result<(), str> {
+    let still = at_rest(velocity) && at_rest(spin)
+    let fits = bounded3(velocity, MAX_SPEED) && bounded3(spin, MAX_SPIN)
+        && (still || !(b.kind is .Static))
+        && (at_rest(spin) || !b.lock_rotation)
+    if fits { return .Ok(()) }
+    .Err("Expected velocity ±10000 m/s and spin ±1000 rad/s. Static bodies cannot move, locked bodies cannot spin")
+}
+
+pub fn CharacterMove.validate(m: CharacterMove) -> Result<(), str> {
+    let fits = bounded3(m.displacement, MAX_SPEED / HZ.to_f32())
+        && physics_within(m.step_height, 0.0f32, 2.0f32)
+        && physics_within(m.snap_distance, 0.0f32, 2.0f32)
+        && physics_within(m.max_slope_degrees, 0.0f32, 89.0f32)
+        && m.max_slides >= 1u8 && m.max_slides <= 8u8
+    if fits { return .Ok(()) }
+    .Err("Expected a finite one-tick move, stepHeight and snapDistance 0–2 m, maxSlopeDegrees 0–89 and maxSlides 1–8")
+}
+
 /// All of a body but its shape.
 fn Body.check_around(b: Body) -> Result<(), str> {
     if !(b.inertia is .None) || !(b.inertia_orientation is .None) || !at_rest(b.center_of_mass) {
@@ -97,13 +122,7 @@ fn Body.check_around(b: Body) -> Result<(), str> {
         if !valid_id(id) { return .Err("Invalid body reference frame identifier \"${id}\"") }
         if b.kind is .Static { return .Err("Static bodies cannot ride a moving reference frame") }
     }
-    if !bounded3(b.velocity, MAX_SPEED) || !bounded3(b.angular_velocity, MAX_SPIN)
-        || (b.kind is .Static && !(at_rest(b.velocity) && at_rest(b.angular_velocity)))
-        || (b.lock_rotation && !at_rest(b.angular_velocity))
-    {
-        return .Err("Expected velocity ±10000 m/s and spin ±1000 rad/s. Static bodies cannot move, locked bodies cannot spin")
-    }
-    .Ok(())
+    b.check_motion(b.velocity, b.angular_velocity)
 }
 
 pub fn Body.validate(b: Body) -> Result<(), str> {
