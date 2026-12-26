@@ -1192,6 +1192,9 @@ fn local_environment(p:vec3f,reflected:vec3f,r:f32)->vec4f{
 }
 // Set in custom_mat.z of a piece no decal may paint. Match visual.rs.
 const NO_DECALS=16777216u;
+// Set in custom_mat.z of glass that draws its far or its near faces only.
+const FAR_FACES=33554432u;
+const NEAR_FACES=67108864u;
 // Projected decals. Rows and their grid follow the light clusters in the
 // same buffer. See decals.rs for the layout.
 fn decal_word(i:u32)->f32{return bitcast<f32>(clusters[i]);}
@@ -2954,6 +2957,10 @@ fn see_through(v:Varying)->Veiled{
    let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
    let lpx=dpdx(v.local_p);let lpy=dpdy(v.local_p);
    let curved=smoothstep(.05,.4,sqrt((dot(nx,nx)+dot(ny,ny))/max(dot(px,px)+dot(py,py),1e-12)));
+   // A closed piece of glass comes twice, first with the faces that look away
+   // from the eye and then with those over them.
+   let faces=v.custom_mat.z&(FAR_FACES|NEAR_FACES);
+   if faces!=0u&&(dot(facing,f.eye.xyz-v.p)>0.)!=(faces==NEAR_FACES){discard;}
    // Both broad sides of a thin pane get the same light, since the normal of
    // the far one is turned to the eye. Where the view passes through both, the
    // near one draws both. Where it passes the rim, each side draws itself.

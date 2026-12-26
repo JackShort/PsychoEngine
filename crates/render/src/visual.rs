@@ -85,6 +85,10 @@ pub(crate) const GLOW_SLOT_HI_SHIFT: u32 = 20;
 /// Bit of `Object.custom_mat[2]` that keeps projected decals off a piece.
 /// Match `NO_DECALS` in `main.wgsl` and `custom_gbuf.wgsl`.
 pub(crate) const NO_DECALS: u32 = 1 << 24;
+/// Bits of `Object.custom_mat[2]` that leave only the faces that look away from
+/// the eye, or only those that look toward it. Match them in `main.wgsl`.
+const FAR_FACES: u32 = 1 << 25;
+const NEAR_FACES: u32 = 1 << 26;
 /// Packs 12-bit primary (`0..4096`) and glow/RTT (`0..4096`) material slots across
 /// `meta[2]`/`meta[3]` low bytes and `custom_mat[2]` bits `16..24`, preserving all
 /// shading/wind (`meta[2] >> 8`), morph/slab (`meta[3] >> 8`), and custom-material
@@ -328,14 +332,28 @@ struct Volume {
     /// Set for a piece that the level draws as glass and that may be a thin
     /// pane, see `find_panes`.
     panes: Option<art::visual::pane::Panes>,
+    /// Of glass, what hangs together. A piece of several draws them from back to
+    /// front by triangles of their own, which `first` counts from the model's.
+    bodies: Vec<art::visual::bodies::Body>,
 }
 /// A piece's blend entry holds the depth of its glass up to one quarter. A thin
 /// pane adds this, which leaves the blend flag readable on either side of one
 /// half. `glass_pane` in main.wgsl reads it.
 const PANE: f32 = 0.375;
+/// Glass of several bodies draws as one where these are smaller in pixels.
+/// Each is a draw of its own, and a village has many windows.
+const BODY_PX: f32 = 24.;
+/// Whether this is glass with an inside. A thin pane draws one side for both,
+/// and a sheet has no other side.
+fn solid_glass(object: &Object) -> bool {
+    let entry = object.response.w;
+    let glass = entry - if entry > 0.5 { 1. } else { 0. };
+    object.custom_mat[0] == 0 && glass > 0. && glass < PANE && !both_sides()
+}
 #[cfg(test)]
 thread_local! {
-    /// Draws both sides of thin panes, for tests that compare the two ways.
+    /// Draws both sides of thin panes, and all glass in the order of its mesh,
+    /// for tests that compare the two ways.
     pub(crate) static BOTH_SIDES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 #[cfg(test)]
@@ -345,6 +363,24 @@ fn both_sides() -> bool {
 #[cfg(not(test))]
 const fn both_sides() -> bool {
     false
+}
+/// The pane that a mesh is where it stands, if one side may draw both.
+fn thin_pane(panes: Option<&art::visual::pane::Panes>, place: &Mat4, sight: Sight<'_>) -> Option<art::visual::pane::Pane> {
+    panes?.at(place).filter(|p| clear_of(p, place, sight))
+}
+/// One body of a piece of glass, by the instance of the whole piece.
+fn body_of(whole: &Object, body: &art::visual::bodies::Body, flat: bool, sight: Sight<'_>) -> (Object, Vec3) {
+    let [x, y, z] = whole.current;
+    let place = Mat4::from_cols(x, y, z, Vec4::W).transpose();
+    let scale = vec3(place.x_axis.length(), place.y_axis.length(), place.z_axis.length());
+    let pane = thin_pane(body.panes.as_ref().filter(|_| flat), &place, sight);
+    let mut object = *whole;
+    let blend = if whole.response.w > 0.5 { 1. } else { 0. };
+    object.response.w = blend + pane.map_or_else(|| 0.25 * body.depth.map_or(0., |d| d.at(scale)).clamp(0., 1.), |p| 0.25 * p.depth + PANE);
+    if let Some(p) = pane {
+        (object.response.z, object.uv_xform) = (p.axis as f32, Vec4::from_array(p.frame()));
+    }
+    (object, place.transform_point3(body.middle))
 }
 /// Whether every eye is far enough from a pane that none sees a far side whose
 /// near side the camera cuts away.
@@ -392,6 +428,7 @@ impl Volume {
             has_low_alpha: false,
             glass: None,
             panes: None,
+            bodies: vec![],
         }
     }
     fn new(p: &Piece, stream: &Stream, m: &Model) -> Self {
@@ -406,10 +443,31 @@ impl Volume {
         volume.include_alpha(stream, [p.first, p.count]);
         volume
     }
-    fn find_panes(&mut self, p: &Piece, shading: world::shading::Shading, stream: &Stream) {
-        if self.panes.is_none() && shading.transmission() > 0. {
-            let indices = &stream.indices[p.first as usize..][..p.count as usize];
+    /// Look at a piece that the level draws as glass. Returns the triangles of
+    /// one with several bodies in their order.
+    fn find_panes(&mut self, p: &Piece, shading: world::shading::Shading, stream: &Stream) -> Vec<u32> {
+        if shading.transmission() <= 0. || !self.bodies.is_empty() {
+            return vec![];
+        }
+        let indices = &stream.indices[p.first as usize..][..p.count as usize];
+        if self.panes.is_none() {
             self.panes = art::visual::pane::Panes::find(&stream.vertices, indices);
+        }
+        let Some((bodies, order)) = art::visual::bodies::split(&stream.vertices, indices) else { return vec![] };
+        self.bodies = bodies;
+        if let [whole] = &mut self.bodies[..] {
+            whole.first = p.first;
+            return vec![];
+        }
+        order
+    }
+    /// The same, and give several bodies their triangles behind all others.
+    fn split_glass(&mut self, p: &Piece, shading: world::shading::Shading, stream: &mut Stream) {
+        let order = self.find_panes(p, shading, stream);
+        if !order.is_empty() {
+            let first = stream.indices.len() as u32;
+            self.bodies.iter_mut().for_each(|b| b.first += first);
+            stream.indices.extend(order);
         }
     }
     fn measure_paint(&mut self, p: &Piece, stream: &Stream) {
@@ -1290,6 +1348,8 @@ struct Pending {
     reach: Vec4,
     /// Of an opaque piece in view, its place in the planner's `boxes`.
     boxed: u32,
+    /// A closed piece of glass, whose far faces draw before the near ones.
+    faces: bool,
 }
 impl Pending {
     /// Where a solid piece goes in its batch: by its program, whether it has
@@ -1355,16 +1415,22 @@ impl Batch {
                 .sort_by(|a, b| b.distance.total_cmp(&a.distance));
             for item in self.pending.drain(..) {
                 let start = instances.len() as u32;
-                instances.push(objects[item.object as usize]);
+                let object = objects[item.object as usize];
+                for side in if item.faces { &[FAR_FACES, NEAR_FACES][..] } else { &[0] } {
+                    let mut object = object;
+                    object.custom_mat[2] |= side;
+                    instances.push(object);
+                }
+                let end = instances.len() as u32;
                 if let Some(last) = self.draws.last_mut() {
                     if last.indices.start == item.start && last.custom_master == item.custom_master {
-                        last.instances.end += 1;
+                        last.instances.end = end;
                         continue;
                     }
                 }
                 self.draws.push(Draw {
                     indices: item.start..item.start + item.count,
-                    instances: start..start + 1,
+                    instances: start..end,
                     masked: item.masked,
                     custom_master: item.custom_master,
                 });
@@ -1904,14 +1970,14 @@ impl Planner {
                         .and_then(|m| m.as_ref())
                         .and_then(|m| m.shading);
                     let s = part.finish.shading.or(pm_shading).or(piece.material.shading).unwrap_or_default();
-                    models[part.slot].volume[piece_idx].find_panes(piece, s, stream);
+                    models[part.slot].volume[piece_idx].split_glass(piece, s, stream);
                 }
             }
         }
         // A model with a page of its own waits for that, see `place_page`.
         for (model, gpu) in catalog.models.iter().zip(&mut models).filter(|(m, _)| m.page.is_none()) {
             for (piece, volume) in model.pieces.iter().zip(&mut gpu.volume) {
-                volume.find_panes(piece, piece.material.shading.unwrap_or_default(), stream);
+                volume.split_glass(piece, piece.material.shading.unwrap_or_default(), stream);
             }
         }
         for (model, &[_, reserved]) in catalog.models.iter().zip(&copies) {
@@ -2999,7 +3065,7 @@ impl Planner {
                     // The near side of a thin pane can draw both, since they
                     // get the same light. A picture on the glass differs from
                     // side to side, and glass that bends is no flat pane.
-                    let pane = (paint.transmission > 0.
+                    let flat = paint.transmission > 0.
                         && !both_sides()
                         && paint.slab.is_none()
                         && !part.viewmodel
@@ -3009,10 +3075,8 @@ impl Planner {
                         && paint.custom[0] == 0
                         && paint.texture.is_none()
                         && paint.emissive.is_none()
-                        && !paint.screen)
-                    .then(|| gpu.volume[i].panes.as_ref()?.at(&matrix))
-                    .flatten()
-                    .filter(|p| clear_of(p, &matrix, sight));
+                        && !paint.screen;
+                    let pane = thin_pane(gpu.volume[i].panes.as_ref().filter(|_| flat), &matrix, sight);
                     let glass = pane.map_or(0.25 * depth, |p| 0.25 * p.depth + PANE);
                     // Without a texture nothing reads its coordinates. They
                     // say where on the pane a pixel is, and the repeat along
@@ -3131,6 +3195,7 @@ impl Planner {
                         masked: cutoff != 0. || gpu.volume[i].has_low_alpha || paint.masked_blend,
                         deferred: paint.deferred,
                         clear: paint.blend || opacity < 0.9999 || paint.transmission > 0.,
+                        flat,
                         foliage: cutoff != 0. || paint.family == world::shading::Family::Foliage,
                         strand,
                         slab: paint.slab.is_some(),
@@ -3277,6 +3342,7 @@ impl Planner {
                             custom_master: object.custom_mat[0],
                             reach: Vec4::ZERO,
                             boxed: 0,
+                            faces: solid_glass(&object) && gpu.volume[i].bodies.len() == 1,
                         };
                         self.stats.families[made.family] += 1;
                         if made.strand {
@@ -3290,9 +3356,41 @@ impl Planner {
                             self.stats.flesh = self.stats.flesh.max(crate::skin::reach(made.weight, view.px, nearest.max(0.05)));
                         }
                         let mut used_cluster = false;
+                        // Glass of several bodies draws them by themselves while
+                        // they are large enough to be told apart.
+                        let bodies = &gpu.volume[i].bodies;
+                        let wide = || 2. * b.radius() * view.px / (bc.distance(view.eye) - b.radius()).max(0.05);
+                        let apart = made.clear
+                            && made.family == 2
+                            && bodies.len() > 1
+                            && !part.high
+                            && object.custom_mat[0] == 0
+                            && piece.skin.is_none()
+                            && morph == 0
+                            && !has_pres_sim
+                            && !both_sides()
+                            && wide() > BODY_PX * (bodies.len() as f32).sqrt();
+                        if made.clear {
+                            let list = if part.viewmodel { &mut self.viewmodel_transparent } else { &mut self.transparent };
+                            if apart {
+                                for body in bodies {
+                                    let (object, middle) = body_of(&object, body, made.flat, sight);
+                                    list.pending.push(Pending {
+                                        start: gpu.base.unwrap_or(0) + body.first,
+                                        count: body.count,
+                                        distance: sorted_at(middle.distance_squared(view.eye), part.sort_offset + state.sort_offset),
+                                        object: self.objects.len() as u32,
+                                        faces: solid_glass(&object),
+                                        ..item
+                                    });
+                                    self.objects.push(object);
+                                }
+                            } else {
+                                list.pending.push(item);
+                            }
+                        }
                         if part.viewmodel {
                             if made.clear {
-                                self.viewmodel_transparent.pending.push(item);
                                 self.stats.viewmodel_transparent += 1;
                                 self.stats.transparent += 1;
                                 self.stats.transparent_triangles += count as usize / 3;
@@ -3305,7 +3403,6 @@ impl Planner {
                                 self.viewmodel_opaque.pending.push(item);
                             }
                         } else if made.clear {
-                            self.transparent.pending.push(item);
                             self.stats.transparent += 1;
                             self.stats.transparent_triangles += count as usize / 3;
                             self.stats.refractive += usize::from(made.family == 2);
@@ -3420,6 +3517,7 @@ impl Planner {
                                 custom_master: shadow_master,
                                 reach: reach.center().extend(radius),
                                 boxed: 0,
+                                faces: false,
                             });
                         }
                         if sun_frustums.is_none() {
@@ -3533,6 +3631,7 @@ impl Planner {
                                 custom_master: shadow_master,
                                 reach: Vec4::ZERO,
                                 boxed: 0,
+                                faces: false,
                             };
                             if piece_dynamic {
                                 if cut.is_none() {
@@ -3989,6 +4088,9 @@ impl Visuals {
         let delta_bytes = (stream.deltas.len() + manifest.visuals.detail_deltas()) * size_of::<MorphDelta>();
         let morph_room = (limits.max_storage_buffer_binding_size as usize).saturating_sub(delta_bytes);
         let mut planner = Box::new(Planner::within(p, manifest, &mut stream, morph_room)?);
+        // Each body of a piece of glass can draw its far and its near faces.
+        let bodies = planner.roots.iter().flat_map(|r| &r.parts).flat_map(|part| &planner.models[part.slot].volume).map(|v| v.bodies.len()).sum::<usize>();
+        let instance_cap = (instance_cap + bodies * 2).min(storage_limit as usize / size_of::<Object>());
         // Checked as it was made. Packing can round what was not cooked for it.
         stream.pack();
         let most = storage_limit as usize / size_of::<Object>() / (1 + crate::cascades::CASCADES + usize::from(local_maps));
@@ -5252,6 +5354,7 @@ mod strand_tests {
             custom_master: 0,
             reach: Vec4::ZERO,
             boxed: 0,
+            faces: false,
         };
         let mut batch = Batch::default();
         // Two copies of one piece wear different materials: one plain, one skin.
@@ -5274,7 +5377,7 @@ mod strand_tests {
     }
     #[test]
     fn relief_and_eyes_draw_between_plain_pieces_and_skin_in_a_program_of_their_own() {
-        let piece = |start, program| Pending { start, count: 3, distance: 0., object: 0, program, masked: false, deferred: false, custom_master: 0, reach: Vec4::ZERO, boxed: 0 };
+        let piece = |start, program| Pending { start, count: 3, distance: 0., object: 0, program, masked: false, deferred: false, custom_master: 0, reach: Vec4::ZERO, boxed: 0, faces: false };
         let mut batch = Batch::default();
         batch.pending.extend([
             piece(30, Program::Living),

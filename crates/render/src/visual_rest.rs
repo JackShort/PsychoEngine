@@ -88,6 +88,8 @@ pub(super) struct Made {
     pub deferred: bool,
     /// Drawn after everything solid.
     pub clear: bool,
+    /// Glass whose thin panes may draw one side for both.
+    pub flat: bool,
     pub foliage: bool,
     pub strand: bool,
     pub slab: bool,

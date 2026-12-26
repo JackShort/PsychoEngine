@@ -114,7 +114,12 @@ impl Planner {
                 volume.measure_glass(piece, stream);
             }
             match part {
-                Part::Own if gpu.loaded.is_none() => volume.find_panes(piece, piece.material.shading.unwrap_or_default(), stream),
+                Part::Own if gpu.loaded.is_none() => {
+                    // A page has no room for the triangles of single bodies.
+                    if !volume.find_panes(piece, piece.material.shading.unwrap_or_default(), stream).is_empty() {
+                        volume.bodies.clear();
+                    }
+                }
                 Part::Own => {}
                 // The recognition looked at the coarse mesh alone.
                 Part::Detail => volume.panes = None,

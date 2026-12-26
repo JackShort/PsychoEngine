@@ -13,6 +13,7 @@ const MAX_PROXY_BOXES: usize = 24;
 mod identity;
 mod morph;
 pub use morph::*;
+pub mod bodies;
 pub mod flow;
 pub mod glass;
 pub mod pack;

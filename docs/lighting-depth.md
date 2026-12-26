@@ -195,7 +195,7 @@ Glass showed the scene straight behind it, whatever its shape or index of refrac
 
 When glass is in view, the forward pass ends after the sky. The renderer copies the opaque color target into `refractionScene` and draws every transparent surface in a second pass, the `refraction` stage, which reads that copy and the scene depth. A frame without visible glass makes no copy, and keeps the single pass unless a custom material [fades near the scene](custom-materials.md#soft-edges-near-the-scene).
 
-For each glass pixel that faces the eye, the shader refracts the view ray into the surface and follows it for the thickness of the piece. The point it reaches, projected back to the frame, is where it reads the scene. The thickness is measured when the model loads, by rays from the faces of the piece to its other side, and is at most 0.75 m. The four panes of a lantern are therefore as thick as one pane, and a hollow bottle is as thick as its wall, even though each is a single piece. A piece has one thickness, that behind its largest faces, so give a lens and the panes around it materials of their own. A piece that the scene turns into glass with an override uses the thinnest extent of its bounds:
+For each glass pixel that faces the eye, the shader refracts the view ray into the surface and follows it for the thickness of the piece. The point it reaches, projected back to the frame, is where it reads the scene. The thickness is measured when the model loads, by rays from the faces of the piece to its other side, and is at most 0.75 m. The four panes of a lantern are therefore as thick as one pane, and a hollow bottle is as thick as its wall, even though each is a single piece. Each body of a piece has one thickness, that behind its largest faces. A piece that the scene turns into glass with an override uses the thinnest extent of its bounds:
 
 * Behind a flat face the piece is a sheet that deep. A window seen head on is unchanged and shifts the view by a few millimetres at a slant.
 * Behind a curved face the piece is a solid that wide, crossed fully at its middle and not at all at its rim, so a ball or a bottle acts as a lens.
@@ -206,10 +206,9 @@ The blend keeps the scene straight behind, scaled by what the glass lets through
 
 Both broad sides of a thin pane get the same light, because the normal of the far side is turned to the eye. So the near side draws what the two add up to, and the far side is dropped before it is lit. From the place of a pixel on the pane, the shader works out where the view ray leaves the glass. Where it enters or leaves through the narrow rim, both faces draw as before.
 
-The player finds these panes itself when the level loads (`crates/art/src/visual/pane.rs`), so a project has nothing to set. A pane is a closed mesh with two equal, parallel rectangles across one of its axes. It is at most 5 cm deep, at least 12 times as wide as that, and has at most 12 percent of its surface in its rim. A unit box that the scene stretches into a window counts. Every other piece still draws both of its sides:
+The player finds these panes itself when the level loads (`crates/art/src/visual/pane.rs`), so a project has nothing to set. A pane is a closed mesh with two equal, parallel rectangles across one of its axes. It is at most 5 cm deep, at least 12 times as wide as that, and has at most 12 percent of its surface in its rim. A unit box that the scene stretches into a window counts. Where a piece has several [bodies](#from-back-to-front), each can be a pane. Everything else still draws both of its sides:
 
 * a single sheet, a bent, round or arched pane, a thick block, and a pane that stands askew in its own axes
-* a piece of several panes, such as a lantern or double glazing, so give each large window a piece of its own
 * glass with a texture, changing vertex colours, a second layer, a custom material or a skin, and glass that a simulation or a morph bends
 * a piece whose detail page has loaded, and a view model
 * a pane within a few centimetres of an eye, where the near plane could cut its near side away
@@ -259,9 +258,19 @@ The copy and its levels take 9.4 MiB at 1280 × 720. Neither the copy nor the le
 
 Most of the frame with the full-screen pane is the shading of the glass itself, which costs the same with refraction off. A view without glass costs nothing.
 
+### From back to front
+
+Glass draws from back to front. The panes of a lantern, or all windows of a house, are often one piece, so the player splits the mesh of a glass piece into its bodies when the level loads (`crates/art/src/visual/bodies.rs`). A body is what hangs together by shared points, along with anything inside its bounds, such as the inner wall of a bottle. The bodies are sorted by their middles, among each other and with all other glass. A body that draws both of its sides draws the faces that look away from the eye first and the others over them. In a small lantern whose four panes are one piece, the light of the glass was 1 to 8 percent off before, and is now within 0.2 percent of a lantern with four pieces.
+
+These draw in the order of the mesh:
+
+* a piece of more than 32 bodies or 20,000 triangles
+* a piece whose bodies are less than about 24 pixels wide, since each body is a draw of its own
+* a piece of several bodies in a cell of a [streamed world](streaming.md), or with a custom material, a skin, a morph or a loaded detail page
+
 ### Limits
 
-Only the opaque scene is refracted. Another transparent surface, a particle or water seen through glass keeps its straight position. A thin flat pane does not show the offset of a real pane's two faces at its edges. A thin pane that draws one side for both shows the highlight of a lamp once, not twice side by side. Pieces that draw both sides draw them in the order of the mesh, so from one side the far face covers the near one. The thickness comes from bounds, so a piece that is thin along no axis of its own, such as a pane modelled on a diagonal, refracts as a thicker one. Geometry outside the frame cannot be refracted into it or reflected in it. Frosted glass blurs by the mean distance of what lies around a place, so something that touches the glass looks as blurred as if it stood farther back. Clouds are drawn into the finished picture and stay sharp behind it. Absorption applies only to the opaque scene: a blended surface farther back keeps its colour. With `refraction: false`, glass neither tints nor reflects the scene.
+Only the opaque scene is refracted. Another transparent surface, a particle or water seen through glass keeps its straight position. A thin flat pane does not show the offset of a real pane's two faces at its edges. A thin pane that draws one side for both shows the highlight of a lamp once, not twice side by side. Where several faces of one body look toward the eye, as on a ring or a bent tube, the order of the mesh decides which covers the other. The thickness comes from bounds, so a piece that is thin along no axis of its own, such as a pane modelled on a diagonal, refracts as a thicker one. Geometry outside the frame cannot be refracted into it or reflected in it. Frosted glass blurs by the mean distance of what lies around a place, so something that touches the glass looks as blurred as if it stood farther back. Clouds are drawn into the finished picture and stay sharp behind it. Absorption applies only to the opaque scene: a blended surface farther back keeps its colour. With `refraction: false`, glass neither tints nor reflects the scene.
 
 ## Decals
 
