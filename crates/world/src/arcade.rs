@@ -1676,7 +1676,7 @@ impl Arcade{
                         if is_snap{
                             self.physics.apply(id,BodyAction::Teleport{translation:wt,rotation:wq})?;
                         }else if moved{
-                            self.physics.apply(id,BodyAction::KinematicTarget{translation:wt,rotation:wq})?;
+                            self.physics.apply(id,self.physics.lead(id,wt,wq))?;
                         }
                     }
                     BodyKind::Static=>{
@@ -1745,7 +1745,7 @@ impl Arcade{
         if let Some(body)=self.physics.body(id){
             let a=match(body.kind,c.translation,c.rotation){
                 (BodyKind::Kinematic,Some(_),_)|(BodyKind::Kinematic,_,Some(_)) if !c.snap=>
-                    Some(BodyAction::KinematicTarget{translation:pose.translation,rotation:pose.rotation}),
+                    Some(self.physics.lead(id,pose.translation,pose.rotation)),
                 (_,Some(_),_)=>Some(BodyAction::Teleport{translation:pose.translation,rotation:pose.rotation}),
                 (_,None,Some(_))=>Some(BodyAction::Rotation(pose.rotation)),
                 _=>None,

@@ -264,8 +264,9 @@ pub struct Body {
     /// Optional per-triangle piece/section index for `Shape::Mesh` (length == `triangles.len()`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub triangle_sections: Vec<u16>,
-    /// Every section is a solid with vertices of its own that touches no other, and sections
-    /// follow each other in rising order. Each then gets its own collision tree.
+    /// Every section is a solid with vertices of its own, and sections follow each other in rising
+    /// order. Each then gets its own collision tree. Solids may touch, but what rolls from one to
+    /// the next can still catch on the joint a little.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub separate_sections: bool,
     /// Optional per-vertex UV coordinates for `Shape::Mesh` (length == `vertices.len()`).
@@ -1388,6 +1389,19 @@ impl Physics {
     ) -> Result<()> {
         self.place(id, body, translation, rotation, || Ok(body.clone()))
     }
+    fn check_place(&self, body: &Body, translation: [f32; 3], rotation: [f32; 4]) -> Result<()> {
+        check_transform(translation, rotation)?;
+        self.0.config.plane.map_or(Ok(()), |plane| plane.body(body, rotation))
+    }
+    /// How a kinematic body gets to a place by the next tick. It sweeps there, unless that is
+    /// farther than anything moves in one tick. Then it is there at once.
+    pub(crate) fn lead(&self, id: &str, translation: [f32; 3], rotation: [f32; 4]) -> BodyAction {
+        let far = self.pose(id).is_some_and(|p| {
+            let way = vec(translation) - vec(p.translation);
+            !bounded(arr(way * f64::from(crate::HZ)), MAX_SPEED)
+        });
+        if far { BodyAction::Teleport { translation, rotation } } else { BodyAction::KinematicTarget { translation, rotation } }
+    }
     fn place(
         &mut self,
         id: &str,
@@ -1402,10 +1416,7 @@ impl Physics {
                 "Expected a unique body ID and at most {limit} bodies, got {id:?}"
             ));
         }
-        check_transform(translation, rotation)?;
-        if let Some(plane) = self.0.config.plane {
-            plane.body(&body, rotation)?;
-        }
+        self.check_place(body, translation, rotation)?;
         let pose = Pose {
             translation: translation.map(zero),
             rotation: unit(rotation),

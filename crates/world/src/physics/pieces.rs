@@ -139,7 +139,21 @@ impl Physics {
             let still = pose.enabled && (pose.translation, pose.rotation) == (*translation, *rotation);
             still.then(|| difference(old, new, (*translation).into(), Quat::from_array(*rotation).normalize()))?
         });
-        let gone = all.iter().map(|a| a.0).filter(|id| self.0.bodies.contains_key(*id)).map(str::to_owned).collect();
+        let gone: BTreeSet<_> = all.iter().map(|a| a.0).filter(|id| self.0.bodies.contains_key(*id)).map(str::to_owned).collect();
+        // What can go wrong does so before any body is gone.
+        let (mut seen, mut count) = (BTreeSet::new(), self.len() - gone.len());
+        for (entity, body, translation, rotation) in &all {
+            if !valid_id(entity) || !seen.insert(*entity) {
+                return Err(format!("{entity:?} is no body of its own"));
+            }
+            if let Some(body) = body {
+                self.check_place(body, *translation, *rotation)?;
+                count += 1;
+            }
+        }
+        if count > self.max_bodies() {
+            return Err(format!("Expected at most {} bodies, not {count}", self.max_bodies()));
+        }
         self.remove_many(&gone)?;
         for ((entity, body, translation, rotation), change) in all.into_iter().zip(changes) {
             if let Some(body) = body {
@@ -189,6 +203,22 @@ mod tests {
     }
     fn crate_() -> Body {
         Body { shape: Shape::Box { half_extents: [0.5; 3] }, mass: 100., ..Default::default() }
+    }
+    #[test]
+    fn a_replacement_that_fails_leaves_every_body_where_it_was() {
+        let mut p = Physics::new(PhysicsConfig::default()).unwrap();
+        let still = [0., 0., 0., 1.];
+        for (id, x) in [("a", 0.), ("b", 9.)] {
+            p.insert(id, &floor(), [x, 0., 0.], still).unwrap();
+        }
+        let before = serde_json::to_string(&p).unwrap();
+        let made = || Some(SharedBody::new(crate_()).unwrap());
+        for (second, place) in [("b", [f32::NAN, 0., 0.]), ("a", [0.; 3]), ("", [0.; 3])] {
+            assert!(p.replace_all(vec![("a", made(), [0.; 3], still), (second, made(), place, still)]).is_err());
+            assert_eq!(serde_json::to_string(&p).unwrap(), before, "{second:?}");
+        }
+        p.replace_all(vec![("a", made(), [0.; 3], still), ("b", None, [0.; 3], still)]).unwrap();
+        assert_eq!(p.len(), 1);
     }
     #[test]
     fn pieces_come_and_go_and_what_lay_on_them_falls() {

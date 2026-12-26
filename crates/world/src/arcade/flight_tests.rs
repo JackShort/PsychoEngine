@@ -1,13 +1,26 @@
 use super::{fixtures, *};
 
 fn start(step: &str, parts: Value) -> Run {
+    start_under(None, step, parts)
+}
+fn start_under(parent: Option<&str>, step: &str, parts: Value) -> Run {
     let mut p = fixtures::example();
     p.game.play = Some(Default::default());
     p.scripts.insert("rules".into(), format!("return {{step(f){{{step}}}}}"));
     let mut components = json!({"Driver": {"receive": false}, "Transform": {"translation": [1, 10, 2]}});
     components.as_object_mut().unwrap().extend(parts.as_object().unwrap().clone());
-    p.scene.entities.push(serde_json::from_value(json!({"id": "shell", "name": "Shell", "components": components})).unwrap());
-    let code = cook_rules(&p.scripts["rules"]).unwrap();
+    let mut shell: crate::Entity = serde_json::from_value(json!({"id": "shell", "name": "Shell", "components": components})).unwrap();
+    if let Some(id) = parent {
+        p.scene.entities.push(serde_json::from_value(json!({"id": id, "name": "Mount", "components": {"Transform": {}}})).unwrap());
+        shell.parent = Some(id.into());
+        p.game.play = Some(serde_json::from_value(json!({"sdk": {"version": 1, "sceneGraph": true}})).unwrap());
+    }
+    p.scene.entities.push(shell);
+    let code = match parent {
+        None => cook_rules(&p.scripts["rules"]),
+        Some(_) => crate::sdk::link(&p, &p.scripts["rules"]).and_then(|linked| cook_rules(&linked)),
+    }
+    .unwrap();
     Run::new(&p, &code, 1, 0).unwrap()
 }
 fn shell(run: &Run) -> &Presentation {
@@ -90,6 +103,26 @@ fn a_flight_survives_a_save_and_carries_a_kinematic_body() {
     let game = run.state.play.as_ref().unwrap();
     near(game.poses["shell"].translation, [4., 10., 2.]);
     near(game.physics.pose("shell").unwrap().translation, [4., 10., 2.]);
+}
+#[test]
+fn a_body_may_fly_faster_than_anything_sweeps() {
+    let body = json!({"Body": {"kind": "kinematic", "shape": {"type": "box", "halfExtents": [0.5, 0.5, 0.5]}, "terrain": false}});
+    // 80 km in a tenth of a second, and one that starts far from where the actor stands.
+    for (flight, places) in [
+        ("{curve:[[0,5,0],[20000,5,0],[40000,5,0],[60000,5,0]],seconds:.1}", [0., 10_000., 60_000.]),
+        ("{curve:[[900,5,0],[901,5,0],[902,5,0],[903,5,0]],seconds:.1,at:.05}", [901.5, 902., 903.]),
+    ] {
+        for parent in [None, Some("mount")] {
+            let mut run = start_under(parent, &format!("return f.tick===1?{{actors:{{shell:{{flight:{flight}}}}}}}:{{}}"), body.clone());
+            for (ticks, x) in [1, 1, 8].into_iter().zip(places) {
+                run.advance(ticks).unwrap();
+                let game = run.state.play.as_ref().unwrap();
+                let (shown, body) = (game.poses["shell"].translation, game.physics.pose("shell").unwrap().translation);
+                near(shown, body);
+                assert!((shown[0] - x).abs() < 0.1, "{flight}: {shown:?} is not at {x}");
+            }
+        }
+    }
 }
 #[test]
 fn a_flight_that_makes_no_sense_is_refused() {

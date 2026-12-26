@@ -118,7 +118,7 @@ Primitive dimensions range from 0.001 to 1,000 m. A capsule may have zero `halfH
 
 ## Motion and contacts
 
-A gameplay tick reads the last committed actors, searches and contacts. It returns an `actors` map keyed by stable ID. Direct changes include `velocity`, `angularVelocity`, `impulse`, `force`, `torque` and `enabled`. A kinematic `translation` or `rotation` requests one tick of continuous motion unless `snap:true` is set. A dynamic `translation` teleports the body. Velocity and accumulated forces persist through an explicit teleport. Setting `visible` changes rendering independently of `enabled`.
+A gameplay tick reads the last committed actors, searches and contacts. It returns an `actors` map keyed by stable ID. Direct changes include `velocity`, `angularVelocity`, `impulse`, `force`, `torque` and `enabled`. A kinematic `translation` or `rotation` requests one tick of continuous motion unless `snap:true` is set. A place more than 166 m away, farther than anything moves in one tick, is taken at once. A dynamic `translation` teleports the body. Velocity and accumulated forces persist through an explicit teleport. Setting `visible` changes rendering independently of `enabled`.
 
 For precise ordering, supply an `actions` array. The host applies explicit transforms, a single optional [mass property change](mass-properties.md), remaining array entries in order, then the direct physical changes. A later velocity, teleport or target replaces a pending motion request. A change can include up to 32 physical actions.
 
