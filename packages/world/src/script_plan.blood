@@ -341,6 +341,15 @@ priv fn has_text(list: [str], t: str) -> bool { for x in list { if x == t { brea
 
 // --- The plan
 
+/// A plan without actors and scripts.
+pub fn ScriptPlan.none() -> ScriptPlan {
+    ScriptPlan {
+        world: "", config: ScriptConfig.empty(), limits: ResolvedSimulationBudgets { sdk_slots: 0u64, receiving_actors: 0u64, actor_changes: 0u64 }, actors: [], names: pe_codec.SortedMap.new<u32>(), order: [], bindings: [], own: []
+        parents: [], children: [], pools: pe_codec.SortedMap.new<Vec<u32>>(), root_of: [], keys: pe_codec.SortedMap.new<pe_codec.SortedMap<u32>>()
+        subscribers: pe_codec.SortedMap.new<Vec<u32>>()
+    }
+}
+
 /// The plan for a scene, or what is wrong with it. `actors` come in the order of the scene.
 pub fn ScriptPlan.new(world: str, move config: ScriptConfig, actors: Vec<ScriptActor>, limits: ResolvedSimulationBudgets) -> Result<ScriptPlan, str> {
     if config.wrong() is .Some(e) { return .Err(e) }
@@ -448,8 +457,24 @@ priv fn ScriptPlan.plan_binding(p: ScriptPlan, me: u32, key: str, b: ScriptBindi
         watch.push(n)
     }
     let slot = counts[module.to_u64() - 1u64]
-    let salt = digest_prefix_u64(pe_codec.digest_str(owner)) >> 32
-    .Ok(PlannedBinding { actor: me, key: key.clone(), owner, module, slot, salt: salt.to_u32(), disabled: b.disabled, params, state, controls, watch })
+    let salt = salt_of(owner)
+    .Ok(PlannedBinding { actor: me, key: key.clone(), owner, module, slot, salt, disabled: b.disabled, params, state, controls, watch })
+}
+
+/// What the chance of an owner starts from.
+fn salt_of(owner: str) -> u32 { (digest_prefix_u64(pe_codec.digest_str(owner)) >> 32).to_u32() }
+
+/// The instance of a behavior by its place among all of them.
+fn ScriptPlan.own_binding(p: ScriptPlan, actor: u32, module: u32, slot: u32) -> u32 {
+    let own = p.own[actor.to_u64()]
+    for b in own.from..own.to { if p.bindings[b.to_u64()].module == module && p.bindings[b.to_u64()].slot == slot { break b } } else { pe.NONE }
+}
+
+/// All instances in the order of the names of their actors.
+fn ScriptPlan.binding_order(p: ScriptPlan) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(p.bindings.len())
+    for a in p.order { for b in p.own[a.to_u64()].from..p.own[a.to_u64()].to { out.push(b) } }
+    out
 }
 
 priv fn ScriptPlan.plan_pools(mut p: ScriptPlan) {

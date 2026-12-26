@@ -1,0 +1,744 @@
+/// The scripts of a running game. In every tick each script that has something to do gets one call with all
+/// of its owners. All of them see the world from before the tick. Then their commands are checked and
+/// carried out in order.
+namespace world
+
+/// The most owners in one group.
+pub const SCRIPT_GROUP: u32 = 128u32
+/// The commands of finalizers have this bit in their number, so they do not mix with those from before.
+priv const LATE: u32 = 2147483648u32
+
+/// What a call cost, for the tools.
+pub struct ScriptCost {
+    /// `world`, or the name of the behavior.
+    pub module: str
+    pub mode: str
+    pub owners: u64
+    /// Rounds of loops and calls of functions.
+    pub steps: u64
+    pub budget: u32
+    pub commands: u64
+}
+
+/// What a script told the tools: `TELL_BEGIN` and `TELL_END` of a span, or the value of a counter, a gauge or a track.
+pub struct ScriptTold {
+    pub owner: str
+    pub kind: u32
+    pub name: str
+    /// `{"value":3,"unit":"units"}`
+    pub detail: str
+}
+
+pub struct ScriptRun<P> {
+    pub plan: ScriptPlan
+    pub store: ScriptStore
+    program: P
+    view: ScriptView
+    commit: ScriptCommit
+    methods: Vec<ScriptMethod>
+    terms: pe_codec.SortedMap<u32>
+    seed: u32
+    /// The behaviors, from 1, in the order in which they run.
+    order: Vec<u32>
+    /// Bindings that wait until another actor moves.
+    watchers: Vec<u32>
+    /// Why it stopped, or an empty text. It then waits for [[ScriptRun.back]] or [[ScriptRun.restore]].
+    spoiled: str
+    pub costs: Vec<ScriptCost>
+    pub told: Vec<ScriptTold>
+    /// The commands of the tick, and whose they are.
+    rows: Vec<pe.CommandRow>
+    data: std.bytes.Bytes
+    replies: Vec<u32>
+    steps_left: u64
+}
+
+/// What scripts were at some time, to return to. The program keeps the states itself.
+pub struct ScriptKept {
+    store: ScriptStore
+    number: u64
+}
+
+/// Make the first states of all scripts. `program` has the behaviors of the plan in the order of their names.
+pub fn ScriptRun.start<P: pe.Program + std.Storable>(move plan: ScriptPlan, move program: P, seed: u32, move methods: Vec<ScriptMethod>) -> Result<ScriptRun<P>, str> {
+    let r = ScriptRun.idle(move plan, move program, seed, move methods)
+    if r.disagrees() is .Some(e) { return .Err(e) }
+    if r.make_world("", "{}") is .Some(e) { return .Err(e) }
+    for b in 0u32..r.plan.bindings.len().to_u32() { if r.make_binding(b) is .Some(e) { return .Err(e) } }
+    .Ok(move r)
+}
+
+priv fn ScriptRun.idle<P: pe.Program + std.Storable>(move plan: ScriptPlan, move program: P, seed: u32, move methods: Vec<ScriptMethod>) -> ScriptRun<P> {
+    let order: Vec<u32> = [i.to_u32() + 1u32 for i in 0u64..plan.config.modules.len()]
+    let priorities: Vec<i32> = [m.priority for m in plan.config.modules]
+    order.sort_by({ a: u32, b: u32 => if priorities[(a - 1u32).to_u64()] != priorities[(b - 1u32).to_u64()] { priorities[(a - 1u32).to_u64()].cmp(priorities[(b - 1u32).to_u64()]) } else { a.cmp(b) } })
+    let watchers: Vec<u32> = [i.to_u32() for i in 0u64..plan.bindings.len() if plan.bindings[i].watch.len() > 0u64]
+    let store = ScriptStore.start(plan)
+    let view = ScriptView.new(plan, methods)
+    let commit = ScriptCommit.new(plan)
+    ScriptRun {
+        plan, store, program, view, commit, methods, terms: pe_codec.SortedMap.new<u32>(), seed, order, watchers, spoiled: "", costs: [], told: []
+        rows: [], data: std.bytes.Bytes.new(), replies: [], steps_left: 0u64
+    }
+}
+
+/// Tell the scripts of a name that a ray can bring back: a surface, a hit region or a bone.
+pub fn ScriptRun.term<P: std.Storable>(mut r: ScriptRun<P>, name: str) {
+    if r.terms.contains(name) { return }
+    let w = r.view.lasting_word(name)
+    let _ = r.terms.insert(name.clone(), w)
+}
+
+// --- Calls
+
+/// Make one call. The world lies on the desk while the script runs.
+priv fn ScriptRun.enter<P: pe.Program + std.Storable, W: ScriptWorld + std.Storable>(mut r: ScriptRun<P>, move w: W, mut seen: ScriptSeen, call: pe.CallRow, owners: pe.Span) -> DeskOutcome<W> {
+    let desk = std.hot.box_new<ScriptDesk<W>>(ScriptDesk {
+        world: move w, plan: std.mem.replace(mut r.plan, ScriptPlan.none()), components: std.mem.take(mut r.store.components)
+        methods: std.mem.take(mut r.methods), terms: std.mem.replace(mut r.terms, pe_codec.SortedMap.new<u32>())
+        module: call.module, open: call.mode == pe.MODE_STEP, rows: [], data: std.bytes.Bytes.new(), rest: []
+    })
+    let code = go<P, W>(mut r.program, mut r.view, mut seen, call, owners, desk)
+    let ScriptDesk { world, plan, components, methods, terms, rows, data, .. } = std.hot.box_into_inner<ScriptDesk<W>>(desk)
+    r.plan = move plan
+    r.store.components = move components
+    r.methods = move methods
+    r.terms = move terms
+    DeskOutcome { world: move world, code, rows: move rows, data: move data }
+}
+
+priv fn go<P: pe.Program + std.Storable, W: ScriptWorld + std.Storable>(mut program: P, mut view: ScriptView, mut seen: ScriptSeen, call: pe.CallRow, owners: pe.Span, desk: u64) -> i64 {
+    let l = view.lend(mut seen, call, owners, desk, { d: u64, k: u32, q: [u8], mut o: [u8] => desk_ask<W>(d, k, q, mut o) }, { d: u64, rows: [pe.CommandRow], b: [u8] => desk_take<W>(d, rows, b) })
+    program.enter(move l)
+}
+
+/// A call that has no owners and asks nothing. The answer is what it handed over, or why it failed.
+priv fn ScriptRun.plain<P: pe.Program + std.Storable>(mut r: ScriptRun<P>, call: pe.CallRow) -> Result<DeskOutcome<NoWorld>, str> {
+    let nobody = ScriptSeen.none()
+    let out = r.enter<P, NoWorld>(no_world(), mut nobody, call, pe.Span.empty())
+    if out.code >= 0i64 { return .Ok(move out) }
+    let why = r.program.stopped()
+    .Err(if why.len() > 0u64 { why } else { std.text.from_utf8_lossy(out.data.view_of()) })
+}
+
+priv fn ScriptRun.state_call<P: std.Storable>(mut r: ScriptRun<P>, mode: u32, state: str, params: str, streams: str) -> pe.CallRow {
+    r.view.data.clear()
+    let c = pe.CallRow.new(mode)
+    c.state = r.view.keep(state)
+    c.params = r.view.keep(params)
+    c.streams = r.view.keep(streams)
+    c
+}
+
+priv fn ScriptRun.make_world<P: pe.Program + std.Storable>(mut r: ScriptRun<P>, state: str, streams: str) -> Option<str> {
+    let c = r.state_call(pe.MODE_MAKE, state, "", streams)
+    if r.plain(c) is .Err(e) { return .Some("world.state: ${e}") }
+    .None
+}
+
+/// Give a binding the state of the project.
+priv fn ScriptRun.make_binding<P: pe.Program + std.Storable>(mut r: ScriptRun<P>, b: u32) -> Option<str> {
+    let state = r.plan.bindings[b.to_u64()].state.clone()
+    r.bring(b, pe.MODE_MAKE, state, "{}", 1u32)
+}
+priv fn ScriptRun.bring<P: pe.Program + std.Storable>(mut r: ScriptRun<P>, b: u32, mode: u32, state: str, streams: str, from: u32) -> Option<str> {
+    let params = r.plan.bindings[b.to_u64()].params.clone()
+    let c = r.state_call(mode, state, params, streams)
+    c.module = r.plan.bindings[b.to_u64()].module
+    c.slot = r.plan.bindings[b.to_u64()].slot
+    c.from_version = from
+    c.version = r.plan.config.modules[(c.module - 1u32).to_u64()].version
+    if r.plain(c) is .Err(e) { return .Some("${r.plan.bindings[b.to_u64()].owner}.state: ${e}") }
+    .None
+}
+
+/// The state and the streams of an owner as JSON.
+pub fn ScriptRun.state_of<P: pe.Program + std.Storable>(mut r: ScriptRun<P>, owner: u32) -> Result<(str, str), str> {
+    if r.spoiled.len() > 0u64 { return .Err(r.spoiled.clone()) }
+    let c = pe.CallRow.new(pe.MODE_GIVE)
+    if owner != OWNER_WORLD {
+        c.module = r.plan.bindings[owner.to_u64() - 1u64].module
+        c.slot = r.plan.bindings[owner.to_u64() - 1u64].slot
+    }
+    match r.plain(c) {
+        .Ok(o) => {
+            if o.rows.len() != 1u64 { return .Err("a script that does not give its state") }
+            let row = o.rows[0]
+            let b = o.data.view_of()
+            .Ok((std.text.from_utf8_lossy(b[row.key.from.to_u64()..row.key.to.to_u64()]), std.text.from_utf8_lossy(b[row.data.from.to_u64()..row.data.to.to_u64()])))
+        }
+        .Err(e) => .Err("${r.plan.owner_name(owner)}: ${e}")
+    }
+}
+
+/// Whether the program has other behaviors than the project.
+priv fn ScriptRun.disagrees<P: pe.Program + std.Storable>(mut r: ScriptRun<P>) -> Option<str> {
+    let text = match r.plain(pe.CallRow.new(pe.MODE_ABOUT)) {
+        .Ok(o) => std.text.from_utf8_lossy(o.data.view_of())
+        .Err(e) => { return .Some(e) }
+    }
+    let .Ok(list) = json_parse(text) else { return .Some("the scripts do not name their behaviors") }
+    if list.len() != r.plan.config.modules.len() { return .Some("the scripts have ${list.len()} behaviors, and play.sdk has ${r.plan.config.modules.len()}") }
+    for i in 0u64..list.len() {
+        let .Some(one) = list.at_view(i) else { continue }
+        let name = text_in(one.to_owned(), "name")
+        let m = r.plan.config.modules[i]
+        if name != m.name { return .Some("the scripts have the behavior ${name} where play.sdk has ${m.name}") }
+        let .Some(hooks) = one.get_view("hooks") else { continue }
+        for h in m.hooks {
+            let there = for k in 0u64..hooks.len() { if hooks.at_view(k) is .Some(x) && x.as_str() == .Some(h.clone()) { break true } } else { false }
+            if !there { return .Some("behavior ${m.name} names the hook ${h}, which ${m.script} does not have") }
+        }
+    }
+    .None
+}
+
+// --- A tick
+
+/// What every owner hears of in a tick: parts of the rows, by owner or by actor. An empty list means nobody.
+priv struct Heard {
+    due: Vec<pe.Span>
+    timers: Vec<pe.Span>
+    messages: Vec<pe.Span>
+    results: Vec<pe.Span>
+    /// By actor.
+    contacts: Vec<pe.Span>
+    markers: Vec<pe.Span>
+    people: Vec<u32>
+    deciding: Vec<bool>
+    quiet: Vec<bool>
+    all_contacts: pe.Span
+    sequence: pe.Span
+}
+
+priv fn span_at(list: [pe.Span], i: u32) -> pe.Span { if i.to_u64() < list.len() { list[i.to_u64()] } else { pe.Span.empty() } }
+priv fn true_at(list: [bool], i: u32) -> bool { i.to_u64() < list.len() && list[i.to_u64()] }
+/// Add a row to the part of an owner. Rows of an owner follow each other.
+priv fn widen(mut list: Vec<pe.Span>, size: u64, i: u32, at: u64) {
+    if list.len() == 0u64 { list = Vec.filled<pe.Span>(size, pe.Span.empty()) }
+    if list[i.to_u64()].len() == 0u64 { list[i.to_u64()] = pe.Span { from: at.to_u32(), to: at.to_u32() + 1u32 } } else { list[i.to_u64()].to += 1u32 }
+}
+
+/// Run all scripts for the tick after the world in `seen`, and check what they want. `world` answers their
+/// questions and comes back. `seen` does not change. It only has to be lent in a way that a script can hold. After an error the scripts are of no use until [[ScriptRun.back]].
+pub fn ScriptRun.step<P: pe.Program + std.Storable, W: ScriptWorld + std.Storable>(mut r: ScriptRun<P>, move world: W, mut seen: ScriptSeen) -> (W, Result<ScriptChanges, str>) {
+    r.turn(move world, mut seen, false)
+}
+
+priv fn ScriptRun.turn<P: pe.Program + std.Storable, W: ScriptWorld + std.Storable>(mut r: ScriptRun<P>, move world: W, mut seen: ScriptSeen, reload: bool) -> (W, Result<ScriptChanges, str>) {
+    if r.spoiled.len() > 0u64 { return (move world, .Err("the scripts stopped: ${r.spoiled}")) }
+    let n = r.plan.actors.len()
+    if seen.poses.len() < n || seen.bodies.len() < n || seen.looks.len() < n || seen.parts.len() < n || seen.stirs.len() < n {
+        return (move world, .Err("the world has ${seen.poses.len()} rows for ${n} actors"))
+    }
+    let here = move world
+    r.costs.clear()
+    r.told.clear()
+    r.rows.clear()
+    r.data = std.bytes.Bytes.new()
+    r.replies.clear()
+    let limits = r.plan.limits
+    r.steps_left = if limits.is_unconstrained() { MAX_TIMER.to_u64() } else { 4000000u64 * limits.vm_scale().to_u64() }
+    let heard = r.listen(seen, reload)
+    let mode = if reload { pe.MODE_RELOAD } else { pe.MODE_STEP }
+    let calls = r.plan_calls(seen, heard, mode, [])
+    for c in calls {
+        let (call, owners) = c
+        if r.pay(call, owners) is .Some(e) { return (move here, r.spoil(e)) }
+        let out = r.enter<P, W>(move here, mut seen, call, owners)
+        let DeskOutcome { world: back, code, rows, data } = move out
+        here = move back
+        if r.gather(call, owners, code, move rows, move data) is .Some(e) { return (move here, r.spoil(e)) }
+    }
+    let groups = r.grouped()
+    let leaving: Vec<bool> = []
+    match r.leaving(groups) {
+        .Ok(list) => { leaving = move list }
+        .Err(e) => { return (move here, r.spoil(e)) }
+    }
+    let late = if leaving.len() > 0u64 { r.plan_calls(seen, heard, pe.MODE_DESTROY, leaving) } else { Vec.new<(pe.CallRow, pe.Span)>() }
+    for c in late {
+        let (call, owners) = c
+        if r.pay(call, owners) is .Some(e) { return (move here, r.spoil(e)) }
+        let out = r.enter<P, W>(move here, mut seen, call, owners)
+        let DeskOutcome { world: back, code, rows, data } = move out
+        here = move back
+        if r.gather(call, owners, code, move rows, move data) is .Some(e) { return (move here, r.spoil(e)) }
+    }
+    if late.len() > 0u64 { groups = r.grouped() }
+    let input = CommitInput { rows: std.mem.take(mut r.rows), data: std.mem.take(mut r.data), owners: move groups, reload }
+    let refused = r.commit.apply<W>(r.plan, mut r.store, input, seen.tick, mut here)
+    if refused is .Some(x) {
+        let place = r.place_of(x.owner, x.call, late)
+        let why = if place.len() > 0u64 { "${x.why} at ${place}" } else { x.why.clone() }
+        return (move here, r.spoil(why))
+    }
+    if r.commit.reshaped() { r.view.stale = true }
+    for a in r.commit.births() {
+        let own = r.plan.own[a.to_u64()]
+        for b in own.from..own.to { if r.make_binding(b) is .Some(e) { return (move here, r.spoil(e)) } }
+    }
+    (move here, .Ok(r.commit.finish(r.plan)))
+}
+
+priv fn ScriptRun.spoil<P: std.Storable>(mut r: ScriptRun<P>, why: str) -> Result<ScriptChanges, str> {
+    r.spoiled = why.clone()
+    .Err(why.clone())
+}
+
+/// Sort what came in with this tick by who hears it.
+priv fn ScriptRun.listen<P: std.Storable>(mut r: ScriptRun<P>, seen: ScriptSeen, reload: bool) -> Heard {
+    r.view.begin(r.plan, r.store, seen)
+    let h = Heard {
+        due: [], timers: [], messages: [], results: [], contacts: [], markers: [], people: [], deciding: [], quiet: []
+        all_contacts: pe.Span.empty(), sequence: pe.Span.empty()
+    }
+    let owners = r.plan.bindings.len() + 1u64
+    let actors = r.plan.actors.len()
+    if !reload {
+        let queue = std.mem.take(mut r.store.queue)
+        let order: Vec<u32> = [i.to_u32() for i in 0u64..queue.len()]
+        order.sort_by({ a: u32, b: u32 => if queue[a.to_u64()].target != queue[b.to_u64()].target { queue[a.to_u64()].target.cmp(queue[b.to_u64()].target) } else { a.cmp(b) } })
+        for i in order {
+            let m = queue[i.to_u64()]
+            widen(mut h.messages, owners, m.target, r.view.messages.len())
+            let row = pe.Message { name: r.view.words.add(m.name), source: r.view.owner_word(m.source), sender: m.sender, tick: m.tick, sequence: m.sequence, data: r.view.keep(m.data) }
+            r.view.messages.push(row)
+        }
+        let timers = std.mem.take(mut r.store.timers)
+        for t in move timers {
+            if t.due > seen.tick {
+                r.store.timers.push(move t)
+                continue
+            }
+            widen(mut h.due, owners, t.owner, r.view.due.len())
+            let row = pe.Timer { key: r.view.words.add(t.key), due: t.due, interval: t.interval, data: r.view.keep(t.data) }
+            r.view.due.push(row)
+            if t.interval > 0u32 {
+                let again = move t
+                again.due += again.interval
+                r.store.timers.push(move again)
+            }
+        }
+    }
+    for t in r.store.timers {
+        widen(mut h.timers, owners, t.owner, r.view.links.len())
+        let w = r.view.words.add(t.key)
+        r.view.links.push(w)
+    }
+    for k in r.store.results {
+        widen(mut h.results, owners, k.owner, r.view.notes.len())
+        let row = pe.ValueRow { area: pe.VALUE_RESULTS, key: r.view.words.add(k.key), data: r.view.keep(k.data) }
+        r.view.notes.push(row)
+    }
+    r.listen_contacts(seen, mut h)
+    for m in seen.markers {
+        widen(mut h.markers, actors, m.actor, r.view.notes.len())
+        let row = pe.ValueRow { area: pe.VALUE_MARKERS, key: pe.NONE, data: r.view.keep(m.data) }
+        r.view.notes.push(row)
+    }
+    if seen.people.len() > 0u64 { h.people = Vec.filled<u32>(actors, pe.NONE) }
+    for p in seen.people {
+        h.people[p.actor.to_u64()] = r.view.notes.len().to_u32()
+        let row = pe.ValueRow { area: pe.VALUE_NPC, key: pe.NONE, data: r.view.keep(p.data) }
+        r.view.notes.push(row)
+    }
+    if seen.deciding.len() > 0u64 { h.deciding = Vec.filled<bool>(actors, false) }
+    for a in seen.deciding { h.deciding[a.to_u64()] = true }
+    h.sequence.from = r.view.notes.len().to_u32()
+    for x in seen.values {
+        if x.area != pe.VALUE_SEQUENCE_EVENTS { continue }
+        let row = pe.ValueRow { area: x.area, key: pe.NONE, data: r.view.keep(x.data) }
+        r.view.notes.push(row)
+    }
+    h.sequence.to = r.view.notes.len().to_u32()
+    if r.watchers.len() > 0u64 { h.quiet = Vec.filled<bool>(owners, false) }
+    for b in r.watchers {
+        let moves = for a in r.plan.bindings[b.to_u64()].watch { if seen.stirs[a.to_u64()] { break true } } else { false }
+        if !moves { h.quiet[b.to_u64() + 1u64] = true }
+    }
+    h
+}
+
+priv fn ScriptRun.listen_contacts<P: std.Storable>(mut r: ScriptRun<P>, seen: ScriptSeen, mut h: Heard) {
+    if seen.contacts.len() == 0u64 { return }
+    for c in seen.contacts {
+        // The world hears of it from the side of an actor that it can speak of.
+        let first = r.store.is_live(c.a) || !r.store.is_live(c.b)
+        let row = r.contact_row(c, first)
+        r.view.contacts.push(row)
+    }
+    h.all_contacts = pe.Span { from: 0u32, to: r.view.contacts.len().to_u32() }
+    // Both sides of all contacts, by their actor and then in the order of the physics.
+    let sides: Vec<(u32, u32)> = []
+    for i in 0u64..seen.contacts.len() {
+        let c = seen.contacts[i]
+        if r.store.is_live(c.a) && r.plan.own[c.a.to_u64()].len() > 0u64 { sides.push((c.a, i.to_u32() * 2u32)) }
+        if r.store.is_live(c.b) && r.plan.own[c.b.to_u64()].len() > 0u64 { sides.push((c.b, i.to_u32() * 2u32 + 1u32)) }
+    }
+    sides.sort_by({ a: (u32, u32), b: (u32, u32) => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } })
+    for s in sides {
+        widen(mut h.contacts, r.plan.actors.len(), s.0, r.view.contacts.len())
+        let row = r.contact_row(seen.contacts[(s.1 / 2u32).to_u64()], s.1 % 2u32 == 0u32)
+        r.view.contacts.push(row)
+    }
+}
+
+/// A contact as one of both sees it.
+priv fn ScriptRun.contact_row<P: std.Storable>(r: ScriptRun<P>, c: SeenContact, first: bool) -> pe.Contact {
+    let me = if first { c.a } else { c.b }
+    let other = if first { c.b } else { c.a }
+    let s = if first { 1.0f32 } else { -1.0f32 }
+    let id = { a: u32 => if r.store.is_live(a) { r.store.id_of(a) } else { pe.Id.none() } }
+    pe.Contact {
+        me: id(me), other: id(other), other_name: if other != pe.NONE { r.view.actors[other.to_u64()].name } else if first { c.other_b } else { c.other_a }
+        phase: c.phase, sensor: c.sensor, point: c.point, normal: [c.normal[0] * s, c.normal[1] * s, c.normal[2] * s]
+        penetration: c.penetration, impulse: c.impulse, tangent_impulse: c.tangent_impulse, closing_speed: c.closing_speed, tangent_speed: c.tangent_speed
+        layer: if first { c.layer_b } else { c.layer_a }, part_me: if first { c.part_a } else { c.part_b }, part_other: if first { c.part_b } else { c.part_a }
+        surface_me: if first { c.surface_a } else { c.surface_b }, surface_other: if first { c.surface_b } else { c.surface_a }
+    }
+}
+
+/// The calls of a pass with their owners. For finalizers, `leaving` says which actors go.
+priv fn ScriptRun.plan_calls<P: std.Storable>(mut r: ScriptRun<P>, seen: ScriptSeen, h: Heard, mode: u32, leaving: [bool]) -> Vec<(pe.CallRow, pe.Span)> {
+    let calls: Vec<(pe.CallRow, pe.Span)> = []
+    let base = pe.CallRow.new(mode)
+    base.tick = seen.tick
+    base.seat = seen.seat
+    base.seed = r.seed
+    base.sequence = h.sequence
+    if r.plan.config.uses_graph() { base.flags = pe.CALL_GRAPH }
+    if mode != pe.MODE_DESTROY {
+        let c = base
+        c.steps = 250000u64 * r.plan.limits.vm_scale().to_u64()
+        c.version = r.plan.config.version
+        c.from_version = r.store.version
+        c.readable = r.view.readable[0].0
+        c.reads = r.view.readable[0].1
+        c.contacts = h.all_contacts
+        let from = r.view.owners.len().to_u32()
+        let entropy = pe.mix(salt_of("world") ^ r.seed)
+        r.view.owners.push(pe.OwnerRow {
+            name: r.view.owner_word(OWNER_WORLD), actor: pe.NONE, binding: pe.NONE, slot: 0u32, entropy
+            flags: pe.OWNER_STARTED | pe.OWNER_ACTIVE | pe.OWNER_ENABLED | pe.OWNER_SCHEDULED, version: c.version, from_version: c.from_version
+            due: span_at(h.due, OWNER_WORLD), messages: span_at(h.messages, OWNER_WORLD), contacts: h.all_contacts, markers: pe.Span.empty()
+            timers: span_at(h.timers, OWNER_WORLD), results: span_at(h.results, OWNER_WORLD), npc: pe.NONE
+        })
+        calls.push((c, pe.Span { from, to: from + 1u32 }))
+    }
+    // Sort the owners by behavior. Those of a behavior stay in the order of their actors.
+    let lists: Vec<Vec<u32>> = [Vec.new<u32>() for _ in 0u64..r.plan.config.modules.len()]
+    for b in r.plan.binding_order() {
+        let p = r.plan.bindings[b.to_u64()]
+        let a = p.actor
+        if !r.store.live[a.to_u64()] { continue }
+        if mode == pe.MODE_DESTROY && !leaving[a.to_u64()] { continue }
+        if mode == pe.MODE_STEP && r.rests(seen, h, b) { continue }
+        lists[(p.module - 1u32).to_u64()].push(b)
+    }
+    for k in 0u64..r.order.len() {
+        let module = r.order[k]
+        let m = (module - 1u32).to_u64()
+        if lists[m].len() == 0u64 { continue }
+        let c = base
+        c.module = module
+        c.steps = r.plan.config.modules[m].budget.to_u64()
+        c.version = r.plan.config.modules[m].version
+        if r.plan.config.modules[m].batch {
+            c.flags |= pe.CALL_BATCH
+            c.batch = SCRIPT_GROUP
+        }
+        if r.plan.config.modules[m].spawn.len() > 0u64 { c.flags |= pe.CALL_POOLED }
+        if r.plan.config.modules[m].read.contains("Level") { c.flags |= pe.CALL_LEVEL }
+        if r.plan.config.modules[m].hooks.len() > 0u64 {
+            c.flags |= pe.CALL_HOOKS
+            for x in r.plan.config.modules[m].hooks { c.hooks |= pe.hook_bit(x) }
+        }
+        c.readable = r.view.readable[module.to_u64()].0
+        c.reads = r.view.readable[module.to_u64()].1
+        let from = r.view.owners.len().to_u32()
+        for b in lists[m] { r.push_owner(seen, h, b) }
+        calls.push((c, pe.Span { from, to: r.view.owners.len().to_u32() }))
+    }
+    calls
+}
+
+/// Whether an instance has nothing to do in this tick.
+priv fn ScriptRun.rests<P: std.Storable>(r: ScriptRun<P>, seen: ScriptSeen, h: Heard, b: u32) -> bool {
+    let row = r.store.instances[b.to_u64()]
+    if !row.started || row.enabled != row.active { return false }
+    if !row.enabled { return true }
+    let p = r.plan.bindings[b.to_u64()]
+    let m = r.plan.config.modules[(p.module - 1u32).to_u64()]
+    if (seen.tick - std.num.min(seen.tick, 1u32)) % m.interval == 0u32 && !true_at(h.quiet, b + 1u32) { return false }
+    if span_at(h.messages, b + 1u32).len() + span_at(h.due, b + 1u32).len() + span_at(h.contacts, p.actor).len() + span_at(h.markers, p.actor).len() > 0u64 { return false }
+    if h.sequence.len() > 0u64 && (m.hooks.len() == 0u64 || m.hooks.contains("onSequence")) { return false }
+    if true_at(h.deciding, p.actor) && m.read.contains("Npc") && (m.hooks.len() == 0u64 || m.hooks.contains("onDecide") || m.hooks.contains("onDecideBatch")) { return false }
+    true
+}
+
+priv fn ScriptRun.push_owner<P: std.Storable>(mut r: ScriptRun<P>, seen: ScriptSeen, h: Heard, b: u32) {
+    let p = r.plan.bindings[b.to_u64()]
+    let m = r.plan.config.modules[(p.module - 1u32).to_u64()]
+    let row = r.store.instances[b.to_u64()]
+    let flags = 0u32
+    if row.started { flags |= pe.OWNER_STARTED }
+    if row.active { flags |= pe.OWNER_ACTIVE }
+    if row.enabled { flags |= pe.OWNER_ENABLED }
+    if (seen.tick - std.num.min(seen.tick, 1u32)) % m.interval == 0u32 && !true_at(h.quiet, b + 1u32) { flags |= pe.OWNER_SCHEDULED }
+    let person = m.read.contains("Npc")
+    if person && true_at(h.deciding, p.actor) { flags |= pe.OWNER_DECIDES }
+    let names = r.view.owner_words[b.to_u64()]
+    r.view.owners.push(pe.OwnerRow {
+        name: names.0, actor: p.actor, binding: names.1, slot: p.slot, entropy: pe.mix(p.salt ^ r.seed), flags, version: m.version, from_version: row.version
+        due: span_at(h.due, b + 1u32), messages: span_at(h.messages, b + 1u32), contacts: span_at(h.contacts, p.actor), markers: span_at(h.markers, p.actor)
+        timers: span_at(h.timers, b + 1u32), results: span_at(h.results, b + 1u32)
+        npc: if person && h.people.len() > 0u64 { h.people[p.actor.to_u64()] } else { pe.NONE }
+    })
+}
+
+/// Reserve the steps of a call.
+priv fn ScriptRun.pay<P: std.Storable>(mut r: ScriptRun<P>, call: pe.CallRow, owners: pe.Span) -> Option<str> {
+    let size = std.num.max(call.batch, 1u32).to_u64()
+    let cost = ((owners.len() + size - 1u64) / size) * call.steps
+    if cost > r.steps_left { return .Some("SDK aggregate instruction reservation exceeded") }
+    r.steps_left -= cost
+    .None
+}
+
+priv fn mode_name(mode: u32) -> str { if mode == pe.MODE_DESTROY { "destroy" } else if mode == pe.MODE_RELOAD { "reload" } else { "step" } }
+
+/// Take in what a call handed over. The answer is why it failed, if it did.
+priv fn ScriptRun.gather<P: pe.Program + std.Storable>(mut r: ScriptRun<P>, call: pe.CallRow, owners: pe.Span, code: i64, move rows: Vec<pe.CommandRow>, move data: std.bytes.Bytes) -> Option<str> {
+    let name = if call.module == 0u32 { "world" } else { r.plan.config.modules[(call.module - 1u32).to_u64()].name.clone() }
+    if code < 0i64 {
+        let why = r.program.stopped()
+        if why.len() == 0u64 { why = std.text.from_utf8_lossy(data.view_of()) }
+        return .Some(r.failure(call, owners, name, why))
+    }
+    let first = r.replies.len().to_u32()
+    for i in owners.from.to_u64()..owners.to.to_u64() {
+        let o = r.view.owners[i]
+        r.replies.push(if call.module == 0u32 { OWNER_WORLD } else { r.plan.own_binding(o.actor, call.module, o.slot) + 1u32 })
+    }
+    let base = r.data.len().to_u32()
+    let late = if call.mode == pe.MODE_DESTROY { LATE } else { 0u32 }
+    let steps = 0u64
+    let count = 0u64
+    let births = false
+    let plain = base == 0u32 && first == 0u32 && late == 0u32 && r.rows.len() == 0u64
+    let out: Vec<pe.CommandRow> = if plain { Vec.new<pe.CommandRow>() } else { std.mem.take(mut r.rows) }
+    for row in rows {
+        if row.op == pe.OP_COST {
+            steps += row.number.to_u64() + (row.field.to_u64() << 32)
+            continue
+        }
+        if row.op == pe.OP_TELL {
+            let b = data.view_of()
+            r.told.push(ScriptTold {
+                owner: r.plan.owner_name(r.replies[(first + row.owner).to_u64()]), kind: row.field
+                name: std.text.from_utf8_lossy(b[row.key.from.to_u64()..row.key.to.to_u64()]), detail: std.text.from_utf8_lossy(b[row.data.from.to_u64()..row.data.to.to_u64()])
+            })
+            continue
+        }
+        if late != 0u32 && !is_final(row.op) { return .Some("retirement accepts only final events, messages or cues") }
+        if row.op == pe.OP_SPAWN { births = true }
+        let one = row
+        one.owner = first + row.owner
+        one.call = row.call | (if row.flags & pe.ROW_DIRECT != 0u32 { 0u32 } else { late })
+        one.key = pe.Span { from: base + row.key.from, to: base + row.key.to }
+        one.data = pe.Span { from: base + row.data.from, to: base + row.data.to }
+        out.push(one)
+        count += 1u64
+    }
+    if births && r.take_free(rows, data.view_of()) is .Some(e) { return .Some(e) }
+    r.rows = move out
+    if base == 0u32 { r.data = move data } else { r.data.push_bytes(data.view_of()) }
+    r.costs.push(ScriptCost { module: name, mode: mode_name(call.mode), owners: owners.len(), steps, budget: call.steps.to_u32(), commands: count })
+    .None
+}
+
+priv fn is_final(op: u32) -> bool {
+    op == pe.OP_SOUND || op == pe.OP_EVENT || op == pe.OP_SEND || op == pe.OP_EMIT || op == pe.OP_SEND_UP || op == pe.OP_SEND_DOWN
+}
+
+/// The next call gets the free actors that no call before it spawned.
+priv fn ScriptRun.take_free<P: std.Storable>(mut r: ScriptRun<P>, rows: [pe.CommandRow], data: [u8]) -> Option<str> {
+    for row in rows {
+        if row.op != pe.OP_SPAWN { continue }
+        let pool = std.text.from_utf8_lossy(data[row.key.from.to_u64()..row.key.to.to_u64()])
+        let word = r.view.words.add(pool)
+        let p = for i in 0u64..r.view.pools.len() { if r.view.pools[i].name == word { break i } } else { r.view.pools.len() }
+        if p == r.view.pools.len() || r.view.pools[p].free.len() == 0u64 { return .Some("pool_exhausted ${pool}") }
+        if r.view.links[r.view.pools[p].free.from.to_u64()] != row.target.index { return .Some("unavailable pool slot ${r.plan.actors[row.target.index.to_u64()].id}") }
+        r.view.pools[p].free.from += 1u32
+        r.view.stale = true
+    }
+    .None
+}
+
+/// What happened, where, and to whom. A text that starts with a line of its own names the first owner of the
+/// group that failed.
+priv fn ScriptRun.failure<P: std.Storable>(r: ScriptRun<P>, call: pe.CallRow, owners: pe.Span, name: str, why: str) -> str {
+    let script = if call.module == 0u32 { r.plan.config.main.clone() } else { r.plan.config.modules[(call.module - 1u32).to_u64()].script.clone() }
+    let from = 0u64
+    let text = why.clone()
+    let size = owners.len()
+    let b: [u8] = why
+    if b.len() > 1u64 && b[0] == 10u8 {
+        let at = 1u64
+        while at < b.len() && b[at] >= 48u8 && b[at] <= 57u8 {
+            from = from * 10u64 + (b[at] - 48u8).to_u64()
+            at += 1u64
+        }
+        if at < b.len() { text = std.text.from_utf8_lossy(b[at + 1u64..b.len()]) }
+        size = std.num.min(std.num.max(call.batch, 1u32).to_u64(), owners.len() - std.num.min(from, owners.len()))
+    }
+    let o = r.view.owners[std.num.min(owners.from.to_u64() + from, r.view.owners.len() - 1u64)]
+    let label = if size > 1u64 { "first owner" } else { "owner" }
+    "module ${name}, script ${script}, ${mode_name(call.mode)}, ${label} ${r.view.words.text(o.name)} (${size} rows, budget ${call.steps}): ${text}"
+}
+
+/// Bring the commands of every owner together, in the order in which the owners ran.
+priv fn ScriptRun.grouped<P: std.Storable>(mut r: ScriptRun<P>) -> Vec<OwnerRows> {
+    // A finalizer speaks for an owner that ran before, so its commands go to that one.
+    let place = Vec.filled<u32>(r.plan.bindings.len() + 1u64, pe.NONE)
+    let groups: Vec<OwnerRows> = []
+    let at: Vec<u32> = Vec.with_capacity(r.replies.len())
+    for o in r.replies {
+        if place[o.to_u64()] == pe.NONE {
+            place[o.to_u64()] = groups.len().to_u32()
+            groups.push(OwnerRows { owner: o, rows: pe.Span.empty() })
+        }
+        at.push(place[o.to_u64()])
+    }
+    let sizes = Vec.filled<u32>(groups.len(), 0u32)
+    let sorted = true
+    let last = 0u32
+    for row in r.rows {
+        let g = at[row.owner.to_u64()]
+        sizes[g.to_u64()] += 1u32
+        if g < last { sorted = false }
+        last = g
+    }
+    let from = 0u32
+    for g in 0u64..groups.len() {
+        groups[g].rows = pe.Span { from, to: from + sizes[g] }
+        from += sizes[g]
+    }
+    if !sorted {
+        let rows = std.mem.take(mut r.rows)
+        let out = rows.clone()
+        let next: Vec<u32> = [g.rows.from for g in groups]
+        for row in rows {
+            let g = at[row.owner.to_u64()].to_u64()
+            out[next[g].to_u64()] = row
+            next[g] += 1u32
+        }
+        r.rows = move out
+    }
+    groups
+}
+
+/// The actors that leave the world and were in it before the tick. An empty list means none.
+priv fn ScriptRun.leaving<P: std.Storable>(r: ScriptRun<P>, groups: Vec<OwnerRows>) -> Result<Vec<bool>, str> {
+    let out: Vec<bool> = []
+    let gone: Vec<pe.Id> = []
+    for g in groups {
+        for i in g.rows.from.to_u64()..g.rows.to.to_u64() {
+            let row = r.rows[i]
+            if row.op != pe.OP_DESTROY { continue }
+            for x in gone { if x == row.target { return .Err("duplicate retirement") } }
+            gone.push(row.target)
+            let mine = for k in g.rows.from.to_u64()..i { if r.rows[k].op == pe.OP_SPAWN && r.rows[k].target == row.target { break true } } else { false }
+            if mine { continue }
+            if r.store.resolve(r.plan, row.target) is .Err(e) { return .Err(e) }
+            if out.len() == 0u64 { out = Vec.filled<bool>(r.plan.actors.len(), false) }
+            out[row.target.index.to_u64()] = true
+            if r.plan.config.uses_graph() { for (n, _) in r.plan.below(row.target.index, pe.NONE) { if r.store.live[n.to_u64()] { out[n.to_u64()] = true } } }
+        }
+    }
+    .Ok(move out)
+}
+
+/// The line of the script that made a refused command, if it can still be told.
+priv fn ScriptRun.place_of<P: pe.Program + std.Storable>(mut r: ScriptRun<P>, owner: u32, number: u32, late: Vec<(pe.CallRow, pe.Span)>) -> str {
+    if number & 2147483647u32 == 0u32 { return "" }
+    let module = if owner == OWNER_WORLD { 0u32 } else { r.plan.bindings[(owner - 1u32).to_u64()].module }
+    // A script only remembers its last call.
+    if number & LATE == 0u32 { for c in late { if c.0.module == module { return "" } } }
+    let c = pe.CallRow.new(pe.MODE_WHERE)
+    c.module = module
+    c.slot = number & 2147483647u32
+    let nobody = ScriptSeen.none()
+    let out = r.enter<P, NoWorld>(no_world(), mut nobody, c, pe.Span.empty())
+    std.text.from_utf8_lossy(out.data.view_of())
+}
+
+// --- Going back, and saves
+
+/// Remember all states, to go back to after a failed tick. The world does this now and then, since the
+/// cost is that of a copy of all states, and runs the ticks from there again.
+pub fn ScriptRun.keep<P: pe.Program + std.Storable>(mut r: ScriptRun<P>) -> Result<ScriptKept, str> {
+    if r.spoiled.len() > 0u64 { return .Err(r.spoiled.clone()) }
+    let number = r.program.keep()
+    .Ok(ScriptKept { store: r.store.clone_store(), number })
+}
+pub fn ScriptRun.back<P: pe.Program + std.Storable>(mut r: ScriptRun<P>, kept: ScriptKept) -> bool {
+    if !r.program.back(kept.number) { return false }
+    r.store = kept.store.clone_store()
+    r.spoiled = ""
+    r.view.stale = true
+    true
+}
+pub fn ScriptRun.forget<P: pe.Program + std.Storable>(mut r: ScriptRun<P>, move kept: ScriptKept) { r.program.forget(kept.number) }
+
+/// Everything that lasts, as JSON: `{"state":…,"sdk":{…}}`. Equal games give equal texts.
+pub fn ScriptRun.save<P: pe.Program + std.Storable>(mut r: ScriptRun<P>) -> Result<str, str> {
+    let world = match r.state_of(OWNER_WORLD) {
+        .Ok(t) => move t
+        .Err(e) => { return .Err(move e) }
+    }
+    let states: Vec<(str, str)> = []
+    for b in 0u32..r.plan.bindings.len().to_u32() {
+        if !r.store.live[r.plan.bindings[b.to_u64()].actor.to_u64()] {
+            states.push(("null", "{}"))
+            continue
+        }
+        match r.state_of(b + 1u32) {
+            .Ok(t) => states.push(move t)
+            .Err(e) => { return .Err(move e) }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"state\":")
+    out.push_str(world.0)
+    out.push_str(",\"sdk\":")
+    r.store.write(r.plan, states, world.1, mut out)
+    out.push_str("}")
+    .Ok(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// Go on from a save. If it does not fit, the scripts are of no use until another one does.
+pub fn ScriptRun.restore<P: pe.Program + std.Storable>(mut r: ScriptRun<P>, text: str) -> Option<str> {
+    let why = r.read_save(text)
+    r.spoiled = if why is .Some(e) { e.clone() } else { "" }
+    why
+}
+priv fn ScriptRun.read_save<P: pe.Program + std.Storable>(mut r: ScriptRun<P>, text: str) -> Option<str> {
+    let .Ok(v) = json_parse(text) else { return .Some("a save that is no JSON") }
+    let .Some(sdk) = v.get_view("sdk") else { return .Some("a save without scripts") }
+    let saved = match ScriptStore.read(r.plan, sdk.to_owned()) {
+        .Ok(s) => move s
+        .Err(e) => { return .Some(e) }
+    }
+    if r.make_world(raw_in(v, "state"), saved.streams) is .Some(e) { return .Some(e) }
+    for b in 0u32..r.plan.bindings.len().to_u32() {
+        let i = b.to_u64()
+        if !saved.store.live[r.plan.bindings[i].actor.to_u64()] { continue }
+        if r.bring(b, pe.MODE_MAKE, saved.states[i].0, saved.states[i].1, 1u32) is .Some(e) { return .Some(e) }
+    }
+    r.store = move saved.store
+    r.view.stale = true
+    .None
+}

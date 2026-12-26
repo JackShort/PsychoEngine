@@ -1,0 +1,242 @@
+/// The engine's side of a call into a script: it answers questions and takes the commands.
+namespace world
+
+/// What a call may use, while it runs. It lies in a box, since the script only holds a number for it.
+struct ScriptDesk<W> {
+    world: W
+    plan: ScriptPlan
+    components: Vec<pe_codec.SortedMap<str>>
+    methods: Vec<ScriptMethod>
+    terms: pe_codec.SortedMap<u32>
+    /// The behavior that asks, from 1, or 0 for the world script.
+    module: u32
+    /// Questions about the scene are allowed.
+    open: bool
+    rows: Vec<pe.CommandRow>
+    data: std.bytes.Bytes
+    /// An answer that had no room.
+    rest: Vec<u8>
+}
+
+/// What came back from a call.
+struct DeskOutcome<W> {
+    world: W
+    code: i64
+    rows: Vec<pe.CommandRow>
+    data: std.bytes.Bytes
+}
+
+/// Put an answer into the room of the script. Below 0 it is the text of an error.
+fn desk_ask<W: ScriptWorld + std.Storable>(desk: u64, kind: u32, question: [u8], mut out: [u8]) -> i64 {
+    let got = std.hot.try_with_box_mut<ScriptDesk<W>, (bool, Vec<u8>)>(desk, { mut d: ScriptDesk<W> => d.answer(kind, question, out.len()) })
+    let .Some((good, bytes)) = move got else { return -1i64 }
+    let n = bytes.len()
+    // One that has no room stays on the desk, and only its size goes back. The rest that the script asks for then always fits.
+    if n <= out.len() { let _ = std.slice.copy_bytes(mut out, bytes) }
+    if good { n.to_i64() } else { -(n.to_i64()) - 1i64 }
+}
+
+fn desk_take<W: ScriptWorld + std.Storable>(desk: u64, rows: [pe.CommandRow], data: [u8]) -> bool {
+    let got = std.hot.try_with_box_mut<ScriptDesk<W>, bool>(desk, { mut d: ScriptDesk<W> => d.receive(rows, data) })
+    got ?? false
+}
+
+priv fn ScriptDesk.receive<W: std.Storable>(mut d: ScriptDesk<W>, rows: [pe.CommandRow], data: [u8]) -> bool {
+    d.rows = rows.to_vec()
+    d.data = std.bytes.Bytes.new()
+    d.data.push_bytes(data)
+    true
+}
+
+priv fn ScriptDesk.answer<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, kind: u32, question: [u8], room: u64) -> (bool, Vec<u8>) {
+    if kind == pe.ASK_REST { return (true, std.mem.take(mut d.rest)) }
+    let (good, bytes) = match d.look(kind, question) {
+        .Ok(b) => (true, move b)
+        .Err(e) => (false, bytes_of(e))
+    }
+    if bytes.len() > room { d.rest = bytes.clone() }
+    (good, move bytes)
+}
+
+priv fn bytes_of(t: str) -> Vec<u8> {
+    let b: [u8] = t
+    b.to_vec()
+}
+priv fn as_bytes(move r: Result<str, str>) -> Result<Vec<u8>, str> {
+    match move r {
+        .Ok(t) => .Ok(bytes_of(t))
+        .Err(e) => .Err(move e)
+    }
+}
+
+priv fn ScriptDesk.look<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, kind: u32, question: [u8]) -> Result<Vec<u8>, str> {
+    if kind == pe.ASK_CAST {
+        if !d.open { return .Err("scene() is only available in gameplay callbacks") }
+        if d.closed() is .Some(e) { return .Err(e) }
+        let .Ok(row) = std.pod.from_bytes<pe.CastRow>(question) else { return .Err("a ray of another shape") }
+        return d.cast(row)
+    }
+    let text = std.text.from_utf8_lossy(question)
+    if kind == pe.ASK_READ {
+        let .Ok(at) = try text.find(" ") else { return .Err("a question without a component") }
+        let b: [u8] = text
+        let index = std.text.from_utf8_lossy(b[0u64..at]).parse_u64() ?? 4294967295u64
+        return .Ok(bytes_of(d.component(index.to_u32(), std.text.from_utf8_lossy(b[at + 1u64..b.len()]))))
+    }
+    let .Ok(v) = json_parse(text) else { return .Err("a question that is no JSON") }
+    if kind == pe.ASK_NUMBER { return .Ok(bytes_of(d.number(v))) }
+    if !d.open { return .Err("scene() is only available in gameplay callbacks") }
+    if kind == pe.ASK_ROWS {
+        let call = match d.plugin_call(v) {
+            .Ok(c) => move c
+            .Err(e) => { return .Err(move e) }
+        }
+        return match d.world.plugin_rows(call.plugin, call.method, call.args) {
+            .Ok((size, bytes)) => {
+                let out: Vec<u8> = Vec.with_capacity(bytes.len() + 4u64)
+                for k in 0u32..4u32 { out.push(((size >> (k * 8u32)) & 255u32).to_u8()) }
+                for b in bytes { out.push(b) }
+                .Ok(move out)
+            }
+            .Err(e) => .Err("${call.plugin}.${call.method}: ${e}")
+        }
+    }
+    if kind == pe.ASK_SCENE { return as_bytes(d.scene(v)) }
+    .Err("unknown question ${kind}")
+}
+
+/// Why the script may not look at the scene, if it may not.
+priv fn ScriptDesk.closed<W: std.Storable>(d: ScriptDesk<W>) -> Option<str> {
+    if d.module == 0u32 { return .None }
+    let m = d.plan.config.modules[d.module.to_u64() - 1u64]
+    if !m.read.contains("Transform") { return .Some("scene() requires Transform read access") }
+    if !m.read.contains("Body") { return .Some("scene() requires Body read access") }
+    .None
+}
+
+priv fn ScriptDesk.component<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, actor: u32, name: str) -> str {
+    let i = actor.to_u64()
+    if i >= d.components.len() { return "" }
+    if is_builtin(name) { return d.world.component(d.plan, actor, name) }
+    d.components[i].get_cloned(name) ?? ""
+}
+
+/// `[actor, ["Component","path",…]]`. The answer is empty if nothing is there.
+priv fn ScriptDesk.number<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, v: std.json.Value) -> str {
+    let index = if v.at_view(0u64) is .Some(n) { n.as_u64() ?? 4294967295u64 } else { 4294967295u64 }
+    let path: Vec<str> = []
+    if v.at_view(1u64) is .Some(list) { for i in 0u64..list.len() { if list.at_view(i) is .Some(p) { path.push(p.as_str() ?? "") } } }
+    if path.len() == 0u64 { return "" }
+    let text = d.component(index.to_u32(), path[0])
+    if text.len() == 0u64 { return "" }
+    let .Ok(whole) = json_parse(text) else { return "" }
+    let at = move whole
+    for k in 1u64..path.len() {
+        let inner: Option<std.json.Value> = if at.is_array() {
+            let place = path[k].parse_u64() ?? 4294967295u64
+            if at.at_view(place) is .Some(x) { .Some(x.to_owned()) } else { .None }
+        } else if at.get_view(path[k]) is .Some(x) { .Some(x.to_owned()) } else { .None }
+        let .Some(next) = move inner else { return "" }
+        at = move next
+    }
+    if at.is_null() { "" } else { at.encode() }
+}
+
+/// Read a call of a plugin, and check that the script may make it now.
+priv fn ScriptDesk.plugin_call<W: std.Storable>(d: ScriptDesk<W>, v: std.json.Value) -> Result<PluginCall, str> {
+    let call = match read_plugin_call(v) {
+        .Ok(c) => move c
+        .Err(e) => { return .Err(move e) }
+    }
+    if d.module != 0u32 && !d.plan.config.modules[d.module.to_u64() - 1u64].plugins.contains(call.plugin) { return .Err("undeclared plugin ${call.plugin}") }
+    let known = false
+    for m in d.methods {
+        if m.plugin != call.plugin { continue }
+        known = true
+        if m.name == call.method && m.command { return .Err("${call.plugin}.${call.method} is a command. Queue a command instead of querying it") }
+    }
+    if !known { return .Err("unknown plugin ${call.plugin}") }
+    .Ok(move call)
+}
+
+/// One query of the scene, or a list of them.
+priv fn ScriptDesk.scene<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, v: std.json.Value) -> Result<str, str> {
+    if !v.is_array() {
+        return match d.scene_one(v) {
+            .Ok(t) => .Ok(move t)
+            .Err(e) => .Err("scene[0]: ${e}")
+        }
+    }
+    if v.len() == 0u64 { return .Err("scene() expects a query or a nonempty query array") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0u64..v.len() {
+        let .Some(q) = v.at_view(i) else { continue }
+        if i > 0u64 { out.push_str(",") }
+        match d.scene_one(q.to_owned()) {
+            .Ok(t) => out.push_str(t)
+            .Err(e) => { return .Err("scene[${i}]: ${e}") }
+        }
+    }
+    out.push_str("]")
+    .Ok(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn ScriptDesk.scene_one<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, q: std.json.Value) -> Result<str, str> {
+    let kind = if q.get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    if kind.len() == 0u64 { return .Err("scene item needs a query type") }
+    if kind == "nativePlugin" {
+        let call = match d.plugin_call(q) {
+            .Ok(c) => move c
+            .Err(e) => { return .Err(move e) }
+        }
+        return match d.world.plugin_query(call.plugin, call.method, call.args) {
+            .Ok(t) => .Ok(move t)
+            .Err(e) => .Err("${call.plugin}.${call.method}: ${e}")
+        }
+    }
+    if d.closed() is .Some(e) {
+        let ground = kind == "terrain" || kind == "atmosphere" || kind == "bone"
+        if !ground || e == "scene() requires Transform read access" { return .Err(e) }
+    }
+    d.world.scene(d.plan, q)
+}
+
+priv fn ScriptDesk.cast<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, row: pe.CastRow) -> Result<Vec<u8>, str> {
+    let names: Vec<str> = []
+    let hits = match d.world.cast(d.plan, row, mut names) {
+        .Ok(h) => move h
+        .Err(e) => { return .Err(move e) }
+    }
+    // The script knows words that were there when the call began.
+    let words: Vec<u32> = [pe.NONE]
+    for n in names {
+        let .Some(w) = d.terms.get_cloned(n) else { return .Err("no script was told of the name ${n}") }
+        words.push(w)
+    }
+    let size = std.mem.size_of<pe.RayHit>().to_u32()
+    let out: Vec<u8> = Vec.with_capacity(hits.len() * size.to_u64() + 4u64)
+    for k in 0u32..4u32 { out.push(((size >> (k * 8u32)) & 255u32).to_u8()) }
+    for h in hits {
+        let one = h
+        one.surface = words[std.num.min(h.surface.to_u64(), words.len() - 1u64)]
+        one.hit_region = words[std.num.min(h.hit_region.to_u64(), words.len() - 1u64)]
+        one.bone = words[std.num.min(h.bone.to_u64(), words.len() - 1u64)]
+        for b in std.pod.to_bytes(one).view_of() { out.push(b) }
+    }
+    .Ok(move out)
+}
+
+/// A world that answers nothing, for calls that ask nothing.
+priv struct NoWorld {}
+impl ScriptWorld for NoWorld {
+    fn component(mut _w: NoWorld, _plan: ScriptPlan, _actor: u32, _name: str) -> str { "" }
+    fn scene(mut _w: NoWorld, _plan: ScriptPlan, _query: std.json.Value) -> Result<str, str> { .Err("no world") }
+    fn cast(mut _w: NoWorld, _plan: ScriptPlan, _row: pe.CastRow, mut _names: Vec<str>) -> Result<Vec<pe.RayHit>, str> { .Err("no world") }
+    fn plugin_query(mut _w: NoWorld, _plugin: str, _method: str, _args: str) -> Result<str, str> { .Err("no world") }
+    fn plugin_rows(mut _w: NoWorld, _plugin: str, _method: str, _args: str) -> Result<(u32, Vec<u8>), str> { .Err("no world") }
+    fn plugin_command(mut _w: NoWorld, _plugin: str, _method: str, _args: str) -> Result<str, str> { .Err("no world") }
+    fn request(mut _w: NoWorld, _plan: ScriptPlan, _query: std.json.Value) -> Result<str, str> { .Err("no world") }
+    fn sequence_fault(_w: NoWorld, _order: std.json.Value) -> str { "no world" }
+}
+fn no_world() -> NoWorld { NoWorld {} }
