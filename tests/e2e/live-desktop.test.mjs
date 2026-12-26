@@ -42,10 +42,10 @@ async function serve(t,change=text=>text){
     return result
   }
   session=(await ask('session.open')).session
-  const open=async key=>{
-    const game=await ask('runtime.open',{requestKey:key})
-    const {attachment}=await ask('runtime.attach',{instance:game.instance,requestKey:'watch '+key})
-    return {...game,look:()=>ask('runtime.query',{attachment})}
+  const open=async(key,controls=false)=>{
+    const game=await ask('runtime.open',{controls,requestKey:key})
+    const {attachment}=await ask('runtime.attach',{instance:game.instance,access:controls?'control':'read',requestKey:'watch '+key})
+    return {...game,attachment,look:()=>ask('runtime.query',{attachment})}
   }
   return {child,ended,ask,open}
 }
@@ -77,6 +77,34 @@ test('a running game has the states of run.step, and two of them run apart',{tim
   await until(()=>!lives(one.pid),'the end of the closed player')
   await assert.rejects(one.look(),/ended with runtime\.close/)
   assert.ok((await two.look()).stamp.tick>=seen[1].stamp.tick)
+})
+
+test('a running game takes another revision and goes back',{timeout:180_000},async t=>{
+  const {ask,open}=await serve(t)
+  const {attachment,revision,pid,look}=await open('one',true)
+  const raised=await ask('scene.patch',{base:revision,ops:[{op:'set',entity:'crate',component:'Transform',field:'translation',value:[0,9,0]}],requestKey:'raise'})
+  const plan=await ask('runtime.preflight',{fromRevision:revision,revision:raised.revision})
+  assert.equal(plan.compatible,true);assert.deepEqual(plan.steps[0].changedEntities,['crate'])
+
+  let before
+  await until(async()=>(before=await look()).stamp.tick>0,'the first tick')
+  const done=await ask('runtime.apply',{attachment,revision:raised.revision,fromRevision:revision,requestKey:'apply'})
+  assert.equal(done.revision,raised.revision);assert.equal(done.unchanged,false)
+  assert.deepEqual(done.steps,plan.steps);assert.deepEqual(done.kept,[])
+  assert.ok(done.tick>=before.stamp.tick)
+  const after=await look()
+  assert.equal(after.game.state,'running');assert.ok(after.stamp.tick>=done.tick);assert.ok(lives(pid))
+  // It does not stand where the old revision has it at this tick
+  const {run}=await ask('run.start',{revision,requestKey:'run'})
+  await ask('run.step',{run,ticks:after.stamp.tick,requestKey:'step'})
+  assert.notEqual(after.game.digest,(await ask('run.inspect',{run})).digest)
+
+  // The same request again changes nothing, and the old revision runs no more
+  assert.deepEqual(await ask('runtime.apply',{attachment,revision:raised.revision,fromRevision:revision,requestKey:'apply'}),done)
+  await assert.rejects(ask('runtime.apply',{attachment,revision:raised.revision,fromRevision:revision,requestKey:'stale'}),{code:'live_revision_changed'})
+  await assert.rejects(ask('runtime.apply',{attachment,revision,expectedTick:0,requestKey:'late'}),{code:'live_tick_passed'})
+  assert.equal((await ask('runtime.apply',{...done.rollback,requestKey:'back'})).revision,revision)
+  assert.equal((await look()).game.state,'running')
 })
 
 test('a project that cannot be played says why',{timeout:120_000},async t=>{
