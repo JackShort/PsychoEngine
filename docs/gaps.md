@@ -4,16 +4,16 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-108. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-109. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
-Nothing here stops a game from running today. Items marked *optional* have a workaround or an accepted limit.
+ER-108 blocks live editing of Meridian in the browser. Items marked *optional* have a workaround or an accepted limit.
 
 ## Suggested order
 
 1. The [smaller character items](#smaller-character-items).
-2. The rest in any order. ER-51 only matters for a browser game with far more distinct content than today's.
+2. The rest in any order. ER-51 covers adapters with fewer layers than the level needs.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
@@ -81,6 +81,12 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 - **Hills past 128 m.** The ground past the detailed sheet has a point every 8 m at first and every 64 m at the end, so a car on `form:"hills"` can sink or float by up to the relief there. This ground is made at export, so finer rings would have to be made while playing. [Mesh terrain](terrain.md) draws the ground that bodies stand on. *Medium, optional: use mesh terrain for large hills.*
 
 ## Streaming and materials
+
+### ER-108 · Request the layers the browser adapter supplies · Owner: Codex (Meridian)
+
+*Blocking live play.* On 3ebafbff, open Meridian’s Washington in the WebGPU editor (`runtime.open --editable`, build `8eef87a5096c39afcdb0`). It stops at tick 0 with `scene needs 2002 material layers, device supports 256`. The native player loads the same level. A local Chrome test on Apple Metal returned 2,048 layers from the adapter, 256 from the default device and 2,048 when requested explicitly.
+
+At 2bef1633e, `web_model_limits` in `crates/render/src/render.rs` still leaves the default in place. Request the supported array depth up to the engine limit, keep the check in `Materials::new`, and distinguish guaranteed capacity from available capacity in the build warnings. Check a baseline adapter, a larger adapter and the complete level in the editor. Until verified, use the native match. ER-51 covers hardware that really lacks the layers.
 
 ### ER-51 · More than 256 distinct materials in a browser
 
