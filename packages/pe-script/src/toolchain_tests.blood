@@ -7,21 +7,35 @@ test "the compiler is a program of the system it runs on" {
     assert toolchain_in(.Windows, "C:/Users/alice").0 == "C:/Users/alice/.blood/toolchains/venom-v7/venom.exe"
 }
 
-priv fn some_variables() -> std.sys.EnvMap {
-    let now: Vec<(str, str)> = [("PATH", "/bin"), ("BLOOD_STD_STORE", "/old"), ("TERM", "a=b")]
-    std.sys.EnvMap.from(now) catch { _ => std.sys.EnvMap.empty() }
-}
+priv fn variables(all: [(str, str)]) -> std.sys.EnvMap { std.sys.EnvMap.from(all) catch { _ => std.sys.EnvMap.empty() } }
 
 test "a chosen compiler gets its own library, and the other variables stay" {
-    let all = variables_with(some_variables(), "BLOOD_STD_STORE", "/new store")
+    let now: Vec<(str, str)> = [("PATH", "/bin"), ("BLOOD_STD_STORE", "/old"), ("TERM", "a=b")]
+    let all = variables_with(variables(now), "BLOOD_STD_STORE", "/new store")
     assert all.len() == 3u64
     assert all[0u64] == "BLOOD_STD_STORE=/new store" && all[1u64] == "PATH=/bin" && all[2u64] == "TERM=a=b"
 
-    provide { std.sys.Env.Fixed(some_variables()) } {
+    provide { std.sys.Env.Fixed(variables(now)) } {
         let c = compiler_command("/tools/venom", "/new store")
         assert c.program == "/tools/venom" && c.args.is_empty()
         assert c.env is .Some(_)
         // Without a library of its own the child gets what this process has.
         assert compiler_command("/tools/venom", "").env is .None
+    }
+}
+
+/// A folder for the libraries that a test makes, one for each `name`.
+fn test_folder(name: str) -> str needs { std.sys.Env } { "${script_cache_folder()}/tests/${name}" }
+
+test "compiled scripts are kept where only their user can write" {
+    assert cache_folder_of(.Windows, "C:/Users/alice", .Some("C:\\Users\\alice\\AppData\\Local")) == "C:/Users/alice/AppData/Local/psychoengine/scripts-v4"
+    assert cache_folder_of(.Windows, "C:/Users/alice", .None) == "C:/Users/alice/AppData/Local/psychoengine/scripts-v4"
+    assert cache_folder_of(.MacOs, "/Users/alice", .None) == "/Users/alice/Library/Caches/psychoengine/scripts-v4"
+    assert cache_folder_of(.Linux, "/home/ann", .None) == "/home/ann/.cache/psychoengine/scripts-v4"
+    assert cache_folder_of(.Linux, "/home/ann", .Some("/fast/cache")) == "/fast/cache/psychoengine/scripts-v4"
+
+    let now: Vec<(str, str)> = [("PE_SCRIPT_CACHE", "/own"), ("HOME", "/home/ann")]
+    provide { std.sys.Env.Fixed(variables(now)) } {
+        assert script_cache_folder() == "/own"
     }
 }
