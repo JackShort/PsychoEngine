@@ -1,0 +1,75 @@
+/// Models that a running scene moves, on the real card.
+namespace pe.ffi.wgpu
+
+/// Boxes over a plain floor, the sun aslant.
+fn boxes_at(places: [pe_math.Vec3]) -> pe_render.Picture fails { art.ArtError } {
+    let (ground, scenery) = (art.Mesh.new(), art.Geometry.new())
+    ground.cuboid(pe_math.Vec3.new(0.0f32, -0.5f32, 0.0f32), pe_math.Vec3.new(80.0f32, 1.0f32, 80.0f32), art.surface_mat(0x9a9a9au32, art.MAT_ROCK))
+    scenery.add(ground, 1000u32, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+    let size: [f32; 3] = [2.0f32, 2.0f32, 2.0f32]
+    let models = pe_render.Models.none()
+    models.meshes.push(art.build_primitive(art.VisualSpec.new("box", size))?)
+    for i in 0u64..places.len() {
+        models.placed.push(pe_render.Placed {
+            mesh: 0u32, tag: 2000u32 + i.to_u32(), look: pe_render.Look { color: pe_math.Vec3.new(0.7f32, 0.3f32, 0.2f32), roughness: 0.8f32 }
+            place: pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.from_array(size), pe_math.Quat.identity(), places[i])
+        })
+    }
+    let gray = pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32)
+    pe_render.Picture {
+        lens: pe_render.Lens { eye: pe_math.Vec3.new(0.0f32, 9.0f32, 16.0f32), target: pe_math.Vec3.zero(), near: 0.1f32, far: 200.0f32, width: 512u32, height: 256u32 }
+        sky: plain_sky(pe_math.Vec3.new(0.6f32, 0.8f32, 0.0f32)), scenery: move scenery, models: move models, absent: pe_render.FWD_ABSENT_ALL,
+        now: pe_render.Conditions { exposure: 1.0f32, display: world.Grade.default().compile().params, weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -9.0f32), fog: 0.0f32, land: gray, trail: gray, lake: gray }
+        // Bounced light takes many pictures to settle, and is not what this is about.
+        bounce: 3u32,
+    }
+}
+
+/// `at` as the world tells it. The box of `boxes_at` measures one metre and is twice as large.
+fn state_at(at: pe_math.Vec3) -> pe_render.ActorState {
+    pe_render.ActorState { scale: pe_math.Vec3.new(2.0f32, 2.0f32, 2.0f32), translation: at }
+}
+
+/// What a painter shows in which everything has always stood there.
+fn still(ctx: u64, places: [pe_math.Vec3], tier: pe_render.QualityTier) -> Vec<u32> needs { WgpuRaw, std.test.Asserts } fails { art.ArtError } {
+    let p = boxes_at(places)?
+    p.tier = tier
+    let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
+    let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return [] } }
+    let seen = drawn(ctx, mut k, mut painter, p, 24u32, false)
+    WgpuRaw.clear_resources(ctx)
+    seen
+}
+
+test "a box that moves takes its shadow along, and what nobody sees is not drawn" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let behind = pe_math.Vec3.new(0.0f32, 1.0f32, 70.0f32)
+        let (from, to) = (pe_math.Vec3.new(-5.0f32, 1.0f32, 0.0f32), pe_math.Vec3.new(4.0f32, 1.0f32, -2.0f32))
+        for tier in [pe_render.QualityTier.Compact, pe_render.QualityTier.Standard] {
+            // What the painter shows when everything has always stood there
+            let (before, after, none) = (still(ctx, [from, behind], tier)?, still(ctx, [to, behind], tier)?, still(ctx, [behind], tier)?)
+            assert unlike(before, after, 12u32) > 3000u64
+
+            let p = boxes_at([from, behind])?
+            p.tier = tier
+            let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
+            let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return } }
+            painter.let_models_move(mut k, p.models) catch { _ => { assert false; return } }
+            std.test.assert_eq("as with models that keep their place", unlike(before, drawn(ctx, mut k, mut painter, p, 24u32, false), 1u32), 0u64)
+            std.test.assert_eq("boxes in view", painter.scene[0u64].lists.stats.submitted, 1u32)
+            // It walks over in thirty pictures, and rests there.
+            for i in 1u32..=30u32 {
+                painter.scene[0u64].states[0u64] = state_at(from.add(to.sub(from).scale(i.to_f32() / 30.0f32)))
+                let _ = drawn(ctx, mut k, mut painter, p, 1u32, false)
+            }
+            std.test.assert_eq("where it went", unlike(after, drawn(ctx, mut k, mut painter, p, 40u32, false), 12u32), 0u64)
+            // Hidden, it leaves neither itself nor its shadow behind.
+            painter.scene[0u64].states[0u64].visible = false
+            let gone = drawn(ctx, mut k, mut painter, p, 40u32, false)
+            std.test.assert_eq("nothing left", unlike(gone, none, 12u32), 0u64)
+            WgpuRaw.clear_resources(ctx)
+        }
+    }
+}
