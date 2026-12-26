@@ -3,6 +3,13 @@ namespace pe
 
 const JOB_WORKER_DIR: str = "/tmp/pe-test-job-worker"
 
+/// A recording for the cue `start`. Its file has the text "a song".
+priv fn song_asset(license: str, distribute: bool) -> str {
+    let digest = pe_codec.digest_str("a song")
+    let allowed = if distribute { "true" } else { "false" }
+    "{\"digest\":\"${digest}\",\"format\":\"wav\",\"source\":\"assets/data/${digest}.wav\",\"license\":\"${license}\",\"author\":\"Somebody\",\"distribute\":${allowed},\"bytes\":6,\"settings\":{\"cue\":\"start\"}}"
+}
+
 /// The folder of a job for `project`, with the input that `start_of_job` writes.
 priv fn folder_of_a_job(folder: str, operation: str, project: engine.Project) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove_tree(folder)
@@ -34,12 +41,20 @@ test "the process of a job builds what pe pack builds" {
         let root = "${JOB_WORKER_DIR}/same"
         let _ = try std.sys.Fs.remove_tree(root)
         assert (try std.sys.Fs.make_dir_all("${root}/project")).is_ok()
-        assert engine.write_project_dir("${root}/project", engine.Project.blank("same", "Same")) is .Ok(_)
+        let same = engine.Project.blank("same", "Same")
+        assert same.put_record("assets/song.asset.json", .Some(song_asset("CC0-1.0", true))) is .Ok(_)
+        assert engine.write_project_dir("${root}/project", same) is .Ok(_)
+        let data = "${root}/project/assets/data"
+        let song = pe_codec.digest_str("a song")
+        assert (try std.sys.Fs.make_dir_all(data)).is_ok()
+        assert (try std.sys.Fs.write("${data}/${song}.wav", std.bytes.of_str("a song"))).is_ok()
         let .Ok(project) = engine.read_project_dir("${root}/project") else { assert false; return }
         let .Ok(packed) = run_pack_command(.Some("${root}/project"), "${root}/packed", "portable", false, .None) else { assert false; return }
 
-        folder_of_a_job("${root}/job", "build.create", project)
-        let (code, lines) = worked_on("${root}/job")
+        // The recording is in the project, two folders above the one of the job
+        let job = "${root}/project/.engine/work/job_a"
+        folder_of_a_job(job, "build.create", project)
+        let (code, lines) = worked_on(job)
         assert code == 0u8 && lines.broken is .None
         assert lines.progress_json is .Some("{\"phase\":\"write\"}")
         let .Some(.Result { json }) = lines.last else { assert false; return }
@@ -47,10 +62,10 @@ test "the process of a job builds what pe pack builds" {
         assert text_of_answer(json, "build") == text_of_answer(packed, "build")
         assert text_of_answer(json, "manifestSha256") == text_of_answer(packed, "manifestSha256")
         let theirs = std.sys.Fs.read_text("${root}/packed/manifest.json") catch { _ => "" }
-        let ours = std.sys.Fs.read_text("${root}/job/out/manifest.json") catch { _ => "" }
-        assert ours.len() > 0u64 && ours == theirs
-        assert verify_bundle_dir_on_disk("${root}/job/out", false, "portable", .None) is .Ok(_)
-        assert engine.BuildParts.read_dir("${root}/job/out") is .Ok(.Some(_))
+        let ours = std.sys.Fs.read_text("${job}/out/manifest.json") catch { _ => "" }
+        assert ours.contains("\"audio/song.wav\"") && ours == theirs
+        assert verify_bundle_dir_on_disk("${job}/out", false, "portable", .None) is .Ok(_)
+        assert engine.BuildParts.read_dir("${job}/out") is .Ok(.Some(_))
         let _ = try std.sys.Fs.remove_tree(root)
     }
 }
@@ -59,9 +74,7 @@ test "a job that cannot be done says why, and leaves no build" {
     provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
         let folder = "${JOB_WORKER_DIR}/wrong"
         let project = engine.Project.blank("wrong", "Wrong")
-        let digest = pe_codec.digest_str("a song")
-        let song = "{\"digest\":\"${digest}\",\"format\":\"wav\",\"source\":\"assets/data/${digest}.wav\",\"license\":\"All rights reserved\",\"author\":\"Somebody\",\"distribute\":false,\"bytes\":6,\"settings\":{\"cue\":\"start\"}}"
-        assert project.put_record("assets/song.asset.json", .Some(song)) is .Ok(_)
+        assert project.put_record("assets/song.asset.json", .Some(song_asset("All rights reserved", false))) is .Ok(_)
         folder_of_a_job(folder, "build.create", project)
         let (code, lines) = worked_on(folder)
         assert code == 1u8

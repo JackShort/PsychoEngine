@@ -1,0 +1,51 @@
+/// The recordings of a game: who plays them, and that its build has them.
+namespace engine
+
+const BUILD_SOUNDS_DIR: str = "/tmp/pe-test-build-sounds"
+
+/// The first game with a recording `thud`, which `play.audio` plays. In its folder and read from there.
+priv fn game_with_thud(root: str, audio: str, distribute: bool) -> Result<Project, EngineFault> needs { std.sys.Fs, std.test.Asserts } {
+    let p = game_with("\"audio\":${audio}", [])
+    let sound: Vec<u8> = std.bytes.of_str("a thud")
+    let made = import_asset_bytes(mut p, "thud", "wav", sound.view_of(), "Somebody", "CC0-1.0", distribute, "{}")?
+    let _ = try std.sys.Fs.remove_tree(root)
+    let _ = write_project_dir(root, p)?
+    assert (try std.sys.Fs.make_dir_all("${root}/assets/data")).is_ok()
+    write_text(root, made.source, "a thud")
+    read_project_dir(root)
+}
+
+test "a recording is used wherever the sound of a game names it" {
+    let audio = object_value(r##"{"music":{"file":"thud"},"ambient":["rain",{"file":"thud"}],"cues":{"gong":{"file":"thud"},"soft":"chime","other":{"file":"thuds"}},"graphs":{"motor":{"nodes":[{"id":"in","type":"sample","file":"thud"},{"id":"hall","type":"reverb","ir":{"file":"thud"}},{"id":"tone","type":"osc","file":"thud"}]}},"graphMix":{"zones":[{"id":"cave","ir":{"file":"thud"}},{"id":"open"}]}}"##)
+    std.test.assert_eq("users", std.text.join(sound_users(audio, "thud"), " "), "audio:music audio:ambient[1] audio:cues.gong audio:graphs.motor.in audio:graphs.motor.hall audio:graphMix.zones.cave")
+    assert sound_users(object_value(r##"{"ambient":{"file":"thud"}}"##), "thud").len() == 1u64
+    assert sound_users(audio, "hall").is_empty() && sound_users(empty_object(), "thud").is_empty()
+}
+
+test "a build has the recordings that its game plays" {
+    provide { std.sys.SystemFs } { ended_well(finds_recordings()) }
+}
+
+fn finds_recordings() -> Result<(), EngineFault> needs { std.sys.Fs, std.test.Asserts } {
+    let root = "${BUILD_SOUNDS_DIR}/game"
+    let p = game_with_thud(root, r##"{"cues":{"gong":{"file":"thud"}}}"##, true)?
+    let sounds = read_build_sounds(root, p)?
+    assert sounds.len() == 1u64
+    let heard = match sounds.get_view("audio/thud.wav") { .Some(bytes) => std.text.from_utf8_lossy(bytes.view_of()), .None => "" }
+    std.test.assert_eq("thud", heard, "a thud")
+
+    let silent = game_with_thud(root, "{}", true)?
+    assert read_build_sounds(root, silent)?.len() == 0u64
+
+    // Before, the build took no notice of the rights to a recording that only a cue names
+    let kept = game_with_thud(root, r##"{"cues":{"gong":{"file":"thud"}}}"##, false)?
+    assert read_build_sounds(root, kept) is .Err(EngineFault { code: "rights_denied", .. })
+
+    let source = match p.assets.get_view("thud") { .Some(a) => a.source.clone(), .None => "" }
+    write_text(root, source, "a thump")
+    assert read_build_sounds(root, p) is .Err(EngineFault { code: "damaged_file", .. })
+    assert (try std.sys.Fs.remove("${root}/${source}")).is_ok()
+    assert read_build_sounds(root, p) is .Err(EngineFault { code: "missing_file", .. })
+    let _ = try std.sys.Fs.remove_tree(BUILD_SOUNDS_DIR)
+    .Ok(())
+}

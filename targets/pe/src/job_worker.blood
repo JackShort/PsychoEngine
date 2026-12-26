@@ -16,11 +16,10 @@ fn run_job_worker(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pe.ffi.c
         std.sys.Stdio.eprintln("pe __job works for a running pe serve and needs the folder of a job")
         return 2u8
     }
-    // Windows opens long paths only if they are full ones.
-    let folder = std.sys.Fs.resolve(args[0u64]) catch { _ => args[0u64].clone() }
+    let folder = job_path(args[0u64])
     let line = engine.JsonOut.with_capacity(256u64)
     let code: u8 = 0u8
-    match work_in(folder) {
+    match work_in(folder, job_path(project_above(args[0u64]))) {
         .Ok(result_json) => {
             line.push_raw("{\"result\":")
             line.push_raw(result_json)
@@ -41,6 +40,18 @@ fn run_job_worker(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pe.ffi.c
     code
 }
 
+/// Windows opens long paths only if they are full ones.
+priv fn job_path(path: str) -> str needs { std.sys.Fs } {
+    let full = std.sys.Fs.resolve(path) catch { _ => return path.clone() }
+    engine.as_written(full)
+}
+
+/// The project of a job, whose folder is `.engine/work/ID` in there.
+priv fn project_above(folder: str) -> str {
+    let parts = folder.split("/.engine/work/")
+    if parts.len() == 2u64 { parts[0u64].clone() } else { "." }
+}
+
 /// One line for the service. If that is gone, nobody wants the job any more.
 priv fn tell_service(line: str) -> Result<(), engine.EngineFault> needs { std.sys.Stdio } {
     std.sys.Stdio.write_out("${line}\n") catch {
@@ -49,24 +60,24 @@ priv fn tell_service(line: str) -> Result<(), engine.EngineFault> needs { std.sy
     .Ok(())
 }
 
-priv fn work_in(folder: str) -> Result<str, engine.EngineFault> needs { std.sys.Fs, std.sys.Stdio, pe.ffi.codecs.CodecsRaw } {
+priv fn work_in(folder: str, root: str) -> Result<str, engine.EngineFault> needs { std.sys.Fs, std.sys.Stdio, pe.ffi.codecs.CodecsRaw } {
     let text = std.sys.Fs.read_text("${folder}/input.json") catch {
         _ => return .Err(engine.EngineFault.new("job_input", "cannot read '${folder}/input.json'"))
     }
     let input = engine.parse_json_obj(text)?
     let operation = engine.j_req_str(input, "operation")?
-    if operation == "build.create" { return build_revision(folder, input) }
+    if operation == "build.create" { return build_revision(folder, root, input) }
     .Err(engine.EngineFault.new("unknown_operation", "this version has no work for '${operation}'"))
 }
 
 /// Packs the project of a revision as `pe pack` packs one from its files.
-priv fn build_revision(folder: str, input: std.json.Value) -> Result<str, engine.EngineFault>
+priv fn build_revision(folder: str, root: str, input: std.json.Value) -> Result<str, engine.EngineFault>
 needs { std.sys.Fs, std.sys.Stdio, pe.ffi.codecs.CodecsRaw } {
     let revision = engine.j_req_str(input, "revision")?
     let project = engine.Project.from_json(engine.j_req_str(input, "project")?)?
     let _ = tell_service("{\"progress\":{\"phase\":\"pack\"}}")?
     let opts = engine.ExportOptions.from_profile("portable", false, .None)?
-    let bundle = engine.pack_project_bundle(project, pe_codec.SortedMap.new<Vec<u8>>(), opts)?
+    let bundle = engine.pack_project_bundle(project, engine.read_build_sounds(root, project)?, opts)?
     let _ = engine.verify_packed_bundle(bundle)?
     let _ = tell_service("{\"progress\":{\"phase\":\"write\"}}")?
     let out = "${folder}/${engine.BUILD_OUT}"
