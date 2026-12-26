@@ -1,0 +1,328 @@
+/// Turns the voices of a game into stereo samples: five buses, music that steps back for speech, the
+/// player's room, the room of a zone, the master level and the limiter. It works in parts of 128 frames
+/// and asks nobody for the time (`crates/desktop/src/audio/engine.rs` on `main`).
+///
+/// `render` asks for no memory and takes no lock: every list that it needs is here from the start, and
+/// the mixer belongs to one thread. The commands, such as `start` and `turn`, may ask for memory.
+///
+/// The sound graphs of a project are not in it yet.
+namespace sound
+
+/// Frames mixed at once.
+pub const PART: u64 = 128u64
+priv const BUSES: u64 = 5u64
+
+@derive(Copy, Eq, Show)
+pub enum Bus {
+    Music
+    Ambient
+    Effects
+    Dialogue
+    Ui
+}
+
+pub fn Bus.index(b: Bus) -> u64 {
+    match b { .Music => 0u64, .Ambient => 1u64, .Effects => 2u64, .Dialogue => 3u64, .Ui => 4u64 }
+}
+
+pub fn Bus.named(name: str) -> Option<Bus> {
+    if name == "music" { return .Some(.Music) }
+    if name == "ambient" { return .Some(.Ambient) }
+    if name == "effects" { return .Some(.Effects) }
+    if name == "dialogue" { return .Some(.Dialogue) }
+    if name == "ui" { return .Some(.Ui) }
+    .None
+}
+
+/// A level of the mix that can be turned.
+@derive(Copy)
+pub enum Knob {
+    Master
+    Level { bus: Bus }
+    /// How far music steps back.
+    Duck
+    /// How much goes into the room of the zone.
+    Zone
+    Gain { voice: u64 }
+    Pan { voice: u64 }
+    Cutoff { voice: u64 }
+}
+
+pub struct Mixer {
+    pub rate: f64
+    /// Frames mixed so far.
+    pub frame: u64
+    pub clips: Vec<Clip>
+    voices: Vec<Voice>
+    levels: Vec<Param>
+    master: Param
+    duck: Param
+    /// How much of the effects and of the music goes into the player's own room.
+    wet: [f32; 2]
+    room: Room
+    zone_send: Param
+    /// The room of the zone, if there is one.
+    zones: Vec<Room>
+    limiter: Limiter
+    /// Leaves out the limiter, for a mix that is written to a file.
+    pub exact: bool
+    noise: Vec<f32>
+    /// The last part, left and right in turn, and how much of it was taken.
+    ready: Vec<f32>
+    taken: u64
+    /// The part of each bus, one after the other.
+    lanes: Sides
+    /// What goes into the two rooms and what comes back, and the mix
+    to_room: Sides
+    to_zone: Sides
+    mix: Sides
+    /// One voice, before its gain and its place
+    own: Sides
+    pub peak: f32
+    pub loudest: f32
+    /// Voices that came to their end since someone last took them.
+    ended: Vec<u64>
+    /// Voices that came after their time.
+    pub late: u64
+}
+
+/// Samples of the left and the right side
+priv struct Sides { left: Vec<f32>, right: Vec<f32> }
+
+priv fn Sides.new(frames: u64) -> Sides { Sides { left: Vec.filled<f32>(frames, 0.0f32), right: Vec.filled<f32>(frames, 0.0f32) } }
+
+priv fn Sides.clear(mut s: Sides) {
+    for i in 0u64..s.left.len() {
+        s.left[i] = 0.0f32
+        s.right[i] = 0.0f32
+    }
+}
+
+/// `reverb` is how much of the sound goes into the player's own room, from 0 to 1.
+pub fn Mixer.new(rate: f64, reverb: f32) -> Mixer {
+    let noise = mixer_noise(rate)
+    let impulse = room_impulse(noise.view_of(), rate)
+    let levels = Vec.with_capacity<Param>(BUSES)
+    for _ in 0u64..BUSES { levels.push(Param.new(1.0f32)) }
+    let scale = room_scale(impulse.view_of(), 2u64, rate.to_f32())
+    Mixer {
+        rate, frame: 0u64, clips: Vec.new<Clip>(), voices: Vec.new<Voice>(), levels: move levels
+        master: Param.new(0.0f32), duck: Param.new(1.0f32), wet: [reverb, reverb * 0.7f32]
+        room: Room.new(impulse.view_of(), 2u64, scale), zone_send: Param.new(0.0f32), zones: Vec.new<Room>()
+        limiter: Limiter.new(rate.to_f32()), exact: false, noise: move noise
+        ready: Vec.filled<f32>(2u64 * PART, 0.0f32), taken: PART
+        lanes: Sides.new(BUSES * PART), to_room: Sides.new(PART), to_zone: Sides.new(PART), mix: Sides.new(PART), own: Sides.new(PART)
+        peak: 0.0f32, loudest: 0.0f32, ended: Vec.new<u64>(), late: 0u64
+    }
+}
+
+@overflow(wrap)
+priv fn mixer_noise(rate: f64) -> Vec<f32> {
+    let n = noise_frames(rate)
+    let out = Vec.with_capacity<f32>(n)
+    let seed: u32 = 0x7ab7u32
+    for _ in 0u64..n {
+        seed = seed * 1664525u32 + 1013904223u32
+        out.push((seed.to_f64() / 2147483648.0f64 - 1.0f64).to_f32())
+    }
+    out
+}
+
+/// The player's room: noise that begins after 19 ms and dies away within 1.6 seconds.
+priv fn room_impulse(noise: [f32], rate: f64) -> Vec<f32> {
+    let frames = std.f64.floor(1.62f64 * rate).to_u64()
+    let first = std.f64.floor(0.019f64 * rate).to_u64()
+    let out = Vec.filled<f32>(frames * 2u64, 0.0f32)
+    for j in first..frames {
+        let fall = std.f32.pow(1.0f32 - j.to_f32() / frames.to_f32(), 3.7f32)
+        out[2u64 * j] = noise[j] * fall
+        out[2u64 * j + 1u64] = noise[j + frames] * fall
+    }
+    out
+}
+
+/// The room of a zone from a response at 48 kHz with four values a frame. It is stretched to the rate
+/// of the mixer and keeps its strength.
+pub fn zone_room(rate: f64, impulse: [f32]) -> Room {
+    let scale = rate / 48000.0f64
+    let frames = impulse.len() / 4u64
+    let length = std.f64.ceil(frames.to_f64() * scale).to_u64()
+    let out = Vec.filled<f32>(length * 4u64, 0.0f32)
+    for i in 0u64..frames {
+        let x = i.to_f64() * scale
+        let k = x.to_u64()
+        let u = (x - k.to_f64()).to_f32()
+        for c in 0u64..4u64 {
+            let value = impulse[4u64 * i + c]
+            out[4u64 * k + c] = out[4u64 * k + c] + value * (1.0f32 - u)
+            if k + 1u64 < length { out[4u64 * k + 4u64 + c] = out[4u64 * k + 4u64 + c] + value * u }
+        }
+    }
+    Room.new(out.view_of(), 4u64, 1.0f32)
+}
+
+/// Changes the room of the zone. The sound that still rings in the old one ends.
+pub fn Mixer.enter_zone(mut m: Mixer, move zone: Room) {
+    m.zones.clear()
+    m.zones.push(move zone)
+}
+
+pub fn Mixer.leave_zone(mut m: Mixer) { m.zones.clear() }
+
+priv fn Mixer.place_of(m: Mixer, voice: u64) -> Option<u64> {
+    for i in 0u64..m.voices.len() { if m.voices[i].id == voice { return .Some(i) } }
+    .None
+}
+
+/// Plans a change of a level. One of a voice that has ended does nothing.
+pub fn Mixer.turn(mut m: Mixer, knob: Knob, at: u64, turn: Turn) {
+    match knob {
+        .Master => m.master.turn(at, turn)
+        .Level { bus } => m.levels[bus.index()].turn(at, turn)
+        .Duck => m.duck.turn(at, turn)
+        .Zone => m.zone_send.turn(at, turn)
+        .Gain { voice } => { if m.place_of(voice) is .Some(i) { m.voices[i].gain.turn(at, turn) } }
+        .Pan { voice } => { if m.place_of(voice) is .Some(i) { m.voices[i].pan.turn(at, turn) } }
+        .Cutoff { voice } => { if m.place_of(voice) is .Some(i) { m.voices[i].cutoff.turn(at, turn) } }
+    }
+}
+
+/// Lets a voice play. One that comes too late starts now and keeps its length. A loop, or a sound that
+/// belongs to a place in time, goes on where it should be.
+pub fn Mixer.start(mut m: Mixer, move voice: Voice) {
+    let first = m.frame
+    for i in 0u64..voice.sources.len() {
+        if i == 0u64 || voice.sources[i].start < first { first = voice.sources[i].start }
+    }
+    if first < m.frame {
+        let late = m.frame - first
+        m.late += 1u64
+        for i in 0u64..voice.sources.len() {
+            voice.sources[i].catch_up(late, m.frame, m.clips.view_of(), m.rate)
+        }
+    }
+    m.voices.push(move voice)
+    // Room for the end of every voice, so that the mix needs none
+    m.ended.reserve(m.voices.len())
+}
+
+/// Fades a voice out from a frame on, or from now if that has passed.
+pub fn Mixer.release(mut m: Mixer, voice: u64, at: u64) {
+    let .Some(i) = m.place_of(voice) else { return }
+    let from = if at > m.frame { at } else { m.frame }
+    let stop = from + std.f64.round(0.084f64 * m.rate).to_u64()
+    m.voices[i].gain.turn(from, .Cancel)
+    m.voices[i].gain.turn(from, Turn.Approach { level: 0.0f32, seconds: 0.018f32 })
+    for k in 0u64..m.voices[i].sources.len() {
+        let sooner = match m.voices[i].sources[k].stop { .Some(old) => old > stop, .None => true }
+        if sooner { m.voices[i].sources[k].stop = .Some(stop) }
+    }
+}
+
+/// Ends a voice at once.
+pub fn Mixer.remove(mut m: Mixer, voice: u64) {
+    let .Some(i) = m.place_of(voice) else { return }
+    let _ = m.voices.remove(i) catch { _ => return }
+}
+
+pub fn Mixer.voice_count(m: Mixer) -> u64 { m.voices.len() }
+
+/// The voices that came to their end since the last call.
+pub fn Mixer.take_ended(mut m: Mixer) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(m.ended.len())
+    for i in 0u64..m.ended.len() { out.push(m.ended[i]) }
+    m.ended.clear()
+    out
+}
+
+priv fn Mixer.play_voices(mut m: Mixer) {
+    m.lanes.clear()
+    for v in 0u64..m.voices.len() {
+        let at = PART * m.voices[v].bus.index()
+        m.voices[v].play(
+            m.clips.view_of(), m.noise.view_of(), m.rate, m.frame,
+            mut m.own.left.items.slice_mut(0u64, PART), mut m.own.right.items.slice_mut(0u64, PART),
+            mut m.lanes.left.items.slice_mut(at, at + PART), mut m.lanes.right.items.slice_mut(at, at + PART),
+        )
+    }
+    // A voice lives until its last source has finished.
+    let i = 0u64
+    while i < m.voices.len() {
+        if m.voices[i].sources.is_empty() {
+            let id = m.voices[i].id
+            m.ended.push(id)
+            m.remove(id)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn Mixer.next_part(mut m: Mixer) {
+    m.play_voices()
+    let hz = m.rate.to_f32()
+    m.to_room.clear()
+    m.to_zone.clear()
+    m.mix.clear()
+    for i in 0u64..PART {
+        let frame = m.frame + i
+        let duck = m.duck.tick(frame, hz)
+        let send = m.zone_send.tick(frame, hz)
+        for b in 0u64..BUSES {
+            let gain = m.levels[b].tick(frame, hz)
+            let l = m.lanes.left[PART * b + i] * gain
+            let r = m.lanes.right[PART * b + i] * gain
+            if b == 0u64 {
+                m.to_room.left[i] = m.to_room.left[i] + l * m.wet[1u64]
+                m.to_room.right[i] = m.to_room.right[i] + r * m.wet[1u64]
+                l *= duck
+                r *= duck
+                m.to_zone.left[i] = m.to_zone.left[i] + l * 0.7f32 * send
+                m.to_zone.right[i] = m.to_zone.right[i] + r * 0.7f32 * send
+            } else if b == 2u64 {
+                m.to_room.left[i] = m.to_room.left[i] + l * m.wet[0u64]
+                m.to_room.right[i] = m.to_room.right[i] + r * m.wet[0u64]
+                m.to_zone.left[i] = m.to_zone.left[i] + l * send
+                m.to_zone.right[i] = m.to_zone.right[i] + r * send
+            }
+            m.mix.left[i] = m.mix.left[i] + l
+            m.mix.right[i] = m.mix.right[i] + r
+        }
+    }
+    m.room.run(mut m.to_room.left.items.slice_mut(0u64, PART), mut m.to_room.right.items.slice_mut(0u64, PART))
+    let in_zone = !m.zones.is_empty()
+    if in_zone { m.zones[0u64].run(mut m.to_zone.left.items.slice_mut(0u64, PART), mut m.to_zone.right.items.slice_mut(0u64, PART)) }
+    m.peak = 0.0f32
+    for i in 0u64..PART {
+        let master = m.master.tick(m.frame + i, hz)
+        let (zl, zr) = if in_zone { (m.to_zone.left[i], m.to_zone.right[i]) } else { (0.0f32, 0.0f32) }
+        let l = (m.mix.left[i] + m.to_room.left[i] + zl) * master
+        let r = (m.mix.right[i] + m.to_room.right[i] + zr) * master
+        if !m.exact {
+            let (x, y) = m.limiter.run(l, r)
+            l = x
+            r = y
+        }
+        m.peak = std.f32.max(m.peak, std.f32.max(std.f32.abs(l), std.f32.abs(r)))
+        m.ready[2u64 * i] = l
+        m.ready[2u64 * i + 1u64] = r
+    }
+    m.loudest = std.f32.max(m.loudest, m.peak)
+    m.frame += PART
+    m.taken = 0u64
+}
+
+/// Fills a list with the next frames, `channels` values each. Channels after the second stay silent,
+/// and a single one carries the middle of both.
+pub fn Mixer.render(mut m: Mixer, mut out: [f32], channels: u64) {
+    let frames = out.len() / channels
+    for f in 0u64..frames {
+        if m.taken == PART { m.next_part() }
+        let l = m.ready[2u64 * m.taken]
+        let r = m.ready[2u64 * m.taken + 1u64]
+        m.taken += 1u64
+        for c in 0u64..channels {
+            out[f * channels + c] = if channels == 1u64 { (l + r) * 0.5f32 } else if c == 0u64 { l } else if c == 1u64 { r } else { 0.0f32 }
+        }
+    }
+}
