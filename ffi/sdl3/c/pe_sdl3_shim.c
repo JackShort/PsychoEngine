@@ -80,6 +80,13 @@ static PeWinSlot        g_wins[PE_SDL_MAX_WINDOWS];
 static PePadSlot        g_pads[PE_SDL_MAX_PADS];
 static PeAudioSlot      g_audio[PE_SDL_MAX_AUDIO];
 
+/* What is left of a text that did not fit into its event. The next events carry it. */
+static struct {
+    char      *text;
+    size_t     at;
+    PeSdlEvent head;
+} g_rest;
+
 static bool SDLCALL pe_event_watch(void *userdata, SDL_Event *ev) {
     (void)userdata;
     if (ev && ev->type == SDL_EVENT_TERMINATING) {
@@ -134,6 +141,8 @@ int32_t pe_sdl_init(uint32_t flags) {
     if (flags & PE_SDL_INIT_VIDEO)   sdl_flags |= SDL_INIT_VIDEO;
     if (flags & PE_SDL_INIT_GAMEPAD) sdl_flags |= SDL_INIT_GAMEPAD;
     if (flags & PE_SDL_INIT_AUDIO)   sdl_flags |= SDL_INIT_AUDIO;
+    /* Fingers have events of their own. SDL would send each a second time as a mouse. */
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     if (!SDL_Init(sdl_flags)) {
         return -1;
     }
@@ -158,8 +167,18 @@ void pe_sdl_quit(void) {
     }
     if (atomic_exchange_explicit(&g_sdl_initialized, 0u, memory_order_acq_rel) != 0u) {
         SDL_RemoveEventWatch(pe_event_watch, NULL);
+        free(g_rest.text);
+        g_rest.text = NULL;
         SDL_Quit();
     }
+}
+
+uint64_t pe_sdl_last_error(uint8_t *out, size_t out_cap) {
+    const char *why = SDL_GetError();
+    size_t len = strlen(why);
+    if (out && len <= out_cap) memcpy(out, why, len);
+    else if (out) memcpy(out, why, out_cap);
+    return (uint64_t)len;
 }
 
 void pe_sdl_layout_report(PeSdlLayoutReport *out) {
@@ -180,12 +199,39 @@ void pe_sdl_layout_report(PeSdlLayoutReport *out) {
     out->audio_align     = (uint32_t)_Alignof(PeSdlAudioStats);
 }
 
+/* A size in the pixels of a page becomes one in the coordinates of windows, which are real pixels on
+ * Windows and points on a Mac. */
+static void opening_size(uint32_t flags, int *w, int *h) {
+    SDL_DisplayID screen = SDL_GetPrimaryDisplay();
+    float scale = screen ? SDL_GetDisplayContentScale(screen) : 0.0f;
+    if (scale < 0.25f) scale = 1.0f;
+    *w = (int)((float)*w * scale + 0.5f);
+    *h = (int)((float)*h * scale + 0.5f);
+    SDL_Rect free_part;
+    if ((flags & PE_SDL_WIN_FITS) == 0u || !screen || !SDL_GetDisplayUsableBounds(screen, &free_part)) return;
+    /* The size of a window is counted without its title bar. */
+    int most_h = free_part.h - (int)(32.0f * scale);
+    if (*w > free_part.w && free_part.w >= 64) *w = free_part.w;
+    if (*h > most_h && most_h >= 48) *h = most_h;
+}
+
 uint64_t pe_sdl_window_create(uint32_t w, uint32_t h, const uint8_t *title, size_t title_len, uint32_t flags) {
+    if (pe_sdl_was_initialized() == 0u) {
+        /* SDL would start itself, also in a program that is to have no window. */
+        SDL_SetError("pe_sdl_init comes before the first window");
+        return 0u;
+    }
     uint32_t idx = PE_SDL_MAX_WINDOWS;
     for (uint32_t i = 0u; i < PE_SDL_MAX_WINDOWS; i++) {
         if (!g_wins[i].in_use) { idx = i; break; }
     }
-    if (idx == PE_SDL_MAX_WINDOWS) return 0u;
+    if (idx == PE_SDL_MAX_WINDOWS) {
+        SDL_SetError("There are %u windows already", PE_SDL_MAX_WINDOWS);
+        return 0u;
+    }
+    int width  = w > 0u && w <= 16384u ? (int)w : 1280;
+    int height = h > 0u && h <= 16384u ? (int)h : 720;
+    opening_size(flags, &width, &height);
 
     char *ctitle = dup_cstr(title, title_len);
     if (!ctitle) return 0u;
@@ -194,8 +240,8 @@ uint64_t pe_sdl_window_create(uint32_t w, uint32_t h, const uint8_t *title, size
     if (props == 0u) { free(ctitle); return 0u; }
 
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, ctitle);
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, (Sint64)(w > 0u ? w : 1280u));
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, (Sint64)(h > 0u ? h : 720u));
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height);
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, (flags & PE_SDL_WIN_RESIZABLE) != 0u);
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, (flags & PE_SDL_WIN_HIGH_DENSITY) != 0u);
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, (flags & PE_SDL_WIN_HIDDEN) != 0u);
@@ -212,9 +258,7 @@ uint64_t pe_sdl_window_create(uint32_t w, uint32_t h, const uint8_t *title, size
 
     g_wins[idx].win        = win;
     g_wins[idx].metal_view = NULL;
-    g_wins[idx].mode       = (flags & PE_SDL_WIN_FULLSCREEN) ? PE_SDL_MODE_FULLSCREEN
-                           : (flags & PE_SDL_WIN_BORDERLESS) ? PE_SDL_MODE_BORDERLESS
-                           : PE_SDL_MODE_WINDOWED;
+    g_wins[idx].mode       = (flags & PE_SDL_WIN_FULLSCREEN) ? PE_SDL_MODE_FULLSCREEN : PE_SDL_MODE_WINDOWED;
     g_wins[idx].draggable  = false;
     g_wins[idx].in_use     = true;
     SDL_SetWindowHitTest(win, pe_hit_test, &g_wins[idx]);
@@ -288,6 +332,47 @@ int32_t pe_sdl_window_surface_handles(uint64_t win_id, PeSdlSurfaceHandles *out)
 #endif
 }
 
+/* What the system shows, which can differ from what was asked for: changes take a while, and a player
+ * can also use the buttons of the window. */
+static uint32_t shown_mode(const PeWinSlot *s) {
+    if ((SDL_GetWindowFlags(s->win) & SDL_WINDOW_FULLSCREEN) == 0u) return PE_SDL_MODE_WINDOWED;
+#if defined(__APPLE__)
+    /* Both kinds use the mode of the desktop there. One has a space of its own. */
+    return s->mode == PE_SDL_MODE_BORDERLESS ? PE_SDL_MODE_BORDERLESS : PE_SDL_MODE_FULLSCREEN;
+#else
+    return SDL_GetWindowFullscreenMode(s->win) ? PE_SDL_MODE_FULLSCREEN : PE_SDL_MODE_BORDERLESS;
+#endif
+}
+
+#if !defined(__APPLE__)
+/* The mode for a game that has the screen to itself. The desktop keeps its resolution and its rate, so
+ * only a mode that has both will do. */
+static bool own_screen_mode(SDL_Window *win, SDL_DisplayMode *out) {
+    const char *drv = SDL_GetCurrentVideoDriver();
+    /* Wayland lists screens, but gives none away */
+    if (drv && strcmp(drv, "wayland") == 0) return SDL_SetError("Wayland gives no program a screen of its own");
+    SDL_DisplayID disp = SDL_GetDisplayForWindow(win);
+    const SDL_DisplayMode *cur = disp ? SDL_GetDesktopDisplayMode(disp) : NULL;
+    if (!cur) return false;
+    if (!SDL_GetClosestFullscreenDisplayMode(disp, cur->w, cur->h, cur->refresh_rate, true, out)) return false;
+    if (out->w != cur->w || out->h != cur->h || out->refresh_rate != cur->refresh_rate || SDL_BITSPERPIXEL(out->format) < 24) {
+        return SDL_SetError("This screen has no mode like its desktop");
+    }
+    return true;
+}
+#endif
+
+uint32_t pe_sdl_window_has_fullscreen(uint64_t win_id) {
+    PeWinSlot *s = win_slot(win_id);
+    if (!s) return 0u;
+#if defined(__APPLE__)
+    return 1u;
+#else
+    SDL_DisplayMode mode;
+    return own_screen_mode(s->win, &mode) ? 1u : 0u;
+#endif
+}
+
 int32_t pe_sdl_window_state(uint64_t win_id, PeSdlWindowState *out) {
     PeWinSlot *s = win_slot(win_id);
     if (!s || !out) return -1;
@@ -303,7 +388,7 @@ int32_t pe_sdl_window_state(uint64_t win_id, PeSdlWindowState *out) {
     out->pos_x     = px;
     out->pos_y     = py;
     out->scale     = SDL_GetWindowDisplayScale(s->win);
-    out->mode      = s->mode;
+    out->mode      = shown_mode(s);
 
     SDL_DisplayID disp = SDL_GetDisplayForWindow(s->win);
     const SDL_DisplayMode *dm = disp ? SDL_GetCurrentDisplayMode(disp) : NULL;
@@ -356,14 +441,9 @@ int32_t pe_sdl_window_set_mode(uint64_t win_id, uint32_t mode) {
         SDL_SetWindowFullscreenMode(s->win, NULL);
         if (!SDL_SetWindowFullscreen(s->win, true)) return -2;
 #else
-        const char *drv = SDL_GetCurrentVideoDriver();
-        if (drv && strcmp(drv, "wayland") == 0) return -3; /* Wayland has no exclusive fullscreen */
-        SDL_DisplayID disp = SDL_GetDisplayForWindow(s->win);
-        const SDL_DisplayMode *cur = disp ? SDL_GetCurrentDisplayMode(disp) : NULL;
-        if (!cur) return -3;
-        SDL_DisplayMode closest;
-        if (!SDL_GetClosestFullscreenDisplayMode(disp, cur->w, cur->h, cur->refresh_rate, true, &closest)) return -3;
-        if (!SDL_SetWindowFullscreenMode(s->win, &closest)) return -2;
+        SDL_DisplayMode own;
+        if (!own_screen_mode(s->win, &own)) return -3;
+        if (!SDL_SetWindowFullscreenMode(s->win, &own)) return -2;
         if (!SDL_SetWindowFullscreen(s->win, true)) return -2;
 #endif
         s->mode = PE_SDL_MODE_FULLSCREEN;
@@ -466,12 +546,39 @@ static int64_t map_mouse_button(uint8_t sdl_btn) {
     }
 }
 
-static void copy_ev_text(PeSdlEvent *dst, const char *src) {
-    if (!src) { dst->text_len = 0u; return; }
-    size_t n = strlen(src);
-    if (n > sizeof(dst->text)) n = sizeof(dst->text);
+/* As much of a text as an event holds, without cutting a character. id_b says that there is more. */
+static size_t put_ev_text(PeSdlEvent *dst, const char *src) {
+    size_t len = strlen(src), n = len;
+    if (n > sizeof(dst->text)) {
+        n = sizeof(dst->text);
+        while (n > sizeof(dst->text) - 4u && ((unsigned char)src[n] & 0xC0u) == 0x80u) n--;
+    }
     memcpy(dst->text, src, n);
     dst->text_len = (uint32_t)n;
+    dst->id_b = n < len ? 1 : 0;
+    return n;
+}
+
+static void copy_ev_text(PeSdlEvent *dst, const char *src) {
+    if (!src) { dst->text_len = 0u; return; }
+    size_t n = put_ev_text(dst, src);
+    if (dst->id_b == 0) return;
+    g_rest.text = dup_cstr((const uint8_t *)src + n, strlen(src) - n);
+    g_rest.at   = 0u;
+    if (!g_rest.text) { dst->id_b = 0; return; }
+    g_rest.head = *dst;
+    memset(g_rest.head.text, 0, sizeof(g_rest.head.text));
+}
+
+static bool next_ev_text(PeSdlEvent *dst) {
+    if (!g_rest.text) return false;
+    *dst = g_rest.head;
+    g_rest.at += put_ev_text(dst, g_rest.text + g_rest.at);
+    if (dst->id_b == 0) {
+        free(g_rest.text);
+        g_rest.text = NULL;
+    }
+    return true;
 }
 
 static bool translate_event(const SDL_Event *ev, PeSdlEvent *dst) {
@@ -523,6 +630,10 @@ static bool translate_event(const SDL_Event *ev, PeSdlEvent *dst) {
             return true;
         case SDL_EVENT_WINDOW_RESTORED:
             dst->kind = PE_SDL_EV_WIN_RESTORED;
+            dst->id_a = (int64_t)ev->window.windowID;
+            return true;
+        case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+            dst->kind = PE_SDL_EV_WIN_DISPLAY_CHANGED;
             dst->id_a = (int64_t)ev->window.windowID;
             return true;
         case SDL_EVENT_WINDOW_HDR_STATE_CHANGED:
@@ -609,12 +720,17 @@ typedef struct {
 static void fetch_events(void *arg) {
     PeFetch *f = (PeFetch *)arg;
     SDL_Event ev;
-    if (f->wait_ms > 0) {
+    if (f->wait_ms > 0 && !g_rest.text) {
         if (SDL_WaitEventTimeout(&ev, f->wait_ms)) {
             if (translate_event(&ev, &f->out[f->count])) f->count++;
         }
     }
-    while ((size_t)f->count < f->cap && SDL_PollEvent(&ev)) {
+    while ((size_t)f->count < f->cap) {
+        if (next_ev_text(&f->out[f->count])) {
+            f->count++;
+            continue;
+        }
+        if (!SDL_PollEvent(&ev)) break;
         if (translate_event(&ev, &f->out[f->count])) f->count++;
     }
 }

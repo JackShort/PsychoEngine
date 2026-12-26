@@ -351,6 +351,14 @@ pub unsafe extern "C" fn pe_wgpu_context_configure_surface(id: u64, config: *con
     if done { 0 } else { -2 }
 }
 
+/// Whether the next frame has an image of the window to draw into, and takes it: 0 yes,
+/// 1 not now, 2 after the window was configured again, 3 not with this context.
+/// Without this call a frame takes the image itself, and one that gets none is an error.
+#[unsafe(no_mangle)]
+pub extern "C" fn pe_wgpu_context_window_image(id: u64) -> i32 {
+    context(id).map_or(3, |c| c.take_image() as i32)
+}
+
 /// Wait for a submission, or for all of them with 0.
 #[unsafe(no_mangle)]
 pub extern "C" fn pe_wgpu_context_poll_timeout(id: u64, submission: u64, milliseconds: u32) -> i32 {

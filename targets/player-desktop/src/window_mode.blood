@@ -1,0 +1,153 @@
+/// How a game shows itself on the screen, and how it gets from one way to another, which takes the
+/// system a while. Only the logic is here. Whoever has the window looks at it once a frame and asks the
+/// system for what comes out, see `game_window.blood`.
+///
+/// Not compiled yet.
+namespace pe_player_desktop
+
+/// The most time that the system has for a change.
+priv const MODE_CHANGE_LIMIT_NS: u64 = 5000000000u64
+/// How long a Mac has to show the new state before it counts. It says so when its animation begins, and
+/// a change that is asked for meanwhile would be overwritten by the end of the last one.
+priv const MAC_MODE_REST_NS: u64 = 750000000u64
+
+@derive(Copy, Eq, Show)
+pub enum WindowMode {
+    Windowed
+    /// Fills the screen as a window without a frame
+    Borderless
+    /// Has the screen to itself. On a Mac it has a space of its own
+    Fullscreen
+}
+
+pub fn WindowMode.parse(name: str) -> Option<WindowMode> {
+    match name {
+        "windowed" => .Some(.Windowed)
+        "borderless" => .Some(.Borderless)
+        "fullscreen" => .Some(.Fullscreen)
+        _ => .None
+    }
+}
+
+pub fn WindowMode.name(m: WindowMode) -> str {
+    match m { .Windowed => "windowed", .Borderless => "borderless", .Fullscreen => "fullscreen" }
+}
+
+pub fn WindowMode.of_code(code: u32) -> WindowMode {
+    if code == pe.ffi.sdl3.MODE_FULLSCREEN {
+        .Fullscreen
+    } else if code == pe.ffi.sdl3.MODE_BORDERLESS {
+        .Borderless
+    } else {
+        .Windowed
+    }
+}
+
+pub fn WindowMode.code(m: WindowMode) -> u32 {
+    match m {
+        .Windowed => pe.ffi.sdl3.MODE_WINDOWED
+        .Borderless => pe.ffi.sdl3.MODE_BORDERLESS
+        .Fullscreen => pe.ffi.sdl3.MODE_FULLSCREEN
+    }
+}
+
+/// The first step to `target`. From one full screen to the other the way leads through the window, as
+/// otherwise its place is lost on Windows, and a Mac cannot do it at all.
+pub fn WindowMode.step_to(from: WindowMode, target: WindowMode) -> WindowMode {
+    if from == .Windowed || from == target { target } else { .Windowed }
+}
+
+/// A change that the system was asked for and has not shown yet.
+@derive(Copy, Eq, Show)
+struct ModeChange {
+    step: WindowMode
+    target: WindowMode
+    started: u64
+    /// Since when the step can be seen without a break
+    shown_since: u64
+}
+
+pub struct ModeSwitch {
+    /// The mode that can be seen, never the one that was only asked for
+    pub mode: WindowMode
+    change: Option<ModeChange>
+    /// Why the last change failed. Empty if it did not
+    pub error: str
+    /// Whether this screen can be had for a game alone
+    pub has_fullscreen: bool
+}
+
+pub fn ModeSwitch.new(mode: WindowMode, has_fullscreen: bool) -> ModeSwitch {
+    ModeSwitch { mode, change: .None, error: "", has_fullscreen }
+}
+
+/// Where a change leads that is still under way.
+pub fn ModeSwitch.pending(s: ModeSwitch) -> Option<WindowMode> {
+    match s.change { .Some(c) => .Some(c.target), .None => .None }
+}
+
+/// Somebody wants another mode. Answers what the system has to be asked for now, if anything.
+pub fn ModeSwitch.request(mut s: ModeSwitch, target: WindowMode, now: u64) -> Option<WindowMode> {
+    if target == .Fullscreen && !s.has_fullscreen {
+        s.error = "Fullscreen unavailable on this screen"
+        return .None
+    }
+    s.error = ""
+    s.begin(target, now)
+}
+
+fn ModeSwitch.begin(mut s: ModeSwitch, target: WindowMode, now: u64) -> Option<WindowMode> {
+    if s.change is .Some(c) {
+        // Only the newest wish counts, and it gets no more time.
+        s.change = .Some(ModeChange { target, ..c })
+        return .None
+    }
+    if s.mode == target { return .None }
+    let step = s.mode.step_to(target)
+    s.change = .Some(ModeChange { step, target, started: now, shown_since: now })
+    .Some(step)
+}
+
+/// The system did not take what it was asked for.
+pub fn ModeSwitch.refused(mut s: ModeSwitch, why: str) {
+    s.change = .None
+    s.error = why.clone()
+}
+
+/// The way that F11 leads.
+pub fn ModeSwitch.toggled(s: ModeSwitch) -> Option<WindowMode> {
+    if s.change is .Some(_) { return .None }
+    if s.mode != .Windowed { return .Some(.Windowed) }
+    .Some(if s.has_fullscreen { .Fullscreen } else { .Borderless })
+}
+
+/// Takes in what can be seen, also when a player used the buttons of the window. `slow` is for a Mac,
+/// and `framed` says whether the window has its title bar. Answers what the system has to be asked for
+/// next, if anything.
+pub fn ModeSwitch.look(mut s: ModeSwitch, seen: WindowMode, now: u64, slow: bool, framed: bool) -> Option<WindowMode> {
+    let .Some(c) = s.change else {
+        if seen != s.mode { s.error = "" }
+        s.mode = seen
+        return .None
+    }
+    // The title bar comes back last.
+    let shown = seen == c.step && (framed || !slow || s.mode != .Fullscreen || c.step != .Windowed)
+    let shown_since = if shown { c.shown_since } else { now }
+    let rest = if slow && (s.mode == .Fullscreen || c.step == .Fullscreen) { MAC_MODE_REST_NS } else { 0u64 }
+    let done = shown && now - shown_since >= rest
+    if !done && now - c.started < MODE_CHANGE_LIMIT_NS {
+        s.change = .Some(ModeChange { shown_since, ..c })
+        return .None
+    }
+    s.mode = seen
+    s.change = .None
+    if done { return s.begin(c.target, now) }
+    s.error = "Window change timed out"
+    .None
+}
+
+/// F11, or Alt and Enter
+pub fn is_mode_shortcut(code: str, mods: u32) -> bool {
+    let alt = mods == pe.ffi.sdl3.MOD_ALT
+    (code == "F11" && mods == 0u32) || (code == "Enter" && alt)
+}

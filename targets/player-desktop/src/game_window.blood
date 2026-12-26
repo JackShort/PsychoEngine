@@ -1,0 +1,140 @@
+/// The window of a game: how it opens, what can be seen of it, and its two kinds of full screen.
+///
+/// Not compiled yet.
+namespace pe_player_desktop
+
+/// The size in pixels of a page where nobody asks for another.
+pub fn usual_window_size() -> (u32, u32) { (1280u32, 720u32) }
+/// How long to wait for something to happen while nobody can see the game.
+pub const WINDOW_HIDDEN_WAIT_MS: i32 = 50i32
+
+pub struct GameWindow {
+    /// How SDL's shim calls it
+    pub id: u64
+    pub modes: ModeSwitch
+    /// What the last [[GameWindow.look]] saw
+    pub seen: pe.ffi.sdl3.PeSdlWindowState
+    /// What the card draws into
+    pub surface: pe.ffi.sdl3.PeSdlSurfaceHandles
+}
+
+/// The kind of window that the graphics interface of a system needs. Windows takes any.
+priv fn window_kind_flag() -> u32 {
+    match std.os.target_os() {
+        1u8 => pe.ffi.sdl3.WIN_METAL
+        2u8 => 0u32
+        _ => pe.ffi.sdl3.WIN_VULKAN
+    }
+}
+
+/// Opens a black window with `size` in pixels of a page. It gets smaller where the screen is.
+pub fn GameWindow.open(title: str, size: (u32, u32)) -> Result<GameWindow, str> needs { pe.ffi.sdl3.Sdl3Raw } {
+    let flags = pe.ffi.sdl3.WIN_RESIZABLE | pe.ffi.sdl3.WIN_HIGH_DENSITY | pe.ffi.sdl3.WIN_FITS | pe.ffi.sdl3.WIN_HIDDEN | window_kind_flag()
+    let id = pe.ffi.sdl3.Sdl3Raw.window_create(size.0, size.1, std.bytes.of_str(title), flags)
+    if id == 0u64 { return .Err("no window opens: ${pe.ffi.sdl3.why_sdl_failed()}") }
+
+    let surface = pe.ffi.sdl3.PeSdlSurfaceHandles {
+        kind: 0u32, pixel_w: 0u32, pixel_h: 0u32, scale: 1.0f32,
+        handle_a: 0u64, handle_b: 0u64, metal_view: 0u64,
+    }
+    if pe.ffi.sdl3.Sdl3Raw.window_surface_handles(id, mut surface) != 0i32 || surface.handle_a == 0u64 {
+        let why = pe.ffi.sdl3.why_sdl_failed()
+        pe.ffi.sdl3.Sdl3Raw.window_destroy(id)
+        return .Err("the window has nothing that a graphics card can draw into: ${why}")
+    }
+    // Windows leaves it white until the card draws, which takes a second or more.
+    if surface.kind == pe.ffi.sdl3.SURFACE_WIN32 { pe.ffi.sdl3.Sdl3Raw.win_black_backdrop(surface.handle_a) }
+    if pe.ffi.sdl3.Sdl3Raw.window_set_visible(id, 1u32) != 0i32 {
+        let why = pe.ffi.sdl3.why_sdl_failed()
+        pe.ffi.sdl3.Sdl3Raw.window_destroy(id)
+        return .Err("the window cannot be shown: ${why}")
+    }
+
+    let w = GameWindow {
+        id
+        modes: ModeSwitch.new(.Windowed, pe.ffi.sdl3.Sdl3Raw.window_has_fullscreen(id) != 0u32)
+        seen: unseen_window()
+        surface
+    }
+    let _ = w.read_state()
+    .Ok(move w)
+}
+
+pub fn GameWindow.close(w: GameWindow) needs { pe.ffi.sdl3.Sdl3Raw } { pe.ffi.sdl3.Sdl3Raw.window_destroy(w.id) }
+
+priv fn unseen_window() -> pe.ffi.sdl3.PeSdlWindowState {
+    pe.ffi.sdl3.PeSdlWindowState {
+        pixel_w: 0u32, pixel_h: 0u32, logical_w: 0u32, logical_h: 0u32, pos_x: 0i32, pos_y: 0i32,
+        scale: 1.0f32, refresh_hz: 0.0f32, mode: pe.ffi.sdl3.MODE_WINDOWED, flags: 0u32,
+    }
+}
+
+priv fn GameWindow.read_state(mut w: GameWindow) -> bool needs { pe.ffi.sdl3.Sdl3Raw } {
+    let now = unseen_window()
+    if pe.ffi.sdl3.Sdl3Raw.window_state(w.id, mut now) != 0i32 { return false }
+    w.seen = now
+    true
+}
+
+/// Once a frame, after the events. SDL tells of a new size in two events with two units, so what counts
+/// is what is there now. `now` is a clock in nanoseconds.
+pub fn GameWindow.look(mut w: GameWindow, now: u64) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if !w.read_state() { return }
+    let framed = w.seen.flags & pe.ffi.sdl3.SEEN_DECORATED != 0u32
+    let slow = std.os.target_os() == 1u8
+    if w.modes.look(WindowMode.of_code(w.seen.mode), now, slow, framed) is .Some(step) { w.ask_for(step) }
+}
+
+/// Somebody wants to see the game another way. It takes a while, and what fails is in `modes.error`.
+pub fn GameWindow.request(mut w: GameWindow, mode: WindowMode, now: u64) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if w.modes.request(mode, now) is .Some(step) { w.ask_for(step) }
+}
+
+priv fn GameWindow.ask_for(mut w: GameWindow, step: WindowMode) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if pe.ffi.sdl3.Sdl3Raw.window_set_mode(w.id, step.code()) != 0i32 {
+        w.modes.refused("the window does not change to ${step.name()}: ${pe.ffi.sdl3.why_sdl_failed()}")
+    }
+}
+
+/// Whether the event was one for the window and none for the game.
+pub fn GameWindow.takes(mut w: GameWindow, ev: pe.ffi.sdl3.PeSdlEvent, now: u64) -> bool needs { pe.ffi.sdl3.Sdl3Raw } {
+    if ev.kind == pe.ffi.sdl3.EV_WIN_DISPLAY_CHANGED {
+        w.modes.has_fullscreen = pe.ffi.sdl3.Sdl3Raw.window_has_fullscreen(w.id) != 0u32
+        return true
+    }
+    if ev.kind != pe.ffi.sdl3.EV_KEY_DOWN { return false }
+    let .Some(code) = pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) else { return false }
+    if !is_mode_shortcut(code, ev.mods) { return false }
+    // A key that is held repeats itself, and once is enough.
+    if ev.id_b == 0i64 && w.modes.toggled() is .Some(mode) { w.request(mode, now) }
+    true
+}
+
+/// Whether nobody can see the game, so that nothing has to be drawn.
+pub fn window_is_hidden(seen: pe.ffi.sdl3.PeSdlWindowState) -> bool {
+    seen.flags & (pe.ffi.sdl3.SEEN_COVERED | pe.ffi.sdl3.SEEN_MINIMIZED) != 0u32 || seen.pixel_w == 0u32 || seen.pixel_h == 0u32
+}
+
+pub fn GameWindow.is_hidden(w: GameWindow) -> bool { window_is_hidden(w.seen) }
+
+/// `WIDTHxHEIGHT`, as `--size` takes it
+pub fn window_size_of(text: str) -> Option<(u32, u32)> {
+    let b: [u8] = text
+    let size: [u32; 2] = [0u32; 2]
+    let side = 0u64
+    let digits = 0u32
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 120u8 && side == 0u64 && digits > 0u32 {
+            side = 1u64
+            digits = 0u32
+        } else if c >= 48u8 && c <= 57u8 && digits < 5u32 {
+            size[side] = size[side] * 10u32 + (c - 48u8).to_u32()
+            digits += 1u32
+        } else {
+            return .None
+        }
+    }
+    let fits = size[0u64] >= 64u32 && size[0u64] <= 16384u32 && size[1u64] >= 48u32 && size[1u64] <= 16384u32
+    if side == 1u64 && fits { .Some((size[0u64], size[1u64])) } else { .None }
+}

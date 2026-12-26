@@ -37,28 +37,15 @@ needs {
     objc.ObjcArc,
 } {
     let .Some(sdl) = pe.ffi.sdl3.SdlSession.open(pe.ffi.sdl3.INIT_VIDEO | pe.ffi.sdl3.INIT_GAMEPAD) else {
-        return .Err("SDL3 video/gamepad initialization failed")
+        return .Err("the window system does not answer: ${pe.ffi.sdl3.why_sdl_failed()}")
     }
     defer { sdl.close() }
 
-    let win_w = if cli.width >= 320u32 { cli.width } else { 1280u32 }
-    let win_h = if cli.height >= 240u32 { cli.height } else { 720u32 }
-    let win_flags = pe.ffi.sdl3.WIN_RESIZABLE | pe.ffi.sdl3.WIN_HIGH_DENSITY | pe.ffi.sdl3.WIN_METAL
-    let win_id = pe.ffi.sdl3.Sdl3Raw.window_create(win_w, win_h, b"PsychoEngine (Venom Metal)", win_flags)
-    if win_id == 0u64 {
-        return .Err("SDL3 window creation failed")
-    }
-    defer { pe.ffi.sdl3.Sdl3Raw.window_destroy(win_id) }
+    let window = GameWindow.open("PsychoEngine", cli.window_size)?
+    defer { window.close() }
+    window.request(cli.window_mode, std.perf.now_ns())
 
-    let surf = pe.ffi.sdl3.PeSdlSurfaceHandles {
-        kind: 0u32, pixel_w: 0u32, pixel_h: 0u32, scale: 1.0f32,
-        handle_a: 0u64, handle_b: 0u64, metal_view: 0u64,
-    }
-    if pe.ffi.sdl3.Sdl3Raw.window_surface_handles(win_id, mut surf) != 0i32 || surf.handle_a == 0u64 {
-        return .Err("failed to acquire native CAMetalLayer/window surface handle from SDL3")
-    }
-
-    let backend = NativeGpuBackend.open_surface(surf, cli.graphics_memory_mib)?
+    let backend = NativeGpuBackend.open_surface(window.surface, cli.graphics_memory_mib)?
     defer { backend.close() }
 
     let sim = StockSimWorld.new(73u32)?
@@ -74,20 +61,18 @@ needs {
     let running = true
     let frame: u32 = 0u32
     let dt: f32 = 1.0f32 / 60.0f32
+    let drawn = true
+    let mode_error = ""
     while running {
-        let ev_n = pe.ffi.sdl3.Sdl3Raw.poll_events(mut events, 0i32)
+        // The screen sets the pace of a frame that is drawn. Without one nobody would.
+        let ev_n = pe.ffi.sdl3.Sdl3Raw.poll_events(mut events, if drawn { 0i32 } else { WINDOW_HIDDEN_WAIT_MS })
+        let now = std.perf.now_ns()
         for i in 0u64..ev_n.to_u64() {
             let ev = events[i]
-            if ev.kind == pe.ffi.sdl3.EV_QUIT || ev.kind == pe.ffi.sdl3.EV_TERMINATING || ev.kind == pe.ffi.sdl3.EV_WIN_CLOSE {
+            if window.takes(ev, now) {
+                continue
+            } else if ev.kind == pe.ffi.sdl3.EV_QUIT || ev.kind == pe.ffi.sdl3.EV_TERMINATING || ev.kind == pe.ffi.sdl3.EV_WIN_CLOSE {
                 running = false
-            } else if ev.kind == pe.ffi.sdl3.EV_WIN_RESIZED || ev.kind == pe.ffi.sdl3.EV_WIN_SCALE_CHANGED {
-                let nsurf = pe.ffi.sdl3.PeSdlSurfaceHandles {
-                    kind: 0u32, pixel_w: 0u32, pixel_h: 0u32, scale: 1.0f32,
-                    handle_a: 0u64, handle_b: 0u64, metal_view: 0u64,
-                }
-                if pe.ffi.sdl3.Sdl3Raw.window_surface_handles(win_id, mut nsurf) == 0i32 && nsurf.pixel_w > 0u32 && nsurf.pixel_h > 0u32 {
-                    let _ = backend.configure_swapchain(nsurf.pixel_w, nsurf.pixel_h)
-                }
             } else if ev.kind == pe.ffi.sdl3.EV_KEY_DOWN {
                 // SDL_SCANCODE_ESCAPE = 41, W = 26, A = 4, S = 22, D = 7
                 if ev.id_a == 41i64 { running = false }
@@ -100,6 +85,11 @@ needs {
         if !running || pe.ffi.sdl3.Sdl3Raw.is_system_ending() != 0u32 {
             break
         }
+        window.look(now)
+        if window.modes.error != mode_error {
+            mode_error = window.modes.error.clone()
+            if !mode_error.is_empty() { std.sys.Stdio.eprintln("player-desktop: ${mode_error}") }
+        }
 
         frame += 1u32
         let _ = sim.step_tick(frame, dt, 73u32)
@@ -110,6 +100,11 @@ needs {
         }
         let atmo_s = pe_plugin.AtmosphereField.sample(sim.atmosphere, pe_math.Vec3.new(0.0f32, 5.0f32, 0.0f32), t_sec)
 
+        drawn = if window.is_hidden() { false } else { backend.window_image(window.seen.pixel_w, window.seen.pixel_h)? }
+        if !drawn {
+            if cli.max_frames > 0u32 && frame >= cli.max_frames { break }
+            continue
+        }
         let _rep = backend.render_surface_frame(eye, water_h + 0.35f32, atmo_s.sun_strength + 1.15f32, t_sec)?
         let spans: [GpuPassSpan; 4] = [
             GpuPassSpan { from_tick: 5u64, to_tick: 45u64, part: 4u64 },   // forward
@@ -149,6 +144,10 @@ pub fn main() -> u8 fails { std.sys.IoError } {
     } {
         let raw_args = collect_cli_args()
         let cli = parse_cli(raw_args.view_of())
+        if cli.mistake is .Some(why) {
+            std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+            return 1u8
+        }
 
         if cli.live {
             if run_live() is .Err(why) {
