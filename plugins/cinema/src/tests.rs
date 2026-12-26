@@ -97,6 +97,28 @@ fn pcm_and_display_encodings_are_readable() {
     assert_eq!((image.w, image.h), (8, 4));
     assert!(image.pixels.iter().all(|p| p[0] > p[1] && p[1] > p[2]));
 }
+/// A frame with highlights that glow over their neighbors, and a grade that uses the place.
+fn shining(w: u32, h: u32) -> (Vec<[f32; 4]>, media::Look) {
+    let data = (0..w * h).map(|i| {
+        let [r, g, b] = [1, 2, 3].map(|k| world::mix(i * 3 + k) as f32 / 4294967296.);
+        let bright = if i % 97 == 0 { 9. } else { 0.7 };
+        [r * bright, g * bright, b * bright, 1.]
+    }).collect();
+    let grade = json!({"bloom":0.4,"bloomThreshold":0.8,"sharpen":0.5,"grain":2.0,"vignette":0.3});
+    (data, media::Look::from_sample(&json!({"views":[{"weight":1,"camera":{"exposure":1.1,"grade":grade}}]})).unwrap())
+}
+#[test]
+fn a_picture_is_the_same_with_any_number_of_threads() {
+    // One row, less than a block of the glow, and sizes that no block divides.
+    for (w, h) in [(1, 1), (5, 3), (64, 1), (3, 70), (333, 187)] {
+        let (data, look) = shining(w, h);
+        let make = |threads| world::parallel::with_threads(threads, || media::display(w, h, &data, look, None).unwrap());
+        let alone = make(1);
+        for threads in [2, 3, 8, 16] {
+            assert!(make(threads) == alone, "{w}x{h} with {threads} threads");
+        }
+    }
+}
 #[test]
 fn settings_validate_structure_and_allow_high_end_mastering() {
     let seq = sequence();
