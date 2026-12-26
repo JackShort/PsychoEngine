@@ -1,0 +1,63 @@
+/// From the files of a project to the one that is played.
+namespace pe_project
+
+fn read_yard() -> Option<ProjectTexts> needs { std.sys.Fs } {
+    match move ProjectTexts.read("tests/fixtures/bell-yard") { .Ok(p) => .Some(move p), .Err(_) => .None }
+}
+
+fn issue_at(r: world.Reading, path: str) -> str {
+    for i in 0u64..r.issues.len() { if r.issues[i].path == path { return r.issues[i].message.clone() } }
+    ""
+}
+
+test "the bell and the floor stand where the file says" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = read_yard() else { assert false; return }
+        let r = game_project(p)
+        let at = ""
+        for i in 0u64..r.project.scene.entities.len() {
+            let e = r.project.scene.entities[i]
+            let t = e.transform.translation
+            if e.id == "bell" { assert t[0u64] == 0.0f32 && t[1u64] == 2.35f32 && t[2u64] == -3.0f32; at = "${at}bell " }
+            if e.id == "floor" { assert t[0u64] == 0.0f32 && t[1u64] == 0.1f32 && t[2u64] == 0.0f32; at = "${at}floor " }
+        }
+        assert at == "floor bell "
+        assert r.project.scene.entities.len() == 9u64
+        assert r.project.scripts.contains("game")
+        // What this version cannot read yet is said by `world`, and nothing here adds to it
+        assert issue_at(r, "game.rules") == "" && issue_at(r, "game.scene") == ""
+    }
+}
+
+test "the interface is one text with its code and its style" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = read_yard() else { assert false; return }
+        let r = game_project(p)
+        let ui = std.json.Value.parse(r.project.ui)?
+        assert p.files.get_view("ui/game.jsx") is .Some(code) && ui.get_view("jsx") is .Some(.Str { value }) && value == code.text
+        assert p.files.get_view("ui/game.css") is .Some(style) && ui.get_view("css") is .Some(.Str { value }) && value == style.text
+        assert ui.get_view("version") is .Some(.Number { .. })
+    }
+}
+
+test "a project without an interface has an empty one" {
+    provide { std.sys.SystemFs } {
+        let .Ok(p) = ProjectTexts.read("tests/fixtures/first-game") else { assert false; return }
+        assert game_project(p).project.ui == ""
+    }
+}
+
+test "an old script and a scene in other case are named" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = read_yard() else { assert false; return }
+        let .Some(scene) = p.files.remove("scenes/main.scene.json") else { assert false; return }
+        let .Some(script) = p.files.remove("scripts/game.venom") else { assert false; return }
+        let _ = p.files.insert("scenes/Main.scene.json", move scene)
+        let _ = p.files.insert("scripts/game.psy", move script)
+        let r = game_project(p)
+        let lines = ""
+        for i in 0u64..r.issues.len() { lines = "${lines}${r.issues[i].path}: ${r.issues[i].message}\n" }
+        assert lines.contains("game.rules: this version runs .venom scripts, and there is only 'scripts/game.psy'\n")
+        assert lines.contains("game.scene: the file is written 'scenes/Main.scene.json'\n")
+    }
+}
