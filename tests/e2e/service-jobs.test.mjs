@@ -121,3 +121,29 @@ test('a project that may not be passed on is not built, and the job says why',{t
     await fs.rm(project,{recursive:true,force:true,maxRetries:10,retryDelay:100})
   }
 })
+
+test('a build outlives a service that is killed right after it took it',{timeout:120_000},async()=>{
+  const project=await fs.mkdtemp(path.join(os.tmpdir(),'pe-jobs-'))
+  await fs.cp(path.join(ROOT,'tests/fixtures/first-game'),project,{recursive:true,filter:from=>path.basename(from)!=='.engine'})
+  let service=await serve(project)
+  try{
+    const {session}=await service.ask('session.open',{})
+    const job=await service.ask('build.create',{session,requestKey:'one'})
+    assert.ok(job.id,JSON.stringify(job))
+    const gone=new Promise(resolve=>service.child.once('exit',resolve))
+    service.child.kill('SIGKILL')
+    await gone
+    service=await serve(project)
+    // Whether the build had not begun, was running or had just ended: the caller sees the same.
+    const end=await service.ask('job.wait',{session,job:job.id,timeoutMs:60_000})
+    assert.equal(end.state,'succeeded',JSON.stringify(end))
+    assert.ok(end.attempts<=2)
+    assert.deepEqual(await folders(path.join(project,'.engine','builds')),[end.result.build])
+    // The same request again is still that job.
+    assert.equal((await service.ask('build.create',{session,requestKey:'one'})).id,job.id)
+    await service.end()
+  }finally{
+    if(service.child.exitCode===null)service.child.kill()
+    await fs.rm(project,{recursive:true,force:true,maxRetries:10,retryDelay:100})
+  }
+})
