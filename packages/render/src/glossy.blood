@@ -1,0 +1,121 @@
+/// Reflections of glossy surfaces at half the size of the picture. The lit pass notes the normal
+/// and roughness of every pixel that it leaves to this one. That looks for the reflection on the
+/// screen, sends a ray where the screen has no answer, shares hits between neighbours and adds the
+/// difference to the colour of what is solid, before skin and glass read it. Smoother surfaces,
+/// coats and glass keep a ray per pixel in the lit pass.
+///
+/// Port of `crates/render/src/glossy.rs`.
+namespace pe_render
+
+/// The shader of the pass, for the place where the lit pass keeps its notes.
+pub fn glossy_text(kept: Kept) -> str fails { ShaderError } {
+    let note = if kept == .NoteInSkin { NOTE_FROM_SKIN } else { NOTE_APART }
+    let light = if kept == .LightInSkin { LIGHT_FROM_SKIN } else { LIGHT_APART }
+    join_text([WGSL_SURFACE_NOTE, put_code(WGSL_GLOSSY, "/*NOTES*/", join_text([note, light]), 1u64)?])
+}
+
+priv const NOTE_FROM_SKIN: str = "@group(1) @binding(2) var surface_notes:texture_2d<f32>;\nfn noted(px:vec2i)->u32{return note_from_light(textureLoad(surface_notes,px,0));}"
+priv const NOTE_APART: str = "@group(1) @binding(2) var surface_notes:texture_2d<i32>;\nfn noted(px:vec2i)->u32{return bitcast<u32>(textureLoad(surface_notes,px,0).r);}"
+priv const LIGHT_FROM_SKIN: str = "@group(1) @binding(7) var separated:texture_2d<f32>;\nfn specular_at(px:vec2i)->Specular{return specular_from_light(textureLoad(separated,px,0));}"
+priv const LIGHT_APART: str = "@group(1) @binding(7) var separated:texture_2d<u32>;\nfn specular_at(px:vec2i)->Specular{\n    let s=unpack_indirect_gbuf(textureLoad(separated,px,0));\n    return Specular(s.env_spec,s.spec_weight);\n}"
+
+/// What the pass reads of the picture, all at the size that it is drawn in.
+pub struct GlossyInputs {
+    pub frame: pe_gpu_abi.Buffer
+    pub depth: pe_gpu_abi.ImageView
+    pub color: pe_gpu_abi.ImageView
+    pub motion: pe_gpu_abi.ImageView
+    pub notes: pe_gpu_abi.ImageView
+    pub separated: pe_gpu_abi.ImageView
+    /// Between texels, up to the edge
+    pub between: pe_gpu_abi.Sampler
+}
+
+/// The programs. What they are made of does not hang on the size of the picture.
+pub struct GlossyPrograms {
+    trace: pe_gpu_abi.ComputePipeline
+    share: pe_gpu_abi.ComputePipeline
+    settle: pe_gpu_abi.ComputePipeline
+    apply: pe_gpu_abi.RenderPipeline
+}
+
+pub fn GlossyPrograms.new(mut d: pe_gpu_abi.GpuDevice, kept: Kept) -> GlossyPrograms fails { ShaderError, pe_gpu_abi.AbiError } {
+    let module = d.create_shader_module("glossy reflections", linked_text(glossy_text(kept)?, TextOptions { lighting: true })?)?
+    let sum = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE }
+    GlossyPrograms {
+        trace: d.create_compute_pipeline(0u32, module, "glossy_trace", false)?
+        share: d.create_compute_pipeline(0u32, module, "glossy_filter", false)?
+        settle: d.create_compute_pipeline(0u32, module, "glossy_settle", false)?
+        // It adds to the colour and leaves the share of light from all around alone.
+        apply: d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "glossy_apply", vertex: module, vertex_entry: "glossy_screen", fragment: .Some(module), fragment_entry: "glossy_apply",
+            targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT, write: pe_gpu_abi.WRITE_COLOR, blend: .Some(pe_gpu_abi.Blend { color: sum, alpha: sum }) }]
+        })?
+    }
+}
+
+pub struct Glossy {
+    size: [u32; 2]
+    /// What hits are lit with, and the frame
+    scene: pe_gpu_abi.BindGroup
+    trace: pe_gpu_abi.BindGroup
+    share: [pe_gpu_abi.BindGroup; 2]
+    settle: [pe_gpu_abi.BindGroup; 3]
+    apply: [pe_gpu_abi.BindGroup; 3]
+}
+
+/// `scene` lists what the trace lights its hits with, the frame included.
+pub fn Glossy.new(mut k: Keeper, p: GlossyPrograms, width: u32, height: u32, of: GlossyInputs, scene: [pe_gpu_abi.BindGroupEntry]) -> Glossy fails { KeepError, pe_gpu_abi.AbiError } {
+    let size = [std.num.max((width + 1u32) / 2u32, 1u32), std.num.max((height + 1u32) / 2u32, 1u32)]
+    let half = pe_gpu_abi.ImageDesc { width: size[0u64], height: size[1u64], format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE }
+    let (_, hits) = k.seen(.Rest, "glossy hits", half, pe_gpu_abi.VIEW_2D)?
+    let (_, rays) = k.seen(.Rest, "glossy rays", half, pe_gpu_abi.VIEW_2D)?
+    let (_, shared) = k.seen(.Rest, "glossy shared hits", half, pe_gpu_abi.VIEW_2D)?
+    // What this picture and the last one put on the surfaces
+    let (_, a) = k.seen(.Rest, "glossy reflections A", half, pe_gpu_abi.VIEW_2D)?
+    let (_, b) = k.seen(.Rest, "glossy reflections B", half, pe_gpu_abi.VIEW_2D)?
+    let settled = [a, b]
+    let (cs, rs) = (pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO)
+    let turns = Vec.new<pe_gpu_abi.BindGroup>()
+    for i in 0u64..2u64 {
+        turns.push(k.dev.create_bind_group(p.settle.id, cs, 1u32, [
+            view(0u32, of.depth), view(2u32, of.notes), view(3u32, settled[i]), view(5u32, shared), view(6u32, rays),
+            view(8u32, of.motion), view(9u32, settled[1u64 - i]), sampler(10u32, of.between),
+        ])?)
+        turns.push(k.dev.create_bind_group(p.apply.id, rs, 1u32, [view(0u32, of.depth), view(2u32, of.notes), view(5u32, settled[i]), view(7u32, of.separated)])?)
+    }
+    Glossy {
+        size
+        scene: k.dev.create_bind_group(p.trace.id, cs, 0u32, scene)?
+        trace: k.dev.create_bind_group(p.trace.id, cs, 1u32, [
+            view(0u32, of.depth), view(1u32, of.color), view(2u32, of.notes), view(3u32, hits), view(4u32, rays), view(7u32, of.separated),
+        ])?
+        share: [
+            k.dev.create_bind_group(p.share.id, cs, 0u32, [whole(0u32, of.frame)])?
+            k.dev.create_bind_group(p.share.id, cs, 1u32, [view(0u32, of.depth), view(2u32, of.notes), view(3u32, shared), view(5u32, hits), view(6u32, rays)])?
+        ]
+        settle: [k.dev.create_bind_group(p.settle.id, cs, 0u32, [whole(0u32, of.frame)])?, turns[0u64], turns[2u64]]
+        apply: [k.dev.create_bind_group(p.apply.id, rs, 0u32, [whole(0u32, of.frame)])?, turns[1u64], turns[3u64]]
+    }
+}
+
+/// `turn` changes between 0 and 1 from picture to picture.
+pub fn Glossy.record(g: Glossy, mut e: pe_gpu_abi.CommandEncoder, p: GlossyPrograms, turn: u64, color: pe_gpu_abi.ImageView) {
+    let (x, y) = ((g.size[0u64] + 7u32) / 8u32, (g.size[1u64] + 7u32) / 8u32)
+    e.begin_compute_pass("glossy reflections")
+    let steps = [(p.trace, g.scene, g.trace), (p.share, g.share[0u64], g.share[1u64]), (p.settle, g.settle[0u64], g.settle[1u64 + turn])]
+    for i in 0u64..3u64 {
+        let (program, first, second) = steps[i]
+        e.set_compute_pipeline(program)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, first, [])
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, second, [])
+        e.dispatch_workgroups(x, y, 1u32)
+    }
+    e.end_compute_pass()
+    e.begin_wide_pass("glossy reflections over the opaque scene", [pe_gpu_abi.PassColor { view: color.id, load: pe_gpu_abi.LOAD_KEEP }], .None, pe_gpu_abi.PassExtra {})
+    e.set_render_pipeline(p.apply)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g.apply[0u64], [])
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, g.apply[1u64 + turn], [])
+    e.draw(3u32, 1u32, 0u32, 0u32)
+    e.end_render_pass()
+}

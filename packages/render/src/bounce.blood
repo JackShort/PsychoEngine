@@ -1,0 +1,89 @@
+/// The card's side of bounced light: the records of every probe, the boxes and triangles that their
+/// rays meet, and the cube maps of the reflection volumes. One program sends the rays of a frame,
+/// for probes and volumes alike.
+///
+/// Port of the passes of `Transport` in `crates/render/src/lighting.rs`.
+namespace pe_render
+
+/// Threads that share the rays of one probe in `update_probes`
+pub const PROBE_LANES: u32 = 16u32
+/// Of one record, see `Probe` in light.wgsl
+pub const PROBE_BYTES: u64 = 64u64
+/// Rows of 48 bytes before those of traced triangles, for boxes and what stands askew in them
+pub const BOX_ROWS: u64 = 196608u64
+
+pub struct Bounce {
+    /// What the frame reads
+    pub probes: pe_gpu_abi.Buffer
+    /// What the update writes. It is copied over the first once it is done.
+    next: pe_gpu_abi.Buffer
+    pub count: u32
+    /// Boxes, then traced triangles
+    pub rows: pe_gpu_abi.Buffer
+    /// The probes of a frame's update
+    list: pe_gpu_abi.Buffer
+    /// The cube maps, as surfaces read them and as rays write them
+    pub volumes: pe_gpu_abi.ImageView
+    volumes_out: pe_gpu_abi.ImageView
+    update: pe_gpu_abi.ComputePipeline
+    carry: pe_gpu_abi.ComputePipeline
+    carry_group: pe_gpu_abi.BindGroup
+    moved: pe_gpu_abi.Buffer
+}
+
+/// `count` probes, `side` and `layers` of the cube maps, and the rows of traced triangles in words.
+pub fn Bounce.new(mut k: Keeper, count: u32, side: u32, layers: u32, traced: [u8]) -> Bounce fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let kept = gpu.BUF_STORAGE | gpu.BUF_COPY_DST
+    let size = count.to_u64() * PROBE_BYTES
+    let probes = k.buffer(.Rest, "irradiance", size, kept | gpu.BUF_COPY_SRC)?
+    let next = k.buffer(.Rest, "updated irradiance", size, kept | gpu.BUF_COPY_SRC)?
+    let rows = k.buffer(.Rest, "occluder hierarchy and traced geometry", BOX_ROWS * 48u64 + traced.len(), kept)?
+    if traced.len() > 0u64 { k.dev.queue_write_buffer(rows, (BOX_ROWS * 48u64).to_u32(), traced)? }
+    let (image, volumes) = k.seen(.Rest, "local radiance", pe_gpu_abi.ImageDesc {
+        width: side, height: side, layers: layers, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE
+    }, pe_gpu_abi.VIEW_CUBE_ARRAY)?
+    let moved = k.buffer(.Rest, "moved origin", 16u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+    let carry_code = k.dev.create_shader_module("moved origin", WGSL_PROBE_CARRY)?
+    let carry = k.dev.create_compute_pipeline(0u32, carry_code, "carry_probes", false)?
+    let code = k.dev.create_shader_module("probe traversal", linked_text(WGSL_PROBES, TextOptions { lighting: true })?)?
+    Bounce {
+        probes, next, count, rows, volumes, carry, moved
+        list: k.buffer(.Rest, "probes to update", count.to_u64() * 4u64, kept)?
+        volumes_out: k.dev.create_image_view(image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
+        update: k.dev.create_compute_pipeline(0u32, code, "update_probes", false)?
+        carry_group: k.dev.create_bind_group(carry.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(0u32, probes), whole(1u32, next), whole(2u32, moved)])?
+    }
+}
+
+/// `scene` holds what the rays are lit with: the frame, lamps and shadow maps.
+pub fn Bounce.group(b: Bounce, mut d: pe_gpu_abi.GpuDevice, scene: [pe_gpu_abi.BindGroupEntry]) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
+    let entries = [scene[i] for i in 0u64..scene.len()]
+    entries.push(whole(6u32, b.probes))
+    entries.push(whole(7u32, b.next))
+    entries.push(whole(10u32, b.list))
+    entries.push(whole(13u32, b.rows))
+    entries.push(view(32u32, b.volumes_out))
+    d.create_bind_group(b.update.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries.view_of())?
+}
+
+/// The probes whose turn it is, as `probe_grid.blood` lists them.
+pub fn Bounce.ask(b: Bounce, mut d: pe_gpu_abi.GpuDevice, list: [u32]) fails { pe_gpu_abi.AbiError } {
+    if list.len() == 0u64 { return }
+    let bytes = Vec.with_capacity<u8>(list.len() * 4u64)
+    for i in 0u64..list.len() { push_word(mut bytes, list[i]) }
+    d.queue_write_buffer(b.list, 0u32, bytes.view_of())?
+}
+
+/// Moves the records along with the origin of a streamed world, before the update reads them.
+pub fn Bounce.shift(b: Bounce, mut d: pe_gpu_abi.GpuDevice, mut e: pe_gpu_abi.CommandEncoder, by: pe_math.Vec3) fails { pe_gpu_abi.AbiError } {
+    let bytes = Vec.with_capacity<u8>(16u64)
+    for v in [by.x, by.y, by.z, 0.0f32] { push_word(mut bytes, std.f32.to_bits(v)) }
+    d.queue_write_buffer(b.moved, 0u32, bytes.view_of())?
+    run_over(mut e, "moved origin", b.carry, b.carry_group, (b.count + 63u32) / 64u32, 1u32)
+}
+
+/// Sends the rays of `probes` entries of the list and of `texels` of the reflection volumes.
+pub fn Bounce.record(b: Bounce, mut e: pe_gpu_abi.CommandEncoder, group: pe_gpu_abi.BindGroup, probes: u32, texels: u32) {
+    run_over(mut e, "multi-bounce DDGI", b.update, group, (probes * PROBE_LANES + texels + 63u32) / 64u32, 1u32)
+    if probes > 0u32 { e.copy_buffer_to_buffer(b.next, 0u32, b.probes, 0u32, b.count * PROBE_BYTES.to_u32()) }
+}

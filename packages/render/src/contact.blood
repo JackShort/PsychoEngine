@@ -1,0 +1,53 @@
+/// How much sky and sun the surfaces close by take from each other: ambient occlusion, and the
+/// shadows of small gaps that the maps of the sun are too coarse for. Worked out at half the size
+/// of the picture and smoothed along its depth.
+///
+/// Port of `contact_half` and `contact_filter` in `crates/render/src/render.rs`.
+namespace pe_render
+
+pub struct Contact {
+    /// What the picture is put together with
+    pub seen: pe_gpu_abi.ImageView
+    first: pe_gpu_abi.Image
+    last: pe_gpu_abi.Image
+    trace: pe_gpu_abi.ComputePipeline
+    smooth: pe_gpu_abi.ComputePipeline
+    trace_group: pe_gpu_abi.BindGroup
+    smooth_group: pe_gpu_abi.BindGroup
+}
+
+/// `reads` are the entries 0, 2, 3, 8 and 34 of `contact_half`: the frame, motion, depth, the
+/// nearest maps of the sun and the sampler that compares with them.
+pub fn Contact.new(mut k: Keeper, screen: pe_gpu_abi.ShaderModule, width: u32, height: u32, reads: [pe_gpu_abi.BindGroupEntry]) -> Contact fails { KeepError, pe_gpu_abi.AbiError } {
+    let half = pe_gpu_abi.ImageDesc {
+        width: std.num.max((width + 1u32) / 2u32, 1u32), height: std.num.max((height + 1u32) / 2u32, 1u32)
+        format: pe_gpu_abi.FMT_R32UINT, usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE
+    }
+    let (first, between) = k.seen(.Rest, "contact trace", half, pe_gpu_abi.VIEW_2D)?
+    let (last, seen) = k.seen(.Rest, "contact", half, pe_gpu_abi.VIEW_2D)?
+    let trace = k.dev.create_compute_pipeline(0u32, screen, "contact_half", false)?
+    let smooth = k.dev.create_compute_pipeline(0u32, screen, "contact_filter", false)?
+    let entries: Vec<pe_gpu_abi.BindGroupEntry> = []
+    for i in 0u64..reads.len() { entries.push(reads[i]) }
+    entries.push(view(9u32, between))
+    Contact {
+        seen, first, last, trace, smooth
+        trace_group: k.dev.create_bind_group(trace.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries.view_of())?
+        smooth_group: k.dev.create_bind_group(smooth.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [view(7u32, between), view(9u32, seen)])?
+    }
+}
+
+/// Once the depth of all that is solid is there, and before the picture is put together.
+pub fn Contact.record(c: Contact, mut e: pe_gpu_abi.CommandEncoder) {
+    let (x, y) = ((c.last.width + 7u32) / 8u32, (c.last.height + 7u32) / 8u32)
+    run_over(mut e, "contact shadow and ambient occlusion", c.trace, c.trace_group, x, y)
+    run_over(mut e, "occlusion filter", c.smooth, c.smooth_group, x, y)
+}
+
+priv fn run_over(mut e: pe_gpu_abi.CommandEncoder, name: str, pipeline: pe_gpu_abi.ComputePipeline, group: pe_gpu_abi.BindGroup, x: u32, y: u32) {
+    e.begin_compute_pass(name)
+    e.set_compute_pipeline(pipeline)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, [])
+    if x > 0u32 && y > 0u32 { e.dispatch_workgroups(x, y, 1u32) }
+    e.end_compute_pass()
+}

@@ -112,6 +112,34 @@ pub fn forward_text(of: ForwardText) -> str fails { ShaderError } {
     text
 }
 
+/// The shader with vertices that the card moves itself, for cloth and hair.
+pub fn link_streamed(source: str) -> str fails { ShaderError } {
+    let text = put_code(source, "/*OE_STREAM_FUNCTIONS*/", WGSL_DEFORMATION, 1u64)?
+    text = put_code(text, "/*OE_STREAM_MORPH*/", STREAM_MORPH, 3u64)?
+    text = put_code(text, "/*OE_STREAM_VISUAL*/", STREAM_VISUAL, 1u64)?
+    text = put_code(text, "/*OE_STREAM_DEPTH*/", STREAM_DEPTH, 1u64)?
+    put_code(text, "/*OE_STREAM_CASTER*/", STREAM_CASTER, 1u64)?
+}
+
+/// The shader with the read of baked light on solid models. Only the programs that start at
+/// `visual_lit` have what it reads.
+pub fn link_baked(source: str) -> str fails { ShaderError } {
+    let entry = |name: str, more: str| "@vertex fn ${name}(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{var o=visual_vertex(inst,corner);${more}return o;}\n"
+    let stages = "${entry("visual", "")}${entry("visual_lit", "baked_vertex(&o,inst,model_vertex_number(corner));")}fn visual_vertex(inst:u32,corner:u32)->Varying{"
+    let text = put_code(source, "@vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{", stages, 1u64)?
+    text = put_code(text, "/*OE_BAKED_DECL*/", WGSL_BAKED, 1u64)?
+    // All places between the stages are taken, so where a vertex lies in the atlas travels beside
+    // the one that holds a single number.
+    text = put_code(text, "@location(12) blend_v:f32,", "@location(12) blend_light:vec3f,", 1u64)?
+    text = put_code(text, ".blend_v", ".blend_light.x", count_marks(text, ".blend_v"))?
+    text = put_code(text, "/*OE_BAKED_READ*/", "baked_read(v);", 5u64)?
+    text = put_code(text, "/*OE_BAKED_MIRROR*/", "if textureNumLevels(local_radiance)>1u{return baked_mirror(index,ray,r);}", 1u64)?
+    text = put_code(text, "/*OE_BAKED_BOUNCE*/", "else if baked_here{\n           bounce=baked_towards(diffuse_n);\n           toward=baked_towards(gather_n);\n       }", 1u64)?
+    text = put_code(text, "/*OE_BAKED_ALONE*/", "&&!baked_here", 1u64)?
+    // It knows its corners already, so no pass over the screen darkens them again.
+    put_code(text, "/*OE_BAKED_SHARE*/", "*select(1.,0.,baked_here)", 2u64)?
+}
+
 /// The shader of the whole picture: fog, bloom, anti-aliasing and what leaves for the screen.
 pub fn screen_text() -> str { join_text([native_local(), WGSL_AIR, WGSL_SCREEN]) }
 
@@ -139,3 +167,26 @@ priv const PICTURE_SAMPLE: str = r#"else if glow_slot<RTT_END{
                 picture_change=select(0.,picture.a,(f.rtt.y&(65536u<<rtt_idx))!=0u);
             }
         }"#
+
+priv const STREAM_MORPH: str = r#"
+            if (refs&0x80000000u)!=0u {row=model_deltas[oe_stream_head(refs)+3u]>>8u;}"#
+
+priv const STREAM_VISUAL: str = r#"
+            if (instance.refs.w&0x80000000u)!=0u {
+                let h=oe_stream_head(instance.refs.w);
+                o.p=oe_stream_pos(h,index,o.p,false);
+                o.pos=f.clip*vec4f(o.p,1.);
+                o.old=f.previous*vec4f(oe_stream_pos(h,index,(old*vec4f(shape.previous,1.)).xyz,true),1.);
+                o.n=oe_stream_normal(h,index,o.n);
+            }"#
+
+priv const STREAM_DEPTH: str = r#"
+            if (instance.refs.w&0x80000000u)!=0u {
+                p=oe_stream_pos(oe_stream_head(instance.refs.w),index,p,false);
+            }"#
+
+priv const STREAM_CASTER: str = r#"
+            if (instance.refs.w&0x80000000u)!=0u {
+                let p=oe_stream_pos(oe_stream_head(instance.refs.w),index,(m*vec4f(point,1.)).xyz,false);
+                projected=light*vec4f(p,1.);
+            }"#

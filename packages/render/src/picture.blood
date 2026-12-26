@@ -66,7 +66,6 @@ priv struct Blank {
     cubes: pe_gpu_abi.ImageView
     volume: pe_gpu_abi.ImageView
     numbers: pe_gpu_abi.ImageView
-    contact: pe_gpu_abi.ImageView
 }
 
 priv fn Blank.new(mut k: Keeper) -> Blank fails { KeepError, pe_gpu_abi.AbiError } {
@@ -76,9 +75,6 @@ priv fn Blank.new(mut k: Keeper) -> Blank fails { KeepError, pe_gpu_abi.AbiError
     let (_, cubes) = k.seen(.Rest, "blank cubes", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, layers: 6u32, format: HDR, usage: SEEN }, pe_gpu_abi.VIEW_CUBE_ARRAY)?
     let (_, volume) = k.seen(.Rest, "blank volume", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: HDR, usage: SEEN, dimension: pe_gpu_abi.TEX_3D }, pe_gpu_abi.VIEW_3D)?
     let (_, numbers) = k.seen(.Rest, "blank numbers", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA16UINT, usage: SEEN }, pe_gpu_abi.VIEW_2D)?
-    // The share of the sun that small gaps let through, of which 65535 is all.
-    let (lit, contact) = k.seen(.Rest, "blank contact", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_R32UINT, usage: SEEN | gpu.TEX_COPY_DST }, pe_gpu_abi.VIEW_2D)?
-    k.dev.write_image(lit, 0u32, [0u32, 0u32, 0u32], [1u32, 1u32, 1u32], 4u32, 1u32, [255u8, 255u8, 0u8, 0u8])?
     Blank {
         probes: k.buffer(.Rest, "blank probes", 64u64, gpu.BUF_STORAGE)?
         nodes: k.buffer(.Rest, "blank nodes", 48u64, gpu.BUF_STORAGE)?
@@ -87,7 +83,6 @@ priv fn Blank.new(mut k: Keeper) -> Blank fails { KeepError, pe_gpu_abi.AbiError
         cubes: cubes
         volume: volume
         numbers: numbers
-        contact: contact
     }
 }
 
@@ -363,7 +358,7 @@ priv fn look_from_lamps(mut k: Keeper, mut lamps: LampLight, mut f: FrameBlock, 
     lamps.enter(mut f)
     let compact = p.tier.is_compact()
     let soft = if compact { 0u32 } else { SHADE_LOCAL_SOFT }
-    f.words(OFF_FRAME_SHADING, [SHADE_LIGHT_CLUSTERS | SHADE_AREA_LIGHTS | SHADE_LOCAL_MAPS | SHADE_LIGHT_PROFILES | SHADE_MATERIAL_DEPTH | soft, 0u32, 0u32, if compact { 192u32 } else { 256u32 }])
+    f.words(OFF_FRAME_SHADING, [SHADE_AMBIENT_OCCLUSION | SHADE_LIGHT_CLUSTERS | SHADE_AREA_LIGHTS | SHADE_LOCAL_MAPS | SHADE_LIGHT_PROFILES | SHADE_MATERIAL_DEPTH | soft, 0u32, 0u32, if compact { 192u32 } else { 256u32 }])
     // Everything stands still and is drawn into every map, so the plan need not know what it is.
     lamps.shadows.plan.plan(rows.view_of(), lamp_camera(p.lens, p.lens.sight()), [], [], LampFrame { hold: false })
     lamps.shadows.prepare(mut k, mut f, lamps.cells)?
@@ -420,10 +415,13 @@ pub fn draw_picture(mut k: Keeper, p: Picture) fails { TextureError, KeepError, 
 
     let casters = ShadowCast.new(mut k, forward, light, uniform, crowd, [sampler(9u32, samplers.tile), view(10u32, wear.color), whole(12u32, wear.table)])?
 
+    let contact = Contact.new(mut k, screen, p.lens.width, p.lens.height, [
+        whole(0u32, uniform), view(2u32, canvas.motion), view(3u32, canvas.depth), view(8u32, light.sun.pair), sampler(34u32, samplers.nearer),
+    ])?
     let compose = covering(mut k.dev, screen, "compose_lit", HDR)?
     let compose_group = k.dev.create_bind_group(compose.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
         whole(0u32, uniform), view(1u32, canvas.color), view(2u32, canvas.motion), view(3u32, canvas.depth), sampler(4u32, samplers.smooth),
-        view(7u32, blank.contact), view(8u32, light.sun.pair), whole(26u32, blank.probes), view(22u32, light.sky), sampler(23u32, samplers.tile),
+        view(7u32, contact.seen), view(8u32, light.sun.pair), whole(26u32, blank.probes), view(22u32, light.sky), sampler(23u32, samplers.tile),
         whole(28u32, light.lamps.rows), whole(29u32, light.lamps.cells), whole(13u32, blank.nodes), view(31u32, blank.volume), view(33u32, light.lamps.shadows.atlas),
         whole(44u32, light.lamps.shadows.book), view(45u32, light.lamps.shadows.profiles), whole(46u32, light.lamps.shadows.tables), view(47u32, blank.flat),
         view(48u32, blank.flat), view(49u32, blank.flat), sampler(34u32, samplers.nearer),
@@ -453,6 +451,7 @@ pub fn draw_picture(mut k: Keeper, p: Picture) fails { TextureError, KeepError, 
     e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, sky_group, [])
     e.draw(3u32, 1u32, 0u32, 0u32)
     e.end_render_pass()
+    contact.record(mut e)
     cover(mut e, "compose", compose, [compose_group, compose_more], canvas.composed)
     cover(mut e, "spatial resolve", resolve, [resolve_group], canvas.resolved)
     cover(mut e, "present", present, [present_group], canvas.shown)

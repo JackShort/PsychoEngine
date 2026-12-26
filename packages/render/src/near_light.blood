@@ -1,0 +1,61 @@
+/// Light that surfaces close by send each other, read from the picture itself: rays through its
+/// depth find what the last picture showed there. Worked out at half the size and smoothed along
+/// the depth. The probes are too far apart for it.
+///
+/// Port of `ssgi_half` and `ssgi_filter` in `crates/render/src/render.rs`.
+namespace pe_render
+
+pub struct NearLight {
+    /// What the picture is put together with: light, and the share of the directions it is from
+    pub seen: pe_gpu_abi.ImageView
+    size: [u32; 2]
+    trace: pe_gpu_abi.ComputePipeline
+    smooth: pe_gpu_abi.ComputePipeline
+    /// For each of the two pictures that take turns
+    trace_groups: [pe_gpu_abi.BindGroup; 2]
+    smooth_group: pe_gpu_abi.BindGroup
+}
+
+/// What the passes read of a picture, all at the size that it is drawn in.
+pub struct NearLightInputs {
+    pub frame: pe_gpu_abi.Buffer
+    pub color: pe_gpu_abi.ImageView
+    pub motion: pe_gpu_abi.ImageView
+    pub depth: pe_gpu_abi.ImageView
+    /// Bounced and reflected light apart from the rest, see `Signals.indirect`
+    pub indirect: pe_gpu_abi.ImageView
+    /// The finished pictures that take turns
+    pub history: [pe_gpu_abi.ImageView; 2]
+    /// Between texels, up to the edge
+    pub between: pe_gpu_abi.Sampler
+}
+
+pub fn NearLight.new(mut k: Keeper, screen: pe_gpu_abi.ShaderModule, width: u32, height: u32, of: NearLightInputs) -> NearLight fails { KeepError, pe_gpu_abi.AbiError } {
+    let size = [std.num.max((width + 1u32) / 2u32, 1u32), std.num.max((height + 1u32) / 2u32, 1u32)]
+    let half = pe_gpu_abi.ImageDesc { width: size[0u64], height: size[1u64], format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE }
+    let (_, first) = k.seen(.Rest, "ssgi trace", half, pe_gpu_abi.VIEW_2D)?
+    let (_, seen) = k.seen(.Rest, "ssgi", half, pe_gpu_abi.VIEW_2D)?
+    let trace = k.dev.create_compute_pipeline(0u32, screen, "ssgi_half", false)?
+    let smooth = k.dev.create_compute_pipeline(0u32, screen, "ssgi_filter", false)?
+    let groups = Vec.new<pe_gpu_abi.BindGroup>()
+    for i in 0u64..2u64 {
+        groups.push(k.dev.create_bind_group(trace.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, of.frame), view(1u32, of.color), view(2u32, of.motion), view(3u32, of.depth), sampler(4u32, of.between),
+            view(5u32, of.history[1u64 - i]), view(50u32, seen), view(51u32, first), view(52u32, of.indirect),
+        ])?)
+    }
+    NearLight {
+        seen, size, trace, smooth
+        trace_groups: [groups[0u64], groups[1u64]]
+        smooth_group: k.dev.create_bind_group(smooth.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, of.frame), view(3u32, of.depth), view(50u32, first), view(51u32, seen),
+        ])?
+    }
+}
+
+/// `turn` is the half of the history that this picture is written to.
+pub fn NearLight.record(n: NearLight, mut e: pe_gpu_abi.CommandEncoder, turn: u64) {
+    let (x, y) = ((n.size[0u64] + 7u32) / 8u32, (n.size[1u64] + 7u32) / 8u32)
+    run_over(mut e, "screen-space near-field GI", n.trace, n.trace_groups[turn], x, y)
+    run_over(mut e, "SSGI bilateral filter", n.smooth, n.smooth_group, x, y)
+}

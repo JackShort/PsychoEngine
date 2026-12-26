@@ -1,0 +1,166 @@
+/// The targets that the lit pass writes beside colour and motion, and the code that fills them.
+///
+/// Port of `Demand` in `crates/render/src/opaque.rs`.
+namespace pe_render
+
+/// Where the lit pass keeps what the pass for glossy reflections needs of a pixel: a note of its
+/// normal and roughness, and the reflected light apart from the rest. A sample has no room for both
+/// and light on skin, but no pixel of skin is ever noted.
+@derive(Copy, Eq, Show)
+pub enum Kept {
+    /// A target for each
+    Apart
+    /// The note in the light on skin
+    NoteInSkin
+    /// The reflected light in the light on skin, for worlds whose tile requests take its place
+    LightInSkin
+}
+
+@derive(Copy, Eq, Show)
+pub struct Signals {
+    pub normals: bool = false
+    pub ids: bool = false
+    pub material_ids: bool = false
+    /// Cloth and hair that the card moves. They need no target.
+    pub presentation_sim: bool = false
+    /// Diffuse light on skin, kept apart for the filter that spreads it
+    pub scatter: bool = false
+    /// The tile of a streamed material that each pixel needs. The lit shader then also reads the
+    /// cache of tiles.
+    pub feedback: bool = false
+    /// Reflected and bounced light apart from the rest, for reflections and near bounces that the
+    /// screen itself shows
+    pub indirect: bool = false
+    /// Normal and roughness of the pixels that leave their reflection to a pass of their own
+    pub glossy: bool = false
+    /// Light that a bake left on parts that stand still. It needs no target.
+    pub baked: bool = false
+}
+
+/// A card without raised limits gives one sample this many bytes over all its targets.
+pub const SAMPLE_BYTES: u32 = 32u32
+
+priv fn yes(b: bool) -> u32 { if b { 1u32 } else { 0u32 } }
+
+/// Colour, motion and the first three. A normal counts as eight bytes.
+priv fn Signals.bytes(s: Signals) -> u32 { 16u32 + 8u32 * yes(s.normals) + 4u32 * (yes(s.ids) + yes(s.material_ids)) }
+
+/// Adds light on skin for a world that holds any, if it fits. Skin otherwise scatters on the
+/// surface alone, as it does far away.
+pub fn Signals.with_skin(s: Signals, held: bool) -> Signals {
+    let out = s
+    out.scatter = held && s.bytes() + 4u32 * yes(s.feedback) + 8u32 <= SAMPLE_BYTES
+    out
+}
+
+pub fn Signals.with_feedback(s: Signals, held: bool) -> Signals {
+    let out = s
+    out.feedback = held && s.bytes() + 8u32 * yes(s.scatter) + 4u32 <= SAMPLE_BYTES
+    out
+}
+
+pub fn Signals.with_indirect(s: Signals, held: bool) -> Signals {
+    let out = s
+    out.indirect = held && s.bytes() + 8u32 * yes(s.scatter) + 4u32 * yes(s.feedback) + 8u32 <= SAMPLE_BYTES
+    out
+}
+
+/// Comes last, so that the notes push nothing else out.
+pub fn Signals.with_glossy(s: Signals, held: bool) -> Signals {
+    let taken = s.bytes() + 8u32 * (yes(s.scatter) + yes(s.indirect)) + 4u32 * yes(s.feedback)
+    let out = s
+    out.glossy = held && ((s.indirect && s.scatter) || ((s.indirect || s.scatter) && taken + 4u32 <= SAMPLE_BYTES))
+    out
+}
+
+/// Where the pass for glossy reflections finds its notes and the light that it replaces.
+pub fn Signals.kept(s: Signals) -> Option<Kept> {
+    if !s.glossy { return .None }
+    if !s.scatter { return .Some(.Apart) }
+    if s.indirect { .Some(.NoteInSkin) } else { .Some(.LightInSkin) }
+}
+
+/// Whether the notes have a target of their own.
+pub fn Signals.notes_apart(s: Signals) -> bool { s.glossy && !(s.scatter && s.indirect) }
+
+/// The vertex stage of solid models, which also says where their baked light lies.
+pub fn Signals.lit_vertex(s: Signals) -> str { if s.baked { "visual_lit" } else { "visual" } }
+
+/// The format of each target, in the order normals, ids, material ids, tile requests, light on
+/// skin, glossy notes, indirect light.
+pub fn Signals.formats(s: Signals) -> Vec<u32> {
+    let out: Vec<u32> = [pe_gpu_abi.FMT_RGBA16FLOAT, pe_gpu_abi.FMT_RGBA16FLOAT]
+    if s.normals { out.push(pe_gpu_abi.FMT_RGBA8UNORM) }
+    if s.ids { out.push(pe_gpu_abi.FMT_R32UINT) }
+    if s.material_ids { out.push(pe_gpu_abi.FMT_R32UINT) }
+    if s.feedback { out.push(pe_gpu_abi.FMT_R32UINT) }
+    if s.scatter { out.push(pe_gpu_abi.FMT_RGBA16FLOAT) }
+    if s.notes_apart() { out.push(pe_gpu_abi.FMT_R32SINT) }
+    if s.indirect { out.push(pe_gpu_abi.FMT_RGBA16UINT) }
+    out
+}
+
+/// Which pixels leave their reflection to the pass for it. The frame gives the roughness where
+/// that starts, or zero for a picture without the pass. Up to half as much again, blocks of two by
+/// two pixels change over at random, so that a roughness map shows no edge between the two.
+/// Coats, brushed metal, fibres, skin, glass and see-through pieces keep their rays.
+priv const GLOSSY_HELD: str = "if f.occlusion_range.w>0.&&spec_rough>=f.occlusion_range.w*(1.25+.5*note_noise(floor(s.pos_xy*.5)))&&spec_rough<f.mesh_reach.z\n        &&!(over||has_coat||hair||flesh||canopy||(deep&&lobe_axis.w>0.)||layer.family==2u||s.detail_iris>0.)\n        &&max(split.x,max(split.y,split.z))>MESH_SHARE.x{glossy_note=note_surface(n,spec_rough);}"
+priv const DITHER: str = "let u=note_noise(s.pos_xy);ambient_spec=note_light(ambient_spec,u);spec_weight=note_weight(spec_weight,-u);"
+priv const LIGHT_IN_SKIN: str = "if glossy_note!=0u{\n           scatter=specular_in_light(Specular(ambient_spec*through,note_weight(spec_weight*through,note_noise(s.pos_xy))));}"
+
+/// The code for one target: its place among the outputs, what fills it, and how the pass that works
+/// out noted triangles hands it on.
+priv struct SignalText {
+    fields: std.bytes.Bytes
+    handed: std.bytes.Bytes
+    at: u32
+}
+
+priv fn SignalText.add(mut t: SignalText, name: str, kind: str, handed: str) {
+    t.fields.push_str("@location(${t.at}) ${name}:${kind},")
+    if handed.len > 0u64 { t.handed.push_str("out.${name}=${handed};") }
+    t.at += 1u32
+}
+
+/// The shader that lights surfaces, with the code for these targets.
+pub fn Signals.link(s: Signals, source: str) -> str fails { ShaderError } {
+    let text = source.clone()
+    if s.presentation_sim { text = link_streamed(text)? }
+    if s.baked { text = link_baked(text)? }
+    let out = SignalText { fields: std.bytes.Bytes.new(), handed: std.bytes.Bytes.new(), at: 2u32 }
+    let tags = std.bytes.Bytes.new()
+    if s.normals { out.add("sceneNormal", "vec4f", "shaded.sceneNormal") }
+    if s.ids {
+        out.add("objectTag", "u32", "shaded.objectTag")
+        tags.push_str("o.objectTag=u32(v.data.x);")
+    }
+    if s.material_ids {
+        out.add("materialId", "u32", "shaded.materialId")
+        tags.push_str("o.materialId=v.props.z+1u;")
+    }
+    if s.feedback {
+        out.add("tileRequest", "u32", "virtual_request_grad(v,dx,dy,ds,dt)")
+        tags.push_str("o.tileRequest=virtual_request(v);")
+    }
+    if s.scatter { out.add("scatter", "vec4f", "shaded.scatter") }
+    let packed: str = ""
+    if s.glossy {
+        if s.notes_apart() { out.add("glossyNote", "i32", "shaded.glossyNote") }
+        packed = match s.kept() ?? .Apart {
+            .NoteInSkin => "if glossy_note!=0u{${DITHER}scatter=note_in_light(glossy_note);}"
+            .LightInSkin => LIGHT_IN_SKIN.clone()
+            .Apart => "if glossy_note!=0u{${DITHER}}"
+        }
+        text = join_text([WGSL_SURFACE_NOTE, text])
+    }
+    if s.indirect { out.add("indirect", "vec4u", "shaded.indirect") }
+    text = put_code(text, "/*OE_SIGNAL_FIELDS*/", out.fields.into_str_lossy(), 2u64)?
+    text = put_code(text, "/*OE_COVERAGE_ID*/", tags.into_str_lossy(), 2u64)?
+    text = put_code(text, "/*OE_NORMAL_OUT*/", if s.normals { "o.sceneNormal=vec4f(.5+.5*n,1.);" } else { "" }, 1u64)?
+    text = put_code(text, "/*OE_SCATTER_OUT*/", if s.scatter { "o.scatter=scatter;" } else { "" }, 1u64)?
+    text = put_code(text, "/*OE_GLOSSY_HELD*/", if s.glossy { GLOSSY_HELD } else { "" }, 1u64)?
+    text = put_code(text, "/*OE_GLOSSY_DITHER*/", packed, 1u64)?
+    text = put_code(text, "/*OE_GLOSSY_OUT*/", if s.notes_apart() { "o.glossyNote=bitcast<i32>(glossy_note);" } else { "" }, 1u64)?
+    text = put_code(text, "/*OE_INDIRECT_OUT*/", if s.indirect { "o.indirect=indirect_packed;" } else { "" }, 1u64)?
+    put_code(text, "/*OE_VIS_SIGNALS*/", out.handed.into_str_lossy(), 1u64)?
+}

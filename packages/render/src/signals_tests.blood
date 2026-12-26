@@ -1,0 +1,126 @@
+/// What the lit pass writes, and which reflection volumes get rays.
+namespace pe_render
+
+/// Every way to ask for targets: normals, ids, material ids, skin and tiles by their bits.
+fn asked(mask: u32) -> Signals {
+    Signals { normals: mask & 1u32 != 0u32, ids: mask & 2u32 != 0u32, material_ids: mask & 4u32 != 0u32 }
+        .with_skin(mask & 8u32 != 0u32).with_feedback(mask & 16u32 != 0u32)
+}
+
+/// What a card counts for one sample of these targets.
+fn cost(formats: [u32]) -> u32 {
+    let sum = 0u32
+    for i in 0u64..formats.len() {
+        let (step, size) = if formats[i] == pe_gpu_abi.FMT_RGBA16FLOAT || formats[i] == pe_gpu_abi.FMT_RGBA16UINT { (2u32, 8u32) } else if formats[i] == pe_gpu_abi.FMT_RGBA8UNORM { (1u32, 8u32) } else { (4u32, 4u32) }
+        sum = (sum + step - 1u32) / step * step + size
+    }
+    sum
+}
+
+test "targets that come later push nothing out and have their code in the shader" {
+    let source = forward_text(ForwardText { detail: true, tiles: true })?
+    for mask in 0u32..32u32 {
+        let base = asked(mask)
+        let indirect = base.with_indirect(true)
+        let all = indirect.with_glossy(true)
+        assert indirect.indirect == (cost(base.formats().view_of()) + 8u32 <= SAMPLE_BYTES)
+        assert !base.with_indirect(false).indirect && !indirect.with_glossy(false).glossy
+        assert cost(all.formats().view_of()) <= SAMPLE_BYTES
+        assert (all.scatter, all.feedback, all.indirect) == (base.scatter, base.feedback, indirect.indirect)
+        let room = cost(indirect.formats().view_of()) + 4u32 <= SAMPLE_BYTES
+        let kept: Option<Kept> = if indirect.scatter && indirect.indirect { .Some(.NoteInSkin) } else if indirect.scatter && room { .Some(.LightInSkin) } else if indirect.indirect && room { .Some(.Apart) } else { .None }
+        assert all.kept() == kept
+        let text = all.link(source)?
+        let formats = all.formats()
+        for i in 2u64..formats.len() { std.test.assert_eq("a place of its own", count_marks(text, "@location(${i}) ${name_at(all, i)}"), 2u64) }
+        assert count_marks(text, "o.indirect=indirect_packed;") == (if all.indirect { 1u64 } else { 0u64 })
+        assert count_marks(text, "scatter=note_in_light(glossy_note);") == (if kept == .Some(.NoteInSkin) { 1u64 } else { 0u64 })
+        assert count_marks(text, "scatter=specular_in_light(") == (if kept == .Some(.LightInSkin) { 1u64 } else { 0u64 })
+    }
+}
+
+/// How the output at a place is declared.
+fn name_at(s: Signals, at: u64) -> str {
+    let names: Vec<str> = ["", ""]
+    if s.normals { names.push("sceneNormal:vec4f,") }
+    if s.ids { names.push("objectTag:u32,") }
+    if s.material_ids { names.push("materialId:u32,") }
+    if s.feedback { names.push("tileRequest:u32,") }
+    if s.scatter { names.push("scatter:vec4f,") }
+    if s.notes_apart() { names.push("glossyNote:i32,") }
+    if s.indirect { names.push("indirect:vec4u,") }
+    names[at].clone()
+}
+
+test "worlds get the glossy pass whatever they hold" {
+    let cases = [(false, false, Kept.Apart), (true, false, Kept.NoteInSkin), (false, true, Kept.Apart), (true, true, Kept.LightInSkin)]
+    for i in 0u64..4u64 {
+        let (skin, tiles, kept) = cases[i]
+        let of = Signals {}.with_skin(skin).with_feedback(tiles).with_indirect(true).with_glossy(true)
+        assert of.kept() == .Some(kept)
+        assert count_marks(glossy_text(kept)?, "/*NOTES*/") == 0u64
+    }
+}
+
+fn row_of_volumes(n: u64) -> Vec<world.ReflectionProbe> {
+    [world.ReflectionProbe { id: "volume ${i}", center: [i.to_f32() * 20.0f32, 2.0f32, 0.0f32], half_extents: [6.0f32, 4.0f32, 6.0f32], capture: .None, fade: .None, strength: 1.0f32 } for i in 0u64..n]
+}
+
+test "reflection volumes keep their places and take turns" {
+    let all = world.REFLECTION_MAX_PROBES + 10u64
+    let t = VolumeTurns.new(row_of_volumes(all), .Standard, 2048u32)
+    let (cap, rays) = (t.held.len().to_u32(), 6u32 * 18u32 * 18u32)
+    assert (cap, t.side, t.layers()) == (341u32, 18u32, 2046u32)
+    let middle = pe_math.vec3(0.0f32, 2.0f32, 0.0f32)
+    let show = |mut t: VolumeTurns, at: pe_math.Vec3, news: VolumeNews| -> (u32, u32) {
+        let moved = t.follow(at)
+        t.turn(moved, news)
+    }
+    // All of them at first, then eight at a time.
+    assert show(mut t, middle, VolumeNews {}) == (cap * rays, 0u32)
+    assert show(mut t, middle, VolumeNews { frame: 1u32 }) == (8u32 * rays, 0u32)
+    assert show(mut t, middle, VolumeNews { frame: 2u32 }) == (8u32 * rays, 48u32)
+    // Once nothing has changed for a while, one volume every 16 frames remains.
+    let rested = 0u32
+    for i in 3u32..163u32 {
+        let (n, _) = show(mut t, middle, VolumeNews { frame: i })
+        if i >= 131u32 { rested += n }
+    }
+    std.test.assert_eq("rested", rested, 2u32 * rays)
+    // Those that a lamp reaches come at once, and every fourth frame others with them.
+    assert show(mut t, middle, VolumeNews { frame: 163u32, lit: .Some([9u32, 10u32]) }) == (2u32 * rays, 54u32)
+    let (more, _) = show(mut t, middle, VolumeNews { frame: 164u32, lit: .Some([9u32, 10u32]) })
+    assert more >= 8u32 * rays
+    // A camera that moves by ten volumes renews ten places, and the others keep theirs.
+    let tenth = t.held[10u64]
+    let away = pe_math.vec3((cap.to_f32() + 19.0f32) * 10.0f32, 2.0f32, 0.0f32)
+    assert show(mut t, away, VolumeNews { frame: 165u32 }) == (8u32 * rays, 0u32)
+    assert t.held[10u64] == tenth && t.held.len().to_u32() == cap
+    assert show(mut t, away, VolumeNews { frame: 166u32 }) == (2u32 * rays, 48u32)
+    let end = pe_math.vec3((all - 1u64).to_f32() * 20.0f32, 1500.0f32, 0.0f32)
+    let _ = show(mut t, end, VolumeNews { frame: 167u32 })
+    assert holds(t.held.view_of(), all - 1u64) && !holds(t.held.view_of(), 0u64)
+    // A frame without bounced light asks for nothing.
+    assert show(mut t, end, VolumeNews { frame: 168u32, rests: true }) == (0u32, 0u32)
+    // The world takes them along when it moves its origin.
+    let f = FrameBlock.new()
+    t.enter(mut f, 12u32, pe_math.vec3(-1280.0f32, 0.0f32, 64.0f32))
+    let first = t.held[0u64].to_f32() * 20.0f32
+    assert std.f32.from_bits(frame_word_at(f, OFF_FRAME_REFLECTIONS)) == first - 1280.0f32
+    assert std.f32.from_bits(frame_word_at(f, OFF_FRAME_REFLECTIONS + 40u64)) == 64.0f32
+    assert (frame_word_at(f, OFF_FRAME_REFLECTION_COUNTS), frame_word_at(f, OFF_FRAME_REFLECTION_COUNTS + 12u64)) == (cap, 12u32)
+}
+
+test "a level with few volumes or none" {
+    let none = VolumeTurns.new([], .Ultra, 2048u32)
+    assert (none.layers(), none.side) == (6u32, 1u32)
+    let moved = none.follow(pe_math.Vec3.zero())
+    assert none.turn(moved, VolumeNews {}) == (0u32, 0u32)
+    // Up to four are drawn whole until the light has settled.
+    let few = VolumeTurns.new(row_of_volumes(3u64), .Ultra, 2048u32)
+    for i in 0u32..140u32 {
+        let moved = few.follow(pe_math.Vec3.zero())
+        let (n, _) = few.turn(moved, VolumeNews { frame: i })
+        if i <= 120u32 { assert n == 3u32 * 6u32 * 64u32 * 64u32 } else { assert n <= 6u32 * 64u32 * 64u32 }
+    }
+}

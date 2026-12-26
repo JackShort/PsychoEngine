@@ -1,0 +1,181 @@
+/// Which reflection volumes hold a place in the cube maps, and which of their pictures the rays of
+/// a frame renew. The volumes nearest to the camera are in. One that stays keeps its place, so only
+/// what is new or lit otherwise is drawn at once, and the rest takes turns.
+///
+/// Port of the reflection volumes in `crates/render/src/lighting.rs`.
+namespace pe_render
+
+/// Quiet frames after which the volumes only get an occasional look
+pub const REFLECTION_SETTLE: u32 = 120u32
+/// Such a look comes every so many frames
+pub const REFLECTION_REST: u32 = 16u32
+
+pub struct VolumeTurns {
+    /// All volumes of the level, where it opened
+    all: Vec<world.ReflectionProbe>
+    /// The volume at each place of the cube maps
+    pub held: Vec<u64>
+    /// Places whose picture is of another volume, in ascending order
+    stale: Vec<u32>
+    cursor: u32
+    started: bool
+    quiet: u32
+    /// As many as the card has layers for
+    room: u64
+    /// Texels along an edge of a picture
+    pub side: u32
+    compact: bool
+    /// Rays in the last frame that `turn` was asked about
+    pub rays: u32
+}
+
+/// What happened to the light since the frame before.
+@derive(Copy, Eq, Show)
+pub struct VolumeNews {
+    /// Everything has to be drawn anew
+    pub changed: bool = false
+    /// The first and last place whose picture a lamp changed
+    pub lit: Option<[u32; 2]> = .None
+    /// Something moved, or woke a probe
+    pub stirred: bool = false
+    pub film: bool = false
+    /// Frames since the light began
+    pub frame: u32 = 0u32
+    /// The frame draws nothing new: pictures of a bake, no bounce light, or light that waits
+    pub rests: bool = false
+}
+
+/// Texels along an edge of a picture, for each quality.
+pub fn volume_side(tier: QualityTier) -> u32 {
+    match tier {
+        .Mobile | .Compact => 8u32
+        .Standard => 18u32
+        .High | .Ultra => 64u32
+    }
+}
+
+pub fn VolumeTurns.new(move all: Vec<world.ReflectionProbe>, tier: QualityTier, most_layers: u32) -> VolumeTurns {
+    let room = std.num.clamp((most_layers / 6u32).to_u64(), 1u64, world.REFLECTION_MAX_PROBES)
+    let held = world.select_nearest_reflection_probes(all.view_of(), pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), room)
+    VolumeTurns {
+        side: if held.len() == 0u64 { 1u32 } else { volume_side(tier) }
+        all: move all
+        held: move held
+        stale: Vec.new<u32>()
+        cursor: 0u32
+        started: false
+        quiet: 0u32
+        room: room
+        compact: tier.is_compact()
+        rays: 0u32
+    }
+}
+
+/// Layers of the cube maps. There is always one map, as shaders cannot do without.
+pub fn VolumeTurns.layers(t: VolumeTurns) -> u32 { std.num.max(t.held.len().to_u32(), 1u32) * 6u32 }
+
+/// Forget the pictures, which then all start afresh.
+pub fn VolumeTurns.restart(mut t: VolumeTurns) { t.started = false }
+
+priv fn holds(list: [u64], x: u64) -> bool {
+    for i in 0u64..list.len() { if list[i] == x { return true } }
+    false
+}
+
+priv fn VolumeTurns.soil(mut t: VolumeTurns, place: u32) {
+    let next = [t.stale[i] for i in 0u64..t.stale.len() if t.stale[i] < place]
+    next.push(place)
+    for i in 0u64..t.stale.len() { if t.stale[i] > place { next.push(t.stale[i]) } }
+    t.stale = move next
+}
+
+/// Changes which volumes are held to those nearest to `focus`, which is where it was when the level
+/// opened. Answers whether any changed.
+pub fn VolumeTurns.follow(mut t: VolumeTurns, focus: pe_math.Vec3) -> bool {
+    let wanted = world.select_nearest_reflection_probes(t.all.view_of(), focus, t.room)
+    if !t.started {
+        t.held = move wanted
+        t.stale.clear()
+        t.cursor = 0u32
+        return true
+    }
+    let entering = [wanted[i] for i in 0u64..wanted.len() if !holds(t.held.view_of(), wanted[i])]
+    let free = [i for i in 0u64..t.held.len() if !holds(wanted.view_of(), t.held[i])]
+    if entering.len() == 0u64 && free.len() == 0u64 { return false }
+    for i in 0u64..entering.len() {
+        if i < free.len() { t.held[free[i]] = entering[i] } else if t.held.len() < t.room { t.held.push(entering[i]) } else { continue }
+        t.soil((if i < free.len() { free[i] } else { t.held.len() - 1u64 }).to_u32())
+    }
+    if free.len() > entering.len() {
+        let gone = free.view_of()[entering.len()..free.len()]
+        t.held = [t.held[i] for i in 0u64..t.held.len() if !holds(gone, i)]
+    }
+    t.stale = [t.stale[i] for i in 0u64..t.stale.len() if t.stale[i].to_u64() < t.held.len()]
+    true
+}
+
+/// The rays of this frame and the layer that they start at. `moved` is the answer of `follow`.
+pub fn VolumeTurns.turn(mut t: VolumeTurns, moved: bool, news: VolumeNews) -> (u32, u32) {
+    let first = !t.started
+    t.started = true
+    let stirred = news.changed || news.lit is .Some(_) || news.stirred || news.film || moved || t.stale.len() > 0u64
+    t.quiet = if stirred { 0u32 } else { t.quiet.saturating_add(1u32) }
+    let n = t.held.len().to_u32()
+    let (count, start) = t.places(n, first, news)
+    t.rays = count * 6u32 * t.side * t.side
+    (t.rays, start * 6u32)
+}
+
+/// How many places get new pictures, and the first of them.
+priv fn VolumeTurns.places(mut t: VolumeTurns, n: u32, first: bool, news: VolumeNews) -> (u32, u32) {
+    if n == 0u32 || news.rests { return (0u32, 0u32) }
+    let batch: u32 = if t.compact { 4u32 } else { 8u32 }
+    if news.changed || news.film || news.frame == 0u32 || first || (n <= 4u32 && t.quiet <= REFLECTION_SETTLE) {
+        t.cursor = 0u32
+        t.stale.clear()
+        return (n, 0u32)
+    }
+    if news.lit is .Some(range) {
+        let (head, tail) = (range[0u64], std.num.min(range[1u64], n - 1u32))
+        // A lamp that flickers must not keep the others waiting.
+        if news.frame % 4u32 == 0u32 {
+            let start = t.cursor % n
+            let end = std.num.min(start + batch, n)
+            t.cursor = end % n
+            head = std.num.min(head, start)
+            tail = std.num.max(tail, end - 1u32)
+            for i in 0u64..t.stale.len() {
+                head = std.num.min(head, t.stale[i])
+                tail = std.num.max(tail, t.stale[i])
+            }
+            t.stale.clear()
+        }
+        return (tail + 1u32 - head, head)
+    }
+    if t.stale.len() > 0u64 {
+        let start = t.stale[0u64]
+        let count = 1u32
+        while count.to_u64() < t.stale.len() && count < batch && t.stale[count.to_u64()] == start + count { count += 1u32 }
+        t.stale = [t.stale[i] for i in count.to_u64()..t.stale.len()]
+        return (count, start)
+    }
+    if t.quiet > REFLECTION_SETTLE && news.frame % REFLECTION_REST != 0u32 { return (0u32, t.cursor % n) }
+    let step = if t.quiet > REFLECTION_SETTLE { 1u32 } else { batch }
+    let start = t.cursor % n
+    let count = std.num.min(step, n - start)
+    t.cursor = (start + count) % n
+    (count, start)
+}
+
+/// Enters the volumes and this frame's rays. `origin` is how far a streamed world has moved.
+pub fn VolumeTurns.enter(t: VolumeTurns, mut f: FrameBlock, first_layer: u32, origin: pe_math.Vec3) {
+    f.words(OFF_FRAME_REFLECTION_COUNTS, [t.held.len().to_u32(), t.side, t.rays, first_layer])
+    for i in 0u64..t.held.len() {
+        let at = OFF_FRAME_REFLECTIONS + i * 48u64
+        let v = t.all[t.held[i]]
+        let (middle, half) = (pe_math.Vec3.new(v.center[0u64], v.center[1u64], v.center[2u64]), pe_math.Vec3.new(v.half_extents[0u64], v.half_extents[1u64], v.half_extents[2u64]))
+        f.row(at, middle.add(origin).extend(v.feather()))
+        f.row(at + 16u64, half.extend(v.strength))
+        f.row(at + 32u64, v.origin().add(origin).extend(0.0f32))
+    }
+}
