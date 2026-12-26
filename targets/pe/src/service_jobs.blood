@@ -119,7 +119,7 @@ needs { std.sys.Process, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
 /// Saves the jobs that have changed. Nobody asked, so nobody gets the error. The next request saves
 /// too, and answers with it.
 priv fn ServiceJobs.save(mut w: ServiceJobs, mut svc: engine.EngineService, db: Option<engine.SqliteProjectStore>) -> bool
-needs { pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
     if svc.jobs.unsaved_jobs.is_empty() { return true }
     if svc.jobs.now < w.save_at { return false }
     let saved = save_changes(db, mut svc) is .None
@@ -201,9 +201,19 @@ fn ServiceJobs.end(move w: ServiceJobs, mut svc: engine.EngineService) needs { s
 fn read_named_builds(project_dir: Option<str>, request: str, mut svc: engine.EngineService) needs { std.sys.Fs } {
     let .Some(root) = project_dir else { return }
     if !request.contains("runtime.draft") { return }
+    let wanted = Vec.new<str>()
     let ids = svc.jobs.list_builds_ids()
     for i in 0u64..ids.len() {
-        if svc.jobs.sealed_builds.contains(ids[i]) || !request.contains(ids[i]) { continue }
-        let _ = svc.jobs.read_sealed_build(svc.store, root, ids[i])
+        if request.contains(ids[i]) { wanted.push(ids[i].clone()) }
+    }
+    // A draft is compared with the build that it stands on.
+    for i in 0u64..svc.live.drafts.order.len() {
+        if svc.live.drafts.drafts.get_view(svc.live.drafts.order[i]) is .Some(d) {
+            if request.contains(d.build_id) { wanted.push(d.base.clone()) }
+        }
+    }
+    for i in 0u64..wanted.len() {
+        if svc.jobs.sealed_builds.contains(wanted[i]) { continue }
+        let _ = svc.jobs.read_sealed_build(svc.store, root, wanted[i])
     }
 }

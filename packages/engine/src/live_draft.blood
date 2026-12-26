@@ -600,13 +600,16 @@ priv fn build_draft_manifest_json(
     .Ok(jb.into_str())
 }
 
-/// Separate in-memory draft store (`development_drafts`). Drafts are NEVER added to build lists.
+/// The drafts of a project (`draft_files.blood` has them on the disk). They are never in a list of builds.
 pub struct DraftStore {
     pub drafts: pe_codec.SortedMap<DraftRecord>
     /// Insertion/update order (newest at end) for `tidy(DRAFT_KEPT)`.
     pub order: Vec<str>
     pub clock: u64
     pub rollbacks: u64
+    /// Made and not written yet, and written but no longer kept.
+    pub unsaved: Vec<str>
+    pub dropped: Vec<str>
 }
 
 pub fn DraftStore.new() -> DraftStore {
@@ -615,6 +618,8 @@ pub fn DraftStore.new() -> DraftStore {
         order: Vec.new<str>()
         clock: 1u64
         rollbacks: 0u64
+        unsaved: Vec.new<str>()
+        dropped: Vec.new<str>()
     }
 }
 
@@ -624,6 +629,7 @@ pub fn DraftStore.tidy(mut ds: DraftStore, kept: u64) -> Vec<str> {
     while ds.order.len() > kept {
         if (try ds.order.remove(0u64)) is .Ok(old_id) {
             let _ = ds.drafts.remove(old_id)
+            note_once(mut ds.dropped, old_id)
             removed.push(old_id)
         } else {
             break
@@ -852,6 +858,7 @@ pub fn DraftStore.create_draft(
     next_order.push(build_id.clone())
     ds.order = move next_order
     let _ = ds.drafts.insert(build_id.clone(), move rec)
+    note_once(mut ds.unsaved, build_id)
     let _ = ds.tidy(DRAFT_KEPT)
 
     .Ok(DraftOutcome {
@@ -867,6 +874,7 @@ pub fn DraftStore.create_draft(
 /// a different build ID than predicted (`91c947034`).
 pub fn DraftStore.rollback_draft(mut ds: DraftStore, draft_build_id: str) -> bool {
     let existed = ds.drafts.remove(draft_build_id).is_some()
+    if existed { note_once(mut ds.dropped, draft_build_id) }
     let next_order = Vec.with_capacity<str>(ds.order.len())
     for i in 0u64..ds.order.len() {
         if ds.order[i] != draft_build_id { next_order.push(ds.order[i].clone()) }
@@ -874,23 +882,4 @@ pub fn DraftStore.rollback_draft(mut ds: DraftStore, draft_build_id: str) -> boo
     ds.order = move next_order
     if existed { ds.rollbacks += 1u64 }
     existed
-}
-
-/// Persists a draft's `app-<build>/world.json` and `manifest.json` under `<root>/.engine/drafts/<build>/`.
-pub fn write_draft_to_disk(project_root: str, rec: DraftRecord) -> Result<str, EngineFault> needs { std.sys.Fs } {
-    if !is_valid_build_id(rec.build_id) {
-        return .Err(EngineFault.new("invalid_build_id", "invalid build id"))
-    }
-    let folder = "${project_root}/.engine/drafts/${rec.build_id}"
-    let app_dir = "${folder}/app-${rec.build_id}"
-    std.sys.Fs.make_dir_all(app_dir) catch {
-        std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "failed to create draft directory"))
-    }
-    std.sys.Fs.write("${app_dir}/${DRAFT_WORLD_FILE}", rec.world_bytes) catch {
-        std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "failed to write draft world.json"))
-    }
-    std.sys.Fs.write("${folder}/manifest.json", std.bytes.of_str(rec.manifest_json)) catch {
-        std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "failed to write draft manifest.json"))
-    }
-    .Ok(folder)
 }

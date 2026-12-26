@@ -1,0 +1,88 @@
+/// What a running game finds of a draft on the disk, also after the service has started again.
+namespace engine
+
+const DRAFT_FILES_DIR: str = "/tmp/pe-engine-test-draft-files"
+
+/// A service on a project of its own whose first revision is built, with one draft of a change. The
+/// second value is the ID of the draft.
+priv fn service_with_a_draft(root: str) -> Result<(EngineService, SqliteProjectStore, str), EngineFault>
+needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
+    let _ = try std.sys.Fs.remove_tree(root)
+    let _ = try std.sys.Fs.make_dir_all(root)
+    let _ = write_project_dir(root, draft_test_scene())?
+    let svc = EngineService.local(root, Project.blank("drafts", "Drafts"))
+    let db = SqliteProjectStore.open(root, .None, svc.actor, .Full)?
+    svc.store = db.store.clone_store()
+    let head = svc.store.branch_head("main")?
+    let built = pack_project_bundle(svc.store.read_revision(head)?, pe_codec.SortedMap.new<Vec<u8>>(), ExportOptions.default())?
+    svc.jobs.register_sealed_bundle(head, built, true)?
+    let sid = j_req_str(parse_json_obj(svc.call("session.open", "{}")?)?, "session")?
+    let patch = "{\"session\":\"${sid}\",\"base\":\"${head}\",\"requestKey\":\"p1\",\"ops\":[{\"op\":\"set\",\"entity\":\"desk\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[2,1,-3]}]}"
+    let next = j_req_str(parse_json_obj(svc.call("scene.patch", patch)?)?, "revision")?
+    let made = svc.call("runtime.draft", "{\"session\":\"${sid}\",\"fromBuild\":\"${built.build_id}\",\"revision\":\"${next}\"}")?
+    let id = j_req_str(parse_json_obj(made)?, "build")?
+    db.save_service(svc.store, mut svc.jobs)?
+    .Ok((move svc, move db, id))
+}
+
+test "a draft is on the disk for a running game, and found after a restart" {
+    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
+        let root = "${DRAFT_FILES_DIR}/kept"
+        let .Ok((svc, db, id)) = service_with_a_draft(root) else { assert false; return }
+        assert db.save_drafts(mut svc.live.drafts, 100u64) is .Ok(_)
+        assert svc.live.drafts.unsaved.is_empty() && svc.live.drafts.dropped.is_empty()
+        let folder = draft_place(root, id)
+        let manifest = std.sys.Fs.read_text("${folder}/manifest.json") catch { _ => "" }
+        let world_path = match resolve_draft_manifest_file("${root}/.engine", folder, manifest, id, "world.json") { .Ok(p) => p, .Err(_) => "" }
+        let written = std.sys.Fs.read_text(world_path) catch { _ => "" }
+        if svc.live.drafts.drafts.get_view(id) is .Some(d) {
+            assert manifest == d.manifest_json && !written.is_empty()
+            assert pe_codec.sha256_str(written) == pe_codec.sha256(d.world_bytes.view_of())
+            // The next service knows the same.
+            let next = DraftStore.new()
+            assert db.load_drafts(mut next) is .Ok(_)
+            if next.drafts.get_view(id) is .Some(read) {
+                assert read.revision == d.revision && read.base == d.base && read.manifest_json == manifest
+                assert read.world_bytes.len() == d.world_bytes.len()
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        // One whose files were changed is no draft any more, and is cleared away.
+        assert (try std.sys.Fs.write("${folder}/manifest.json", std.bytes.of_str("{}"))).is_ok()
+        let changed = DraftStore.new()
+        assert db.load_drafts(mut changed) is .Ok(_) && changed.drafts.is_empty() && changed.dropped.len() == 1u64
+        assert db.save_drafts(mut changed, 101u64) is .Ok(_)
+        assert !(std.sys.Fs.exists(folder) catch { _ => true })
+        let after = DraftStore.new()
+        assert db.load_drafts(mut after) is .Ok(_) && after.drafts.is_empty() && after.dropped.is_empty()
+        db.close()
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "a draft that is no longer kept takes its files with it, and one that cannot be written fails" {
+    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
+        let root = "${DRAFT_FILES_DIR}/gone"
+        let .Ok((svc, db, id)) = service_with_a_draft(root) else { assert false; return }
+        // A file where the folder of the drafts would be.
+        assert (try std.sys.Fs.write("${root}/.engine/drafts", std.bytes.of_str("in the way"))).is_ok()
+        assert db.save_drafts(mut svc.live.drafts, 100u64) is .Err(EngineFault { code: "io_error", .. })
+        assert !svc.live.drafts.drafts.contains(id)
+        // The next request does not suffer from it.
+        assert db.save_drafts(mut svc.live.drafts, 100u64) is .Ok(_)
+        db.close()
+
+        let .Ok((again, other, same)) = service_with_a_draft(root) else { assert false; return }
+        assert other.save_drafts(mut again.live.drafts, 100u64) is .Ok(_)
+        assert (std.sys.Fs.exists("${draft_place(root, same)}/manifest.json") catch { _ => false })
+        assert again.live.drafts.tidy(0u64).len() == 1u64
+        assert other.save_drafts(mut again.live.drafts, 101u64) is .Ok(_)
+        assert !(std.sys.Fs.exists(draft_place(root, same)) catch { _ => true })
+        other.close()
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
