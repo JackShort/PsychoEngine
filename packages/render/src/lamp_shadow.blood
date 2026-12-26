@@ -1,0 +1,305 @@
+/// The shadow maps of the lamps on the card. Every face of a lamp is a tile of one depth image, the
+/// atlas, and `LampPlan` decides which tiles a picture draws. Casters that stand still can be in a
+/// second image, from which a tile is put back before the casters that move draw over it.
+///
+/// `prepare` takes the memory that a plan needs and enters the lamps' maps into the frame, `record`
+/// draws them, and `resize` carries the tiles over into an atlas of another size. What a caster is
+/// remains the caller's business: `record` asks for them face by face.
+///
+/// Port of `crates/render/src/local_shadow.rs`.
+namespace pe_render
+
+/// Bytes of `LampBook` and `LampTables` in `sources.wgsl`.
+pub const LAMP_BOOK_BYTES: u64 = 44032u64
+pub const LAMP_TABLE_BYTES: u64 = 10240u64
+/// Where the lists of `sources.wgsl` go on with the faces and views that its book has no room for.
+pub const LAMP_FACES_AT: u64 = CLUSTER_WORDS + DECAL_TOTAL_WORDS
+pub const LAMP_VIEWS_AT: u64 = LAMP_FACES_AT + LAMP_EXTRA_FACE_WORDS
+/// Moves that one table of `local_blit.wgsl` holds.
+priv const CARRIED_AT_ONCE: u64 = 2048u64
+
+/// An image that depth is drawn into, with the view for that.
+@derive(Copy)
+priv struct DepthTiles {
+    image: pe_gpu_abi.Image
+    onto: pe_gpu_abi.ImageView
+}
+
+/// What stands still, by tiles as in the atlas.
+@derive(Copy)
+priv struct StillTiles {
+    tiles: DepthTiles
+    restore: pe_gpu_abi.BindGroup
+}
+
+pub struct LampShadows {
+    pub plan: LampPlan
+    /// The atlas as shaders read it, an image with one layer
+    pub atlas: pe_gpu_abi.ImageView
+    live: DepthTiles
+    still: Option<StillTiles> = .None
+    /// Fixed layers that plugins read, copied from tiles of the atlas
+    pub plugin: pe_gpu_abi.ImageView
+    plugin_edge: u32
+    plugin_layers: Vec<pe_gpu_abi.ImageView>
+    sources: pe_gpu_abi.Buffer
+    copy: Option<pe_gpu_abi.BindGroup> = .None
+    /// The directory of faces and views
+    pub book: pe_gpu_abi.Buffer
+    /// The highlight table of lamps with a shape, and the gain of each profile
+    pub tables: pe_gpu_abi.Buffer
+    pub profiles: pe_gpu_abi.ImageView
+    /// The frame that each draw slot sees the scene with, as if it were the near map of the sun
+    pub poses: Vec<pe_gpu_abi.Buffer>
+    clear: pe_gpu_abi.RenderPipeline
+    restore: pe_gpu_abi.RenderPipeline
+    export: pe_gpu_abi.RenderPipeline
+    carry: pe_gpu_abi.RenderPipeline
+    /// The lists hold faces from the last picture
+    had_more_faces: bool = false
+}
+
+/// A program that covers a tile with depth.
+priv fn blit_pipeline(mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule, fragment: str) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
+    d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: fragment.clone(), vertex: module, vertex_entry: "cover", buffers: [], fragment: .Some(module), fragment_entry: fragment.clone(),
+        depth: .Some(pe_gpu_abi.DepthState { compare: pe_gpu_abi.CMP_ALWAYS }),
+    })?
+}
+
+/// An atlas, and how shaders see it.
+priv fn new_atlas(mut k: Keeper, edge: u32) -> (DepthTiles, pe_gpu_abi.ImageView) fails { KeepError, pe_gpu_abi.AbiError } {
+    let desc = pe_gpu_abi.ImageDesc { width: edge, height: edge, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED }
+    let (image, seen) = k.seen(.Shadows, "local shadow depth", desc, pe_gpu_abi.VIEW_2D_ARRAY)?
+    (DepthTiles { image, onto: k.dev.create_image_view(image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })? }, seen)
+}
+
+priv fn LampShadows.new_still(s: LampShadows, mut k: Keeper, edge: u32) -> StillTiles fails { KeepError, pe_gpu_abi.AbiError } {
+    let desc = pe_gpu_abi.ImageDesc { width: edge, height: edge, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED }
+    let (image, onto) = k.seen(.Shadows, "local static shadow depth", desc, pe_gpu_abi.VIEW_2D)?
+    StillTiles { tiles: DepthTiles { image, onto }, restore: k.dev.create_bind_group(s.restore.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [view(0u32, onto)])? }
+}
+
+/// Takes up the lamps of `plan`. `profiles` are the shapes of light that some of them name.
+pub fn LampShadows.new(mut k: Keeper, move plan: LampPlan, profiles: [LightProfile], tier: QualityTier) -> LampShadows fails { KeepError, pe_gpu_abi.AbiError } {
+    let (live, atlas) = new_atlas(mut k, plan.edge)?
+    let (edge, layers) = (plan.budget.legacy_edge, std.num.max(plan.legacy.len(), 1u64).to_u32())
+    let desc = pe_gpu_abi.ImageDesc { width: edge, height: edge, layers, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED }
+    let (image, plugin) = k.seen(.Shadows, "local shadow plugin layers", desc, pe_gpu_abi.VIEW_2D_ARRAY)?
+    let plugin_layers: Vec<pe_gpu_abi.ImageView> = []
+    for layer in 0u32..layers { plugin_layers.push(k.dev.create_image_view(image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, layer, layers: 1u32 })?) }
+    let poses: Vec<pe_gpu_abi.Buffer> = []
+    for _ in 0u64..plan.slots() { poses.push(k.buffer(.Shadows, "local shadow pose", GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?) }
+    // Written once.
+    let tables = Vec.with_capacity<u8>(LAMP_TABLE_BYTES)
+    for i in 0u64..AREA_LOBES.len() { push_word(mut tables, AREA_LOBES[i]) }
+    for i in 0u64..art.MAX_LIGHT_PROFILES.to_u64() { push_word(mut tables, std.f32.to_bits(if i < profiles.len() { profiles[i].gain() } else { 1.0f32 })) }
+    let module = k.dev.create_shader_module("local shadow copies", WGSL_LOCAL_BLIT)?
+    let out = LampShadows {
+        atlas, live, plugin
+        plugin_edge: edge
+        plugin_layers: move plugin_layers
+        sources: k.buffer(.Shadows, "local shadow plugin sources", 16u64 * LAMP_LEGACY, gpu.BUF_UNIFORM)?
+        book: k.buffer(.Shadows, "local shadow book", LAMP_BOOK_BYTES, gpu.BUF_UNIFORM)?
+        tables: k.filled(.Shadows, "lamp tables", gpu.BUF_UNIFORM, tables.view_of())?
+        profiles: profile_image(mut k, profiles, tier)?
+        poses: move poses
+        clear: blit_pipeline(mut k.dev, module, "clear_tile")?
+        restore: blit_pipeline(mut k.dev, module, "restore_tile")?
+        export: blit_pipeline(mut k.dev, module, "export_tile")?
+        carry: blit_pipeline(mut k.dev, module, "move_tile")?
+        plan: move plan
+    }
+    out.copy_from_atlas(mut k)?
+    move out
+}
+
+/// The group that copies tiles into the layers of plugins, if there are any.
+priv fn LampShadows.copy_from_atlas(mut s: LampShadows, mut k: Keeper) fails { pe_gpu_abi.AbiError } {
+    if s.plan.legacy.is_empty() { return }
+    s.copy = .Some(k.dev.create_bind_group(s.export.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [view(1u32, s.atlas), whole(2u32, s.sources)])?)
+}
+
+/// Lifts the limits of live play on the faces of one picture. Tells whether there are new poses,
+/// for which the caller needs groups.
+pub fn LampShadows.film(mut s: LampShadows, mut k: Keeper) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    s.plan.film()
+    let before = s.poses.len()
+    while s.poses.len() < s.plan.slots() { s.poses.push(k.buffer(.Shadows, "local shadow pose", GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?) }
+    s.poses.len() > before
+}
+
+/// The camera as the plan needs it.
+pub fn lamp_camera(lens: Lens, sight: Sight) -> LampCamera {
+    LampCamera { eye: lens.eye, forward: sight.direction, clip: sight.clip, focal: std.num.max(sight.pixels, 1.0f32) }
+}
+
+/// Enters what the plan decided into the frame, and sends the card what the passes and all that
+/// is lit read of it. `lists` is the buffer with the lamps of every cell, whose end takes the faces
+/// and views that the book has no room for.
+pub fn LampShadows.prepare(mut s: LampShadows, mut k: Keeper, mut f: FrameBlock, lists: pe_gpu_abi.Buffer) fails { KeepError, pe_gpu_abi.AbiError } {
+    if s.plan.cache && s.still is .None { s.still = .Some(s.new_still(mut k, s.plan.edge)?) }
+    let copied = false
+    for i in 0u64..s.plan.legacy.len() { copied = copied || s.plan.legacy[i] is .Some(_) }
+    for i in 0u64..LAMP_LEGACY { f.matrix(OFF_FRAME_SHADOW_CLIP + i * 64u64, s.plan.legacy_matrices[i]) }
+    f.row(OFF_FRAME_SHADOW_PITCH, pe_math.vec4(if copied { 1.0f32 / s.plugin_edge.to_f32() } else { 0.0f32 }, 1.45f32, 0.48f32, 1.0f32 / s.plan.edge.to_f32()))
+    for i in 0u64..s.plan.modes.len() {
+        let mode = s.plan.modes[i]
+        if mode == 0u8 { continue }
+        let v = mode.to_u32() << 24u32
+        for j in 0u64..6u64 { v |= (s.plan.legacy_slots[i * 6u64 + j].to_u32() & 15u32) << (4u64 * j).to_u32() }
+        f.word(lamp_slot_at(i), v)
+    }
+    // The card gets the views that are in use.
+    let views = s.plan.views.len()
+    let bytes = Vec.with_capacity<u8>(s.plan.book_bytes())
+    for i in 0u64..LAMP_UNIFORM_FACE_WORDS { push_word(mut bytes, s.plan.face_words[i]) }
+    bytes.append_copy(std.pod.slice_to_bytes<LampViewGpu>(s.plan.views.view_of()[0u64..std.num.min(views, LAMP_UNIFORM_VIEWS)]))
+    k.dev.queue_write_buffer(s.book, 0u32, bytes.view_of())?
+    f.words(OFF_FRAME_SHADOW_BOOK, [LAMP_FACES_AT.to_u32(), LAMP_VIEWS_AT.to_u32(), views.to_u32(), 0u32])
+    if s.plan.overflow_faces_used || s.had_more_faces {
+        let more = Vec.with_capacity<u8>(LAMP_EXTRA_FACE_WORDS * 4u64)
+        for i in LAMP_UNIFORM_FACE_WORDS..LAMP_FACE_WORDS { push_word(mut more, s.plan.face_words[i]) }
+        k.dev.queue_write_buffer(lists, (LAMP_FACES_AT * 4u64).to_u32(), more.view_of())?
+        s.had_more_faces = s.plan.overflow_faces_used
+    }
+    if views > LAMP_UNIFORM_VIEWS {
+        k.dev.queue_write_buffer(lists, (LAMP_VIEWS_AT * 4u64).to_u32(), std.pod.slice_to_bytes<LampViewGpu>(s.plan.views.view_of()[LAMP_UNIFORM_VIEWS..views]).view_of())?
+    }
+    let written = Vec.filled<bool>(s.poses.len(), false)
+    let own = FrameBlock { bytes: f.bytes.clone() }
+    for i in 0u64..s.plan.updates.len() { s.pose(mut k, mut own, mut written, s.plan.updates[i])? }
+    for i in 0u64..s.plan.compositions.len() { s.pose(mut k, mut own, mut written, s.plan.compositions[i])? }
+    if !s.plan.exports.is_empty() {
+        let from = Vec.filled<u32>(4u64 * LAMP_LEGACY, 0u32)
+        for i in 0u64..s.plan.exports.len() {
+            let e = s.plan.exports[i]
+            from[e.layer * 4u64] = std.f32.to_bits(e.tile.x.to_f32())
+            from[e.layer * 4u64 + 1u64] = std.f32.to_bits(e.tile.y.to_f32())
+            from[e.layer * 4u64 + 2u64] = std.f32.to_bits(e.tile.size.to_f32() / s.plugin_edge.to_f32())
+        }
+        let rows = Vec.with_capacity<u8>(from.len() * 4u64)
+        for i in 0u64..from.len() { push_word(mut rows, from[i]) }
+        k.dev.queue_write_buffer(s.sources, 0u32, rows.view_of())?
+    }
+}
+
+/// Where the frame keeps the mode of a lamp and the layers that plugins find it in.
+pub fn lamp_slot_at(lamp: u64) -> u64 { OFF_FRAME_SHADOW_SLOTS + lamp * 4u64 }
+
+/// The frame that one face is drawn with. Two draws of a face share a slot and see the same.
+priv fn LampShadows.pose(s: LampShadows, mut k: Keeper, mut own: FrameBlock, mut written: Vec<bool>, face: LampDraw) fails { pe_gpu_abi.AbiError } {
+    if written[face.slot] { return }
+    written[face.slot] = true
+    own.matrix(OFF_FRAME_SUN_NEAR, face.clip)
+    own.row(OFF_FRAME_SUN, face.axis.neg().extend(0.0f32))
+    k.dev.queue_write_buffer(s.poses[face.slot], 0u32, own.bytes.view_of())?
+}
+
+/// Takes up the edge that the last plan asked for, before anything of this picture is recorded: a
+/// new atlas with every tile that fits at its new place, and the same for what stands still. Tells
+/// whether every group that has the atlas must be made anew. The old images go once the pictures
+/// that read them are done.
+pub fn LampShadows.resize(mut s: LampShadows, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    let .Some(moves) = s.plan.apply_resize() else { return false }
+    let edge = s.plan.edge
+    let (old, seen) = (s.live, s.atlas)
+    let (live, atlas) = new_atlas(mut k, edge)?
+    s.carry_over(mut k, mut e, moves.view_of(), old, live)?
+    if s.still is .Some(before) {
+        let after = s.new_still(mut k, edge)?
+        s.carry_over(mut k, mut e, moves.view_of(), before.tiles, after.tiles)?
+        s.still = .Some(after)
+        k.release(.Shadows, before.tiles.image)
+        k.let_go([before.tiles.onto.lease, before.restore.lease])
+    }
+    s.live = live
+    s.atlas = atlas
+    if s.copy is .Some(group) { k.let_go([group.lease]) }
+    s.copy_from_atlas(mut k)?
+    k.release(.Shadows, old.image)
+    k.let_go([old.onto.lease, seen.lease])
+    true
+}
+
+/// Copies each moved tile from its old place to its new one.
+priv fn LampShadows.carry_over(s: LampShadows, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, moves: [LampMove], from: DepthTiles, to: DepthTiles) fails { KeepError, pe_gpu_abi.AbiError } {
+    if moves.is_empty() { return }
+    let groups: Vec<pe_gpu_abi.BindGroup> = []
+    let tables: Vec<pe_gpu_abi.Buffer> = []
+    let first = 0u64
+    while first < moves.len() {
+        let bytes = Vec.with_capacity<u8>(CARRIED_AT_ONCE * 16u64)
+        for i in first..std.num.min(first + CARRIED_AT_ONCE, moves.len()) {
+            let m = moves[i]
+            let scale = (m.from.size / m.to.size).to_f32()
+            put_floats(mut bytes, [m.from.x.to_f32() - m.to.x.to_f32() * scale, m.from.y.to_f32() - m.to.y.to_f32() * scale, scale, 0.0f32])
+        }
+        // The shader's table is always whole.
+        while bytes.len() < CARRIED_AT_ONCE * 16u64 { bytes.push(0u8) }
+        let table = k.filled(.Shadows, "local shadow moves", gpu.BUF_UNIFORM, bytes.view_of())?
+        groups.push(k.dev.create_bind_group(s.carry.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [view(0u32, from.onto), whole(3u32, table)])?)
+        tables.push(table)
+        first += CARRIED_AT_ONCE
+    }
+    begin_map(mut e, "local shadow move", to.onto, false)
+    e.set_render_pipeline(s.carry)
+    for i in 0u64..moves.len() {
+        if i % CARRIED_AT_ONCE == 0u64 { e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, groups[i / CARRIED_AT_ONCE], []) }
+        on_tile(mut e, moves[i].to)
+        e.draw(3u32, 1u32, 0u32, (i % CARRIED_AT_ONCE).to_u32())
+    }
+    e.end_render_pass()
+    for i in 0u64..groups.len() {
+        k.release_buffer(.Shadows, tables[i])
+        k.let_go([groups[i].lease])
+    }
+}
+
+/// Holds all that follows within a tile.
+priv fn on_tile(mut e: pe_gpu_abi.CommandEncoder, t: LampTile) {
+    e.set_viewport(t.x.to_f32(), t.y.to_f32(), t.size.to_f32(), t.size.to_f32(), 0.0f32, 1.0f32)
+    if gpu.DeviceBox.new(t.x, t.y, t.x + t.size, t.y + t.size) is .Some(area) { e.set_scissor_rect(area) }
+}
+
+/// Whether this picture draws or copies any depth of a lamp.
+pub fn LampShadows.busy(s: LampShadows) -> bool { !s.plan.updates.is_empty() || !s.plan.compositions.is_empty() || !s.plan.exports.is_empty() }
+
+/// Draws what the plan found due. `casters` puts those near one face into the pass that is open,
+/// with pipelines of `caster_depth` and the frame in `poses[face.slot]`. `LampVolume.touches` tells
+/// which are near.
+pub fn LampShadows.record(s: LampShadows, mut e: pe_gpu_abi.CommandEncoder, casters: |mut pe_gpu_abi.CommandEncoder, LampDraw, SunDraw| -> ()) {
+    let plan = s.plan
+    if !plan.updates.is_empty() {
+        let onto = if plan.cache && s.still is .Some(kept) { kept.tiles.onto } else { s.live.onto }
+        begin_map(mut e, "local shadow static depth", onto, false)
+        for i in 0u64..plan.updates.len() {
+            on_tile(mut e, plan.updates[i].tile)
+            e.set_render_pipeline(s.clear)
+            e.draw(3u32, 1u32, 0u32, 0u32)
+            casters(mut e, plan.updates[i], .Still)
+        }
+        e.end_render_pass()
+    }
+    if s.still is .Some(kept) && !plan.compositions.is_empty() {
+        begin_map(mut e, "local shadow composition", s.live.onto, false)
+        for i in 0u64..plan.compositions.len() {
+            on_tile(mut e, plan.compositions[i].tile)
+            e.set_render_pipeline(s.restore)
+            e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, kept.restore, [])
+            e.draw(3u32, 1u32, 0u32, 0u32)
+            casters(mut e, plan.compositions[i], .Moving)
+        }
+        e.end_render_pass()
+    }
+    if s.copy is .Some(group) {
+        for i in 0u64..plan.exports.len() {
+            let layer = plan.exports[i].layer
+            begin_map(mut e, "local shadow plugin layer", s.plugin_layers[layer], false)
+            e.set_render_pipeline(s.export)
+            e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
+            e.draw(3u32, 1u32, 0u32, layer.to_u32())
+            e.end_render_pass()
+        }
+    }
+}

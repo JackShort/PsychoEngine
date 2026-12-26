@@ -36,10 +36,15 @@ pub struct Keeper {
     pub dev: pe_gpu_abi.GpuDevice
     pub bytes: [u64; 4]
     pub limit: u64
+    leaving: Vec<Leaving>
 }
 
+/// Something that was given back, with the memory that it frees.
+@derive(Copy)
+priv struct Leaving { lease: gpu.ResourceId, slot: u64, bytes: u64 }
+
 pub fn Keeper.new(width: u32, height: u32, limit: u64) -> Keeper {
-    Keeper { dev: pe_gpu_abi.GpuDevice.new(width, height, 1u64), bytes: [0u64; 4], limit }
+    Keeper { dev: pe_gpu_abi.GpuDevice.new(width, height, 1u64), bytes: [0u64; 4], limit, leaving: [] }
 }
 
 pub fn Keeper.total(k: Keeper) -> u64 { k.bytes[0u64] + k.bytes[1u64] + k.bytes[2u64] + k.bytes[3u64] }
@@ -111,4 +116,32 @@ pub fn Keeper.seen(mut k: Keeper, pool: Pool, label: str, desc: pe_gpu_abi.Image
     let image = k.image(pool, label, desc)?
     let view = k.dev.create_image_view(image, pe_gpu_abi.ViewDesc { dimension })?
     (image, view)
+}
+
+/// Gives an image back. What is recorded already may still read it: it goes with the next
+/// `submit`, and the card keeps it until every picture that reads it is done.
+pub fn Keeper.release(mut k: Keeper, pool: Pool, image: pe_gpu_abi.Image) {
+    let desc = pe_gpu_abi.ImageDesc { width: image.width, height: image.height, layers: image.layers, mips: image.mips, format: image.format, usage: 0u32 }
+    k.leaving.push(Leaving { lease: image.lease, slot: pool.slot(), bytes: image_bytes(desc) ?? 0u64 })
+}
+
+pub fn Keeper.release_buffer(mut k: Keeper, pool: Pool, buffer: pe_gpu_abi.Buffer) {
+    k.leaving.push(Leaving { lease: buffer.lease, slot: pool.slot(), bytes: buffer.size })
+}
+
+/// Gives back views and groups, which take no memory of their own.
+pub fn Keeper.let_go(mut k: Keeper, leases: [gpu.ResourceId]) {
+    for i in 0u64..leases.len() { k.leaving.push(Leaving { lease: leases[i], slot: 0u64, bytes: 0u64 }) }
+}
+
+/// Sends what was recorded, and lets go of all that was given back until now. An encoder that is
+/// still open must not use any of it.
+pub fn Keeper.submit(mut k: Keeper, e: pe_gpu_abi.CommandEncoder) -> gpu.Fence fails { pe_gpu_abi.AbiError } {
+    let fence = k.dev.queue_submit(e)?
+    for i in 0u64..k.leaving.len() {
+        let l = k.leaving[i]
+        if k.dev.retire_resource(l.lease) { k.bytes[l.slot] -= l.bytes }
+    }
+    k.leaving.clear()
+    fence
 }

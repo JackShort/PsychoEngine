@@ -1,0 +1,251 @@
+/// The shadow maps of lamps on the real card.
+namespace pe.ffi.wgpu
+
+/// How many texels of the atlas differ from those of tiles that were drawn whole, how many of these
+/// hold a caster, and the same for the layers that plugins read. Zero depth marks what was not drawn.
+/// What lies farther away than the lamp reaches is lit by nothing, so it may differ: the corners of
+/// a face see farther than that.
+const COMPARE_TILES: str = """
+@group(0) @binding(0) var atlas: texture_depth_2d_array;
+@group(0) @binding(1) var whole: texture_depth_2d;
+@group(0) @binding(2) var layers: texture_depth_2d_array;
+@group(0) @binding(3) var<storage, read> copied: array<vec4f, 12>;
+@group(0) @binding(4) var<storage, read_write> found: array<atomic<u32>, 4>;
+struct Tile { place: vec3f, range: f32, near: f32, spread: f32, pad: vec2f }
+@group(0) @binding(5) var<storage, read> tiles_of: array<Tile, 18>;
+fn dark(at: vec2u, depth: f32) -> bool {
+  for (var i = 0u; i < 18u; i++) {
+    let t = tiles_of[i];
+    let uv = (vec2f(at) + 0.5 - t.place.xy) / t.place.z;
+    if t.place.z == 0.0 || any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) { continue; }
+    let z = t.near * t.range / (t.range - depth * (t.range - t.near));
+    return z * length(vec3f((uv * 2.0 - 1.0) * t.spread, 1.0)) > t.range;
+  }
+  return false;
+}
+@compute @workgroup_size(8, 8) fn tiles(@builtin(global_invocation_id) at: vec3u) {
+  if any(at.xy >= textureDimensions(atlas).xy) { return; }
+  let two = textureLoad(whole, at.xy, 0);
+  if two == 0.0 { return; }
+  let one = textureLoad(atlas, at.xy, 0, 0);
+  if abs(one - two) > 1e-6 && !dark(at.xy, min(one, two)) { atomicAdd(&found[0], 1u); }
+  if two < 1.0 { atomicAdd(&found[1], 1u); }
+}
+@compute @workgroup_size(8, 8) fn plugin(@builtin(global_invocation_id) at: vec3u) {
+  let tile = copied[at.z];
+  if tile.w == 0.0 { return; }
+  let place = vec2u(tile.xy + floor(vec2f(at.xy) * tile.z));
+  let one = textureLoad(layers, at.xy, at.z, 0);
+  let two = textureLoad(whole, place, 0);
+  if abs(one - two) > 1e-6 && !dark(place, min(one, two)) { atomicAdd(&found[2], 1u); }
+  if two < 1.0 { atomicAdd(&found[3], 1u); }
+}
+"""
+
+fn caster_of(c: Cast, step: f32) -> pe_render.LampCaster {
+    pe_render.LampCaster { center: c.center, half: c.half, stamp: c.id, sway: 0u64, cut: false, step }
+}
+
+fn float_bytes(of: Vec<f32>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(of.len() * 4u64)
+    for i in 0u64..of.len() { out.push_u32_le(std.f32.to_bits(of[i])) }
+    out
+}
+
+fn some_box(mut seed: u32, id: u64) -> Cast {
+    let at = { a: u32 => a.to_f32() / 100.0f32 - 10.0f32 }
+    let (x, y, z) = (roll(mut seed, 2000u32), roll(mut seed, 500u32), roll(mut seed, 2000u32))
+    let (w, h, d) = (roll(mut seed, 100u32), roll(mut seed, 100u32), roll(mut seed, 100u32))
+    let side = { a: u32 => 0.1f32 + a.to_f32() / 100.0f32 }
+    Cast { id, center: pe_math.vec3(at(x), y.to_f32() / 100.0f32, at(z)), half: pe_math.vec3(side(w), side(h), side(d)) }
+}
+
+/// What stands still is kept, tiles move into atlases of other sizes, and casters move over that: it
+/// has to give what drawing every tile whole gives.
+test "lamp tiles drawn in parts are those drawn whole" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let k = pe_render.Keeper.new(64u32, 64u32, 256u64 << 20u64)
+        let edge: u32 = 1024u32
+        let budget = pe_render.LampBudget {
+            edge, largest: 256u32, smallest: 32u32, preferred: 128u32, detail: 0.8f32,
+            statics: 32u64, empty: 32u64, composed: 32u64, legacy_edge: 64u32, legacy_layers: 8u64
+        }
+        let white = pe_math.Vec3.one()
+        let spot = art.RadianceLight.point(pe_math.vec3(6.0f32, 7.0f32, 3.0f32), 16.0f32, white, 900.0f32, 0.0f32)
+        let panel = art.RadianceLight.point(pe_math.vec3(2.0f32, 5.0f32, -6.0f32), 10.0f32, white, 700.0f32, 0.0f32)
+        let globe = art.RadianceLight.point(pe_math.vec3(0.0f32, 2.0f32, 6.0f32), 12.0f32, white, 800.0f32, 0.0f32)
+        let rows: Vec<art.RadianceLight> = [
+            art.RadianceLight.point(pe_math.vec3(-5.0f32, 4.0f32, 0.0f32), 14.0f32, white, 900.0f32, 0.0f32)
+            spot.with_spot(pe_math.Mat4.identity(), pe_math.vec3(-0.4f32, -0.8f32, -0.3f32), 20.0f32, 40.0f32)
+            panel.with_rect_emitter(pe_math.Mat4.identity(), 1.0f32, 0.5f32)
+            globe.with_sphere_emitter(0.2f32)
+        ]
+        let lamps = [pe_render.Lamp { id: "lamp ${i}", light: rows[i], shadow: .Map } for i in 0u64..rows.len()]
+        let faces = 0u64
+        for i in 0u64..lamps.len() { faces += lamps[i].faces() }
+        assert faces == 6u64 + 1u64 + 5u64 + 6u64
+        let sources = [pe_render.LampSource { id: lamps[i].id.clone(), mode: .Map } for i in 0u64..lamps.len()]
+        let maps = pe_render.LampShadows.new(mut k, pe_render.LampPlan.new(move sources, budget, faces), [], .Standard)?
+        let fixed = k.bytes[2u64] - (maps.plan.edge * maps.plan.edge * 4u32).to_u64()
+        let lists = k.buffer(.Rest, "lists", pe_render.LAMP_VIEWS_AT * 4u64, gpu.BUF_STORAGE)?
+
+        let module = k.dev.create_shader_module("casts", CASTS)?
+        let layout = Vec.new<pe_gpu_abi.VertexLayout>()
+        layout.push(pe_gpu_abi.VertexLayout { stride: 32u32, step: pe_gpu_abi.STEP_INSTANCE, attributes: [
+            pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 0u32, location: 0u32 },
+            pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 16u32, location: 1u32 },
+        ] })
+        let near = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc { label: "casts", vertex: module, vertex_entry: "near", buffers: move layout, depth: .Some(pe_render.caster_depth()) })?
+        let groups = Vec.new<pe_gpu_abi.BindGroup>()
+        for i in 0u64..maps.poses.len() { groups.push(k.dev.create_bind_group(near.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [whole(0u32, maps.poses[i])])?) }
+        // The same tiles drawn whole, in an image that has room for all of them.
+        let (truth, truth_view) = k.seen(.Rest, "whole tiles", pe_gpu_abi.ImageDesc { width: edge, height: edge, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: DEPTH_USE }, pe_gpu_abi.VIEW_2D)?
+        let (own, own_groups) = (Vec.new<pe_gpu_abi.Buffer>(), Vec.new<pe_gpu_abi.BindGroup>())
+        for _ in 0u64..faces {
+            let made = k.buffer(.Rest, "own frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+            own.push(made)
+            own_groups.push(k.dev.create_bind_group(near.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [whole(0u32, made)])?)
+        }
+        // A triangle over a whole tile, as far away as can be.
+        let clean = k.dev.create_shader_module("clean tile", "@vertex fn clean(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u)); return vec4f(uv * 2.0 - 1.0, 1.0, 1.0); }")?
+        let clean_tile = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc { label: "clean tile", vertex: clean, vertex_entry: "clean", buffers: [], depth: .Some(pe_gpu_abi.DepthState { compare: pe_gpu_abi.CMP_ALWAYS }) })?
+        let stills_at = k.buffer(.Geometry, "stills", 32u64 * 100u64, gpu.BUF_VERTEX)?
+        let movers_at = k.buffer(.Geometry, "movers", 32u64 * 8u64, gpu.BUF_VERTEX)?
+        let compare_code = k.dev.create_shader_module("compare", COMPARE_TILES)?
+        let tiles = k.dev.create_compute_pipeline(0u32, compare_code, "tiles", false)?
+        let plugin = k.dev.create_compute_pipeline(0u32, compare_code, "plugin", false)?
+        let copied_at = k.buffer(.Rest, "copied", 16u64 * 12u64, gpu.BUF_STORAGE)?
+        let tiles_at = k.buffer(.Rest, "tiles", faces * 32u64, gpu.BUF_STORAGE)?
+        let found_at = k.buffer(.Rest, "found", 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+        let answer_at = k.buffer(.Rest, "answer", 16u64, gpu.BUF_MAP_READ)?
+        let seen = { binding: u32, of: pe_gpu_abi.ImageView => pe_gpu_abi.BindGroupEntry { binding, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: of.id, offset: 0u32, size: 0u32 } }
+        let plugin_group = k.dev.create_bind_group(plugin.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [seen(1u32, truth_view), seen(2u32, maps.plugin), whole(3u32, copied_at), whole(4u32, found_at), whole(5u32, tiles_at)])?
+        let compare_group = k.dev.create_bind_group(tiles.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [seen(0u32, maps.atlas), seen(1u32, truth_view), whole(4u32, found_at), whole(5u32, tiles_at)])?
+
+        let seed = 0x1234_5678u32
+        let next = 100u64
+        let stills = [some_box(mut seed, i + 1u64) for i in 0u64..60u64]
+        let movers: Vec<Cast> = []
+        let (filled, copied, updates, compositions, kept, edges) = (0u32, 0u32, 0u64, 0u64, 0u64, Vec.new<u32>())
+        // Tiles that got half their size with an atlas, and hold the nearest of four texels since.
+        let halved = Vec.new<pe_render.LampTile>()
+        for step in 1u32..221u32 {
+            if step % 4u32 == 0u32 {
+                let at = roll(mut seed, 60u32).to_u64()
+                next += 1u64
+                stills[at] = some_box(mut seed, next)
+            }
+            let still_stands = step % 3u32 == 0u32
+            if !still_stands {
+                movers.clear()
+                for _ in 0u32..roll(mut seed, 4u32) { movers.push(some_box(mut seed, 90000u64 + step.to_u64() * 8u64 + movers.len())) }
+            }
+            // The camera comes close, for which tiles and atlas grow, and stays away again.
+            let away = if step < 20u32 { 60.0f32 } else if step < 60u32 { 60.0f32 - (step - 20u32).to_f32() * 1.3f32 } else { 75.0f32 }
+            let lens = pe_render.Lens { eye: pe_math.vec3(0.0f32, 6.0f32, away), target: pe_math.vec3(0.0f32, 3.0f32, 0.0f32), near: 0.1f32, far: 400.0f32, width: 960u32, height: 540u32 }
+
+            let e = pe_gpu_abi.CommandEncoder.new()
+            let before = [maps.plan.entries[i].tile for i in 0u64..maps.plan.entries.len()]
+            if maps.resize(mut k, mut e)? {
+                let after = Vec.new<pe_render.LampTile>()
+                for i in 0u64..maps.plan.entries.len() {
+                    if maps.plan.entries[i].tile is .Some(now) && before[i] is .Some(old) && (now.size != old.size || halved.contains(old)) { after.push(now) }
+                }
+                halved = move after
+                edges.push(maps.plan.edge)
+                k.let_go([compare_group.lease])
+                compare_group = k.dev.create_bind_group(tiles.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [seen(0u32, maps.atlas), seen(1u32, truth_view), whole(4u32, found_at), whole(5u32, tiles_at)])?
+            }
+            let near_stills = [caster_of(stills[i], 0.0f32) for i in 0u64..stills.len()]
+            let near_movers = [caster_of(movers[i], if still_stands { 0.0f32 } else { 5.0f32 }) for i in 0u64..movers.len()]
+            maps.plan.plan(rows.view_of(), pe_render.lamp_camera(lens, lens.sight()), near_stills.view_of(), near_movers.view_of(), pe_render.LampFrame { hold: false, plugins: true })
+            let block = pe_render.FrameBlock.new()
+            maps.prepare(mut k, mut block, lists)?
+            updates += maps.plan.updates.len()
+            compositions += maps.plan.compositions.len()
+            for i in 0u64..maps.plan.updates.len() {
+                let fresh = maps.plan.updates[i].tile
+                halved.retain { t: pe_render.LampTile => t != fresh }
+            }
+            k.dev.queue_write_buffer(stills_at, 0u32, cast_bytes(stills.view_of()).view_of())?
+            if !movers.is_empty() { k.dev.queue_write_buffer(movers_at, 0u32, cast_bytes(movers.view_of()).view_of())? }
+            k.dev.queue_write_buffer(found_at, 0u32, Vec.filled<u8>(16u64, 0u8).view_of())?
+
+            let (still_count, mover_count) = (stills.len().to_u32(), movers.len().to_u32())
+            let casts = { mut e: pe_gpu_abi.CommandEncoder, group: pe_gpu_abi.BindGroup, which: pe_render.SunDraw => {
+                e.set_render_pipeline(near)
+                e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
+                if which != .Moving {
+                    e.set_vertex_buffer(0u32, stills_at, 0u32, 0u32)
+                    e.draw(36u32, still_count, 0u32, 0u32)
+                }
+                if which != .Still && mover_count > 0u32 {
+                    e.set_vertex_buffer(0u32, movers_at, 0u32, 0u32)
+                    e.draw(36u32, mover_count, 0u32, 0u32)
+                }
+            } }
+            maps.record(mut e, { mut e: pe_gpu_abi.CommandEncoder, face: pe_render.LampDraw, which: pe_render.SunDraw => casts(mut e, groups[face.slot], which) })
+
+            // Every tile that this picture asks for, whole.
+            let from = Vec.filled<f32>(48u64, 0.0f32)
+            let places = Vec.filled<f32>(faces * 8u64, 0.0f32)
+            e.begin_wide_pass("whole", [], .Some(pe_gpu_abi.PassDepth { view: truth_view.id, clear: 0.0f32 }), pe_gpu_abi.PassExtra {})
+            let drawn = 0u64
+            // Those behind the requests keep their tile until somebody needs the space.
+            for i in 0u64..maps.plan.requested {
+                let entry = maps.plan.entries[i]
+                let .Some(t) = entry.tile else { continue }
+                if halved.contains(t) { continue }
+                let frame = pe_render.FrameBlock.new()
+                frame.matrix(pe_render.OFF_FRAME_SUN_NEAR, entry.key.clip)
+                k.dev.queue_write_buffer(own[drawn], 0u32, frame.bytes.view_of())?
+                e.set_viewport(t.x.to_f32(), t.y.to_f32(), t.size.to_f32(), t.size.to_f32(), 0.0f32, 1.0f32)
+                if gpu.DeviceBox.new(t.x, t.y, t.x + t.size, t.y + t.size) is .Some(area) { e.set_scissor_rect(area) }
+                e.set_render_pipeline(clean_tile)
+                e.draw(3u32, 1u32, 0u32, 0u32)
+                casts(mut e, own_groups[drawn], .All)
+                let row: [f32; 6] = [t.x.to_f32(), t.y.to_f32(), t.size.to_f32(), entry.range, entry.near, std.f32.tan(entry.half)]
+                for j in 0u64..row.len() { places[drawn * 8u64 + j] = row[j] }
+                drawn += 1u64
+                for j in 0u64..maps.plan.exports.len() {
+                    let x = maps.plan.exports[j]
+                    if x.tile != t { continue }
+                    from[x.layer * 4u64] = t.x.to_f32()
+                    from[x.layer * 4u64 + 1u64] = t.y.to_f32()
+                    from[x.layer * 4u64 + 2u64] = t.size.to_f32() / 64.0f32
+                    from[x.layer * 4u64 + 3u64] = 1.0f32
+                }
+            }
+            e.end_render_pass()
+            kept += drawn
+            k.dev.queue_write_buffer(copied_at, 0u32, float_bytes(from).view_of())?
+            k.dev.queue_write_buffer(tiles_at, 0u32, float_bytes(places).view_of())?
+            e.begin_compute_pass("compare")
+            e.set_compute_pipeline(tiles)
+            e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, compare_group, [])
+            e.dispatch_workgroups(edge / 8u32, edge / 8u32, 1u32)
+            e.set_compute_pipeline(plugin)
+            e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, plugin_group, [])
+            e.dispatch_workgroups(8u32, 8u32, 8u32)
+            e.end_compute_pass()
+            e.copy_buffer_to_buffer(found_at, 0u32, answer_at, 0u32, 16u32)
+            e.read_later(step, answer_at, 0u32, 16u32)
+            let sent = k.submit(e)?
+            send(ctx, mut k.dev)
+            let found = answer(ctx, step, 4u64)
+            std.test.assert_eq("texels that differ in picture ${step}", found[0u64], 0u32)
+            std.test.assert_eq("texels for plugins that differ in picture ${step}", found[2u64], 0u32)
+            filled += found[1u64]
+            copied += found[3u64]
+            assert k.dev.complete_fence(sent)
+        }
+        // All of it happened: tiles kept, drawn again, put together, and moved to both a larger and a smaller atlas.
+        assert filled > 1_000_000u32 && copied > 10_000u32
+        assert updates > 100u64 && compositions > 300u64 && kept > updates + compositions / 2u64
+        std.test.assert_eq("edges of the atlas", edges, [1024u32, 512u32])
+        // The memory of the old images is free again.
+        std.test.assert_eq("bytes of shadows", k.bytes[2u64], fixed + (maps.plan.edge * maps.plan.edge * 8u32).to_u64())
+    }
+}

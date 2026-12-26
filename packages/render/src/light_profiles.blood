@@ -1,0 +1,78 @@
+/// The shapes of light that spots throw: how bright each direction is, as photometry measured it, or
+/// a picture that the spot projects. Each is a layer of one image that the lamps' shaders sample.
+///
+/// Port of `crates/render/src/light_profiles.rs`, with the texels of `world/src/light_profile.rs`.
+namespace pe_render
+
+/// Texels along each side of a profile as the importer writes it.
+pub const PROFILE_SIDE: u64 = 128u64
+
+/// One profile: texels in sRGB, row by row, with one or three channels.
+pub struct LightProfile {
+    /// A picture to project. Otherwise intensities over latitude and longitude about the beam.
+    pub projected: bool
+    pub channels: u64
+    pub texels: Vec<u8>
+    /// The values of a measured one, whose largest is one, over the whole sphere in steradians
+    pub solid_angle: f32 = 0.0f32
+}
+
+/// Whether the texels are as many as they have to be, and a measured profile gives any light.
+pub fn LightProfile.sound(p: LightProfile) -> bool {
+    let whole = (p.channels == 1u64 || p.channels == 3u64) && p.texels.len() == PROFILE_SIDE * PROFILE_SIDE * p.channels
+    whole && (p.projected || p.solid_angle > 0.0f32 && p.solid_angle <= 4.0f32 * std.f32.PI + 0.01f32)
+}
+
+/// Its brightest direction over that of a source that sends the same light everywhere. The image
+/// holds the shape with one as the largest value.
+pub fn LightProfile.gain(p: LightProfile) -> f32 {
+    if p.projected { 1.0f32 } else { pe_math.f32_min(4.0f32 * std.f32.PI / p.solid_angle, 256.0f32) }
+}
+
+/// Texels along each side at a quality level.
+pub fn profile_edge(tier: QualityTier) -> u32 { if tier.is_compact() { 64u32 } else { 128u32 } }
+
+priv fn srgb_to_linear(v: u8) -> f32 {
+    let s = v.to_f32() / 255.0f32
+    if s <= 0.04045f32 { s / 12.92f32 } else { std.f32.pow((s + 0.055f32) / 1.055f32, 2.4f32) }
+}
+
+priv fn linear_to_srgb(x: f32) -> u8 {
+    let v = pe_math.f32_clamp(x, 0.0f32, 1.0f32)
+    let s = if v <= 0.0031308f32 { 12.92f32 * v } else { 1.055f32 * std.f32.pow(v, 1.0f32 / 2.4f32) - 0.055f32 }
+    (s * 255.0f32 + 0.5f32).to_u32().to_u8()
+}
+
+/// Adds the profile to `out` as RGBA with `edge` texels a side, each the mean light of those it covers.
+pub fn LightProfile.push_rgba(p: LightProfile, mut out: Vec<u8>, edge: u32) {
+    let step = std.num.max(PROFILE_SIDE / std.num.clamp(edge.to_u64(), 1u64, PROFILE_SIDE), 1u64)
+    let side = PROFILE_SIDE / step
+    let share = 1.0f32 / (step * step).to_f32()
+    let light = [srgb_to_linear(v.to_u8()) for v in 0u32..256u32]
+    for j in 0u64..side {
+        for i in 0u64..side {
+            let sum = [0.0f32; 3]
+            for y in j * step..(j + 1u64) * step {
+                for x in i * step..(i + 1u64) * step {
+                    let at = (y * PROFILE_SIDE + x) * p.channels
+                    for c in 0u64..3u64 { sum[c] += light[p.texels[at + std.num.min(c, p.channels - 1u64)].to_u64()] }
+                }
+            }
+            for c in 0u64..3u64 { out.push(linear_to_srgb(sum[c] * share)) }
+            out.push(255u8)
+        }
+    }
+}
+
+/// All profiles on the card, one layer each. Without any there is one dark texel, so that shaders
+/// always find an image.
+pub fn profile_image(mut k: Keeper, profiles: [LightProfile], tier: QualityTier) -> pe_gpu_abi.ImageView fails { KeepError, pe_gpu_abi.AbiError } {
+    let (edge, layers) = if profiles.is_empty() { (1u32, 1u32) } else { (profile_edge(tier), profiles.len().to_u32()) }
+    let desc = pe_gpu_abi.ImageDesc { width: edge, height: edge, layers, format: pe_gpu_abi.FMT_RGBA8UNORM_SRGB, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST }
+    let (image, seen) = k.seen(.Textures, "light profiles", desc, pe_gpu_abi.VIEW_2D_ARRAY)?
+    let texels = Vec.with_capacity<u8>((edge * edge * layers * 4u32).to_u64())
+    if profiles.is_empty() { texels.append_copy([0u8, 0u8, 0u8, 255u8]) }
+    for i in 0u64..profiles.len() { profiles[i].push_rgba(mut texels, edge) }
+    k.dev.write_image(image, 0u32, [0u32, 0u32, 0u32], [edge, edge, layers], edge * 4u32, edge, texels.view_of())?
+    seen
+}

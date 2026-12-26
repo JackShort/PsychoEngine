@@ -1,0 +1,90 @@
+/// The lamps of a scene on the card: a row for each, the list of those that reach every cell of the
+/// world around the camera, and their shadow maps.
+///
+/// Port of `Transport.assign` in `crates/render/src/lighting.rs`, and of what `lamps.rs` tells the
+/// plan of the shadows.
+namespace pe_render
+
+/// A lamp as a picture shows it.
+pub struct Lamp {
+    /// The same from one picture to the next
+    pub id: str
+    pub light: art.RadianceLight
+    pub shadow: world.LightShadowMode = world.LightShadowMode.Proxy
+}
+
+/// The faces that its shadow map has: a spot looks one way, a rectangle not behind itself.
+pub fn Lamp.faces(l: Lamp) -> u64 {
+    if l.shadow != .Map { 0u64 } else if l.light.cone[0u64] > 0.0f32 { 1u64 } else if l.light.shape_kind() == art.LIGHT_SHAPE_RECT { 5u64 } else { 6u64 }
+}
+
+/// The parts of the forward shader that some lamps need, as `FWD_ABSENT_…`.
+pub fn lamp_features(lamps: [Lamp]) -> u32 {
+    let needs = if lamps.is_empty() { 0u32 } else { FWD_ABSENT_LAMPS }
+    for i in 0u64..lamps.len() {
+        if lamps[i].light.shape_kind() != 0u32 { needs = needs | FWD_ABSENT_LAMP_SHAPES }
+        if lamps[i].shadow == .Map { needs = needs | FWD_ABSENT_LOCAL_DEPTH }
+    }
+    needs
+}
+
+pub struct LampLight {
+    /// 64 bytes for every lamp
+    pub rows: pe_gpu_abi.Buffer
+    /// The lists of all cells. Behind them, decals and the overflow of the shadows' book have room.
+    pub cells: pe_gpu_abi.Buffer
+    pub lists: LightClusters
+    pub shadows: LampShadows
+    layout: ClusterLayout
+    y_slices: u64
+    /// Rows that the last picture filled
+    filled: u64 = 0u64
+}
+
+/// Makes room for the lamps of a project. `still` is for a picture that stands alone: all maps are
+/// drawn at once, in an atlas that has room for them from the start.
+pub fn LampLight.new(mut k: Keeper, lamps: [Lamp], profiles: [LightProfile], tier: QualityTier, still: bool) -> LampLight fails { KeepError, pe_gpu_abi.AbiError } {
+    let sources: Vec<LampSource> = []
+    let faces = 0u64
+    for i in 0u64..lamps.len() {
+        sources.push(LampSource { id: lamps[i].id.clone(), mode: lamps[i].shadow })
+        faces += lamps[i].faces()
+    }
+    let plan = LampPlan.new(move sources, LampBudget.new(tier), std.num.min(faces, LAMP_VIEWS))
+    if still {
+        plan.film()
+        let _ = plan.apply_resize()
+    }
+    let layout = ClusterLayout.new(tier.is_compact(), true)
+    LampLight {
+        rows: k.buffer(.Rest, "local lights", CLUSTER_MAX_LAMPS * art.RADIANCE_BYTES, gpu.BUF_STORAGE)?
+        cells: k.buffer(.Rest, "light clusters", FLOOR_WORDS_OFFSET.to_u64() * 4u64, gpu.BUF_STORAGE)?
+        lists: LightClusters.new()
+        shadows: LampShadows.new(mut k, move plan, profiles, tier)?
+        layout
+        y_slices: if layout.levels >= CLUSTER_LEVELS { CLUSTER_Y_SLICES } else { 1u64 }
+    }
+}
+
+/// Sorts the lamps into the cells around `focus`, and sends both to the card.
+pub fn LampLight.assign(mut l: LampLight, mut k: Keeper, lamps: [art.RadianceLight], focus: pe_math.Vec3) fails { pe_gpu_abi.AbiError } {
+    let n = std.num.min(lamps.len(), CLUSTER_MAX_LAMPS)
+    let reach = [FroxelLight.of(lamps[i]) for i in 0u64..n]
+    l.lists.build(l.layout, focus, l.y_slices, reach.view_of())
+    let words = Vec.with_capacity<u8>(l.lists.words.len() * 4u64)
+    for i in 0u64..l.lists.words.len() { push_word(mut words, l.lists.words[i]) }
+    if !words.is_empty() { k.dev.queue_write_buffer(l.cells, 0u32, words.view_of())? }
+    // Rows that were in use and are not any more go dark.
+    let rows = std.pod.slice_to_bytes<art.RadianceLight>(lamps[0u64..n])
+    for _ in n..std.num.max(n, l.filled) { for _ in 0u64..art.RADIANCE_BYTES { rows.push(0u8) } }
+    if !rows.is_empty() { k.dev.queue_write_buffer(l.rows, 0u32, rows.view_of())? }
+    l.filled = n
+}
+
+/// Tells the shaders of a picture how many lamps there are and how to find those of a cell.
+pub fn LampLight.enter(l: LampLight, mut f: FrameBlock) {
+    f.word(OFF_FRAME_COUNTS + 8u64, l.filled.to_u32())
+    f.words(OFF_FRAME_CLUSTER, l.lists.header())
+    for i in 0u64..CLUSTER_LEVELS { f.row(OFF_FRAME_CLUSTER_GRID + i * 16u64, pe_math.Vec4.from_array(l.lists.grids[i])) }
+    f.row(OFF_FRAME_CLUSTER_Y, pe_math.Vec4.from_array(l.lists.y_header()))
+}

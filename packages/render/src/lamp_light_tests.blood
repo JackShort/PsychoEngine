@@ -1,0 +1,98 @@
+namespace pe_render
+
+priv fn bulb(x: f32) -> art.RadianceLight { art.RadianceLight.point(pe_math.vec3(x, 2.0f32, 0.0f32), 6.0f32, pe_math.Vec3.one(), 100.0f32, 0.0f32) }
+
+priv fn frame_word_at(f: FrameBlock, at: u64) -> u32 {
+    f.bytes[at].to_u32() | f.bytes[at + 1u64].to_u32() << 8u32 | f.bytes[at + 2u64].to_u32() << 16u32 | f.bytes[at + 3u64].to_u32() << 24u32
+}
+
+test "a lamp brings the shader parts and the map faces it needs" {
+    let plain = Lamp { id: "a", light: bulb(0.0f32) }
+    assert plain.shadow == .Proxy && plain.faces() == 0u64
+    let spot = bulb(0.0f32)
+    spot.with_spot(pe_math.Mat4.identity(), pe_math.vec3(0.0f32, -1.0f32, 0.0f32), 10.0f32, 30.0f32)
+    let panel = bulb(0.0f32)
+    panel.with_rect_emitter(pe_math.Mat4.identity(), 1.0f32, 0.5f32)
+    std.test.assert_eq("point", Lamp { id: "a", light: bulb(0.0f32), shadow: .Map }.faces(), 6u64)
+    std.test.assert_eq("spot", Lamp { id: "a", light: spot, shadow: .Map }.faces(), 1u64)
+    std.test.assert_eq("panel", Lamp { id: "a", light: panel, shadow: .Map }.faces(), 5u64)
+    std.test.assert_eq("no lamp", lamp_features([]), 0u32)
+    std.test.assert_eq("a point", lamp_features([plain]), FWD_ABSENT_LAMPS)
+    std.test.assert_eq("a panel", lamp_features([Lamp { id: "a", light: panel, shadow: .None }]), FWD_ABSENT_LAMPS | FWD_ABSENT_LAMP_SHAPES)
+    std.test.assert_eq("a map", lamp_features([Lamp { id: "a", light: bulb(0.0f32), shadow: .Map }]), FWD_ABSENT_LAMPS | FWD_ABSENT_LOCAL_DEPTH)
+}
+
+test "lamps that are gone leave dark rows and the frame says how many there are" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let light = LampLight.new(mut k, [], [], .Standard, true)?
+    let three = [bulb(i.to_f32()) for i in 0u64..3u64]
+    light.assign(mut k, three.view_of(), pe_math.Vec3.zero())?
+    let frame = FrameBlock.new()
+    light.enter(mut frame)
+    std.test.assert_eq("lamps", frame_word_at(frame, OFF_FRAME_COUNTS + 8u64), 3u32)
+    std.test.assert_eq("cells", frame_word_at(frame, OFF_FRAME_CLUSTER), light.lists.header()[0u64])
+    let before = k.dev.stream.payload.len()
+    light.assign(mut k, three.view_of()[0u64..1u64], pe_math.Vec3.zero())?
+    light.enter(mut frame)
+    std.test.assert_eq("lamps", frame_word_at(frame, OFF_FRAME_COUNTS + 8u64), 1u32)
+    // The rows go last to the card. The two behind the first are dark.
+    let sent = k.dev.stream.payload.len()
+    assert sent >= before + 3u64 * art.RADIANCE_BYTES
+    let lit = 0u64
+    for i in sent - 3u64 * art.RADIANCE_BYTES..sent - 2u64 * art.RADIANCE_BYTES { if k.dev.stream.payload[i] != 0u8 { lit += 1u64 } }
+    assert lit > 0u64
+    for i in sent - 2u64 * art.RADIANCE_BYTES..sent { assert k.dev.stream.payload[i] == 0u8 }
+}
+
+test "more lamps than rows are cut to those that fit" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let light = LampLight.new(mut k, [], [], .Compact, true)?
+    let many = [bulb(i.to_f32() * 0.1f32) for i in 0u64..CLUSTER_MAX_LAMPS + 5u64]
+    light.assign(mut k, many.view_of(), pe_math.Vec3.zero())?
+    let frame = FrameBlock.new()
+    light.enter(mut frame)
+    std.test.assert_eq("lamps", frame_word_at(frame, OFF_FRAME_COUNTS + 8u64).to_u64(), CLUSTER_MAX_LAMPS)
+}
+
+test "what is given back leaves with the next submission" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 20u64)
+    let old = k.buffer(.Shadows, "old", 1024u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_SRC)?
+    let new = k.buffer(.Rest, "new", 1024u64, gpu.BUF_UNIFORM)?
+    let e = pe_gpu_abi.CommandEncoder.new()
+    e.copy_buffer_to_buffer(old, 0u32, new, 0u32, 1024u32)
+    k.release_buffer(.Shadows, old)
+    k.release_buffer(.Shadows, old)
+    std.test.assert_eq("still there", k.bytes[2u64], 1024u64)
+    let sent = k.submit(e)?
+    std.test.assert_eq("gone once", k.bytes[2u64], 0u64)
+    std.test.assert_eq("the other stays", k.bytes[3u64], 1024u64)
+    assert k.dev.complete_fence(sent)
+    // Whoever still reads it is told so.
+    let late = pe_gpu_abi.CommandEncoder.new()
+    late.copy_buffer_to_buffer(old, 0u32, new, 0u32, 1024u32)
+    let refused = false
+    let _ = k.submit(late) catch { _ => { refused = true; sent } }
+    assert refused
+}
+
+test "a profile keeps its light at every size" {
+    let side = PROFILE_SIDE
+    let chess: Vec<u8> = []
+    for y in 0u64..side { for x in 0u64..side { chess.push(if (x + y) % 2u64 == 0u64 { 255u8 } else { 0u8 }) } }
+    let p = LightProfile { projected: false, channels: 1u64, texels: chess, solid_angle: std.f32.PI }
+    assert p.sound() && p.gain() == 4.0f32
+    let fine: Vec<u8> = []
+    p.push_rgba(mut fine, profile_edge(.Standard))
+    std.test.assert_eq("bytes", fine.len(), side * side * 4u64)
+    assert fine[0u64] == 255u8 && fine[4u64] == 0u8 && fine[7u64] == 255u8
+    let coarse: Vec<u8> = []
+    p.push_rgba(mut coarse, profile_edge(.Compact))
+    std.test.assert_eq("fewer bytes", coarse.len(), side * side)
+    // Half the light is 188 of 255 in sRGB, not 128.
+    for i in 0u64..coarse.len() { assert coarse[i] == (if i % 4u64 == 3u64 { 255u8 } else { 188u8 }) }
+    assert !LightProfile { projected: false, channels: 1u64, texels: Vec.filled<u8>(side * side, 255u8) }.sound()
+    assert !LightProfile { projected: true, channels: 2u64, texels: Vec.filled<u8>(side * side * 2u64, 255u8) }.sound()
+    assert !LightProfile { projected: true, channels: 3u64, texels: Vec.filled<u8>(side * side, 255u8) }.sound()
+    let picture = LightProfile { projected: true, channels: 3u64, texels: Vec.filled<u8>(side * side * 3u64, 255u8) }
+    assert picture.sound() && picture.gain() == 1.0f32
+}
