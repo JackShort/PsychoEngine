@@ -84,6 +84,8 @@ class Studio:
 
     def __init__(self, client, out, game, project):
         self.client, self.out, self.game, self.project, self.keys = client, out, game, project, 0
+        # Python opens no longer path than 259 characters on Windows without the mark.
+        self.files = Path("\\\\?\\" + str(project.resolve())) if os.name == "nt" else project
         self.look = out / "look"
         self.look.mkdir(exist_ok=True)
 
@@ -110,7 +112,7 @@ class Studio:
         return job["result"]
 
     def folder(self, plan):
-        return self.project / ".engine/films" / plan
+        return self.files / ".engine/films" / plan
 
     def png(self, plan, frame):
         return self.folder(plan) / f"png/{frame:06}.png"
@@ -184,7 +186,7 @@ def interface(s):
     plan = s.plan([24, 48], outputs=["png"], interface="composite", shot=dict(camera="camera"))
     s.render(plan)
     movie = s("film.encode", plan=plan, format="mp4", adapter="ffmpeg")
-    shown = pixels(s.project / movie["path"], SIZE)
+    shown = pixels(s.files / movie["path"], SIZE)
     assert len(shown) == 24, len(shown)
     for frame in 24, 28, 47:
         shutil.copyfile(s.png(plan, frame), s.look / f"film-interface-{frame}.png")
@@ -239,7 +241,7 @@ def sound(s):
     print("film", done["renderedFrames"], "frames in", round(done["seconds"], 1), "s", flush=True)
     for form in "mp4", "webm":
         movie = s("film.encode", plan=plan, format=form, adapter="ffmpeg")
-        file = s.project / movie["path"]
+        file = s.files / movie["path"]
         together("ffmpeg " + form, file, SECONDS)
         shown = pixels(file, SIZE)
         for frame in 0, 100, FPS * 6, FPS * SECONDS - 1:
@@ -252,7 +254,7 @@ def sound(s):
             assert gap["mean"] < 2.5 and max(map(abs, bias)) < .5, (form, frame, gap, bias)
         shutil.copyfile(file, s.look / f"sound.{form}")
     movie = s("film.encode", plan=plan, format="webm")
-    together("the browser's webm", s.project / movie["path"], SECONDS)
+    together("the browser's webm", s.files / movie["path"], SECONDS)
     for frame in 0, FPS, FPS * 6 + 1, FPS * SECONDS - 1:
         shutil.copyfile(s.png(plan, frame), s.look / f"sound-{frame}.png")
     for form in "mp4", "webm":
@@ -322,7 +324,7 @@ def family(project):
 
 def scratch(s):
     """What works in progress keep in the project, without the notes of jobs."""
-    folder = s.project / ".engine/work"
+    folder = s.files / ".engine/work"
     return sorted(f.name for f in folder.iterdir() if f.is_dir()) if folder.is_dir() else []
 
 
@@ -383,7 +385,7 @@ def traps(s):
     plan = s.plan([0, 48])
     s.render(plan)
     first = s("film.encode", plan=plan, format="mp4", adapter="ffmpeg")
-    file, size = s.project / first["path"], lambda: hashlib.sha256(file.read_bytes()).hexdigest()
+    file, size = s.files / first["path"], lambda: hashlib.sha256(file.read_bytes()).hexdigest()
     kept = size()
     # The same request again takes the place of the first movie.
     again = s("film.encode", plan=plan, format="mp4", adapter="ffmpeg")
