@@ -78,20 +78,27 @@ fn SurfaceLayers.new(mut k: Keeper, width: u32, height: u32) -> SurfaceLayers fa
 /// Everything about the surfaces of a game's materials at the size of the picture.
 pub struct ThinSurfaces {
     pub size: [u32; 2]
+    /// Which kinds of light its programs leave out
+    absent: u32
     /// Whether layers gather here. Once made they stay: a picture without any clears them.
     pub layered: bool
     /// The two images and their views
     images: [pe_gpu_abi.Image; 2]
     pub seen: [pe_gpu_abi.ImageView; 2]
     layers: SurfaceLayers
+    shadow: pe_gpu_abi.Image
     shade: pe_gpu_abi.ImageView
     words: pe_gpu_abi.ImageView
     /// The words that are there before the lamps
     before_lamps: pe_gpu_abi.ImageView
     each: Vec<pe_gpu_abi.ImageView>
-    /// The light passes in their order, and the program that shades
-    light: Vec<(pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)>
-    resolve: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
+    told: pe_gpu_abi.Image
+    /// The light passes in their order, and the program that shades, with their groups
+    light: Vec<pe_gpu_abi.RenderPipeline>
+    resolve: pe_gpu_abi.RenderPipeline
+    groups: Vec<pe_gpu_abi.BindGroup>
+    /// What the groups were made from
+    reads: Vec<pe_gpu_abi.BindGroupEntry>
 }
 
 /// `reads` are the entries that surfaces read. `module` holds the programs of all surfaces, and
@@ -104,32 +111,20 @@ pub fn ThinSurfaces.new(
     let (first, seen_first) = k.seen(.Rest, "custom material gbuf0", thin, pe_gpu_abi.VIEW_2D)?
     let (second, seen_second) = k.seen(.Rest, "custom material gbuf1", thin, pe_gpu_abi.VIEW_2D)?
     let layers = if layered { SurfaceLayers.new(mut k, width, height)? } else { SurfaceLayers.new(mut k, 1u32, 1u32)? }
-    let (_, shade) = k.seen(.Rest, "shadow on the thin G-buffer", pe_gpu_abi.ImageDesc { width, height, format: pe_gpu_abi.FMT_R8UNORM, usage: DRAWN }, pe_gpu_abi.VIEW_2D)?
+    let (shadow, shade) = k.seen(.Rest, "shadow on the thin G-buffer", pe_gpu_abi.ImageDesc { width, height, format: pe_gpu_abi.FMT_R8UNORM, usage: DRAWN }, pe_gpu_abi.VIEW_2D)?
     let told = k.image(.Rest, "light on the thin G-buffer", pe_gpu_abi.ImageDesc { width, height, layers: ALL_LIGHT_WORDS.to_u32(), format: pe_gpu_abi.FMT_R32UINT, usage: DRAWN })?
     let words = k.dev.create_image_view(told, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
     let before_lamps = k.dev.create_image_view(told, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY, layers: LAMPS_READ })?
     let each = Vec.new<pe_gpu_abi.ImageView>()
     for i in 0u64..ALL_LIGHT_WORDS { each.push(k.dev.create_image_view(told, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, layer: i.to_u32(), layers: 1u32 })?) }
 
-    let all: Vec<pe_gpu_abi.BindGroupEntry> = []
-    // These belong to surfaces that are lit where they are drawn.
-    for i in 0u64..reads.len() { if resolve_reads(reads[i].binding) { all.push(reads[i]) } }
-    for one in [view(50u32, seen_first), view(51u32, seen_second), view(54u32, layers.seen), view(55u32, layers.seen_glow), view(56u32, shade), view(57u32, words)] { all.push(one) }
-
     let left_out = pe_gpu_abi.Constant { name: "oe_forward_absent", value: absent.to_f64() }
-    let light = Vec.new<(pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)>()
+    let light = Vec.new<pe_gpu_abi.RenderPipeline>()
     for i in 0u64..LIGHT_WORDS.len() {
-        let program = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        light.push(k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
             label: light_pass_name(i), vertex: module, vertex_entry: "fullscreen", fragment: .Some(module), fragment_entry: light_pass_name(i)
             fragment_constants: [left_out.clone()], targets: [pe_gpu_abi.Target { format } for format in light_pass_formats(i)],
-        })?
-        let own: Vec<pe_gpu_abi.BindGroupEntry> = []
-        for entry in all {
-            if !light_pass_reads(i, entry.binding) { continue }
-            // The passes before the last read fewer words, as an image cannot be drawn and read at once.
-            own.push(if entry.binding == 57u32 { view(57u32, before_lamps) } else { entry })
-        }
-        light.push((program, k.dev.create_bind_group(program.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, own.view_of())?))
+        })?)
     }
     let resolve = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
         label: "custom_resolve", vertex: module, vertex_entry: "fullscreen", fragment: .Some(module), fragment_entry: "custom_resolve"
@@ -137,10 +132,44 @@ pub fn ThinSurfaces.new(
         targets: [pe_gpu_abi.Target { format, write: if format == pe_gpu_abi.FMT_R32UINT { 0u32 } else { pe_gpu_abi.WRITE_ALL } } for format in signals.formats()]
         depth: .Some(pe_gpu_abi.DepthState { write: false, compare: pe_gpu_abi.CMP_ALWAYS }),
     })?
-    ThinSurfaces {
-        size, layered, images: [first, second], seen: [seen_first, seen_second], layers, shade, words, before_lamps, each: move each, light: move light
-        resolve: (resolve, k.dev.create_bind_group(resolve.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, all.view_of())?)
+    let t = ThinSurfaces {
+        size, absent, layered, images: [first, second], seen: [seen_first, seen_second], layers, shadow, shade, told, words, before_lamps, each: move each
+        light: move light, resolve, groups: [], reads: []
     }
+    t.read(mut k, reads)?
+    t
+}
+
+/// Binds what surfaces read. If that is what it was, nothing happens.
+pub fn ThinSurfaces.read(mut t: ThinSurfaces, mut k: Keeper, reads: [pe_gpu_abi.BindGroupEntry]) fails { pe_gpu_abi.AbiError } {
+    if !t.groups.is_empty() && t.reads.view_of() == reads { return }
+    t.let_go(mut k)
+    t.reads = [reads[i] for i in 0u64..reads.len()]
+    let all: Vec<pe_gpu_abi.BindGroupEntry> = []
+    // The others belong to surfaces that are lit where they are drawn.
+    for i in 0u64..reads.len() { if resolve_reads(reads[i].binding) { all.push(reads[i]) } }
+    for one in [view(50u32, t.seen[0u64]), view(51u32, t.seen[1u64]), view(54u32, t.layers.seen), view(55u32, t.layers.seen_glow), view(56u32, t.shade), view(57u32, t.words)] { all.push(one) }
+    for i in 0u64..t.light.len() {
+        let own: Vec<pe_gpu_abi.BindGroupEntry> = []
+        for entry in all {
+            if !light_pass_reads(i, entry.binding) { continue }
+            // The passes before the last read fewer words, as an image cannot be drawn and read at once.
+            own.push(if entry.binding == 57u32 { view(57u32, t.before_lamps) } else { entry })
+        }
+        t.groups.push(k.dev.create_bind_group(t.light[i].id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, own.view_of())?)
+    }
+    t.groups.push(k.dev.create_bind_group(t.resolve.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, all.view_of())?)
+}
+
+priv fn ThinSurfaces.let_go(mut t: ThinSurfaces, mut k: Keeper) {
+    k.let_go([g.lease for g in t.groups].view_of())
+    t.groups.clear()
+}
+
+/// Gives back all of its images.
+pub fn ThinSurfaces.give_back(mut t: ThinSurfaces, mut k: Keeper) {
+    t.let_go(mut k)
+    for one in [t.images[0u64], t.images[1u64], t.layers.told, t.layers.glow, t.shadow, t.told] { k.release(.Rest, one) }
 }
 
 /// The bindings of surfaces that shading from the two images also reads.
@@ -149,8 +178,9 @@ priv fn resolve_reads(binding: u32) -> bool {
     false
 }
 
-/// Whether these serve a picture of this size, with layers if it has any.
-pub fn ThinSurfaces.serves(t: ThinSurfaces, size: [u32; 2], layered: bool) -> bool { t.size == size && (t.layered || !layered) }
+/// Whether these serve a picture of this size, with layers if it has any, in a scene that lacks these
+/// kinds of light.
+pub fn ThinSurfaces.serves(t: ThinSurfaces, size: [u32; 2], layered: bool, absent: u32) -> bool { t.size == size && (t.layered || !layered) && t.absent == absent }
 
 /// The colours of the pass that writes what surfaces are made of, or that goes on with it.
 pub fn ThinSurfaces.colors(t: ThinSurfaces, go_on: bool) -> [pe_gpu_abi.PassColor; 2] {
@@ -170,8 +200,8 @@ pub fn ThinSurfaces.record_light(t: ThinSurfaces, mut e: pe_gpu_abi.CommandEncod
         let into: Vec<pe_gpu_abi.PassColor> = if LIGHT_WORDS[i] == 0u64 { [pe_gpu_abi.PassColor { view: t.shade.id }] } else { [pe_gpu_abi.PassColor { view: t.each[j].id } for j in first..first + LIGHT_WORDS[i]] }
         first += LIGHT_WORDS[i]
         e.begin_wide_pass(light_pass_name(i), into.view_of(), .None, pe_gpu_abi.PassExtra {})
-        e.set_render_pipeline(t.light[i].0)
-        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, t.light[i].1, [])
+        e.set_render_pipeline(t.light[i])
+        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, t.groups[i], [])
         e.draw(3u32, 1u32, 0u32, 0u32)
         e.end_render_pass()
     }
@@ -179,8 +209,8 @@ pub fn ThinSurfaces.record_light(t: ThinSurfaces, mut e: pe_gpu_abi.CommandEncod
 
 /// Shades these surfaces, inside the pass that draws all others.
 pub fn ThinSurfaces.shade_all(t: ThinSurfaces, mut e: pe_gpu_abi.CommandEncoder) {
-    e.set_render_pipeline(t.resolve.0)
-    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, t.resolve.1, [])
+    e.set_render_pipeline(t.resolve)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, t.groups[t.light.len()], [])
     e.draw(3u32, 1u32, 0u32, 0u32)
 }
 
@@ -209,6 +239,9 @@ priv const WGSL_SORTER: str = "@group(0) @binding(0) var notes:texture_2d<u32>;\
 /// The notes of a picture, and what reads them.
 pub struct SurfaceNotes {
     pub size: [u32; 2]
+    images: [pe_gpu_abi.Image; 2]
+    /// In place of a cut
+    none: pe_gpu_abi.Buffer
     pub notes: pe_gpu_abi.ImageView
     sort: pe_gpu_abi.ImageView
     sorter: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
@@ -226,29 +259,49 @@ pub fn SurfaceNotes.new(
     mut k: Keeper, size: [u32; 2], depth: pe_gpu_abi.ImageView, starts: pe_gpu_abi.Buffer, indices: pe_gpu_abi.Buffer, cut: Option<(pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)>,
 ) -> SurfaceNotes fails { KeepError, pe_gpu_abi.AbiError } {
     let (width, height) = (size[0u64], size[1u64])
-    let (_, notes) = k.seen(.Rest, "triangle of each pixel", pe_gpu_abi.ImageDesc { width, height, format: pe_gpu_abi.FMT_RG32UINT, usage: DRAWN }, pe_gpu_abi.VIEW_2D)?
-    let (_, sort) = k.seen(.Rest, "material of each pixel", pe_gpu_abi.ImageDesc { width, height, format: SORT_FORMAT, usage: gpu.TEX_RENDER_ATTACHMENT }, pe_gpu_abi.VIEW_2D)?
+    let (told, notes) = k.seen(.Rest, "triangle of each pixel", pe_gpu_abi.ImageDesc { width, height, format: pe_gpu_abi.FMT_RG32UINT, usage: DRAWN }, pe_gpu_abi.VIEW_2D)?
+    let (sorted_image, sort) = k.seen(.Rest, "material of each pixel", pe_gpu_abi.ImageDesc { width, height, format: SORT_FORMAT, usage: gpu.TEX_RENDER_ATTACHMENT }, pe_gpu_abi.VIEW_2D)?
     let module = k.dev.create_shader_module("notes by material", WGSL_SORTER)?
     let sorter = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
         label: "notes by material", vertex: module, vertex_entry: "screen", fragment: .Some(module), fragment_entry: "sort_notes"
         depth: .Some(pe_gpu_abi.DepthState { format: SORT_FORMAT, write: true, compare: pe_gpu_abi.CMP_ALWAYS }),
     })?
     let sorted = k.dev.create_bind_group(sorter.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [view(0u32, notes)])?
-    let (chosen, draws) = if cut is .Some(both) { both } else {
-        let none = k.buffer(.Rest, "no cut", 32u64, gpu.BUF_STORAGE)?
-        (none, none)
-    }
-    SurfaceNotes { size, notes, sort, sorter: (sorter, sorted), parts: [starts, indices, chosen, draws], depth, groups: [], generation: 0u64 }
+    let none = k.buffer(.Rest, "no cut", 32u64, gpu.BUF_STORAGE)?
+    let (chosen, draws) = cut ?? (none, none)
+    SurfaceNotes { size, images: [told, sorted_image], none, notes, sort, sorter: (sorter, sorted), parts: [starts, indices, chosen, draws], depth, groups: [], generation: 0u64 }
+}
+
+/// Says where the triangles are now. The groups of all masters go if one of these is another buffer.
+pub fn SurfaceNotes.read(mut n: SurfaceNotes, mut k: Keeper, starts: pe_gpu_abi.Buffer, indices: pe_gpu_abi.Buffer, cut: Option<(pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)>) {
+    let (chosen, draws) = cut ?? (n.none, n.none)
+    let same = true
+    let now = [starts, indices, chosen, draws]
+    for i in 0u64..4u64 { if n.parts[i].id != now[i].id { same = false } }
+    if same { return }
+    n.parts = now
+    n.let_go(mut k)
+}
+
+priv fn SurfaceNotes.let_go(mut n: SurfaceNotes, mut k: Keeper) {
+    let old = Vec.new<gpu.ResourceId>()
+    for (_, both) in n.groups { for g in both { old.push(g.lease) } }
+    k.let_go(old.view_of())
+    n.groups.clear()
+}
+
+pub fn SurfaceNotes.give_back(mut n: SurfaceNotes, mut k: Keeper) {
+    n.let_go(mut k)
+    k.let_go([n.sorter.1.lease])
+    for one in n.images { k.release(.Rest, one) }
+    k.release_buffer(.Rest, n.none)
 }
 
 /// Makes the groups of the masters in `fills`, each with its two programs that fill the images. Those
 /// of an older generation of programs go.
 pub fn SurfaceNotes.fit(mut n: SurfaceNotes, mut k: Keeper, generation: u64, fills: [(u32, [pe_gpu_abi.RenderPipeline; 2])]) fails { pe_gpu_abi.AbiError } {
     if n.generation != generation {
-        let old = Vec.new<gpu.ResourceId>()
-        for (_, both) in n.groups { for g in both { old.push(g.lease) } }
-        k.let_go(old.view_of())
-        n.groups.clear()
+        n.let_go(mut k)
         n.generation = generation
     }
     for i in 0u64..fills.len() {

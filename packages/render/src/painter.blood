@@ -275,7 +275,7 @@ priv fn Painter.enter_quality(t: Painter, mut f: FrameBlock, glossy: bool) {
 
 /// Puts everything that draws `p` on the device's stream and sends it. Its lens has the size that
 /// the painter was made for, and its ground, models and textures are those that it was made with.
-pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gpu.Fence fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gpu.Fence fails { KeepError, ShaderError, MaterialGroupError, pe_gpu_abi.AbiError } {
     let eye = t.last.row_at(OFF_FRAME_EYE).truncate()
     let fresh = how.cut || t.settled == 0u32 || !t.smooth.is_temporal() || p.lens.eye.distance(eye) > jump_limit(p.lens.eye.distance(p.lens.target))
     if fresh { t.settled = 0u32 }
@@ -323,6 +323,7 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
     if moves {
         t.scene[0u64].send(mut k, t.light, state)?
         t.scene[0u64].bind(mut k, t.signals, t.module, absent, t.frame, t.solid.0, t.casters, t.light, t.reads.view_of())?
+        t.scene[0u64].dress(mut k, t.light, MaterialSurroundings { signals: t.signals, module: t.module, absent: t.surfaces.absent, size: t.drawn, depth: t.canvas.depth, reads: t.reads.clone() })?
     }
     k.dev.queue_write_buffer(t.frame, 0u32, f.bytes.view_of())?
 
@@ -331,14 +332,17 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
     // does. The maps of shadows fit between the two.
     if moves { t.scene[0u64].cull(mut k, mut e, t.frame, t.air.hidden(), false)? }
     t.draw_depth(mut e)
+    if moves { t.scene[0u64].note(mut e, false) }
     draw_shadows(mut t.light, t.casters, t.scenery, t.crowd, t.scene.view_of(), mut e)
     t.air.record_hidden(mut e)
     if moves {
         t.scene[0u64].cull(mut k, mut e, t.frame, t.air.hidden(), true)?
         t.scene[0u64].ask(mut e)
         t.draw_late(mut e)
+        t.scene[0u64].write_surfaces(mut e, t.canvas.depth)
     }
     t.light.bounced.record(mut k.dev, mut e, t.bounce)?
+    if moves { t.scene[0u64].light_surfaces(mut e, t.canvas.depth) }
     t.air.record_air(mut e, f, turn)
     t.forward(mut e)
     if t.smooth.is_temporal() { t.finish.glow(mut k, mut e, f, turn, if t.particles.is_empty() { .None } else { t.particles[0u64].shown_before() })? }
@@ -439,10 +443,13 @@ priv fn Painter.draw_depth(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
 
 /// The depth of pieces that came into sight since the last picture. Without it their surfaces draw nothing.
 priv fn Painter.draw_late(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
-    if !t.scene[0u64].has_late() { return }
-    e.begin_wide_pass("depth of late pieces", [], .Some(pe_gpu_abi.PassDepth { view: t.canvas.depth.id, load: pe_gpu_abi.LOAD_KEEP }), pe_gpu_abi.PassExtra {})
-    t.scene[0u64].draw_depth(mut e, t.solid.0, .Late)
-    e.end_render_pass()
+    let late = t.scene[0u64].has_late()
+    if late {
+        e.begin_wide_pass("depth of late pieces", [], .Some(pe_gpu_abi.PassDepth { view: t.canvas.depth.id, load: pe_gpu_abi.LOAD_KEEP }), pe_gpu_abi.PassExtra {})
+        t.scene[0u64].draw_depth(mut e, t.solid.0, .Late)
+        e.end_render_pass()
+    }
+    if late || t.scene[0u64].has_late_clumps() { t.scene[0u64].note(mut e, true) }
 }
 
 priv fn Painter.forward(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
@@ -496,6 +503,7 @@ pub fn Painter.next(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> Re
         KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
         KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
         ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
+        MaterialGroupError.Missing { binding, reader } => return .Err("${reader} reads binding ${binding}, and nothing stands for it")
         e => return .Err("the list of commands for the graphics card is full or wrong: ${e}")
     }
     .Ok(sent)

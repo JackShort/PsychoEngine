@@ -1,0 +1,78 @@
+/// A game's own materials on models that a running scene moves, on the real card.
+namespace pe.ffi.wgpu
+
+/// Puts the materials on the models that a painter draws.
+fn wear(mut k: pe_render.Keeper, mut painter: pe_render.Painter, l: world.MaterialLibrary, worn: [str], notes: bool) needs { std.test.Asserts } {
+    if painter.dress_in(mut k, l, "", pe_render.MaterialSetup { notes }) is .Err(why) { std.test.assert_eq("materials", why, "") }
+    let (book, slabs) = (pe_render.MaterialBook.of([]), pe_render.SlabRows.new())
+    painter.scene[0u64].wear[0u64].table.teach(l, mut book, |_: str| world.NO_SURFACE_LAYER)
+    let actors = painter.scene[0u64].lists.take_actors()
+    for i in 0u64..actors.len() {
+        let .Some(known) = book.material(worn[i]) else { continue }
+        let ask = pe_render.PaintAsk { part: pe_render.PartFinish { roughness: 0.8f32 }, material: .Some(known.material), program: known.program }
+        let (paint, _) = pe_render.paint_piece(ask, art.Finish {}, art.Finish {}, book.tables, mut slabs)
+        actors[i].parts[0u64].paints[0u64] = paint
+    }
+    painter.scene[0u64].lists.set_actors(move actors)
+}
+
+/// A picture of `p` whose models wear these. With `cut` they are drawn as clusters. Beside it how many runs of
+/// pieces drew their geometry once.
+fn worn_and_moving(ctx: u64, p: pe_render.Picture, l: world.MaterialLibrary, worn: [str], once: bool, cut: bool) -> (Vec<u32>, u32) needs { WgpuRaw, std.test.Asserts } {
+    let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
+    let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return ([], 0u32) } }
+    painter.let_models_move(mut k, p.models) catch { _ => { assert false; return ([], 0u32) } }
+    if cut {
+        let page = cut_boxes(mut k, mut painter, p.models.meshes[0u64]) catch { _ => { assert false; return ([], 0u32) } }
+        painter.scene[0u64].cuts[0u64].cut.install(mut k, BOX_PAGE, page, 12u32) catch { _ => assert false }
+    }
+    wear(mut k, mut painter, l, worn, once)
+    let seen = drawn_heard(ctx, mut k, mut painter, p, 40u32)
+    if cut { std.test.assert_eq("whole pieces drawn", painter.scene[0u64].lists.solid.draws.len(), 0u64) }
+    let runs = painter.scene[0u64].wear[0u64].drawn_once()
+    WgpuRaw.clear_resources(ctx)
+    (seen, runs)
+}
+
+test "models of a running scene wear a game's materials" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(64u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let l = some_materials()
+        let (p, worn) = worn_scene()
+        // What one can see through comes from another pass.
+        for i in 0u64..worn.len() { if worn[i] == "light" { worn[i] = "" } }
+        let (twice, none) = worn_and_moving(ctx, p, l, worn.view_of(), false, false)
+        let (once, runs) = worn_and_moving(ctx, p, l, worn.view_of(), true, false)
+        std.test.assert_eq("runs that drew once", [none, runs], [0u32, 4u32])
+        std.test.assert_eq("drawn once and twice", unlike(once, twice, 24u32), 0u64)
+        let at = |x: u32, y: u32| -> (i32, i32, i32) {
+            let w = once[(y * WORN_EDGE + x).to_u64()]
+            ((w & 255u32).to_i32(), (w >> 8u32 & 255u32).to_i32(), (w >> 16u32 & 255u32).to_i32())
+        }
+        let (plain, lift, snow, skin) = (at(138u32, 147u32), at(105u32, 45u32), at(77u32, 143u32), at(35u32, 90u32))
+        assert plain.0 > plain.1 + 40i32 && lift.2 > lift.0 + 60i32 && snow.0 > 110i32 && snow.2 > 110i32 && skin.0 > skin.2 + 20i32
+        // A strip with holes throws a shadow with holes: beside it, dark lines and lit ones take turns.
+        let dark = |x: u32| -> bool { let c = at(x, 45u32); c.0 + c.1 + c.2 < 60i32 }
+        assert dark(63u32) && !dark(66u32) && dark(70u32)
+    }
+}
+
+test "clusters with a game's materials look as the whole model does" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(64u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let l = some_materials()
+        let places = [pe_math.vec3(-5.0f32, 1.0f32, 0.0f32), pe_math.vec3(0.5f32, 1.0f32, -4.0f32), pe_math.vec3(4.0f32, 1.0f32, 3.0f32), pe_math.vec3(-1.0f32, 1.0f32, 2.0f32)]
+        let p = lit_boxes_at(places) catch { _ => { assert false; return } }
+        let worn = ["lines", "holes", "bumps", "skin"]
+        for once in [false, true] {
+            let (whole, runs) = worn_and_moving(ctx, p, l, worn, once, false)
+            let (cut, cut_runs) = worn_and_moving(ctx, p, l, worn, once, true)
+            std.test.assert_eq("runs that drew once", [runs, cut_runs], if once { [2u32, 2u32] } else { [0u32, 0u32] })
+            // Where two triangles meet, a square of four pixels holds both in another order.
+            assert unlike(whole, cut, 1u32) < (if once { 60u64 } else { 1u64 })
+            std.test.assert_eq("as drawn whole", unlike(whole, cut, 12u32), 0u64)
+        }
+    }
+}

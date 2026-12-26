@@ -632,3 +632,33 @@ pub fn GameMaterialTable.upload(mut t: GameMaterialTable, mut k: Keeper) -> bool
     if !t.own.rows.is_empty() { k.dev.queue_write_buffer(t.buffer, (t.own.from * PARAM_ROW_BYTES).to_u32(), std.pod.vec_as_bytes(t.own.rows))? }
     grows
 }
+
+/// How a paint covers what is behind it with a material of this kind.
+priv fn blend_of(b: world.MaterialBlend) -> PieceBlend {
+    match b { .Opaque => .Opaque, .Masked => .Masked, .Translucent => .Translucent }
+}
+
+/// Enters all materials of a project into a book, for paints to wear, with their rows of this frame. When
+/// `epoch` goes up, these rows are others: then this has to happen again, and all that wears them is painted anew.
+pub fn GameMaterialTable.teach(mut t: GameMaterialTable, l: world.MaterialLibrary, mut b: MaterialBook, layer_of: |str| -> u32) {
+    let ids = Vec.new<str>()
+    for i in 0u64..l.masters.len() { if l.masters.key_at(i) is .Some(id) { ids.push(id.to_owned()) } }
+    for i in 0u64..l.instances.len() { if l.instances.key_at(i) is .Some(id) { ids.push(id.to_owned()) } }
+    for id in ids {
+        let .Some(r) = l.resolve(id) else { continue }
+        let .Some(m) = l.masters.val_at_view(r.master) else { continue }
+        let row = if m.programmed() { t.slot(id, .None, layer_of) } else { Option<[u32; 4]>.None }
+        let words = row ?? [0u32, 0u32, game_material_flags(m, r), 0u32]
+        let color: Option<[f32; 3]> = match r.color { .Some(c) => .Some(art.linear(art.to_rgb(c)).to_array()), .None => .None }
+        let surface: Option<SurfaceLook> = match r.base_surface { .Some(s) => b.surface(s), .None => .None }
+        b.know(id, KnownMaterial {
+            material: PieceMaterial {
+                programmable: m.programmed(), master: words[0u64], flags: words[2u64], has_vertex: m.vertex is .Some(_)
+                max_displacement: pe_math.f32_max(r.max_displacement ?? 0.0f32, 0.0f32), blend: .Some(blend_of(r.blend)), cutoff: r.cutoff, surface
+                color, roughness: r.roughness, metallic: r.metallic, opacity: r.opacity, emission: r.emission, wetness: r.wetness, repeat: r.repeat
+                shading: r.shading
+            }
+            program: match row { .Some(custom) => .Some(ProgramRow { custom, params: t.slot_hash(custom[0u64], custom[1u64]) }), .None => .None }
+        })
+    }
+}

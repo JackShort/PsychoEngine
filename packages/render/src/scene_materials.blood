@@ -1,0 +1,383 @@
+/// The materials that a game writes itself, in the pictures of a running scene: their rows, their programs,
+/// the images that most of them are shaded from, and the notes that let solid pieces draw their geometry
+/// only once.
+///
+/// Port of what `crates/render/src/render.rs` does with `custom_materials` in a picture.
+namespace pe_render
+
+/// What the card allows for materials that a game writes itself.
+@derive(Copy)
+pub struct MaterialSetup {
+    /// Whether the card can tell triangles apart and binds enough buffers, so that solid pieces may draw
+    /// their geometry once
+    pub notes: bool = true
+    /// The most bytes that it binds as one storage buffer
+    pub binding: u64 = 134_217_728u64
+}
+
+/// Where the triangles of an object start among the indices, or `NOTE_CUT` with the number of its clusters.
+@pod
+@repr(C, nopad)
+struct FirstCorner { at: u32 = 0u32 }
+
+pub struct SceneMaterials {
+    pub table: GameMaterialTable
+    pub programs: MaterialPrograms
+    /// What the programs read in the picture and in the first two maps of the sun
+    pub shown: MaterialGroups
+    /// The same for its other maps, and for each draw slot of the lamps
+    sun: Vec<MaterialGroups>
+    lamps: Vec<MaterialGroups>
+    /// Whether these groups hold what is there now
+    bound: bool = false
+    /// At most one of each
+    thin: Vec<ThinSurfaces>
+    notes: Vec<SurfaceNotes>
+    /// Where the triangles of each object start, on the card and here
+    starts: pe_gpu_abi.Buffer
+    places: Vec<FirstCorner>
+    /// The scene behind see-through pieces that bend it: its picture, its depth and a sampler
+    behind: [pe_gpu_abi.BindGroupEntry; 3]
+    /// Of this picture: what the lists have, in the words of the programs
+    ranges: Vec<MaterialRange>
+    noted: Vec<NotedMaster>
+    /// Whether some solid pieces draw their geometry once
+    noting: bool = false
+    /// Whether clusters that come into sight late are drawn by themselves then
+    clumped: bool = false
+    /// Whether some surface goes through the thin images
+    fills: bool = false
+}
+
+/// What the programs of materials bind besides their own.
+struct MaterialSurroundings {
+    signals: Signals
+    module: pe_gpu_abi.ShaderModule
+    /// Which kinds of light the scene lacks
+    absent: u32
+    size: [u32; 2]
+    depth: pe_gpu_abi.ImageView
+    /// What all surfaces read, with the models
+    reads: Vec<pe_gpu_abi.BindGroupEntry>
+}
+
+/// Draws pieces with the materials of `l` from now on. `ground` names the one of the ground, or nothing.
+/// Whoever shows a material puts its words from `table` into the paint: see `MaterialBook.know`.
+pub fn Painter.take_materials(mut t: Painter, mut k: Keeper, l: world.MaterialLibrary, ground: str, setup: MaterialSetup) fails {
+    world.MaterialError, ShaderError, KeepError, pe_gpu_abi.AbiError
+} {
+    if t.scene.is_empty() { return }
+    for i in 0u64..t.scene[0u64].wear.len() { t.scene[0u64].wear[i].give_back(mut k) }
+    t.scene[0u64].wear.clear()
+    if !l.programmed() { return }
+    let table = GameMaterialTable.new(mut k, l, ground, setup.binding)?
+    table.begin_frame(MaterialMoves {}, [], |_: str| world.NO_SURFACE_LAYER)
+    let env = MaterialEnv { signals: t.signals, features: ForwardFeatures { absent: t.surfaces.absent } }.with_notes(setup.notes)
+    let programs = MaterialPrograms.new(mut k, env, plan_materials(l, ground, [], [])?)?
+    let starts = k.buffer(.Geometry, "where the triangles of objects start", 4096u64, gpu.BUF_STORAGE)?
+    t.scene[0u64].wear.push(SceneMaterials {
+        table: move table, programs: move programs, shown: MaterialGroups.new(.Scene), sun: [], lamps: [], thin: [], notes: [], starts, places: []
+        behind: [view(0u32, t.veil), view(1u32, t.canvas.depth), sampler(2u32, t.samplers.smooth)], ranges: [], noted: []
+    })
+}
+
+/// `take_materials` with its failure in words.
+pub fn Painter.dress_in(mut t: Painter, mut k: Keeper, l: world.MaterialLibrary, ground: str, setup: MaterialSetup) -> Result<(), str> {
+    t.take_materials(mut k, l, ground, setup) catch {
+        world.MaterialError.Wrong { message } => return .Err(message.clone())
+        KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
+        ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
+        e => return .Err("the list of commands for the graphics card is full or wrong: ${e}")
+    }
+    .Ok(())
+}
+
+/// Hands over the scene behind see-through pieces, for programs that bend it. Until then it is black.
+pub fn SceneMaterials.look_through(mut w: SceneMaterials, picture: pe_gpu_abi.ImageView, depth: pe_gpu_abi.ImageView, between: pe_gpu_abi.Sampler) {
+    w.behind = [view(0u32, picture), view(1u32, depth), sampler(2u32, between)]
+    w.bound = false
+}
+
+/// Of the lists, what each master draws in this picture and in its shadow maps.
+priv fn SceneMaterials.wants(w: SceneMaterials, lists: InstanceLists) -> Vec<u32> {
+    let needs = Vec.filled<u32>(w.programs.active.len(), 0u32)
+    for r in w.ranges { w.programs.want_range(mut needs, r, MaterialWish { noting: w.noting }) }
+    for d in lists.clear_ones.draws { if d.master != 0u32 { w.programs.want_blend(mut needs, d.master, d.unlit, MaterialWish {}) } }
+    for d in lists.surface_layers.draws { w.programs.want(mut needs, d.master, NEED_LAYER) }
+    let shadow = |masked: bool| -> u32 { if masked { NEED_SHADOW_HOLES } else { NEED_SHADOW } }
+    for r in lists.shadow.ranges { w.programs.want(mut needs, r.master, shadow(r.masked)) }
+    for d in lists.lamp_cuts { if d.master != 0u32 { w.programs.want(mut needs, d.master, shadow(d.masked)) } }
+    for c in 0u64..SUN_CASCADES {
+        for r in lists.sun_static[c].ranges { w.programs.want(mut needs, r.master, shadow(r.masked)) }
+        for r in lists.sun_moving[c].ranges { w.programs.want(mut needs, r.master, shadow(r.masked)) }
+        for moving in 0u64..2u64 {
+            for d in lists.sun_cuts[c * 2u64 + moving] { if d.master != 0u32 { w.programs.want(mut needs, d.master, shadow(d.masked)) } }
+        }
+    }
+    needs
+}
+
+/// Gets ready what this picture draws, once the lists have all their pieces and casters. `rows` is how many
+/// objects fit into their buffer.
+fn SceneMaterials.prepare(mut w: SceneMaterials, mut k: Keeper, lists: InstanceLists, mut cuts: Vec<SceneCuts>, from: ModelGeometry, rows: u64, light: Light, s: MaterialSurroundings) fails {
+    MaterialGroupError, ShaderError, KeepError, pe_gpu_abi.AbiError
+} {
+    w.ranges.clear()
+    let (once, highest) = (false, 0u32)
+    w.fills = false
+    for r in lists.solid.ranges {
+        let own = MaterialRange.of(r)
+        w.ranges.push(own)
+        if own.deferred { w.fills = true }
+        if !own.may_note() { continue }
+        once = true
+        highest = std.num.max(highest, own.master)
+    }
+    let env = w.programs.env
+    env.signals = s.signals
+    env.features = ForwardFeatures { absent: s.absent }
+    let _ = w.programs.change(mut k, env)?
+    w.noting = env.notes && once && notes_fit(lists.instances.len(), highest)
+    if !cuts.is_empty() { cuts[0u64].cut.keep_first(mut k, w.noting)? }
+    let _ = w.programs.ensure(mut k, w.wants(lists).view_of())?
+    if w.table.upload(mut k)? { w.bound = false }
+
+    let reads = [s.reads[i] for i in 0u64..s.reads.len()]
+    reads.push(whole(16u32, w.table.buffer))
+    w.bind(mut k, reads, light)?
+    if w.fills {
+        // Layers lie on these surfaces alone.
+        let layered = !lists.surface_layers.draws.is_empty()
+        if !w.thin.is_empty() && !w.thin[0u64].serves(s.size, layered, s.absent) {
+            w.thin[0u64].give_back(mut k)
+            w.thin.clear()
+        }
+        if w.thin.is_empty() { w.thin.push(ThinSurfaces.new(mut k, s.signals, s.module, s.absent, s.size, layered, s.reads.view_of())?) }
+        w.thin[0u64].read(mut k, s.reads.view_of())?
+    }
+    w.noted.clear()
+    w.clumped = false
+    if w.noting { w.take_notes(mut k, lists, cuts, from, rows, s)? }
+    if !cuts.is_empty() { cuts[0u64].cut.by_clumps(w.clumped) }
+}
+
+/// Makes the groups again if a program or anything that they read is another one.
+priv fn SceneMaterials.bind(mut w: SceneMaterials, mut k: Keeper, reads: Vec<pe_gpu_abi.BindGroupEntry>, light: Light) fails { MaterialGroupError, pe_gpu_abi.AbiError } {
+    if w.bound && w.shown.fit(w.programs) { return }
+    w.shown.make(mut k, w.programs, reads.view_of(), w.behind)?
+    while w.sun.len() < SUN_CASCADES - 2u64 { w.sun.push(MaterialGroups.new(.Shadows)) }
+    while w.lamps.len() < light.lamps.shadows.poses.len() { w.lamps.push(MaterialGroups.new(.Shadows)) }
+    for i in 0u64..w.sun.len() { w.sun[i].make(mut k, w.programs, framed(reads, light.sun.uniforms[i]).view_of(), [])? }
+    for i in 0u64..w.lamps.len() { w.lamps[i].make(mut k, w.programs, framed(reads, light.lamps.shadows.poses[i]).view_of(), [])? }
+    w.bound = true
+}
+
+/// The same entries with another frame.
+priv fn framed(reads: Vec<pe_gpu_abi.BindGroupEntry>, frame: pe_gpu_abi.Buffer) -> Vec<pe_gpu_abi.BindGroupEntry> {
+    [if reads[i].binding == 0u32 { whole(0u32, frame) } else { reads[i] } for i in 0u64..reads.len()]
+}
+
+/// Tells the card where the triangles of each object start, and makes ready what reads the notes.
+priv fn SceneMaterials.take_notes(mut w: SceneMaterials, mut k: Keeper, lists: InstanceLists, cuts: Vec<SceneCuts>, from: ModelGeometry, rows: u64, s: MaterialSurroundings) fails {
+    KeepError, pe_gpu_abi.AbiError
+} {
+    w.places.clear()
+    for _ in 0u64..lists.instances.len() { w.places.push(FirstCorner {}) }
+    w.clumped = !cuts.is_empty()
+    for i in 0u64..w.ranges.len() {
+        if !w.ranges[i].may_note() { continue }
+        let r = lists.solid.ranges[i]
+        // Only what is drawn with notes can come in two draws.
+        if r.cuts && !w.shown.notes(w.programs, w.ranges[i]) { w.clumped = false }
+        for d in r.from..r.to {
+            let draw = lists.solid.draws[d]
+            for row in draw.from..draw.to { w.places[row.to_u64()].at = draw.first }
+        }
+    }
+    let cut: Option<(pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)> = .None
+    if !cuts.is_empty() {
+        let c: view Cuts = cuts[0u64].cut
+        for i in 0u64..c.elements.len() {
+            if !c.elements[i].style.noted() { continue }
+            if c.elements[i].instance is .Some(row) { w.places[row.to_u64()].at = NOTE_CUT | i.to_u32() }
+        }
+        cut = .Some(c.first_run())
+    }
+    // As long as the rows themselves, so that both grow together.
+    if w.starts.size < rows * 4u64 {
+        k.release_buffer(.Geometry, w.starts)
+        w.starts = k.buffer(.Geometry, "where the triangles of objects start", rows * 4u64, gpu.BUF_STORAGE)?
+    }
+    if !w.places.is_empty() { k.dev.queue_write_buffer(w.starts, 0u32, std.pod.vec_as_bytes<FirstCorner>(w.places))? }
+    if w.notes.is_empty() {
+        w.notes.push(SurfaceNotes.new(mut k, s.size, s.depth, w.starts, from.indices, cut)?)
+    } else {
+        w.notes[0u64].read(mut k, w.starts, from.indices, cut)
+    }
+    w.noted = w.shown.noted(w.programs, w.ranges.view_of())
+    w.notes[0u64].fit(mut k, w.programs.generation, [(m.master, m.fill) for m in w.noted].view_of())?
+}
+
+/// How many of the runs of solid pieces drew their geometry once in the last picture.
+pub fn SceneMaterials.drawn_once(w: SceneMaterials) -> u32 {
+    let n = 0u32
+    for i in 0u64..w.ranges.len() { if w.notes_range(i) { n += 1u32 } }
+    n
+}
+
+/// Something that the groups bind is another one.
+fn SceneMaterials.unbind(mut w: SceneMaterials) { w.bound = false }
+
+/// Whether a range draws its geometry once, with notes, in this picture.
+@inline
+fn SceneMaterials.notes_range(w: SceneMaterials, i: u64) -> bool { w.noting && w.shown.notes(w.programs, w.ranges[i]) }
+
+/// Gives back the images and buffers. The programs stay on the card until it is closed, as all others.
+fn SceneMaterials.give_back(mut w: SceneMaterials, mut k: Keeper) {
+    w.shown.empty(mut k)
+    for i in 0u64..w.sun.len() { w.sun[i].empty(mut k) }
+    for i in 0u64..w.lamps.len() { w.lamps[i].empty(mut k) }
+    for i in 0u64..w.thin.len() { w.thin[i].give_back(mut k) }
+    for i in 0u64..w.notes.len() { w.notes[i].give_back(mut k) }
+    k.release_buffer(.Geometry, w.starts)
+    k.release_buffer(.Rest, w.table.buffer)
+}
+
+// ---------------------------------------------------------------------------
+// In the passes of the models
+// ---------------------------------------------------------------------------
+
+/// The pieces of a range: whole ones of `share`, and with `clusters` those that are drawn as such.
+priv fn SceneModels.draw_range(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, r: MasterRange, share: PieceShare, clusters: bool) {
+    if r.from < r.to {
+        e.set_vertex_buffer(0u32, m.rows.numbers, 0u32, 0u32)
+        e.set_index_buffer(m.geometry.indices, .U32, 0u32, 0u32)
+        if m.behind.culls() { m.behind.draw(mut e, r.from, r.to, share) } else { m.draw_span(mut e, m.lists.solid, [r.from, r.to]) }
+    }
+    if clusters && r.cuts && !m.cuts.is_empty() { m.cuts[0u64].cut.draw(mut e, m.rows.numbers, 4u32, .Some(r.style())) }
+}
+
+/// The style that the pieces of a range have as clusters.
+fn MasterRange.style(r: MasterRange) -> CutStyle { CutStyle { program: r.program, master: r.master, masked: r.masked, deferred: r.deferred } }
+
+/// The depth of solid pieces that take no notes.
+fn SceneModels.draw_own_depth(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, solid: pe_gpu_abi.RenderPipeline, share: PieceShare) {
+    if m.wear.is_empty() { return }
+    let w: view SceneMaterials = m.wear[0u64]
+    for i in 0u64..w.ranges.len() {
+        if w.notes_range(i) { continue }
+        let r = w.ranges[i]
+        if !w.shown.bind(mut e, w.programs, r.master, r.depth_pass()) {
+            e.set_render_pipeline(if r.masked { m.pierced } else { solid })
+            e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, if r.masked { m.groups[0u64].pierced } else { m.groups[0u64].solid }, [])
+        }
+        m.draw_range(mut e, m.lists.solid.ranges[i], share, share != .Late)
+    }
+}
+
+/// Whether the second run of the cut may find clusters that still lack their depth and notes.
+fn SceneModels.has_late_clumps(m: SceneModels) -> bool { !m.wear.is_empty() && m.wear[0u64].clumped }
+
+/// The depth of the others, with a note per pixel. `late` adds what the first depth shows to be in sight.
+fn SceneModels.note(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, late: bool) {
+    if m.wear.is_empty() || !m.wear[0u64].noting { return }
+    let w: view SceneMaterials = m.wear[0u64]
+    w.shown.record_notes(mut e, w.notes[0u64], w.programs, w.ranges.view_of(), late, { mut e: pe_gpu_abi.CommandEncoder, i: u64 =>
+        let r = m.lists.solid.ranges[i]
+        if !late {
+            m.draw_range(mut e, r, .First, true)
+        } else {
+            if m.behind.culls() { m.draw_range(mut e, r, .Late, false) }
+            if w.clumped && r.cuts { m.cuts[0u64].cut.draw_late(mut e, m.rows.numbers, 4u32, r.style()) }
+        }
+    })
+}
+
+/// Writes what the surfaces of these materials are made of, over the finished depth.
+fn SceneModels.write_surfaces(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, depth: pe_gpu_abi.ImageView) {
+    if m.wear.is_empty() || !m.wear[0u64].fills { return }
+    let w: view SceneMaterials = m.wear[0u64]
+    let thin: view ThinSurfaces = w.thin[0u64]
+    if w.noting { w.notes[0u64].fill(mut e, thin, w.noted.view_of()) }
+    w.shown.record_surfaces(mut e, thin, depth, w.programs, w.ranges.view_of(), w.noting, { mut e: pe_gpu_abi.CommandEncoder, i: u64 =>
+        m.draw_range(mut e, m.lists.solid.ranges[i], .Seen, true)
+    })
+}
+
+/// Lays the layers on them and finds out about the light there, once the light that bounces is known.
+fn SceneModels.light_surfaces(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, depth: pe_gpu_abi.ImageView) {
+    if m.wear.is_empty() || !m.wear[0u64].fills { return }
+    let w: view SceneMaterials = m.wear[0u64]
+    let thin: view ThinSurfaces = w.thin[0u64]
+    let layers: view PieceBatch = m.lists.surface_layers
+    w.shown.record_layers(mut e, thin, depth, w.programs, [d.master for d in layers.draws].view_of(), { mut e: pe_gpu_abi.CommandEncoder, i: u64 =>
+        e.set_vertex_buffer(0u32, m.rows.numbers, 0u32, 0u32)
+        e.set_index_buffer(m.geometry.indices, .U32, 0u32, 0u32)
+        m.draw_span(mut e, layers, [i, i + 1u64])
+    })
+    thin.record_light(mut e)
+}
+
+/// Draws those that are lit where they stand, and shades all others.
+fn SceneModels.draw_own_lit(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder) {
+    if m.wear.is_empty() { return }
+    let w: view SceneMaterials = m.wear[0u64]
+    w.shown.draw_lit(mut e, w.programs, w.ranges.view_of(), { mut e: pe_gpu_abi.CommandEncoder, i: u64 => m.draw_range(mut e, m.lists.solid.ranges[i], .Seen, true) })
+    if w.fills { w.thin[0u64].shade_all(mut e) }
+}
+
+/// What reads the frame of map `c` of the sun.
+priv fn SceneMaterials.for_sun(w: SceneMaterials, c: u64) -> view MaterialGroups { if c < 2u64 { w.shown } else { w.sun[c - 2u64] } }
+
+/// The whole casters of a map of the sun that wear these materials.
+fn SceneModels.cast_own(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, b: PieceBatch, c: u64) {
+    if m.wear.is_empty() { return }
+    let w: view SceneMaterials = m.wear[0u64]
+    for r in b.ranges {
+        if !w.for_sun(c).bind(mut e, w.programs, r.master, MaterialRange.of(r).shadow_pass(c == 1u64)) { continue }
+        e.set_vertex_buffer(0u32, m.rows.numbers, 0u32, 0u32)
+        e.set_index_buffer(m.geometry.indices, .U32, 0u32, 0u32)
+        m.draw_span(mut e, b, [r.from, r.to])
+    }
+}
+
+/// The same near one face of a lamp, either those that move or the others.
+fn SceneModels.cast_own_near(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, face: LampDraw, moving: bool) {
+    if m.wear.is_empty() { return }
+    let w: view SceneMaterials = m.wear[0u64]
+    let runs = Vec.new<[u32; 2]>()
+    for r in m.lists.shadow.ranges {
+        if !w.lamps[face.slot].bind(mut e, w.programs, r.master, MaterialRange.of(r).shadow_pass(false)) { continue }
+        e.set_vertex_buffer(0u32, m.rows.numbers, 0u32, 0u32)
+        e.set_index_buffer(m.geometry.indices, .U32, 0u32, 0u32)
+        for i in r.from..r.to {
+            let d = m.lists.shadow.draws[i]
+            runs.clear()
+            m.lists.shadow.near(d, face.volume, moving, mut runs)
+            for run in runs { e.draw_indexed(d.count, run[1u64] - run[0u64], d.first, 0i32, run[0u64]) }
+        }
+    }
+}
+
+/// Clustered casters of map `c` of the sun, or near one face of a lamp. `plain` draws those without a program
+/// of their own.
+fn SceneModels.cast_cuts(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, casters: Vec<CutDraw>, plain: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup), c: u64, near: Option<(LampDraw, bool)>) {
+    if m.cuts.is_empty() { return }
+    let at = 0u64
+    while at < casters.len() {
+        let (master, masked, from) = (casters[at].master, casters[at].masked, at)
+        while at < casters.len() && casters[at].master == master && casters[at].masked == masked { at += 1u64 }
+        if master == 0u32 {
+            e.set_render_pipeline(plain.0)
+            e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, plain.1, [])
+        } else {
+            if m.wear.is_empty() { continue }
+            let w: view SceneMaterials = m.wear[0u64]
+            let pass = MaterialRange { master, masked }.shadow_pass(near is .None && c == 1u64)
+            let ready = if near is .Some((face, _)) { w.lamps[face.slot].bind(mut e, w.programs, master, pass) } else { w.for_sun(c).bind(mut e, w.programs, master, pass) }
+            if !ready { continue }
+        }
+        m.cuts[0u64].cast(mut e, m.rows.numbers, casters.view_of()[from..at], if near is .Some((face, moving)) { .Some((face.volume, moving)) } else { .None })
+    }
+}
