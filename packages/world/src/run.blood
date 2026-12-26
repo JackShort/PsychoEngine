@@ -136,6 +136,7 @@ pub struct Run<M> {
     pub script_code: Vec<u8>
     pub horizon: u32
     pub step_budget: u64
+    exchange: ProgressExchange
 }
 
 pub fn Run.new<M: GameplayModule>(move initial_state: SimState, move module: M, simulation_id: str) -> Result<Run<M>, str> {
@@ -168,6 +169,7 @@ pub fn Run.new<M: GameplayModule>(move initial_state: SimState, move module: M, 
         script_code: Vec.new<u8>()
         horizon: 0u32
         step_budget: DEFAULT_GAMEPLAY_MAX_STEPS
+        exchange: ProgressExchange.new()
     })
 }
 
@@ -244,7 +246,7 @@ pub fn Run.template<M: GameplayModule>(r: Run<M>) -> Option<Project> {
 
 pub fn Run.input<M: GameplayModule>(mut r: Run<M>, move cmd: Command) -> Result<u32, str> {
     // A wrong input is refused here, since in its tick it would stop the game
-    let _ = read_controls_json(cmd.input_json)?
+    let _ = read_input(cmd.input_json)?
     if !valid_id(cmd.id) { return .Err("invalid_input_id") }
     if !(r.state.result is .None) { return .Err("match_finished") }
     let t = if cmd.tick == 0u32 { r.state.tick + 1u32 } else { cmd.tick }
@@ -259,8 +261,10 @@ pub fn Run.input<M: GameplayModule>(mut r: Run<M>, move cmd: Command) -> Result<
 }
 
 pub fn Run.step<M: GameplayModule>(mut r: Run<M>) -> Result<(), str> {
+    r.hand_progress()
     let next_tick = r.state.tick + 1u32
     let cmds = r.inputs.at_tick(next_tick)
+    let live = next_tick > r.horizon
     let st = r.state.step(cmds.view_of(), mut r.module, r.step_budget)?
     for i in 0u64..st.events.len() {
         r.events.push(SimEvent.new(st.events[i].tick, st.events[i].kind, st.events[i].detail))
@@ -269,7 +273,10 @@ pub fn Run.step<M: GameplayModule>(mut r: Run<M>) -> Result<(), str> {
         let rc = st.receipts[i]
         r.receipts.push(Receipt { tick: rc.tick, id: rc.id.clone(), accepted: rc.accepted, reason: rc.reason.clone() })
     }
-    if r.state.tick > r.horizon { r.horizon = r.state.tick }
+    if live {
+        r.keep_progress(next_tick, cmds.view_of(), std.mem.replace(mut st.progress, Option<Vec<ProgressSection>>.None))
+        r.horizon = r.state.tick
+    }
     if r.state.tick % SNAP_INTERVAL == 0u32 {
         let sn = r.save_snapshot()
         if r.cache.len() >= SNAP_CAP {
