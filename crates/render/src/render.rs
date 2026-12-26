@@ -1841,6 +1841,11 @@ impl Renderer{
        Ok(self.vsync.name())
    }
 }
+#[cfg(not(target_arch="wasm32"))]
+impl Renderer{
+   /// The named parts of the frames that `timings` gives.
+   pub fn gpu_parts(&self)->Vec<crate::gpu_parts::Row>{self.clock.as_ref().map(|c|c.drain_parts()).unwrap_or_default()}
+}
 #[wasm_bindgen]
 impl Renderer{
    pub fn sky(&mut self,data:&[u8])->JsResult<()>{

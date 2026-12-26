@@ -83,6 +83,7 @@ pub mod particles;
 pub mod gpu_sim;
 #[doc(hidden)]
 pub mod timing;
+pub mod gpu_parts;
 #[doc(hidden)]
 pub mod shared;
 pub use render::diagnostics::{DiagnosticOutput, ReferenceOutput};

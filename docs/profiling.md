@@ -67,6 +67,8 @@ A frame starts with the redraw callback that draws it and ends where the callbac
 
 `gpu` belongs to the listed frame, matched by ID. GPU times arrive up to about a hundred frames late, so `status` says what a `null` means: `pending` can still arrive, `missing` was skipped by the renderer although a newer frame was measured, or belonged to a replaced device, and `unavailable` has no timestamp support. `outsidePassesMs` is the part of `spanMs` that the ten named passes cannot cover. They can overlap, so it is a minimum.
 
+A measured `gpu` also has `partsMs`, which splits the same span by pass. It names every pass that has a timer: the ten core ones and, among others, `transparent`, `lampShadows`, `occlusionFilter`, `sunCasters`, `reflectionRays`, `screenPrograms` and `interface`. A pass that did not run is not listed. One that begins while another still runs is charged from the end of that one, so the parts and `unnamedMs` come to `spanMs`. `unnamedMs` is what no timer covers, such as the work of plugins. `frameTime.gpu` adds the same up over all kept frames whose GPU times have arrived, and its `frames` says how many those are.
+
 These are wall-clock times. A part also grows when the system runs other programs instead of the player, and nothing here names the program responsible. On macOS, a player that crawls while its GPU spans stay normal may be napping. `log show` lists each change under the `runningboardd` process as `Set AppNap state`. GPU and CPU clocks are not aligned, so a GPU span cannot be placed inside a part.
 
 ## Reading a result

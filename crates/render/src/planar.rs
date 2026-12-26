@@ -102,6 +102,12 @@ impl Flat {
         }
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
+impl PlanarRenderer {
+    pub fn gpu_parts(&self) -> Vec<crate::gpu_parts::Row> {
+        self.clock.as_ref().map(|c| c.drain_parts()).unwrap_or_default()
+    }
+}
 #[wasm_bindgen]
 impl PlanarRenderer {
     pub fn resize(&mut self, w: u32, h: u32) {

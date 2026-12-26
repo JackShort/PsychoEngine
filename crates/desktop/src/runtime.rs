@@ -89,6 +89,9 @@ impl View {
     pub fn timings(&self) -> Vec<f32> {
         both!(self, r => r.timings())
     }
+    pub fn gpu_parts(&self) -> Vec<render::gpu_parts::Row> {
+        both!(self, r => r.gpu_parts())
+    }
     pub fn take_handoff(&mut self) -> Option<render::Handoff> {
         both!(self, r => r.take_handoff())
     }
@@ -3766,6 +3769,7 @@ impl Runtime {
             let report = graphics_report(view, &self.virtual_pages, &self.restored);
             let gpu = view.timings();
             self.times.gpu(&gpu, report["device"]["timestampsAvailable"] != false);
+            self.times.gpu_parts(&view.gpu_parts());
             self.events.push(Event::Statistics {
                 gpu,
                 report,
