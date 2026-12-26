@@ -1536,8 +1536,13 @@ pub fn BreakableComponent.validate(c: BreakableComponent) fails { DestructionErr
         fail destr_err("destruction.Breakable.clusterStrength must be within [0.1, 100]")
     }
     if c.cluster_group is .Some(g) && !pe_plugin.valid_id(g) {
-        fail destr_err("destruction.Breakable.clusterGroup is not a valid id")
+        fail destr_err("destruction.Breakable.clusterGroup \"${g}\" is not a valid id")
     }
+}
+
+/// The fields that may say nothing
+priv fn can_be_null(name: str) -> bool {
+    name == "impactThreshold" || name == "impactScale" || name == "impactRadius" || name == "clusterGroup"
 }
 
 pub fn BreakableComponent.from_json(v: std.json.Value) -> BreakableComponent fails { DestructionError } {
@@ -1590,8 +1595,8 @@ pub fn BreakableComponent.from_json(v: std.json.Value) -> BreakableComponent fai
                 } else if k == "clusterGroup" && !(val is .Null) {
                     let .Some(s) = val.as_str() else { fail destr_err("Breakable.clusterGroup must be string") }
                     out.cluster_group = .Some(s.clone())
-                } else if !(val is .Null) {
-                    fail destr_err("unknown Breakable field $k")
+                } else if !can_be_null(k) {
+                    fail destr_err("destruction.Breakable: unknown field `$k`")
                 }
             }
         }
@@ -1767,6 +1772,13 @@ pub fn DestructionConfig.to_json(c: DestructionConfig) -> std.json.Value {
 }
 
 pub fn DestructionConfig.from_json(v: std.json.Value) -> DestructionConfig fails { DestructionError } {
+    let out = DestructionConfig.read(v)?
+    out.validate()?
+    out
+}
+
+/// The settings as they are written, without a look at the limits
+pub fn DestructionConfig.read(v: std.json.Value) -> DestructionConfig fails { DestructionError } {
     match v {
         .Null => return DestructionConfig.default()
         .Bool { value } => {
@@ -1818,13 +1830,12 @@ pub fn DestructionConfig.from_json(v: std.json.Value) -> DestructionConfig fails
                         _ => fail destr_err("materials must be object")
                     }
                 } else if k == "assemblies" {
-                    // Accepted; inline assembly JSON parsed in `sim.blood` when present
+                    // `project_issues` says that this version cannot play them.
                     if !(val is .List { .. }) { fail destr_err("assemblies must be list") }
                 } else {
-                    fail destr_err("unknown destruction config field $k")
+                    fail destr_err("unknown field `$k`")
                 }
             }
-            out.validate()?
             out
         }
         _ => fail destr_err("invalid destruction plugin config")

@@ -1,0 +1,194 @@
+/// Which entities of a project break, and into what (`define` and `check` in `wreck/mod.rs` of `main`).
+/// An entity breaks if it has the component `destruction.Breakable`. That names an asset whose settings
+/// hold the pieces, and a part of its `Visual` shows them.
+namespace pe_destruction
+
+/// What is wrong with a breakable entity
+pub struct ModelFault {
+    pub entity: str
+    pub message: str
+}
+
+pub struct BreakableModels {
+    pub models: WreckModels
+    pub faults: Vec<ModelFault>
+}
+
+/// A table that was read for `owner`. Whatever shows the same model in the same size has the same one.
+priv struct KnownTable {
+    model: str
+    place: pe_math.Mat4
+    owner: str
+}
+
+/// How many entities can hold one another
+priv const HELD_DEPTH: u32 = 64u32
+
+pub fn BreakableModels.of(project: world.Project) -> BreakableModels {
+    let out = BreakableModels { models: WreckModels.new(), faults: Vec.new<ModelFault>() }
+    let known = Vec.new<KnownTable>()
+    let rows = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let .Some(text) = e.plugin_data.get_cloned(COMP_BREAKABLE) else { continue }
+        // Only a scene in which something breaks needs them.
+        if rows.is_empty() { rows = rows_of_entities(project) }
+        match try read_breakable(project, e, text, rows, mut known, out.models) {
+            .Ok(def) => { let _ = out.models.defs.insert(e.id.clone(), move def) }
+            .Err(why) => out.faults.push(ModelFault { entity: e.id.clone(), message: why.message.clone() })
+        }
+    }
+    out
+}
+
+priv fn rows_of_entities(project: world.Project) -> pe_codec.SortedMap<u64> {
+    let out = pe_codec.SortedMap.with_capacity<u64>(project.scene.entities.len())
+    for i in 0u64..project.scene.entities.len() { let _ = out.insert(project.scene.entities[i].id.clone(), i) }
+    out
+}
+
+priv fn read_breakable(
+    project: world.Project, e: world.Entity, text: str, rows: pe_codec.SortedMap<u64>, mut known: Vec<KnownTable>, models: WreckModels,
+) -> WreckDef fails { DestructionError } {
+    let traits = BreakableComponent.from_json(parse_json_str(text)?)?
+    let place = place_of_pieces(project, e, traits.model, rows)?
+    let table = match same_table(known.view_of(), models, traits.model, place) {
+        .Some(same) => same
+        .None => {
+            let read = read_pieces(project, traits.model, place)?
+            known.push(KnownTable { model: traits.model.clone(), place, owner: e.id.clone() })
+            read
+        }
+    }
+    WreckDef {
+        table: move table
+        traits: move traits
+        body: match e.body { .Some(own) => .Some(own.clone_body()), .None => .None }
+        seed: entity_key(e.id)
+    }
+}
+
+/// From the model of the pieces to the entity, with the scale of the entity and of what holds it. Its
+/// place and turn come from the game.
+priv fn place_of_pieces(
+    project: world.Project, e: world.Entity, model: str, rows: pe_codec.SortedMap<u64>,
+) -> pe_math.Mat4 fails { DestructionError } {
+    let shown: Option<pe_math.Mat4> = match e.visual {
+        .Some(v) => part_with_pieces(v, pe_math.Mat4.identity(), model)
+        .None => .None
+    }
+    let .Some(local) = shown else { fail destr_err("its Visual needs a part of form broken that shows ${model}") }
+    let place = local
+    let next = rows.get_cloned(e.id)
+    for _ in 0u32..HELD_DEPTH {
+        let .Some(row) = next else { break }
+        let holder = project.scene.entities[row]
+        place = pe_math.Mat4.from_scale(pe_math.Vec3.from_array(holder.transform.scale)).mul_mat4(place)
+        next = match holder.parent { .Some(id) => rows.get_cloned(id), .None => .None }
+    }
+    place
+}
+
+/// The first part of a Visual that shows the model of the pieces. `main` looks for the part with
+/// `"form": "broken"` and then compares its model. A `VisualSpec` has no `form` yet, and a project that
+/// writes one is refused where it is read, so the model alone says which part it is.
+priv fn part_with_pieces(v: world.VisualSpec, parent: pe_math.Mat4, model: str) -> Option<pe_math.Mat4> {
+    let own = pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.from_array(v.scale), pe_math.Quat.from_array(v.rotation).normalize(), pe_math.Vec3.from_array(v.translation),
+    )
+    let local = parent.mul_mat4(own)
+    if v.kind == "model" && v.asset is .Some(asset) && asset == model {
+        return .Some(world.visual_placement_fit(local, v.size, .None))
+    }
+    for i in 0u64..v.parts.len() {
+        if part_with_pieces(v.parts[i], local, model) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv fn same_table(known: [KnownTable], models: WreckModels, model: str, place: pe_math.Mat4) -> Option<WreckTable> {
+    for i in 0u64..known.len() {
+        if known[i].model != model || known[i].place != place { continue }
+        if models.defs.get_view(known[i].owner) is .Some(def) { return .Some(def.table.duplicate()) }
+    }
+    .None
+}
+
+priv fn read_pieces(project: world.Project, model: str, place: pe_math.Mat4) -> WreckTable fails { DestructionError } {
+    let .Some(asset) = project.assets.get_view(model) else { fail destr_err("unknown asset ${model}") }
+    let settings = if asset.settings.is_empty() { jnull() } else { parse_json_str(asset.settings)? }
+    let .Some(pieces) = jget(settings, "breakable") else {
+        fail destr_err("${model} holds no pieces. destruction.breakable makes them")
+    }
+    WreckTable.read(pieces, place) catch { DestructionError { message } => fail destr_err("${model}: ${message}") }
+}
+
+// --- What keeps a game from starting
+
+/// Whether the project wants this plugin: its settings say so or, if there are none, one of its
+/// components does.
+pub fn breaks_something(project: world.Project) -> bool {
+    if project.game.plugin_configs.get_view("destruction") is .Some(text) {
+        let written = parse_json_str(text) catch { DestructionError { .. } => return true }
+        return match written {
+            .Bool { value } => value
+            .Object { .. } => !(jget_bool(written, "enabled") == .Some(false))
+            _ => true
+        }
+    }
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        for name in COMPONENT_NAMES { if e.plugin_data.contains("destruction.${name}") { return true } }
+    }
+    false
+}
+
+priv const CONFIG_PATH: str = "game.pluginConfigs.destruction"
+
+priv fn note_issue(mut issues: Vec<world.Issue>, path: str, message: str) {
+    issues.push(world.Issue { path: path.clone(), message: message.clone() })
+}
+
+/// What `main` finds wrong, and what this version cannot play yet
+pub fn breaking_issues(project: world.Project) -> Vec<world.Issue> {
+    let out = Vec.new<world.Issue>()
+    let found = BreakableModels.of(project)
+    let text = match project.game.plugin_configs.get_view("destruction") { .Some(written) => written.to_owned(), .None => "null" }
+    match try read_settings(text) {
+        .Ok((config, assemblies)) => {
+            if (try config.validate()) is .Err(why) { note_issue(mut out, CONFIG_PATH, why.message) }
+            if assemblies { note_issue(mut out, "${CONFIG_PATH}.assemblies", "this version cannot play assemblies yet") }
+            if config.loose_bodies > 0u32 && !(found.models.defs.is_empty() && found.faults.is_empty()) {
+                note_issue(
+                    mut out, "${CONFIG_PATH}.looseBodies",
+                    "this version cannot give loose pieces a body yet. With 0 they fall without one",
+                )
+            }
+        }
+        .Err(why) => note_issue(mut out, CONFIG_PATH, "invalid destruction plugin config: ${why.message}")
+    }
+    for i in 0u64..found.faults.len() {
+        let path = "scene.entities.${found.faults[i].entity}.components.PluginData.${COMP_BREAKABLE}"
+        note_issue(mut out, path, found.faults[i].message)
+    }
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        for name in COMPONENT_NAMES {
+            if name == "Breakable" || !e.plugin_data.contains("destruction.${name}") { continue }
+            let path = "scene.entities.${e.id}.components.PluginData.destruction.${name}"
+            note_issue(mut out, path, "this version cannot play assemblies yet")
+        }
+    }
+    out
+}
+
+/// The settings, and whether they name assemblies, which `DestructionConfig.read` passes over
+priv fn read_settings(text: str) -> (DestructionConfig, bool) fails { DestructionError } {
+    let written = parse_json_str(text)?
+    let config = DestructionConfig.read(written)?
+    let named = match jget(written, "assemblies") {
+        .Some(.List { items }) => items.len() > 0u64
+        _ => false
+    }
+    (move config, named)
+}

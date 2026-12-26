@@ -200,12 +200,21 @@ pub fn cache_capture_frame(tick: u32, w_opt: Option<view Wreck>) -> CacheFrame {
 }
 
 @deterministic
-pub fn CacheTrack.joints(tr: CacheTrack, t: WreckTable, tick_f: f32) -> (bool, Vec<pe_math.Mat4>) {
-    if tr.frames.len() == 0u64 { return (false, Vec.new<pe_math.Mat4>()) }
-    let max_t = (if tr.length > 0u32 { tr.length - 1u32 } else { 0u32 }).to_f32()
-    let clamped = pe_math.f32_clamp(tick_f, 0.0f32, max_t)
-    let t0 = std.f32.floor(clamped).to_u32()
-    let sub = pe_math.f32_clamp(clamped - t0.to_f32(), 0.0f32, 1.0f32)
+priv fn CacheTrack.time_within(tr: CacheTrack, tick_f: f32) -> f32 {
+    let last = if tr.length > 0u32 { tr.length - 1u32 } else { 0u32 }
+    pe_math.f32_clamp(tick_f, 0.0f32, last.to_f32())
+}
+
+@deterministic
+priv fn CacheTrack.tick_at(tr: CacheTrack, tick_f: f32) -> u32 { std.f32.floor(tr.time_within(tick_f)).to_u32() }
+
+/// The frame that a time of the track lies in, and how far it is on the way to the next. `.None` for a
+/// track without frames.
+@deterministic
+pub fn CacheTrack.frame_at(tr: CacheTrack, tick_f: f32) -> Option<(u64, f32)> {
+    if tr.frames.len() == 0u64 { return .None }
+    let t0 = tr.tick_at(tick_f)
+    let sub = pe_math.f32_clamp(tr.time_within(tick_f) - t0.to_f32(), 0.0f32, 1.0f32)
     // partition_point(|f| f.tick <= t0) - 1
     let lo: u64 = 0u64
     let hi: u64 = tr.frames.len()
@@ -213,9 +222,15 @@ pub fn CacheTrack.joints(tr: CacheTrack, t: WreckTable, tick_f: f32) -> (bool, V
         let mid = lo + (hi - lo) / 2u64
         if tr.frames[mid].tick <= t0 { lo = mid + 1u64 } else { hi = mid }
     }
-    let idx0 = if lo > 0u64 { lo - 1u64 } else { 0u64 }
+    .Some((if lo > 0u64 { lo - 1u64 } else { 0u64 }, sub))
+}
+
+@deterministic
+pub fn CacheTrack.joints(tr: CacheTrack, t: WreckTable, tick_f: f32) -> (bool, Vec<pe_math.Mat4>) {
+    let .Some((idx0, sub)) = tr.frame_at(tick_f) else { return (false, Vec.new<pe_math.Mat4>()) }
     let f0 = tr.frames[idx0]
     if !f0.broken { return (false, Vec.new<pe_math.Mat4>()) }
+    let t0 = tr.tick_at(tick_f)
     let has_f1 = (idx0 + 1u64) < tr.frames.len() && tr.frames[idx0 + 1u64].tick == t0.saturating_add(1u32)
     let idx1 = if has_f1 { idx0 + 1u64 } else { idx0 }
     let f1 = tr.frames[idx1]
@@ -607,21 +622,35 @@ pub fn Wrecks.tick_caches<P: WreckStands, G: WreckLand>(mut w: Wrecks, models: W
     }
 }
 
+/// What of its track it shows between two ticks, and the number of that picture.
+priv fn CachePlayback.time(pb: CachePlayback, alpha: f32) -> (f32, u64) {
+    let high = pb.version.to_u64() << 32u64
+    if std.f32.abs(pb.tick_f - pb.prev_tick_f) <= 1.0e-6f32 { return (pb.tick_f, high | 1u64) }
+    let at = pb.prev_tick_f + (pb.tick_f - pb.prev_tick_f) * alpha
+    (at, high | std.f32.to_bits(at).to_u64() | 1u64)
+}
+
+/// `.None` if no track plays on the entity. The inner one is for a track that shows it whole.
 pub fn Wrecks.playback_pieces(w: Wrecks, models: WreckModels, entity: str, alpha: f32) -> Option<Option<WreckPieces>> {
     let .Some(pb) = w.playbacks.get_view(entity) else { return .None }
     let .Some(def) = models.defs.get_view(entity) else { return .None }
     let .Some(tr) = w.caches.get_view(pb.name) else { return .None }
-    let moving = std.f32.abs(pb.tick_f - pb.prev_tick_f) > 1.0e-6f32
-    let eval_tick = if moving { pb.prev_tick_f + (pb.tick_f - pb.prev_tick_f) * alpha } else { pb.tick_f }
-    let (broken, joints) = tr.joints(def.table, eval_tick)
+    let (at, version) = pb.time(alpha)
+    let (broken, joints) = tr.joints(def.table, at)
     if !broken { return .Some(.None) }
-    let high = pb.version.to_u64() << 32u64
-    let version = if moving {
-        high | std.f32.to_bits(eval_tick).to_u64() | 1u64
-    } else {
-        high | 1u64
-    }
     .Some(.Some(WreckPieces { version, joints: move joints }))
+}
+
+/// The number that `playback_pieces` gives, without the pieces
+pub fn Wrecks.playback_version(w: Wrecks, models: WreckModels, entity: str, alpha: f32) -> Option<Option<u64>> {
+    let .Some(pb) = w.playbacks.get_view(entity) else { return .None }
+    if !models.defs.contains(entity) { return .None }
+    let .Some(tr) = w.caches.get_view(pb.name) else { return .None }
+    let (at, version) = pb.time(alpha)
+    match tr.frame_at(at) {
+        .Some((place, _)) => if tr.frames[place].broken { .Some(.Some(version)) } else { .Some(.None) }
+        .None => .Some(.None)
+    }
 }
 
 // ============================================================================
@@ -1652,31 +1681,10 @@ pub struct ScriptMethodInfo {
 }
 
 pub fn wreck_script_methods() -> Vec<ScriptMethodInfo> {
-    let out = Vec.new<ScriptMethodInfo>()
-    let mnames = [
-        ("condition", true, "Read the health of a breakable model, how many of its pieces stand or move, and the height that still stands."),
-        ("breaks", true, "Read up to 64 things that happened to breakable models after a sequence number, oldest first."),
-        ("strike", false, "Damage breakable models around a world point or along a line."),
-        ("collapse", false, "Bring a breakable model down, whatever is left of it."),
-        ("repair", false, "Make a breakable model whole again and take its loose pieces and heaps away."),
-        ("applyField", false, "Apply an immediate or scheduled spatial field (strain, impulse, radialVelocity, crumble, anchor, releaseAnchor, wake, sleep, repair)."),
-        ("cancelField", false, "Cancel an active scheduled spatial field on breakable models by its field ID."),
-        ("union", false, "Weld multiple breakable entities into a shared Cluster Union."),
-        ("unweld", false, "Detach a breakable entity from its Cluster Union."),
-        ("fields", true, "List active scheduled spatial fields on breakable models."),
-        ("unions", true, "Inspect active cross-entity Cluster Unions and their member entity IDs."),
-        ("inspectBreakable", true, "Inspect live structural stress ratios, per-piece states, cluster IDs, lump colliders, and debugLines."),
-        ("cacheRecord", false, "Start or stop recording a deterministic destruction cache track for a breakable entity."),
-        ("cachePlay", false, "Play back a recorded destruction cache track with zero rigid-body physics overhead."),
-        ("cacheSeek", false, "Scrub an active destruction cache playback forward or backward to any tick."),
-        ("cacheStop", false, "Stop active destruction cache playback on a breakable entity."),
-        ("cacheLoad", false, "Load an exported deterministic destruction cache track by name."),
-        ("cacheExport", true, "Export a recorded or loaded deterministic destruction cache track as JSON."),
-        ("caches", true, "List stored destruction caches, active recorders, and active playbacks."),
-    ]
-    for i in 0u64..mnames.len() {
-        let (name, is_q, summary) = mnames[i]
-        out.push(ScriptMethodInfo { name: name.clone(), is_query: is_q, summary: summary.clone() })
+    let known = wreck_plugin_methods()
+    let out = Vec.with_capacity<ScriptMethodInfo>(known.len())
+    for i in 0u64..known.len() {
+        out.push(ScriptMethodInfo { name: known[i].name.clone(), is_query: !known[i].command, summary: known[i].about.clone() })
     }
     out
 }

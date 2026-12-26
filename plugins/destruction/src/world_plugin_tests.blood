@@ -1,0 +1,512 @@
+/// Towers of a project that break in the world of a game. The digests are those that
+/// `wreck_falls_tests.blood` compares: the same towers on `main` gave them.
+namespace pe_destruction
+
+priv const RUIN_SETTINGS: str = r#"{"looseBodies":0}"#
+priv const RUIN_PART: str = r#"{"model":"house.broken","collapse":0.35}"#
+priv const RUIN_BLOCKS: [i32; 3] = [4i32, 7i32, 4i32]
+priv const RUIN_PLACE: [f32; 3] = [97.3f32, 0.0f32, 51.9f32]
+priv const RUIN_TURN: [f32; 4] = [0.0f32, 0.28f32, 0.0f32, 0.96f32]
+priv const RUIN_SCALE: [f32; 3] = [1.07f32, 0.94f32, 1.13f32]
+
+// --- The project
+
+/// A model that shows `house` while it is whole and `house.broken` afterwards
+priv fn ruin_visual() -> world.VisualSpec {
+    let pieces = world.VisualSpec.default()
+    pieces.kind = "model"
+    pieces.asset = .Some("house.broken")
+    let v = world.VisualSpec.default()
+    v.kind = "model"
+    v.asset = .Some("house")
+    v.parts.push(move pieces)
+    v
+}
+
+priv fn ruin_entity(id: str, translation: [f32; 3], part: str) -> world.Entity {
+    let e = world.Entity.new(id, id)
+    e.transform = world.Transform { translation, rotation: RUIN_TURN, scale: RUIN_SCALE }
+    e.visual = .Some(ruin_visual())
+    let _ = e.plugin_data.insert(COMP_BREAKABLE.clone(), part.clone())
+    e
+}
+
+priv fn ruin_asset(settings: str) -> world.Asset {
+    world.Asset {
+        digest: "0", format: "model", source: "assets/a", license: "own", author: "own", distribute: false, bytes: 1u64
+        settings: settings.clone(), surface: .None
+    }
+}
+
+priv fn ruin_project(settings: str, move entities: Vec<world.Entity>) -> world.Project {
+    let g = world.Game.default("fall", "Fall")
+    let _ = g.plugin_configs.insert("destruction", settings.clone())
+    let scene = world.SceneData.new("main")
+    scene.entities = move entities
+    let p = world.Project.new(move g, move scene)
+    let cut = JObj.new()
+    cut.put("breakable", tower_blocks(RUIN_BLOCKS))
+    let _ = p.assets.insert("house.broken", ruin_asset(std.json.Value.encode(cut.build())))
+    let _ = p.assets.insert("house", ruin_asset(""))
+    p
+}
+
+priv fn one_ruin() -> world.Project { ruin_project(RUIN_SETTINGS, [ruin_entity("house0", RUIN_PLACE, RUIN_PART)]) }
+
+// --- A world around the plugin alone
+
+/// Water of another plugin, equally high everywhere
+@derive(Copy)
+struct Flood { level: Option<f32> }
+
+impl world.PluginServices for Flood {
+    fn has_water(f: Flood) -> bool { f.level is .Some(_) }
+
+    fn water(f: Flood, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        let .Some(level) = f.level else { return .None }
+        let out = pe_plugin.WaterSurfaceSample.default()
+        out.height = level
+        .Some(out)
+    }
+}
+
+struct Ruin {
+    state: SimState
+    physics: world.Physics
+    poses: world.Poses
+    ground: world.Terrain
+    others: Flood
+}
+
+priv fn Ruin.of(project: world.Project, others: Flood) -> Ruin fails { pe_plugin.PluginError } {
+    let ground = world.Terrain.flat(0.0f32)
+    let plugin: Sim<Flood> = Sim {}
+    let settings = project.game.plugin_configs.get_cloned("destruction") ?? "null"
+    let poses = world.Poses.new()
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let t = e.transform
+        poses.set(e.id, world.ActorPose.new(world.Presentation { translation: t.translation, rotation: t.rotation, scale: t.scale }))
+    }
+    let state = world.WorldPlugin.start(plugin, project, settings, 7u32, ground)?
+    Ruin { state: move state, physics: world.Physics.default(), poses: move poses, ground, others }
+}
+
+priv fn Ruin.tell(mut r: Ruin, tick: u32, method: str, args: str) -> str fails { pe_plugin.PluginError } {
+    let plugin: Sim<Flood> = Sim {}
+    let at = world.PluginTick.at(tick, 7u32, 0.0f32)
+    world.WorldPlugin.command(plugin, mut r.state, method, args, at, r.ground, r.others, mut r.physics, mut r.poses)?
+}
+
+priv fn Ruin.ask(r: Ruin, method: str, args: str) -> str fails { pe_plugin.PluginError } {
+    let plugin: Sim<Flood> = Sim {}
+    let at = world.PluginTick.at(r.state.tick, 7u32, 0.0f32)
+    world.WorldPlugin.query(plugin, r.state, method, args, at, r.ground, r.others, r.physics, r.poses)?
+}
+
+/// One tick as a run goes through it: with a copy of the state that gets the tables from the last one.
+/// The physics itself does not step, as in the runs of `main` that gave the digests.
+priv fn Ruin.pass(mut r: Ruin, tick: u32) fails { pe_plugin.PluginError } {
+    let .Some(next) = world.PluginServices.without_tables(r.state) else { fail stopped("no copy") }
+    if !next.models.defs.is_empty() { fail stopped("the tables were copied") }
+    world.PluginServices.take_tables(mut next, mut r.state)
+    r.state = move next
+    let plugin: Sim<Flood> = Sim {}
+    let at = world.PluginTick.at(tick, 7u32, 0.0f32)
+    world.WorldPlugin.pre_physics(plugin, mut r.state, at, r.ground, r.others, mut r.physics, mut r.poses)?
+    world.WorldPlugin.post_physics(plugin, mut r.state, at, r.ground, r.others, mut r.physics, mut r.poses)?
+}
+
+priv fn ruin_mark(s: SimState) -> str {
+    let whole = pe_plugin.PluginState.digest(s)
+    let text: [u8] = whole
+    std.text.from_utf8_lossy(text[0u64..16u64])
+}
+
+priv const DRY: Flood = Flood { level: .None }
+
+test "a tower of a project comes down in the world as on main" {
+    let r = Ruin.of(one_ruin(), DRY)?
+    let expected: [(u32, str); 22] = [
+        (1u32, "bc146b04f927cd18"), (2u32, "d3d4cf6830ff95a2"), (10u32, "19644b89c165f8eb"), (11u32, "c7006f16ce1f0863"),
+        (12u32, "dd06322fa708ed29"), (13u32, "dfc43d8ccab02ebb"), (20u32, "043d216007216b4f"), (40u32, "d5e4bd9184e5d04d"),
+        (41u32, "67835190c641e391"), (42u32, "ee079fd887247a62"), (60u32, "71b21003a4f4ac81"), (90u32, "55d0fefb728082a3"),
+        (91u32, "c0a98049fa43ec0c"), (92u32, "f3f96f5fc8f20e22"), (93u32, "8a6fc34c16ff4b73"), (100u32, "ebdef5cc03b2dc35"),
+        (110u32, "a019f362aa08b992"), (120u32, "074c180dd70ee12b"), (150u32, "839977a30920140e"), (200u32, "14e5c7d808ea4321"),
+        (300u32, "c1e9b5435f2c3e5c"), (900u32, "beb0778f12a337cc"),
+    ]
+    let next = 0u64
+    let last: Option<u64> = .None
+    for tick in 1u32..=900u32 {
+        r.poses.begin_tick()
+        if tower_blow(tick) is .Some(args) {
+            let answer = r.tell(tick, "strike", args)?
+            assert "$tick $answer" == "$tick {\"accepted\":true,\"code\":0,\"affected\":1,\"effective\":$tick}"
+        }
+        r.pass(tick)?
+        r.poses.finish_tick()
+        // A picture has to look in the ticks in which another one is due, and in no others.
+        let now = world.PluginServices.pieces_version(r.state, "house0", 1.0f32)
+        let due = if now == last { 0u64 } else { 1u64 }
+        assert "$tick ${r.poses.changed().len()}" == "$tick $due"
+        last = now
+        if next < expected.len() && expected[next].0 == tick {
+            assert "$tick ${ruin_mark(r.state)}" == "$tick ${expected[next].1}"
+            next += 1u64
+        }
+    }
+    assert next == expected.len()
+    // It lies still by now: the same picture at every moment, and no body is left of the pieces.
+    assert last is .Some(_)
+    assert world.PluginServices.pieces_version(r.state, "house0", 0.25f32) == last
+    assert r.physics.ref_count() <= 1u64
+}
+
+test "a building breaks when a piece is worn out, and a repair makes it whole" {
+    let r = Ruin.of(one_ruin(), DRY)?
+    r.pass(1u32)?
+    assert world.PluginServices.pieces(r.state, "house0", 1.0f32) is .None
+    assert world.PluginServices.pieces_version(r.state, "nobody", 1.0f32) is .None
+    // Too weak for any piece
+    assert r.tell(2u32, "strike", r#"{"point":[104.1,7.7,56.3],"radius":4.1,"damage":1}"#)?.contains("\"affected\":1")
+    assert world.PluginServices.pieces_version(r.state, "house0", 1.0f32) is .None
+    assert r.ask("condition", r#"{"target":"house0"}"#)?.contains("\"broken\":false")
+
+    let _ = r.tell(3u32, "strike", r#"{"point":[104.1,7.7,56.3],"radius":4.1,"damage":71}"#)?
+    let .Some(joints) = world.PluginServices.pieces(r.state, "house0", 0.5f32) else { assert false; return }
+    // One for each piece and one for each heap, which has nothing in it yet
+    assert joints.len() == 114u64 && mat4_is_zero(joints[112u64])
+    let first = world.PluginServices.pieces_version(r.state, "house0", 0.0f32)
+    assert first is .Some(_) && first != world.PluginServices.pieces_version(r.state, "house0", 0.5f32)
+    r.pass(3u32)?
+    // What still stands is solid, although the scene gave the tower no body.
+    assert r.physics.piece_owner("house0") == .Some("house0")
+
+    r.poses.begin_tick()
+    assert r.tell(4u32, "repair", r#"{"target":"house0"}"#)?.contains("\"accepted\":true")
+    r.poses.finish_tick()
+    assert r.poses.changed().len() == 1u64
+    assert world.PluginServices.pieces(r.state, "house0", 1.0f32) is .None
+    assert r.physics.body_ref("house0") is .None
+}
+
+test "a script strikes a building, asks and reads what broke" {
+    let r = Ruin.of(one_ruin(), DRY)?
+    assert r.tell(1u32, "strike", r#"{"target":"nobody","point":[0,0,0],"damage":1}"#)?.starts_with("{\"accepted\":false")
+    assert r.tell(1u32, "strike", r#"{"target":"house0","damage":1}"#)?.starts_with("{\"accepted\":false")
+    assert r.tell(1u32, "strike", r#"{"point":[104.1,7.7,56.3],"radius":4.1,"damage":71,"cause":4}"#)?.contains("\"affected\":1")
+    for tick in 1u32..=3u32 { r.pass(tick)? }
+    let read = parse_json_str(r.ask("breaks", r#"{"after":0}"#)?)?
+    let count = jget_u32(read, "count") ?? 0u32
+    assert count > 0u32
+    let .Some(.List { items: causes }) = jget(read, "cause") else { assert false; return }
+    assert causes.len() == count.to_u64() && j_as_u32_exact(causes[0u64]) == .Some(4u32)
+    let through = jget_u32(read, "through") ?? 0u32
+    assert r.ask("breaks", "{\"after\":$through}")?.contains("\"count\":0")
+    assert r.tell(4u32, "collapse", r#"{"target":"house0"}"#)?.contains("\"affected\":1")
+
+    // What the plugin does not know it says by name. Those of the assemblies are not here yet.
+    assert (try r.ask("sing", "{}")) == .Err(pe_plugin.PluginError.UnknownMethod { plugin: "destruction", method: "sing" })
+    assert (try r.tell(5u32, "detach", "{}")) == .Err(pe_plugin.PluginError.UnknownMethod { plugin: "destruction", method: "detach" })
+    assert (try r.tell(5u32, "strike", "{")) is .Err(_)
+}
+
+test "every method that a script finds is there, and as what it says" {
+    let plugin: Sim<Flood> = Sim {}
+    let known = world.WorldPlugin.methods(plugin)
+    assert known.len() == 19u64
+    let r = Ruin.of(one_ruin(), DRY)?
+    for i in 0u64..known.len() {
+        let _ = parse_json_str(known[i].args_json)?
+        let _ = parse_json_str(known[i].result_json)?
+        let unknown = pe_plugin.PluginError.UnknownMethod { plugin: "destruction", method: known[i].name.clone() }
+        if known[i].command {
+            assert !((try r.tell(1u32, known[i].name, "{}")) == .Err(unknown))
+        } else {
+            assert (try r.ask(known[i].name, "{}")).is_ok()
+        }
+    }
+}
+
+test "the water of another plugin splashes, unless the settings say no" {
+    // The small world of the demo has the same tower, with water of its own.
+    let small = tower_scene(RUIN_BLOCKS, [RUIN_PLACE])?
+    small.water_sample = WaterHeightOverride { active: true, surface_y: 3.0f32 }
+    let wet = Ruin.of(one_ruin(), Flood { level: .Some(3.0f32) })?
+    let deaf = ruin_project(r#"{"looseBodies":0,"coupleOcean":false}"#, [ruin_entity("house0", RUIN_PLACE, RUIN_PART)])
+    let dry = Ruin.of(deaf, Flood { level: .Some(3.0f32) })?
+    for tick in 1u32..=120u32 {
+        if tower_blow(tick) is .Some(args) {
+            let _ = small.script_command("strike", parse_json_str(args)?, tick)?
+            let _ = wet.tell(tick, "strike", args)?
+            let _ = dry.tell(tick, "strike", args)?
+        }
+        pass_tick(mut small, tick)?
+        wet.pass(tick)?
+        dry.pass(tick)?
+        if tick % 20u32 == 0u32 { assert "$tick ${ruin_mark(wet.state)}" == "$tick ${half_digest(small)}" }
+    }
+    let splashes = |s: SimState| -> u64 {
+        let n = 0u64
+        for i in 0u64..s.wrecks.log.rows.len() { if s.wrecks.log.rows[i].water { n += 1u64 } }
+        n
+    }
+    assert splashes(wet.state) > 0u64 && splashes(dry.state) == 0u64
+}
+
+test "a fall that was saved goes on, and its bytes hold no tables" {
+    let r = Ruin.of(one_ruin(), DRY)?
+    let kept = Vec.new<u8>()
+    for tick in 1u32..=60u32 {
+        if tower_blow(tick) is .Some(args) { let _ = r.tell(tick, "strike", args)? }
+        r.pass(tick)?
+        if tick == 45u32 { kept = pe_plugin.PluginState.snapshot(r.state) }
+    }
+    let again = Ruin.of(one_ruin(), DRY)?
+    pe_plugin.PluginState.restore(mut again.state, kept.view_of())?
+    assert pe_plugin.PluginState.snapshot(again.state) == kept
+    assert again.state.tick == 45u32 && again.state.models.defs.len() == 1u64
+    for tick in 46u32..=60u32 { again.pass(tick)? }
+    assert ruin_mark(again.state) == "71b21003a4f4ac81" && ruin_mark(r.state) == "71b21003a4f4ac81"
+
+    // What is no state changes nothing.
+    assert (try pe_plugin.PluginState.restore(mut again.state, kept.view_of()[0u64..40u64])) is .Err(_)
+    assert ruin_mark(again.state) == "71b21003a4f4ac81" && again.state.models.defs.len() == 1u64
+}
+
+// --- What is read from the project
+
+test "the pieces have the size of the entity and of what holds it" {
+    let one = tower_table(RUIN_BLOCKS)?
+    let holder = world.Entity.new("yard", "yard")
+    holder.transform.scale = RUIN_SCALE
+    let held = ruin_entity("held", RUIN_PLACE, RUIN_PART)
+    held.transform.scale = [1.0f32, 1.0f32, 1.0f32]
+    held.parent = .Some("yard")
+    let small = ruin_entity("small", RUIN_PLACE, RUIN_PART)
+    small.transform.scale = [0.5f32, 0.5f32, 0.5f32]
+    let found = BreakableModels.of(ruin_project(RUIN_SETTINGS, [ruin_entity("free", RUIN_PLACE, RUIN_PART), move small, move held, move holder]))
+    assert found.faults.is_empty() && found.models.defs.len() == 3u64
+    let wanted = table_digests(one)
+    for id in ["free", "held"] {
+        let .Some(def) = found.models.defs.get_view(id) else { assert false; return }
+        let got = table_digests(def.table)
+        for i in 0u64..got.len() { assert "$id ${got[i].0} ${got[i].1}" == "$id ${wanted[i].0} ${wanted[i].1}" }
+        assert def.seed == entity_key(id)
+    }
+    let .Some(other) = found.models.defs.get_view("small") else { assert false; return }
+    assert other.table.pitch < one.pitch * 0.6f32
+}
+
+/// What keeps a project from starting, one line for each issue
+priv fn ruin_issues(project: world.Project) -> str {
+    let plugin: Sim<Flood> = Sim {}
+    let issues = world.WorldPlugin.validate_project(plugin, project)
+    let out = ""
+    for i in 0u64..issues.len() { out = "${out}${issues[i].path}: ${issues[i].message}\n" }
+    out
+}
+
+test "what is wrong with a breakable entity is said in the words of main" {
+    assert ruin_issues(one_ruin()) == ""
+    let at = "scene.entities.h.components.PluginData.destruction.Breakable: "
+    for (part, why) in [
+        (r#"{}"#, "destruction.Breakable.model must name the asset that destruction.breakable made"),
+        (r#"{"model":"house.broken","strength":2}"#, "destruction.Breakable: unknown field `strength`"),
+        (r#"{"model":"house.broken","strength":null}"#, "destruction.Breakable: unknown field `strength`"),
+        (r#"{"model":"house.broken","health":0}"#, "destruction.Breakable needs health above 0, reserve of 1 or more and collapse in 0..=1"),
+        (r#"{"model":"house.broken","clusterGroup":"a b"}"#, "destruction.Breakable.clusterGroup \"a b\" is not a valid id"),
+        (r#"{"model":"barn.broken"}"#, "its Visual needs a part of form broken that shows barn.broken"),
+        (r#"{"model":"house"}"#, "house holds no pieces. destruction.breakable makes them"),
+    ] {
+        assert ruin_issues(ruin_project(RUIN_SETTINGS, [ruin_entity("h", RUIN_PLACE, part)])) == "${at}${why}\n"
+    }
+
+    let bare = one_ruin()
+    let _ = bare.assets.remove("house.broken")
+    assert ruin_issues(bare) == "scene.entities.house0.components.PluginData.destruction.Breakable: unknown asset house.broken\n"
+    let plugin: Sim<Flood> = Sim {}
+    let started = try world.WorldPlugin.start(plugin, bare, RUIN_SETTINGS, 7u32, world.Terrain.flat(0.0f32))
+    let .Err(why) = started else { assert false; return }
+    assert why == pe_plugin.PluginError.ValidationFailed { reason: "entity house0 destruction.Breakable: unknown asset house.broken" }
+}
+
+test "what this version cannot play yet is an issue with its place" {
+    let with_settings = |settings: str| -> str { ruin_issues(ruin_project(settings, [ruin_entity("h", RUIN_PLACE, RUIN_PART)])) }
+    let bodies = "game.pluginConfigs.destruction.looseBodies: this version cannot give loose pieces a body yet. With 0 they fall without one\n"
+    assert with_settings("{}") == bodies && with_settings("true") == bodies
+    assert with_settings(r#"{"looseBodies":0,"assemblies":[{"id":"gate"}]}"#)
+        == "game.pluginConfigs.destruction.assemblies: this version cannot play assemblies yet\n"
+    assert with_settings(r#"{"looseBodies":0,"defaultWind":9}"#) == "game.pluginConfigs.destruction: destruction.defaultWind must be within [0, 4]\n"
+    assert with_settings(r#"{"looseBodies":0,"wind":1}"#).starts_with("game.pluginConfigs.destruction: invalid destruction plugin config: unknown field `wind`")
+
+    let gate = world.Entity.new("gate", "gate")
+    let _ = gate.plugin_data.insert(COMP_COLLECTION.clone(), "{}")
+    assert ruin_issues(ruin_project("{}", [move gate]))
+        == "scene.entities.gate.components.PluginData.destruction.Collection: this version cannot play assemblies yet\n"
+}
+
+test "the plugin runs if the settings or an entity ask for it" {
+    let plugin: Sim<Flood> = Sim {}
+    let runs = |project: world.Project| -> bool { world.WorldPlugin.is_active(plugin, project) }
+    for (settings, wanted) in [("{}", true), ("true", true), ("false", false), (r#"{"enabled":false}"#, false), (r#"{"enabled":true}"#, true)] {
+        assert "$settings ${runs(ruin_project(settings, [ruin_entity("h", RUIN_PLACE, RUIN_PART)]))}" == "$settings $wanted"
+    }
+    let silent = one_ruin()
+    let _ = silent.game.plugin_configs.remove("destruction")
+    assert runs(silent)
+    silent.scene.entities.clear()
+    assert !runs(silent)
+}
+
+// --- In a run
+
+/// The set that a build with only this plugin would write
+struct OneRuin { ruin: Option<SimState> }
+
+fn OneRuin.new() -> OneRuin { OneRuin { ruin: .None } }
+
+impl world.PluginServices for OneRuin {
+    fn pieces_version(s: OneRuin, entity: str, alpha: f32) -> Option<u64> {
+        match s.ruin { .Some(state) => world.PluginServices.pieces_version(state, entity, alpha), .None => .None }
+    }
+
+    fn pieces(s: OneRuin, entity: str, alpha: f32) -> Option<Vec<pe_math.Mat4>> {
+        match s.ruin { .Some(state) => world.PluginServices.pieces(state, entity, alpha), .None => .None }
+    }
+}
+
+impl world.PluginSet for OneRuin {
+    fn start(_like: OneRuin, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<OneRuin, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        roll.enter<SimState, OneRuin, Sim<OneRuin>>(Sim {}, project, mut issues)
+        let s = OneRuin.new()
+        if !roll.order(project, mut issues).is_empty() {
+            s.ruin = world.start_plugin<SimState, OneRuin, Sim<OneRuin>>(Sim {}, project, seed, terrain, mut issues)
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: OneRuin) -> OneRuin { OneRuin { ruin: s.ruin.clone() } }
+
+    fn copy_without_tables(s: OneRuin) -> OneRuin { OneRuin { ruin: world.state_without_tables(s.ruin) } }
+
+    fn move_tables(mut s: OneRuin, mut from: OneRuin) { world.hand_tables(mut s.ruin, mut from.ruin) }
+
+    fn run(
+        mut s: OneRuin, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        if std.mem.replace(mut s.ruin, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneRuin> = Sim {}
+            let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+            s.ruin = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: OneRuin, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        if std.mem.replace(mut s.ruin, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneRuin> = Sim {}
+            let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+            s.ruin = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn step_physics(_s: OneRuin, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: OneRuin) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.ruin is .Some(state) { out.put_state("destruction", state) }
+        out
+    }
+
+    fn query(
+        s: OneRuin, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        let plugin: Sim<OneRuin> = Sim {}
+        if s.ruin is .Some(state) { return world.ask_plugin(plugin, state, method, args_json, at, terrain, s, physics, poses) }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: OneRuin, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: OneRuin, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if std.mem.replace(mut s.ruin, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneRuin> = Sim {}
+            let answer = world.tell_plugin(plugin, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.ruin = .Some(move own)
+            return answer
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+priv const RUIN_GAME: str = r#"{"schema":1,"id":"fall","name":"Fall","scene":"main","seed":7,"tickLimit":6000,"rules":"game","terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"destruction":{"looseBodies":0}}}"#
+priv const RUIN_SCENE: str = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[60,20,90]},"Camera":{"target":[97,9,52],"fov":50}}},
+{"id":"house0","name":"house","components":{"Transform":{"translation":[97.3,0,51.9],"rotation":[0,0.28,0,0.96],"scale":[1.07,0.94,1.13]},"Visual":{"kind":"model","asset":"house","parts":[{"kind":"model","asset":"house.broken"}]},"PluginData":{"destruction.Breakable":{"model":"house.broken","collapse":0.35}}}}]}"#
+
+/// The same tower as `one_ruin`, read from the files of a game
+priv fn written_ruin() -> world.Project needs { std.test.Asserts } {
+    let texts = world.ProjectTexts.new(RUIN_GAME)
+    let _ = texts.scenes.insert("main", RUIN_SCENE.clone())
+    let _ = texts.scripts.insert("game", "")
+    let cut = JObj.new()
+    cut.put("breakable", tower_blocks(RUIN_BLOCKS))
+    let settings = std.json.Value.encode(cut.build())
+    let head = r#"{"digest":"0","format":"model","source":"assets/a","license":"own""#
+    let _ = texts.assets.insert("house", "${head}}")
+    let _ = texts.assets.insert("house.broken", "${head},\"settings\":${settings}}")
+    let reading = world.read_project(texts)
+    for i in 0u64..reading.issues.len() { std.test.assert_eq(reading.issues[i].path, reading.issues[i].message, "") }
+    reading.project.clone_project()
+}
+
+priv fn mark_of_run(run: world.Run<world.StillModule, OneRuin>) -> str {
+    match run.plugins.ruin { .Some(state) => ruin_mark(state), .None => "no plugin" }
+}
+
+test "a game breaks a tower by a script, and going back mends it" {
+    let .Ok(run) = world.Run.start_with(written_ruin(), "", world.StillModule.new(), OneRuin.new(), 7u32) else { assert false; return }
+    assert !run.is_broken("house0")
+    for tick in 1u32..=150u32 {
+        if tower_blow(tick) is .Some(args) { assert run.state.play.wish_plugin("world", "blow", "destruction", "strike", args) is .Ok(_) }
+        assert run.step() is .Ok(_)
+        if tower_blow(tick) is .Some(_) {
+            assert run.state.play.plugin_answer("world", "blow") == .Some("{\"accepted\":true,\"code\":0,\"affected\":1,\"effective\":$tick}")
+        }
+        for (at, mark) in [
+            (1u32, "bc146b04f927cd18"), (10u32, "19644b89c165f8eb"), (41u32, "67835190c641e391"), (91u32, "c0a98049fa43ec0c"),
+            (120u32, "074c180dd70ee12b"), (150u32, "839977a30920140e"),
+        ] {
+            if at == tick { assert "$tick ${mark_of_run(run)}" == "$tick $mark" }
+        }
+    }
+    let .Some(joints) = run.pieces("house0", 1.0f32) else { assert false; return }
+    assert run.is_broken("house0") && joints.len() == 114u64
+
+    // Before the first blow it is whole.
+    assert run.seek(5u32) is .Ok(_)
+    assert mark_of_run(run) == "44ff62db2c0179dd" && !run.is_broken("house0")
+    let .Some(state) = run.plugins.ruin else { assert false; return }
+    assert state.models.defs.len() == 1u64
+    // The way back goes on from the state that was kept at tick 120, and falls as it did.
+    assert run.seek(150u32) is .Ok(_)
+    assert mark_of_run(run) == "839977a30920140e" && run.is_broken("house0")
+}
