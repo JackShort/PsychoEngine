@@ -1,0 +1,608 @@
+/// The sun's shadow maps on the card: a near and a far one that every shader reads together, and
+/// up to three more in one image, two wide ones for the distance and one of close detail.
+///
+/// `look` says from where each map is seen, so that the caller can gather what casts into it.
+/// `prepare` decides what of each map has to be drawn, and `record` draws that. What a caster is
+/// remains the caller's business: `record` asks for them map by map.
+///
+/// Port of `crates/render/src/distant_shadow.rs` and `sun_pair.rs`, with the passes of the pair
+/// that `render.rs` records there.
+namespace pe_render
+
+/// Fingerprints of what casts into each map.
+@derive(Eq, Show)
+pub struct SunState {
+    pub static_hashes: [u64; 5] = [0u64; 5]
+    pub static_counts: [u32; 5] = [0u32; 5]
+    /// The still ones without their levels of detail
+    pub static_places: [u64; 5] = [0u64; 5]
+    /// Of still casters that are not among the models of the scene
+    pub others: [u64; 5] = [0u64; 5]
+    pub dynamic_hashes: [u64; 5] = [0u64; 5]
+    pub dynamic_counts: [u32; 5] = [0u32; 5]
+    pub wind_hashes: [u64; 5] = [0u64; 5]
+    pub non_wind_hashes: [u64; 5] = [0u64; 5]
+    /// Whether wind moves the plants of a map
+    pub wind: [bool; 5] = [false; 5]
+}
+
+/// From where the maps of a picture are seen, and why they moved.
+@derive(Eq, Show)
+pub struct SunViews {
+    pub frustums: [OrthoFrustum; 5]
+    pub centers: [[u32; 3]; 5] = [[0u32; 3]; 5]
+    pub widths: [u32; 5] = [0u32; 5]
+    pub suns: [pe_math.Vec3; 5]
+    pub cadence_due: [bool; 5] = [false; 5]
+    pub near: Option<[NearCascade; 3]> = .None
+    /// The view stays for a while, so still casters are worth keeping
+    pub lasts: [bool; 5] = [false; 5]
+    /// Finer than the picture can show, so neither drawn nor read
+    pub left_out: [bool; 5] = [false; 5]
+}
+
+/// What a picture asks of the maps.
+@derive(Eq, Show)
+pub struct SunAsk {
+    pub plan: CascadePlan
+    /// The camera, if it is the only one that will look at the maps
+    pub eye: Option<SunEye> = .None
+    /// Metres that the near map spans
+    pub near_width: f32
+    pub center: pe_math.Vec3
+    pub detail: pe_math.Vec3
+    pub sun: pe_math.Vec3
+    /// Pictures drawn up to this one, itself included
+    pub frame: u32
+    /// Nothing of the picture before holds any more
+    pub fresh: bool = false
+    /// A picture of a film, which takes nothing over from the one before
+    pub offline: bool = false
+    /// The picture shows no light
+    pub skip: bool = false
+}
+
+/// Which casters a pass wants.
+@derive(Copy, Eq, Show)
+pub enum SunDraw {
+    All
+    /// Those that stand still
+    Still
+    /// Those that move
+    Moving
+}
+
+/// Depth of still casters, kept beside a live map.
+priv struct KeptDepth {
+    image: pe_gpu_abi.Image
+    view: pe_gpu_abi.ImageView
+    /// To put parts of it back, and to take it along
+    restore: pe_gpu_abi.BindGroup
+    shift: pe_gpu_abi.BindGroup
+}
+
+/// Rectangles on the card, and the texels of the map that they reach.
+priv struct SunParts {
+    rects: pe_gpu_abi.Buffer
+    count: u32 = 0u32
+    area: Option<gpu.DeviceBox> = .None
+}
+
+pub struct SunShadows {
+    /// Texels along an edge of every map
+    pub side: u32
+    /// Both maps of the pair, as the shaders read them
+    pub pair: pe_gpu_abi.ImageView
+    /// The two wide ones and the detail
+    pub wide: pe_gpu_abi.ImageView
+    images: [pe_gpu_abi.Image; 2]
+    layers: Vec<pe_gpu_abi.ImageView>
+    /// What a shader reads that draws into one of the last three
+    pub uniforms: Vec<pe_gpu_abi.Buffer>
+    clear: pe_gpu_abi.RenderPipeline
+    restore: pe_gpu_abi.RenderPipeline
+    shift: pe_gpu_abi.RenderPipeline
+    /// Every depth that was ever kept, and whose it is now
+    pool: Vec<KeptDepth> = Vec.new<KeptDepth>()
+    kept_by: [Option<u64>; 5] = [Option<u64>.None; 5]
+    /// Of each wide map: what to clear in the kept depth, what to put back in the live one, and
+    /// what goes on into a view that has moved
+    parts: Vec<SunParts>
+    moved: Vec<pe_gpu_abi.Buffer>
+    moves: [bool; 2] = [false; 2]
+    pub maps: [SunMap; 2]
+    policy: ShadowPolicy = ShadowPolicy {}
+    /// The view that each of the last three was drawn with. Shading keeps to it until the next turn.
+    pub clip: [pe_math.Mat4; 3]
+    valid: [bool; 3] = [false; 3]
+    held: [HeldCascade; 2]
+    /// The frame that last gathered the still casters of each wide map
+    kept: [u32; 2] = [0u32; 2]
+    near: Option<[NearCascade; 3]> = .None
+    pub actions: [CascadeAction; 5] = [CascadeAction.Skip; 5]
+    pub reasons: Vec<Vec<RefreshReason>>
+    caches: [CascadeCache; 5]
+    /// Grows with every page or material that arrives
+    pub scene_gen: u64 = 0u64
+    has_dynamic: [bool; 5] = [false; 5]
+    left_out: [bool; 5] = [false; 5]
+    /// Passes that drew, since the start
+    pub draws: [u32; 5] = [0u32; 5]
+}
+
+priv fn put_floats(mut to: Vec<u8>, v: [f32]) {
+    for i in 0u64..v.len() { push_word(mut to, std.f32.to_bits(v[i])) }
+}
+
+pub fn SunShadows.new(mut k: Keeper, side: u32) -> SunShadows fails { KeepError, pe_gpu_abi.AbiError } {
+    // Parts are copied out of a live map and into it, besides being drawn and read.
+    let usage = gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
+    let desc = pe_gpu_abi.ImageDesc { width: side, height: side, layers: 2u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage }
+    let (pair_image, pair) = k.seen(.Shadows, "sun cascades", desc, pe_gpu_abi.VIEW_2D_ARRAY)?
+    let more = desc
+    more.layers = CASCADE_LAYERS.to_u32()
+    let (wide_image, wide) = k.seen(.Shadows, "distant sun", more, pe_gpu_abi.VIEW_2D_ARRAY)?
+    let layers = Vec.new<pe_gpu_abi.ImageView>()
+    for cascade in 0u32..5u32 {
+        let (of, layer) = if cascade < 2u32 { (pair_image, cascade) } else { (wide_image, cascade - 2u32) }
+        layers.push(k.dev.create_image_view(of, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, layer, layers: 1u32 })?)
+    }
+    let uniforms = Vec.new<pe_gpu_abi.Buffer>()
+    for _ in 0u32..3u32 { uniforms.push(k.buffer(.Shadows, "distant sun pose", GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?) }
+    // Each use has buffers of its own: what is written reaches the card before all passes of a frame.
+    let most = SUN_TILE_SIDE * SUN_TILE_SIDE / 2u64 * 16u64
+    let parts = Vec.new<SunParts>()
+    for _ in 0u32..4u32 { parts.push(SunParts { rects: k.buffer(.Shadows, "parts of a sun map", most, gpu.BUF_VERTEX)? }) }
+    let moved = Vec.new<pe_gpu_abi.Buffer>()
+    for _ in 0u32..2u32 { moved.push(k.buffer(.Shadows, "a sun map that moves on", 32u64, gpu.BUF_VERTEX)?) }
+
+    let module = k.dev.create_shader_module("parts of sun maps", WGSL_SUN_TILES)?
+    let none = OrthoFrustum.inactive()
+    let start = HeldCascade { center: pe_math.Vec3.zero(), sun: pe_math.Vec3.unit_y() }
+    SunShadows {
+        side
+        pair
+        wide
+        images: [pair_image, wide_image]
+        layers: move layers
+        uniforms: move uniforms
+        clear: tile_pipeline(mut k.dev, module, "part", "")?
+        restore: tile_pipeline(mut k.dev, module, "part", "restore")?
+        shift: tile_pipeline(mut k.dev, module, "moved", "shift")?
+        parts: move parts
+        moved: move moved
+        maps: [SunMap {}, SunMap {}]
+        clip: [none.clip, none.clip, none.clip]
+        held: [start, start]
+        reasons: [[RefreshReason.ColdStart] for _ in 0u32..5u32]
+        caches: [CascadeCache.new(), CascadeCache.new(), CascadeCache.new(), CascadeCache.new(), CascadeCache.new()]
+    }
+}
+
+/// A program for rectangles of a map, which writes depth and nothing else.
+priv fn tile_pipeline(mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule, vertex: str, fragment: str) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
+    let attributes: Vec<pe_gpu_abi.Attribute> = [attribute(pe_gpu_abi.ATTR_FLOAT32X4, 0u32, 0u32)]
+    if vertex == "moved" { attributes.push(attribute(pe_gpu_abi.ATTR_FLOAT32X4, 16u32, 1u32)) }
+    let stride = attributes.len().to_u32() * 16u32
+    let buffers = Vec.new<pe_gpu_abi.VertexLayout>()
+    buffers.push(pe_gpu_abi.VertexLayout { stride, step: pe_gpu_abi.STEP_INSTANCE, attributes: move attributes })
+    d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "parts of a sun map, ${vertex} ${fragment}", vertex: module, vertex_entry: vertex.clone(), buffers: move buffers,
+        fragment: if fragment == "" { .None } else { .Some(module) }, fragment_entry: fragment.clone(),
+        depth: .Some(pe_gpu_abi.DepthState { compare: pe_gpu_abi.CMP_ALWAYS }), topology: pe_gpu_abi.TRIANGLE_STRIP,
+    })?
+}
+
+/// The state of a pipeline that draws casters into a map of the sun.
+pub fn caster_depth() -> pe_gpu_abi.DepthState {
+    pe_gpu_abi.DepthState { compare: pe_gpu_abi.CMP_LESS_EQUAL, bias: 2i32, slope: 1.1f32 }
+}
+
+/// All maps are out of date, as when a page, a material or a model arrived.
+pub fn SunShadows.invalidate(mut s: SunShadows) {
+    s.scene_gen += 1u64
+    for k in 0u64..SUN_CASCADES { s.caches[k].invalidate() }
+}
+
+/// The exact view of every map that this picture draws, before anything is gathered for it.
+pub fn SunShadows.look(s: SunShadows, ask: SunAsk) -> SunViews {
+    let fresh = ask.fresh || ask.offline
+    let none = OrthoFrustum.inactive()
+    let out = SunViews { frustums: [none; 5], suns: [ask.sun; 5] }
+    if ask.skip { return out }
+    let side = s.side
+    let plan = ask.plan
+    if ask.eye is .Some(eye) && !ask.offline {
+        let widths: [f32; 4] = [ask.near_width, FAR_DEFAULT_WIDTH, DISTANT_WIDTHS[0u64], DISTANT_WIDTHS[1u64]]
+        let texels: [f32; 4] = [0.0f32; 4]
+        for k in 0u64..std.num.min(plan.count().to_u64(), 4u64) { texels[k] = widths[k] / side.to_f32() }
+        out.left_out = eye.leaves_out(texels, widths, s.left_out)
+    }
+    let views: [NearCascade; 3] = [
+        NearCascade.new(ask.center, ask.sun, ask.near_width)
+        NearCascade.new(ask.center, ask.sun, FAR_DEFAULT_WIDTH)
+        NearCascade.new(ask.detail, ask.sun, DETAIL_WIDTH)
+    ]
+    let taken = false
+    for i in 0u64..3u64 {
+        let k = if i == 2u64 { DETAIL_CASCADE_INDEX } else { i }
+        if k == DETAIL_CASCADE_INDEX && !plan.detail { continue }
+        if s.near is .Some(old) && !fresh {
+            views[i] = old[i].next(views[i], side, plan.filter_taps > 0u32, taken)
+            taken = taken || views[i].sun != old[i].sun
+        }
+        let view = views[i]
+        if out.left_out[k] { continue }
+        out.frustums[k] = OrthoFrustum.from_clip(view.clip(side))
+        out.centers[k] = view.center.to_bits()
+        out.widths[k] = std.f32.to_bits(view.width)
+        out.suns[k] = view.sun
+        out.lasts[k] = view.lasts
+    }
+    out.near = .Some(views)
+    for layer in 0u64..plan.distant.to_u64() {
+        let k = 2u64 + layer
+        if out.left_out[k] { continue }
+        let turn = plan.due(layer.to_u32(), ask.frame - 1u32, false)
+        // After it was left out, its depth is of long ago.
+        let changed = s.left_out[k] || s.caches[k].scene_changed(s.scene_gen)
+        let width = DISTANT_WIDTHS[layer]
+        let held: Option<HeldCascade> = if !fresh && s.valid[layer] { .Some(s.held[layer]) } else { .None }
+        if HeldCascade.next(held, HeldCascade { center: ask.center, sun: ask.sun }, width, side, turn || changed) is .Some(view) {
+            out.frustums[k] = OrthoFrustum.from_clip(cascade_matrix(view.center, view.sun, width, side, cascade_reach(width)))
+            out.frustums[k].calm = !ask.offline
+            out.lasts[k] = !ask.offline
+            out.centers[k] = view.center.to_bits()
+            out.suns[k] = view.sun
+            out.widths[k] = std.f32.to_bits(width)
+            out.cadence_due[k] = turn
+        } else if s.caches[k].keeps_still() {
+            out.frustums[k] = OrthoFrustum.between(s.clip[layer], s.kept[layer])
+        }
+    }
+    out
+}
+
+/// The near and the far map as the shaders of a picture find them.
+pub fn SunViews.bind(v: SunViews, mut f: FrameBlock, side: u32) {
+    let .Some(near) = v.near else { return }
+    f.matrix(OFF_FRAME_SUN_NEAR, if v.left_out[0u64] { sun_nowhere() } else { v.frustums[0u64].clip })
+    f.matrix(OFF_FRAME_SUN_FAR, if v.left_out[1u64] { sun_nowhere() } else { v.frustums[1u64].clip })
+    f.float(OFF_FRAME_GRADE + 8u64, near[0u64].width / side.to_f32())
+    f.float(OFF_FRAME_GRADE + 12u64, FAR_DEFAULT_WIDTH / side.to_f32())
+}
+
+/// Texels that `rects` reach in a map.
+priv fn reached(rects: [[f32; 4]], side: u32) -> Option<gpu.DeviceBox> {
+    let all: [f32; 4] = [1.0f32, 1.0f32, -1.0f32, -1.0f32]
+    for i in 0u64..rects.len() {
+        let r = rects[i]
+        all = [std.num.min(all[0u64], r[0u64]), std.num.min(all[1u64], r[1u64]), std.num.max(all[2u64], r[2u64]), std.num.max(all[3u64], r[3u64])]
+    }
+    // Rows of texels go down while the clip space goes up.
+    let at = { v: f32 => (std.num.clamp(v, -1.0f32, 1.0f32) + 1.0f32) * 0.5f32 * side.to_f32() }
+    gpu.DeviceBox.new(
+        std.f32.floor(at(all[0u64])).to_u32(), std.f32.floor(at(-all[3u64])).to_u32(),
+        std.f32.ceil(at(all[2u64])).to_u32(), std.f32.ceil(at(-all[1u64])).to_u32(),
+    )
+}
+
+/// Puts rectangles into the buffer for one use of a wide map: 0 to clear, 1 to put back.
+priv fn SunShadows.place(mut s: SunShadows, mut k: Keeper, layer: u64, use_: u64, rects: [[f32; 4]]) fails { pe_gpu_abi.AbiError } {
+    let at = layer * 2u64 + use_
+    let area = reached(rects, s.side)
+    s.parts[at].area = area
+    s.parts[at].count = if area is .Some(_) { rects.len().to_u32() } else { 0u32 }
+    if area is .None { return }
+    let bytes = Vec.with_capacity<u8>(rects.len() * 16u64)
+    for i in 0u64..rects.len() { put_floats(mut bytes, rects[i]) }
+    k.dev.queue_write_buffer(s.parts[at].rects, 0u32, bytes.view_of())?
+}
+
+/// A kept depth for a map: one that no map has now, or a new one.
+priv fn SunShadows.keep_depth(mut s: SunShadows, mut k: Keeper, cascade: u64) fails { KeepError, pe_gpu_abi.AbiError } {
+    if s.kept_by[cascade] is .Some(_) { return }
+    for i in 0u64..s.pool.len() {
+        let taken = false
+        for c in 0u64..SUN_CASCADES { taken = taken || s.kept_by[c] == .Some(i) }
+        if !taken {
+            s.kept_by[cascade] = .Some(i)
+            return
+        }
+    }
+    let usage = gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
+    let desc = pe_gpu_abi.ImageDesc { width: s.side, height: s.side, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage }
+    let (image, seen) = k.seen(.Shadows, "sun static depth pool", desc, pe_gpu_abi.VIEW_2D)?
+    s.kept_by[cascade] = .Some(s.pool.len())
+    s.pool.push(KeptDepth {
+        image
+        view: seen
+        restore: k.dev.create_bind_group(s.restore.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [view(0u32, seen)])?
+        shift: k.dev.create_bind_group(s.shift.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [view(0u32, seen)])?
+    })
+}
+
+/// Decides what this picture draws of each map, takes the memory that needs, and enters the maps
+/// into the frame. The bytes of the last three uniforms go to the card with it.
+pub fn SunShadows.prepare(
+    mut s: SunShadows, mut k: Keeper, mut f: FrameBlock, budget: ShadowBudget, ask: SunAsk, views: SunViews, state: SunState, casters: [SunCasters; 2],
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    let fresh = ask.fresh || ask.offline
+    let plan = ask.plan
+    s.left_out = views.left_out
+    s.actions = [CascadeAction.Skip; 5]
+    s.reasons = [Vec.new<RefreshReason>() for _ in 0u32..5u32]
+    if views.near is .Some(near) { s.near = .Some(near) }
+    for c in 0u64..SUN_CASCADES { s.has_dynamic[c] = state.dynamic_counts[c] > 0u32 }
+    let active: [bool; 5] = [true, true, plan.distant > 0u32, plan.distant > 1u32, plan.detail]
+    for layer in 0u64..CASCADE_LAYERS {
+        if active[2u64 + layer] { continue }
+        s.valid[layer] = false
+        s.caches[2u64 + layer].invalidate()
+    }
+    // First as if there were memory for all. Only maps that can use their kept depth in this
+    // picture compete for a new one, and a wide map keeps its state between turns.
+    let trial = s.caches
+    let want: [bool; 5] = [false; 5]
+    let turns: [Option<SunTurn>; 2] = [.None, .None]
+    for c in 0u64..SUN_CASCADES {
+        let idle: Option<RefreshReason> = if ask.skip { .Some(.SkipMaps) } else if !active[c] { .Some(.Disabled) } else if views.left_out[c] { .Some(.FinerThanPicture) } else if !views.frustums[c].active { .Some(.CadenceHold) } else { .None }
+        if idle is .Some(why) {
+            s.reasons[c].push(why)
+            continue
+        }
+        let moving = DynamicKey { hash: state.dynamic_hashes[c], count: state.dynamic_counts[c] }
+        if views.frustums[c].gather == .Movers {
+            let decision = trial[c].follow(moving, state.wind_hashes[c], state.non_wind_hashes[c])
+            want[c] = true
+            s.actions[c] = decision.action
+            s.reasons[c] = decision.reasons
+            continue
+        }
+        let still = StaticKey.new(views.frustums[c].clip, views.suns[c], s.scene_gen, state.static_hashes[c], state.static_counts[c])
+        let force = fresh || (c >= 2u64 && !s.valid[c - 2u64])
+        // In the same view a wide map draws only what changed, and in one that has moved on also
+        // what came into it.
+        let turn: Option<SunTurn> = .None
+        if (c == 2u64 || c == 3u64) && !force {
+            if trial[c].moved(still, state.others[c]) is .Some(from) {
+                if SunShift.between(from, views.frustums[c].clip, s.side) is .Some(shift) {
+                    turn = s.maps[c - 2u64].look(casters[c - 2u64].stills.view_of(), .Some(shift))
+                }
+            } else if trial[c].keeps(still, state.others[c]) {
+                turn = s.maps[c - 2u64].look(casters[c - 2u64].stills.view_of(), .None)
+            }
+        }
+        let decision = if turn is .Some(found) {
+            let some = !found.tiles.is_empty() || found.shift is .Some(_)
+            let patched = trial[c].renew(still, some, state.static_places[c], moving, state.wind_hashes[c], state.non_wind_hashes[c])
+            if some { turns[c - 2u64] = .Some(found) }
+            patched
+        } else {
+            trial[c].decide_explained(RefreshInput {
+                static_key: still
+                dynamic_key: moving
+                center_bits: views.centers[c]
+                width_bits: views.widths[c]
+                wind_hash: state.wind_hashes[c]
+                non_wind_hash: state.non_wind_hashes[c]
+                force_full: force
+                cut_or_reset: ask.fresh
+                offline: ask.offline
+                allow_static_cache: !ask.offline
+                held: views.lasts[c]
+                places: state.static_places[c]
+                others: state.others[c]
+                // The far map draws plants that sway in every third picture. In between they move
+                // by a small part of its texel.
+                sway_turns: if c == 1u64 && !ask.offline { CASCADE_SWAY_TURNS } else { 0u32 }
+                cadence_due: views.cadence_due[c]
+            })
+        }
+        want[c] = decision.action == .BuildStaticAndCompose || decision.action == .ComposeOverStatic || decision.action == .PatchStaticAndCompose
+        s.actions[c] = decision.action
+        s.reasons[c] = decision.reasons
+        if c >= 2u64 {
+            let layer = c - 2u64
+            s.clip[layer] = views.frustums[c].clip
+            s.valid[layer] = true
+            if layer < CASCADE_DISTANT {
+                s.kept[layer] = ask.frame
+                let at = views.centers[c]
+                s.held[layer] = HeldCascade { center: pe_math.vec3(std.f32.from_bits(at[0u64]), std.f32.from_bits(at[1u64]), std.f32.from_bits(at[2u64])), sun: views.suns[c] }
+            }
+        }
+    }
+
+    let before = s.policy.owners
+    let enabled = active
+    for c in 0u64..SUN_CASCADES { enabled[c] = active[c] && !ask.offline && !ask.skip }
+    let keep = s.policy.assign(budget, enabled, want)
+    // Whoever loses its depth does so first. The next one takes that over.
+    for c in 0u64..SUN_CASCADES {
+        if keep[c] { continue }
+        s.kept_by[c] = .None
+        if views.frustums[c].gather == .Movers {
+            // The live depth stays as it is until the next turn.
+            trial[c] = s.caches[c]
+            trial[c].release_static()
+            s.actions[c] = .Skip
+            s.reasons[c] = [RefreshReason.BudgetEvicted]
+            continue
+        }
+        trial[c].release_static()
+        if want[c] {
+            // A map that is drawn whole ends up with the same depth.
+            s.actions[c] = .Full
+            if before[c] { s.reasons[c].push(.BudgetEvicted) }
+            s.reasons[c].push(.BudgetMiss)
+        }
+    }
+    for c in 0u64..SUN_CASCADES {
+        if s.actions[c] == .BuildStaticAndCompose { s.keep_depth(mut k, c)? }
+        assert trial[c].has_static_texture == (s.kept_by[c] is .Some(_))
+    }
+    s.moves = [false; 2]
+    for i in 0u64..4u64 { s.parts[i].count = 0u32 }
+    for layer in 0u64..CASCADE_DISTANT {
+        s.maps[layer].begin()
+        let c = 2u64 + layer
+        match s.actions[c] {
+            .Skip => { continue }
+            .Full => {
+                s.maps[layer].forget()
+                continue
+            }
+            .BuildStaticAndCompose => { s.maps[layer].build(casters[layer].stills.view_of()) }
+            .PatchStaticAndCompose => {
+                if std.mem.take(mut turns[layer]) is .Some(turn) {
+                    let rects = turn.tiles.rects()
+                    s.place(mut k, layer, 0u64, rects.view_of())?
+                    if turn.shift is .Some(shift) {
+                        // Rows of texels go down while the clip space goes up.
+                        let row = Vec.with_capacity<u8>(32u64)
+                        put_floats(mut row, shift.old())
+                        put_floats(mut row, [shift.texels[0u64].to_f32(), -shift.texels[1u64].to_f32(), shift.by.z, 0.0f32])
+                        k.dev.queue_write_buffer(s.moved[layer], 0u32, row.view_of())?
+                        s.moves[layer] = true
+                    }
+                    s.maps[layer].renew(turn)
+                }
+            }
+            .ComposeOverStatic => {}
+        }
+        s.maps[layer].lay(casters[layer].movers.view_of())
+        if s.maps[layer].back is .Some(back) { s.place(mut k, layer, 1u64, back.view_of())? }
+    }
+    s.caches = trial
+    s.policy.record(s.actions)
+    for c in 0u64..SUN_CASCADES { if s.actions[c] != .Skip { s.draws[c] += 1u32 } }
+    s.enter(mut k, mut f, plan, views)?
+}
+
+/// The numbers that shaders need to read the maps, and those that draw into the last three.
+priv fn SunShadows.enter(s: SunShadows, mut k: Keeper, mut f: FrameBlock, plan: CascadePlan, views: SunViews) fails { pe_gpu_abi.AbiError } {
+    // A map with no depth yet is left out rather than read as open sky.
+    let ready = 0u32
+    while ready < plan.distant && (s.valid[ready.to_u64()] || views.left_out[2u64 + ready.to_u64()]) { ready += 1u32 }
+    f.words(OFF_FRAME_CASCADE, [2u32 + ready, plan.blocker_taps, plan.filter_taps, if s.valid[CASCADE_DETAIL] { 1u32 } else { 0u32 }])
+    for layer in 0u64..CASCADE_LAYERS {
+        f.matrix(OFF_FRAME_SUN_WIDE + layer * 64u64, if views.left_out[2u64 + layer] { sun_nowhere() } else { s.clip[layer] })
+    }
+    let side = s.side.to_f32()
+    let near = if s.near is .Some(n) { n[0u64].width / side } else { 0.0f32 }
+    f.row(OFF_FRAME_CASCADE_PITCH, pe_math.vec4(near, FAR_DEFAULT_WIDTH / side, DISTANT_WIDTHS[0u64] / side, DISTANT_WIDTHS[1u64] / side))
+    let (first, second) = (cascade_reach(DISTANT_WIDTHS[0u64]), cascade_reach(DISTANT_WIDTHS[1u64]))
+    let depth = { reach: f32 => 2.0f32 * reach + 11.0f32 - 0.01f32 }
+    f.row(OFF_FRAME_CASCADE_DEPTH, pe_math.vec4(246.99f32, 246.99f32, depth(first), depth(second)))
+    f.row(OFF_FRAME_SOFT, pe_math.vec4(0.035f32, 0.45f32, 0.5f32, DETAIL_WIDTH / side))
+    let mid = { reach: f32 => (reach - 0.01f32) / (2.0f32 * reach + 11.0f32 - 0.01f32) }
+    f.row(OFF_FRAME_CASCADE_MID, pe_math.vec4(mid(NEAR_DEFAULT_REACH), mid(NEAR_DEFAULT_REACH), mid(first), mid(second)))
+    for layer in 0u64..CASCADE_LAYERS {
+        if s.actions[2u64 + layer] == .Skip { continue }
+        let own = FrameBlock { bytes: f.bytes.clone() }
+        own.matrix(OFF_FRAME_SUN_NEAR, s.clip[layer])
+        if views.frustums[2u64 + layer].calm { own.float(OFF_FRAME_WEATHER, 0.0f32) }
+        k.dev.queue_write_buffer(s.uniforms[layer], 0u32, own.bytes.view_of())?
+    }
+}
+
+priv fn SunShadows.kept_depth(s: SunShadows, cascade: u64) -> KeptDepth {
+    let .Some(at) = s.kept_by[cascade] else {
+        // `prepare` gives a map its kept depth before it chooses an action that uses one.
+        assert false
+        return s.pool[0u64]
+    }
+    s.pool[at]
+}
+
+/// Where a live map lies: its image, and which layer of that.
+priv fn SunShadows.live(s: SunShadows, cascade: u64) -> pe_gpu_abi.CopySide {
+    let (image, layer) = if cascade < 2u64 { (s.images[0u64], cascade) } else { (s.images[1u64], cascade - 2u64) }
+    .Image { image: image.id, mip: 0u32, origin: [0u32, 0u32, layer.to_u32()] }
+}
+
+priv fn SunShadows.copy_depth(s: SunShadows, mut e: pe_gpu_abi.CommandEncoder, from: pe_gpu_abi.CopySide, to: pe_gpu_abi.CopySide) {
+    e.copy_image(from, to, [s.side, s.side, 1u32])
+}
+
+priv fn begin_map(mut e: pe_gpu_abi.CommandEncoder, label: str, onto: pe_gpu_abi.ImageView, clear: bool) {
+    let load = if clear { pe_gpu_abi.LOAD_CLEAR } else { pe_gpu_abi.LOAD_KEEP }
+    e.begin_wide_pass(label, [], .Some(pe_gpu_abi.PassDepth { view: onto.id, load, clear: 1.0f32 }), pe_gpu_abi.PassExtra {})
+}
+
+/// Clears parts of a kept depth, and holds all that follows within the area around them.
+priv fn SunShadows.clear_parts(s: SunShadows, mut e: pe_gpu_abi.CommandEncoder, layer: u64) {
+    let p = s.parts[layer * 2u64]
+    if p.area is .Some(area) { e.set_scissor_rect(area) }
+    e.set_render_pipeline(s.clear)
+    e.set_vertex_buffer(0u32, p.rects, 0u32, 0u32)
+    e.draw(4u32, p.count, 0u32, 0u32)
+}
+
+/// Draws what `prepare` found due. `casters` puts the wanted ones of a map into the pass that is
+/// open, with pipelines of `caster_depth`.
+pub fn SunShadows.record(s: SunShadows, mut e: pe_gpu_abi.CommandEncoder, casters: |mut pe_gpu_abi.CommandEncoder, u64, SunDraw| -> ()) {
+    for c in 0u64..SUN_CASCADES {
+        let label = if c < 2u64 { "sun cascade" } else if c == DETAIL_CASCADE_INDEX { "detail sun cascade" } else { "distant sun cascade" }
+        let live = s.layers[c]
+        let wide = c == 2u64 || c == 3u64
+        // Whether the live map already holds the kept depth.
+        let copied = false
+        match s.actions[c] {
+            .Skip => { continue }
+            .Full => {
+                begin_map(mut e, label, live, true)
+                casters(mut e, c, .All)
+                e.end_render_pass()
+                continue
+            }
+            .BuildStaticAndCompose => {
+                begin_map(mut e, label, s.kept_depth(c).view, true)
+                casters(mut e, c, .Still)
+                e.end_render_pass()
+            }
+            .PatchStaticAndCompose => {
+                let layer = c - 2u64
+                let kept = s.kept_depth(c)
+                let some = s.parts[layer * 2u64].count > 0u32
+                if s.moves[layer] {
+                    // The live map takes in what goes on, and the kept depth is a copy of that.
+                    begin_map(mut e, label, live, true)
+                    e.set_render_pipeline(s.shift)
+                    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, kept.shift, [])
+                    e.set_vertex_buffer(0u32, s.moved[layer], 0u32, 0u32)
+                    e.draw(4u32, 1u32, 0u32, 0u32)
+                    if some {
+                        s.clear_parts(mut e, layer)
+                        casters(mut e, c, .Still)
+                    }
+                    e.end_render_pass()
+                    s.copy_depth(mut e, s.live(c), .Image { image: kept.image.id, mip: 0u32, origin: [0u32, 0u32, 0u32] })
+                    copied = true
+                } else if some {
+                    begin_map(mut e, label, kept.view, false)
+                    s.clear_parts(mut e, layer)
+                    casters(mut e, c, .Still)
+                    e.end_render_pass()
+                }
+            }
+            .ComposeOverStatic => {}
+        }
+        // The kept depth where the live map differs from it, and what moves over that.
+        let kept = s.kept_depth(c)
+        let known = wide && s.maps[c - 2u64].back is .Some(_)
+        if !known && !copied { s.copy_depth(mut e, .Image { image: kept.image.id, mip: 0u32, origin: [0u32, 0u32, 0u32] }, s.live(c)) }
+        let back = if wide { s.parts[(c - 2u64) * 2u64 + 1u64].count } else { 0u32 }
+        if !s.has_dynamic[c] && back == 0u32 { continue }
+        begin_map(mut e, label, live, false)
+        if back > 0u32 {
+            e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, kept.restore, [])
+            e.set_render_pipeline(s.restore)
+            e.set_vertex_buffer(0u32, s.parts[(c - 2u64) * 2u64 + 1u64].rects, 0u32, 0u32)
+            e.draw(4u32, back, 0u32, 0u32)
+        }
+        if s.has_dynamic[c] { casters(mut e, c, .Moving) }
+        e.end_render_pass()
+    }
+}

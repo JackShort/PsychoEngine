@@ -19,6 +19,8 @@ pub struct Picture {
     pub models: Models
     /// Features that the scene lacks, as `FWD_ABSENT_…`. Their code is left out of the shader.
     pub absent: u32
+    /// Decides how fine the shadow maps are
+    pub tier: QualityTier = QualityTier.Standard
 }
 
 /// The number of the request that carries the finished picture, in rows of `gpu.RowLayout`.
@@ -148,9 +150,7 @@ priv fn Canvas.new(mut k: Keeper, width: u32, height: u32) -> Canvas fails { Kee
 priv struct Light {
     lamps: pe_gpu_abi.Buffer
     cells: pe_gpu_abi.Buffer
-    shadows: pe_gpu_abi.ImageView
-    /// Each of the two maps that `shadows` holds, near and far
-    maps: [pe_gpu_abi.ImageView; 2]
+    sun: SunShadows
     sky: pe_gpu_abi.ImageView
 }
 
@@ -161,15 +161,10 @@ priv fn Light.new(mut k: Keeper, p: Picture) -> Light fails { KeepError, TableEr
     }
     let (image, sky) = k.seen(.Textures, "environment radiance", pe_gpu_abi.ImageDesc { width, height, format: HDR, usage: SEEN | gpu.TEX_COPY_DST }, pe_gpu_abi.VIEW_2D)?
     k.dev.write_image(image, 0u32, [0u32, 0u32, 0u32], [width, height, 1u32], width * 8u32, height, p.sky.table.view_of())?
-    let (depths, shadows) = k.seen(.Shadows, "sun shadows", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, layers: 2u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: DRAWN }, pe_gpu_abi.VIEW_2D_ARRAY)?
     Light {
         lamps: k.buffer(.Rest, "lamps", 64u64, gpu.BUF_STORAGE)?
         cells: k.buffer(.Rest, "lamp cells", 16u64, gpu.BUF_STORAGE)?
-        shadows: shadows
-        maps: [
-            k.dev.create_image_view(depths, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, layer: 0u32, layers: 1u32 })?
-            k.dev.create_image_view(depths, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, layer: 1u32, layers: 1u32 })?
-        ]
+        sun: SunShadows.new(mut k, p.tier.sun_shadow())?
         sky: sky
     }
 }
@@ -194,6 +189,8 @@ priv struct Scenery {
     places: pe_gpu_abi.Buffer
     /// First index and count of each run
     runs: Vec<[u32; 2]>
+    /// The runs of what keeps light away
+    casts: Vec<[u32; 2]>
 }
 
 priv fn Scenery.new(mut k: Keeper, g: art.Geometry) -> Scenery fails { KeepError, pe_gpu_abi.AbiError } {
@@ -201,15 +198,11 @@ priv fn Scenery.new(mut k: Keeper, g: art.Geometry) -> Scenery fails { KeepError
     for i in 0u64..g.mesh.verts.len() { art.push_vertex_le(mut vertices, g.mesh.verts[i]) }
     let indices = Vec.with_capacity<u8>(g.mesh.indices.len() * 4u64)
     for i in 0u64..g.mesh.indices.len() { push_word(mut indices, g.mesh.indices[i]) }
-    let runs = Vec.new<[u32; 2]>()
+    let (runs, casts) = (Vec.new<[u32; 2]>(), Vec.new<[u32; 2]>())
     for i in 0u64..g.clusters.len() {
-        let (first, count) = (g.clusters[i].coarse[0u64], g.clusters[i].coarse[1u64])
-        let last = runs.len()
-        if last > 0u64 && runs[last - 1u64][0u64] + runs[last - 1u64][1u64] == first {
-            runs[last - 1u64] = [runs[last - 1u64][0u64], runs[last - 1u64][1u64] + count]
-        } else {
-            runs.push([first, count])
-        }
+        let c = g.clusters[i]
+        push_run(mut runs, c.coarse[0u64], c.coarse[1u64])
+        if c.fine[2u64] & art.SCENE_CAST != 0u32 { push_run(mut casts, c.coarse[0u64], c.coarse[1u64]) }
     }
     // One place for all of it: where it was made, in its own colours.
     let places = Vec.with_capacity<u8>(80u64)
@@ -219,6 +212,17 @@ priv fn Scenery.new(mut k: Keeper, g: art.Geometry) -> Scenery fails { KeepError
         indices: k.filled(.Geometry, "source indices", gpu.BUF_INDEX, indices.view_of())?
         places: k.filled(.Geometry, "scenery places", gpu.BUF_VERTEX, places.view_of())?
         runs: move runs
+        casts: move casts
+    }
+}
+
+/// Adds indices to a list of runs, joined with the last one where they follow it.
+priv fn push_run(mut runs: Vec<[u32; 2]>, first: u32, count: u32) {
+    let n = runs.len()
+    if n > 0u64 && runs[n - 1u64][0u64] + runs[n - 1u64][1u64] == first {
+        runs[n - 1u64] = [runs[n - 1u64][0u64], runs[n - 1u64][1u64] + count]
+    } else {
+        runs.push([first, count])
     }
 }
 
@@ -229,14 +233,14 @@ priv fn push_word(mut out: Vec<u8>, w: u32) {
     out.push((w >> 24u32).to_u8())
 }
 
-priv fn Scenery.draw(s: Scenery, mut e: pe_gpu_abi.CommandEncoder, pipeline: pe_gpu_abi.RenderPipeline, group: pe_gpu_abi.BindGroup) {
-    if s.runs.is_empty() { return }
+priv fn Scenery.draw(s: Scenery, mut e: pe_gpu_abi.CommandEncoder, pipeline: pe_gpu_abi.RenderPipeline, group: pe_gpu_abi.BindGroup, runs: [[u32; 2]]) {
+    if runs.is_empty() { return }
     e.set_render_pipeline(pipeline)
     e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
     e.set_vertex_buffer(0u32, s.vertices, 0u32, 0u32)
     e.set_vertex_buffer(1u32, s.places, 0u32, 0u32)
     e.set_index_buffer(s.indices, .U32, 0u32, 0u32)
-    for i in 0u64..s.runs.len() { e.draw_indexed(s.runs[i][1u64], 1u32, s.runs[i][0u64], 0i32, 0u32) }
+    for i in 0u64..runs.len() { e.draw_indexed(runs[i][1u64], 1u32, runs[i][0u64], 0i32, 0u32) }
 }
 
 priv fn attribute(format: u32, offset: u32, location: u32) -> pe_gpu_abi.Attribute { pe_gpu_abi.Attribute { format, offset, location } }
@@ -282,6 +286,63 @@ priv fn forward_pipeline(
     })?
 }
 
+/// What draws ground and models into the maps of the sun: a program each for the near and the far
+/// map, and a group for each of the five. The last three take the first program with a frame of
+/// their own, in which they stand for the near map.
+priv struct SunCast {
+    scenery: [pe_gpu_abi.RenderPipeline; 2]
+    models: [pe_gpu_abi.RenderPipeline; 2]
+    scenery_groups: Vec<pe_gpu_abi.BindGroup>
+    model_groups: Vec<pe_gpu_abi.BindGroup>
+}
+
+priv fn caster_pipeline(mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule, vertex: str, fragment: str, move buffers: Vec<pe_gpu_abi.VertexLayout>) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
+    d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: vertex.clone(), vertex: module, vertex_entry: vertex.clone(), buffers: move buffers,
+        fragment: .Some(module), fragment_entry: fragment.clone(), depth: .Some(caster_depth()),
+    })?
+}
+
+/// `surfaces` are the texture of every surface, its sampler and its table, for casters with holes.
+priv fn SunCast.new(
+    mut k: Keeper, module: pe_gpu_abi.ShaderModule, sun: SunShadows, frame: pe_gpu_abi.Buffer, crowd: Crowd, surfaces: [pe_gpu_abi.BindGroupEntry; 3],
+) -> SunCast fails { pe_gpu_abi.AbiError } {
+    let scenery = [
+        caster_pipeline(mut k.dev, module, "terrain_near", "cutout", scenery_layout())?
+        caster_pipeline(mut k.dev, module, "terrain_far", "cutout", scenery_layout())?
+    ]
+    let models = [
+        caster_pipeline(mut k.dev, module, "visual_near", "visual_cutout", crowd_layout())?
+        caster_pipeline(mut k.dev, module, "visual_far", "visual_cutout", crowd_layout())?
+    ]
+    let (scenery_groups, model_groups) = (Vec.new<pe_gpu_abi.BindGroup>(), Vec.new<pe_gpu_abi.BindGroup>())
+    for c in 0u64..SUN_CASCADES {
+        let entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, if c < 2u64 { frame } else { sun.uniforms[c - 2u64] }), surfaces[0u64], surfaces[1u64], surfaces[2u64]]
+        let of = if c == 1u64 { 1u64 } else { 0u64 }
+        scenery_groups.push(k.dev.create_bind_group(scenery[of].id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries.view_of())?)
+        crowd.entries(mut entries)
+        model_groups.push(k.dev.create_bind_group(models[of].id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries.view_of())?)
+    }
+    SunCast { scenery, models, scenery_groups: move scenery_groups, model_groups: move model_groups }
+}
+
+/// Decides the maps of the sun for a picture that stands alone, and enters them into its frame.
+priv fn look_from_sun(mut k: Keeper, mut sun: SunShadows, mut f: FrameBlock, p: Picture, casts: u32) fails { KeepError, pe_gpu_abi.AbiError } {
+    let compact = p.tier.is_compact()
+    let plan = CascadePlan.new(compact, false, true, true)
+    plan.detail = true
+    let ask = SunAsk {
+        plan, near_width: pe_math.f32_clamp(p.lens.eye.distance(p.lens.target) * 0.895f32, 18.0f32, 56.0f32), center: p.lens.target,
+        detail: cascade_detail_center(p.lens.eye, p.lens.target), sun: p.sky.sun.truncate(), frame: 1u32, fresh: true,
+    }
+    let views = sun.look(ask)
+    views.bind(mut f, sun.side)
+    // All of it stands still, and every map is drawn whole.
+    let state = SunState { static_counts: [casts; 5] }
+    let nothing = [SunCasters { stills: [], movers: [] }, SunCasters { stills: [], movers: [] }]
+    sun.prepare(mut k, mut f, ShadowBudget.new(.None, .None, compact, 0u64, sun.side), ask, views, state, nothing)?
+}
+
 /// Puts everything that draws the picture on the device's stream, and asks for its pixels.
 pub fn draw_picture(mut k: Keeper, p: Picture) fails { KeepError, ShaderError, TableError, pe_gpu_abi.AbiError } {
     let samplers = Samplers.new(mut k.dev)?
@@ -290,6 +351,9 @@ pub fn draw_picture(mut k: Keeper, p: Picture) fails { KeepError, ShaderError, T
     let canvas = Canvas.new(mut k, p.lens.width, p.lens.height)?
     let frame = still_frame(p.lens, p.sky, p.now)
     frame.word(OFF_FRAME_COUNTS, p.scenery.clusters.len().to_u32())
+    let scenery = Scenery.new(mut k, p.scenery)?
+    let crowd = Crowd.new(mut k, p.models)?
+    look_from_sun(mut k, mut light.sun, mut frame, p, (scenery.casts.len() + crowd.draws.len()).to_u32())?
     let uniform = k.filled(.Rest, "frame", gpu.BUF_UNIFORM, frame.bytes.view_of())?
     let noise = grain(mut k)?
     // Without a texture in it, every surface shows its plain colour.
@@ -303,7 +367,6 @@ pub fn draw_picture(mut k: Keeper, p: Picture) fails { KeepError, ShaderError, T
     let sky = forward_pipeline(mut k.dev, forward, "fullscreen", "sky", .Sky, p.absent, [])?
     let sky_group = k.dev.create_bind_group(sky.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [whole(0u32, uniform), view(22u32, light.sky), sampler(23u32, samplers.tile)])?
 
-    let scenery = Scenery.new(mut k, p.scenery)?
     let coverage = forward_pipeline(mut k.dev, forward, "scenery", "coverage", .Depth, p.absent, scenery_layout())?
     let coverage_group = k.dev.create_bind_group(coverage.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
         whole(0u32, uniform), sampler(9u32, samplers.tile), view(10u32, blank.layers), whole(12u32, surfaces),
@@ -313,12 +376,11 @@ pub fn draw_picture(mut k: Keeper, p: Picture) fails { KeepError, ShaderError, T
         whole(0u32, uniform), sampler(3u32, samplers.nearer), whole(6u32, blank.probes), view(8u32, noise), sampler(9u32, samplers.tile),
         view(10u32, blank.layers), view(11u32, blank.layers), whole(12u32, surfaces), whole(13u32, blank.nodes), view(22u32, light.sky),
         sampler(23u32, samplers.tile), whole(28u32, light.lamps), whole(29u32, light.cells), view(32u32, blank.cubes), view(33u32, blank.depths),
-        sampler(34u32, samplers.nearer), view(37u32, blank.depths), view(39u32, light.shadows), whole(44u32, blank.lamp_book),
+        sampler(34u32, samplers.nearer), view(37u32, light.sun.wide), view(39u32, light.sun.pair), whole(44u32, blank.lamp_book),
         view(45u32, blank.layers), whole(46u32, blank.lamp_tables), view(47u32, blank.flat),
     ]
     let surface_group = k.dev.create_bind_group(surface.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, lit.view_of())?
 
-    let crowd = Crowd.new(mut k, p.models)?
     let model_depth = forward_pipeline(mut k.dev, forward, "visual_depth", "solid_depth", .Depth, p.absent, crowd_layout())?
     let model_depth_entries = Vec.new<pe_gpu_abi.BindGroupEntry>()
     model_depth_entries.push(whole(0u32, uniform))
@@ -328,10 +390,12 @@ pub fn draw_picture(mut k: Keeper, p: Picture) fails { KeepError, ShaderError, T
     crowd.entries(mut lit)
     let model_group = k.dev.create_bind_group(model.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, lit.view_of())?
 
+    let casters = SunCast.new(mut k, forward, light.sun, uniform, crowd, [sampler(9u32, samplers.tile), view(10u32, blank.layers), whole(12u32, surfaces)])?
+
     let compose = covering(mut k.dev, screen, "compose_lit", HDR)?
     let compose_group = k.dev.create_bind_group(compose.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
         whole(0u32, uniform), view(1u32, canvas.color), view(2u32, canvas.motion), view(3u32, canvas.depth), sampler(4u32, samplers.smooth),
-        view(7u32, blank.contact), view(8u32, light.shadows), whole(26u32, blank.probes), view(22u32, light.sky), sampler(23u32, samplers.tile),
+        view(7u32, blank.contact), view(8u32, light.sun.pair), whole(26u32, blank.probes), view(22u32, light.sky), sampler(23u32, samplers.tile),
         whole(28u32, light.lamps), whole(29u32, light.cells), whole(13u32, blank.nodes), view(31u32, blank.volume), view(33u32, blank.depths),
         whole(44u32, blank.lamp_book), view(45u32, blank.layers), whole(46u32, blank.lamp_tables), view(47u32, blank.flat),
         view(48u32, blank.flat), view(49u32, blank.flat), sampler(34u32, samplers.nearer),
@@ -346,15 +410,15 @@ pub fn draw_picture(mut k: Keeper, p: Picture) fails { KeepError, ShaderError, T
     ])?
 
     let e = pe_gpu_abi.CommandEncoder.new()
-    // Nothing stands between the sun and the ground yet.
-    for i in 0u64..2u64 {
-        e.begin_wide_pass("sun shadows", [], .Some(pe_gpu_abi.PassDepth { view: light.maps[i].id, clear: 1.0f32 }), pe_gpu_abi.PassExtra {})
-        e.end_render_pass()
-    }
+    light.sun.record(mut e, { mut e: pe_gpu_abi.CommandEncoder, c: u64, _which: SunDraw => {
+        let of = if c == 1u64 { 1u64 } else { 0u64 }
+        scenery.draw(mut e, casters.scenery[of], casters.scenery_groups[c], scenery.casts.view_of())
+        crowd.draw(mut e, casters.models[of], casters.model_groups[c])
+    } })
     e.begin_wide_pass("sky and forward", [pe_gpu_abi.PassColor { view: canvas.color.id }, pe_gpu_abi.PassColor { view: canvas.motion.id }], .Some(pe_gpu_abi.PassDepth { view: canvas.depth.id }), pe_gpu_abi.PassExtra {})
-    scenery.draw(mut e, coverage, coverage_group)
+    scenery.draw(mut e, coverage, coverage_group, scenery.runs.view_of())
     crowd.draw(mut e, model_depth, model_depth_group)
-    scenery.draw(mut e, surface, surface_group)
+    scenery.draw(mut e, surface, surface_group, scenery.runs.view_of())
     crowd.draw(mut e, model, model_group)
     e.set_render_pipeline(sky)
     e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, sky_group, [])

@@ -1,0 +1,79 @@
+/// The sun's shadows in a whole picture, on the real card.
+namespace pe.ffi.wgpu
+
+/// A plain sky of one colour, with the sun where the test wants it.
+fn plain_sky(sun: pe_math.Vec3) -> pe_render.SkyLight {
+    let white = pe_math.vec4(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    let table = Vec.new<u8>()
+    // A tenth, a tenth, a tenth and one, as half floats.
+    for _ in 0u32..32u32 { for b in [102u8, 46u8, 102u8, 46u8, 102u8, 46u8, 0u8, 60u8] { table.push(b) } }
+    let dim = pe_math.vec4(0.1f32, 0.1f32, 0.1f32, 0.0f32)
+    let none = pe_math.vec4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    pe_render.SkyLight {
+        sun: sun.extend(3.0f32), direct: white, solar: sun.extend(1.0f32), lunar: none, aerial: none, ambient_gain: 1.0f32,
+        ambient: pe_math.Vec3.new(0.1f32, 0.1f32, 0.1f32), diffuse: [dim, none, none, none, none, none, none, none, none],
+        table: move table, table_size: [8u32, 4u32],
+    }
+}
+
+/// The brightness of a pixel around where `at` lies in the picture.
+fn seen_at(rows: [u8], lens: pe_render.Lens, at: pe_math.Vec3) -> f32 {
+    let c = lens.sight().clip.mul_vec4(at.extend(1.0f32))
+    let x = ((c.x / c.w * 0.5f32 + 0.5f32) * lens.width.to_f32()).to_u64()
+    let y = ((0.5f32 - c.y / c.w * 0.5f32) * lens.height.to_f32()).to_u64()
+    let i = (y * lens.width.to_u64() + x) * 4u64
+    (rows[i].to_f32() + rows[i + 1u64].to_f32() + rows[i + 2u64].to_f32()) / 3.0f32
+}
+
+test "a box keeps the sun from the ground where its light would fall" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let grey = art.surface_mat(0x9a9a9au32, art.MAT_ROCK)
+        // The ground, a slab over it that is part of the scenery, and a box that is a model.
+        let (ground, slab, scenery) = (art.Mesh.new(), art.Mesh.new(), art.Geometry.new())
+        ground.cuboid(pe_math.Vec3.new(0.0f32, -0.5f32, 0.0f32), pe_math.Vec3.new(80.0f32, 1.0f32, 80.0f32), grey)
+        slab.cuboid(pe_math.Vec3.new(4.0f32, 3.0f32, 0.0f32), pe_math.Vec3.new(2.0f32, 0.4f32, 2.0f32), grey)
+        scenery.add(ground, 1000u32, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+        scenery.add(slab, 1001u32, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+        let size: [f32; 3] = [2.0f32, 0.4f32, 2.0f32]
+        let mesh = art.build_primitive(art.VisualSpec.new("box", size)) catch { _ => { assert false; return } }
+        let models = pe_render.Models.none()
+        models.meshes.push(move mesh)
+        models.placed.push(pe_render.Placed {
+            mesh: 0u32, tag: 2000u32, look: pe_render.Look {}
+            place: pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.from_array(size), pe_math.Quat.identity(), pe_math.Vec3.new(-3.0f32, 3.0f32, 0.0f32))
+        })
+        let lens = pe_render.Lens { eye: pe_math.Vec3.new(0.0f32, 9.0f32, 16.0f32), target: pe_math.Vec3.zero(), near: 0.1f32, far: 200.0f32, width: 512u32, height: 256u32 }
+        let gray = pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32)
+        let p = pe_render.Picture {
+            lens, sky: plain_sky(pe_math.Vec3.unit_y()), scenery: move scenery, models: move models, absent: pe_render.FWD_ABSENT_ALL,
+            now: pe_render.Conditions { exposure: 1.0f32, display: world.Grade.default().compile().params, weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -9.0f32), fog: 0.0f32, land: gray, trail: gray, lake: gray },
+        }
+        for side in [1.0f32, -1.0f32] {
+            // Every metre above the ground moves a shadow by three quarters of one.
+            p.sky = plain_sky(pe_math.Vec3.new(0.6f32 * side, 0.8f32, 0.0f32))
+            for tier in [pe_render.QualityTier.Compact, pe_render.QualityTier.Standard] {
+                p.tier = tier
+                let k = pe_render.Keeper.new(lens.width, lens.height, 1u64 << 30u64)
+                if pe_render.try_picture(mut k, p) is .Err(why) { std.test.assert_eq("picture", why, "") }
+                send(ctx, mut k.dev)
+                let words = answer(ctx, pe_render.PICTURE_READBACK, (lens.width * lens.height).to_u64())
+                WgpuRaw.clear_resources(ctx)
+                let rows = Vec.with_capacity<u8>(words.len() * 4u64)
+                for w in words { rows.push_u32_le(w) }
+                let ground_at = { x: f32, z: f32 => seen_at(rows.view_of(), lens, pe_math.Vec3.new(x, 0.0f32, z)) }
+                let open = ground_at(0.0f32, 5.0f32)
+                assert open > 60.0f32
+                for middle in [4.0f32, -3.0f32] {
+                    let falls = middle - 3.0f32 * 0.75f32 * side
+                    assert ground_at(falls, 0.0f32) < open * 0.6f32
+                    // Its edge lies a metre from its middle, and the light is back beyond that.
+                    assert ground_at(falls, 0.7f32) < open * 0.6f32
+                    assert ground_at(falls, 1.4f32) > open * 0.85f32
+                    assert ground_at(falls - 1.4f32 * side, 0.0f32) > open * 0.85f32
+                }
+            }
+        }
+    }
+}

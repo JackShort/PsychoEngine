@@ -1,0 +1,253 @@
+/// The sun's shadow maps on the real card.
+namespace pe.ffi.wgpu
+
+/// A box that casts: its number, its middle and half its size.
+@derive(Copy)
+struct Cast { id: u64, center: pe_math.Vec3, half: pe_math.Vec3 }
+
+/// The frame as far as these programs read it, and boxes as instances of 36 corners.
+const CASTS: str = """
+struct Views { other: array<mat4x4f, 3>, near: mat4x4f, far: mat4x4f }
+@group(0) @binding(0) var<uniform> f: Views;
+fn corner(i: u32) -> vec3f {
+  var at = array<vec2f, 6>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0), vec2f(-1.0, 1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0));
+  let face = i / 6u;
+  let p = vec3f(at[i % 6u], select(-1.0, 1.0, (face & 1u) == 1u));
+  if face / 2u == 0u { return p; }
+  if face / 2u == 1u { return p.yzx; }
+  return p.zxy;
+}
+@vertex fn near(@builtin(vertex_index) i: u32, @location(0) at: vec4f, @location(1) half: vec4f) -> @builtin(position) vec4f {
+  return f.near * vec4f(at.xyz + corner(i) * half.xyz, 1.0);
+}
+@vertex fn far(@builtin(vertex_index) i: u32, @location(0) at: vec4f, @location(1) half: vec4f) -> @builtin(position) vec4f {
+  return f.far * vec4f(at.xyz + corner(i) * half.xyz, 1.0);
+}
+"""
+
+/// How many texels of each layer two images differ in, and how many hold a caster.
+const COMPARE: str = """
+@group(0) @binding(0) var a: texture_depth_2d_array;
+@group(0) @binding(1) var b: texture_depth_2d_array;
+@group(0) @binding(2) var<storage, read_write> found: array<atomic<u32>, 6>;
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) at: vec3u) {
+  let one = textureLoad(a, at.xy, at.z, 0);
+  let two = textureLoad(b, at.xy, at.z, 0);
+  if abs(one - two) > 1e-5 { atomicAdd(&found[at.z * 2u], 1u); }
+  if two < 1.0 { atomicAdd(&found[at.z * 2u + 1u], 1u); }
+}
+"""
+
+const SIDE: u32 = 256u32
+const DEPTH_USE: u32 = gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+
+fn cast_bytes(casts: [Cast]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(casts.len() * 32u64)
+    for i in 0u64..casts.len() {
+        let (c, h) = (casts[i].center, casts[i].half)
+        for v in [c.x, c.y, c.z, 0.0f32, h.x, h.y, h.z, 0.0f32] { out.push_u32_le(std.f32.to_bits(v)) }
+    }
+    out
+}
+
+/// Numbers that look like chance and are the same in every run.
+fn roll(mut seed: u32, n: u32) -> u32 {
+    seed = seed ^ (seed << 13u32)
+    seed = seed ^ (seed >> 17u32)
+    seed = seed ^ (seed << 5u32)
+    seed % n
+}
+
+fn some_cast(mut seed: u32, id: u64) -> Cast {
+    let at = { a: u32 => a.to_f32() / 10.0f32 - 300.0f32 }
+    let (x, z) = (roll(mut seed, 6000u32), roll(mut seed, 6000u32))
+    let (w, h, d) = (roll(mut seed, 120u32), roll(mut seed, 200u32), roll(mut seed, 120u32))
+    // Some stand close to where the camera looks, for the small maps.
+    let share = if id % 3u64 == 0u64 { 0.05f32 } else { 1.0f32 }
+    let half = pe_math.vec3(0.4f32 + w.to_f32() * 0.1f32 * share, 0.5f32 + h.to_f32() * 0.1f32 * share, 0.4f32 + d.to_f32() * 0.1f32 * share)
+    Cast { id, center: pe_math.vec3(at(x) * share, half.y, at(z) * share), half }
+}
+
+/// Keep what of the maps is still up to date, and draw the rest: it has to give what drawing all
+/// of them from the start gives.
+test "sun maps drawn in parts are those drawn whole" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let k = pe_render.Keeper.new(SIDE, SIDE, 256u64 << 20u64)
+        let maps = pe_render.SunShadows.new(mut k, SIDE)?
+        let view_of = pe_gpu_abi.VIEW_2D_ARRAY
+        let (pair, pair_view) = k.seen(.Shadows, "whole pair", pe_gpu_abi.ImageDesc { width: SIDE, height: SIDE, layers: 2u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: DEPTH_USE }, view_of)?
+        let (wide, wide_view) = k.seen(.Shadows, "whole wide", pe_gpu_abi.ImageDesc { width: SIDE, height: SIDE, layers: 3u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: DEPTH_USE }, view_of)?
+        let module = k.dev.create_shader_module("casts", CASTS)?
+        let layout = { => {
+            let out = Vec.new<pe_gpu_abi.VertexLayout>()
+            out.push(pe_gpu_abi.VertexLayout { stride: 32u32, step: pe_gpu_abi.STEP_INSTANCE, attributes: [
+                pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 0u32, location: 0u32 },
+                pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 16u32, location: 1u32 },
+            ] })
+            out
+        } }
+        let near = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc { label: "near casts", vertex: module, vertex_entry: "near", buffers: layout(), depth: .Some(pe_render.caster_depth()) })?
+        let far = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc { label: "far casts", vertex: module, vertex_entry: "far", buffers: layout(), depth: .Some(pe_render.caster_depth()) })?
+        let frame = k.buffer(.Rest, "frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+        let groups: Vec<pe_gpu_abi.BindGroup> = [
+            k.dev.create_bind_group(near.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [whole(0u32, frame)])?
+            k.dev.create_bind_group(far.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [whole(0u32, frame)])?
+        ]
+        for i in 0u64..3u64 { groups.push(k.dev.create_bind_group(near.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [whole(0u32, maps.uniforms[i])])?) }
+        // For the maps that are drawn whole.
+        let (own, own_groups, own_views) = (Vec.new<pe_gpu_abi.Buffer>(), Vec.new<pe_gpu_abi.BindGroup>(), Vec.new<pe_gpu_abi.ImageView>())
+        for i in 0u32..5u32 {
+            let made = k.buffer(.Rest, "own frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+            own.push(made)
+            own_groups.push(k.dev.create_bind_group(near.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [whole(0u32, made)])?)
+            let (of, layer) = if i < 2u32 { (pair, i) } else { (wide, i - 2u32) }
+            own_views.push(k.dev.create_image_view(of, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, layer, layers: 1u32 })?)
+        }
+        let stills_at = k.buffer(.Geometry, "stills", 32u64 * 400u64, gpu.BUF_VERTEX)?
+        // Those that each map showed on its last turn, for the maps that are drawn whole.
+        let shown_at = Vec.new<pe_gpu_abi.Buffer>()
+        for _ in 0u32..5u32 { shown_at.push(k.buffer(.Geometry, "shown stills", 32u64 * 400u64, gpu.BUF_VERTEX)?) }
+        let movers_at = k.buffer(.Geometry, "movers", 32u64 * 16u64, gpu.BUF_VERTEX)?
+        let compare_code = k.dev.create_shader_module("compare", COMPARE)?
+        let compare = k.dev.create_compute_pipeline(0u32, compare_code, "main", false)?
+        let differ: Vec<pe_gpu_abi.Buffer> = [k.buffer(.Rest, "found", 24u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?, k.buffer(.Rest, "found", 24u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?]
+        let answers: Vec<pe_gpu_abi.Buffer> = [k.buffer(.Rest, "answer", 24u64, gpu.BUF_MAP_READ)?, k.buffer(.Rest, "answer", 24u64, gpu.BUF_MAP_READ)?]
+        let seen = { binding: u32, of: pe_gpu_abi.ImageView => pe_gpu_abi.BindGroupEntry { binding, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: of.id, offset: 0u32, size: 0u32 } }
+        let compare_groups: Vec<pe_gpu_abi.BindGroup> = [
+            k.dev.create_bind_group(compare.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [seen(0u32, maps.pair), seen(1u32, pair_view), whole(2u32, differ[0u64])])?
+            k.dev.create_bind_group(compare.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [seen(0u32, maps.wide), seen(1u32, wide_view), whole(2u32, differ[1u64])])?
+        ]
+
+        let plan = pe_render.CascadePlan.new(false, false, true, true)
+        plan.detail = true
+        let seed = 0x9e37_79b9u32
+        let next = 400u64
+        let stills: Vec<Cast> = []
+        for i in 0u64..300u64 { stills.push(some_cast(mut seed, i)) }
+        let center = pe_math.Vec3.zero()
+        let turned = 0.4f32
+        // Which of the five actions each map took, so that the test is of all of them.
+        let taken: [[u32; 5]; 5] = [[0u32; 5]; 5]
+        // Texels with a caster, over all pictures.
+        let filled: [u32; 5] = [0u32; 5]
+        for step in 1u32..81u32 {
+            if step % 3u32 == 0u32 {
+                for _ in 0u32..roll(mut seed, 4u32) {
+                    let at = roll(mut seed, stills.len().to_u32()).to_u64()
+                    next += 1u64
+                    stills[at] = some_cast(mut seed, next)
+                }
+                if roll(mut seed, 3u32) == 0u32 {
+                    let (x, z) = (roll(mut seed, 81u32), roll(mut seed, 81u32))
+                    center = center.add(pe_math.vec3(x.to_f32() - 40.0f32, 0.0f32, z.to_f32() - 40.0f32))
+                }
+                if roll(mut seed, 8u32) == 0u32 { turned += 0.02f32 }
+            }
+            let movers: Vec<Cast> = []
+            for _ in 0u32..roll(mut seed, 8u32) { movers.push(some_cast(mut seed, 9000u64 + roll(mut seed, 3000u32).to_u64())) }
+            let sun = pe_math.vec3(std.f32.cos(turned), 0.9f32, std.f32.sin(turned)).normalize()
+            let ask = pe_render.SunAsk { plan, near_width: 40.0f32, center, detail: center, sun, frame: step }
+            let views = maps.look(ask)
+            // Everything reaches into every map, as far as these numbers tell.
+            let state = pe_render.SunState {}
+            let stand = 1u64
+            for s in stills { stand = (stand * 31u64 + s.id) % 1_000_000_007u64 }
+            let run = step.to_u64() * 7919u64
+            for c in 0u64..5u64 {
+                state.static_hashes[c] = stand
+                state.static_places[c] = stand
+                state.static_counts[c] = stills.len().to_u32()
+                state.dynamic_hashes[c] = if movers.is_empty() { 0u64 } else { run }
+                state.non_wind_hashes[c] = state.dynamic_hashes[c]
+                state.dynamic_counts[c] = movers.len().to_u32()
+            }
+            let casters = [pe_render.SunCasters { stills: [], movers: [] }, pe_render.SunCasters { stills: [], movers: [] }]
+            for layer in 0u64..2u64 {
+                let f = views.frustums[2u64 + layer]
+                if !f.active { continue }
+                let inside = { r: [f32; 4] => r[0u64] < 1.0f32 && r[1u64] < 1.0f32 && r[2u64] > -1.0f32 && r[3u64] > -1.0f32 }
+                for s in stills {
+                    let rect = f.rect(s.center, s.half)
+                    if inside(rect) { casters[layer].stills.push(pe_render.SunStill { place: s.id, detail: 0u32, rect }) }
+                }
+                for m in movers {
+                    let rect = f.rect(m.center, m.half)
+                    if inside(rect) { casters[layer].movers.push(rect) }
+                }
+            }
+            let block = pe_render.FrameBlock.new()
+            views.bind(mut block, SIDE)
+            let budget = pe_render.ShadowBudget.new(.None, .None, false, 0u64, SIDE)
+            maps.prepare(mut k, mut block, budget, ask, views, state, casters)?
+            for c in 0u64..5u64 {
+                let kind = match maps.actions[c] { .Skip => 0u64, .Full => 1u64, .BuildStaticAndCompose => 2u64, .ComposeOverStatic => 3u64, .PatchStaticAndCompose => 4u64 }
+                taken[c][kind] += 1u32
+            }
+            k.dev.queue_write_buffer(frame, 0u32, block.bytes.view_of())?
+            k.dev.queue_write_buffer(stills_at, 0u32, cast_bytes(stills.view_of()).view_of())?
+            if !movers.is_empty() { k.dev.queue_write_buffer(movers_at, 0u32, cast_bytes(movers.view_of()).view_of())? }
+            for c in 0u64..5u64 {
+                let whole_frame = pe_render.FrameBlock.new()
+                if views.frustums[c].gather == .All && views.frustums[c].active { k.dev.queue_write_buffer(shown_at[c], 0u32, cast_bytes(stills.view_of()).view_of())? }
+                whole_frame.matrix(pe_render.OFF_FRAME_SUN_NEAR, if c < 2u64 { views.frustums[c].clip } else { maps.clip[c - 2u64] })
+                k.dev.queue_write_buffer(own[c], 0u32, whole_frame.bytes.view_of())?
+            }
+            for i in 0u64..2u64 { k.dev.queue_write_buffer(differ[i], 0u32, Vec.filled<u8>(24u64, 0u8).view_of())? }
+
+            let (still_count, mover_count) = (stills.len().to_u32(), movers.len().to_u32())
+            let e = pe_gpu_abi.CommandEncoder.new()
+            maps.record(mut e, { mut e: pe_gpu_abi.CommandEncoder, c: u64, which: pe_render.SunDraw => {
+                e.set_render_pipeline(if c == 1u64 { far } else { near })
+                e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, groups[c], [])
+                if which != .Moving {
+                    e.set_vertex_buffer(0u32, stills_at, 0u32, 0u32)
+                    e.draw(36u32, still_count, 0u32, 0u32)
+                }
+                if which != .Still && mover_count > 0u32 {
+                    e.set_vertex_buffer(0u32, movers_at, 0u32, 0u32)
+                    e.draw(36u32, mover_count, 0u32, 0u32)
+                }
+            } })
+            for c in 0u64..5u64 {
+                e.begin_wide_pass("whole", [], .Some(pe_gpu_abi.PassDepth { view: own_views[c].id, clear: 1.0f32 }), pe_gpu_abi.PassExtra {})
+                e.set_render_pipeline(near)
+                e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, own_groups[c], [])
+                e.set_vertex_buffer(0u32, shown_at[c], 0u32, 0u32)
+                e.draw(36u32, still_count, 0u32, 0u32)
+                if mover_count > 0u32 {
+                    e.set_vertex_buffer(0u32, movers_at, 0u32, 0u32)
+                    e.draw(36u32, mover_count, 0u32, 0u32)
+                }
+                e.end_render_pass()
+            }
+            for i in 0u64..2u64 {
+                e.begin_compute_pass("compare")
+                e.set_compute_pipeline(compare)
+                e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, compare_groups[i], [])
+                e.dispatch_workgroups(SIDE / 8u32, SIDE / 8u32, 2u32 + i.to_u32())
+                e.end_compute_pass()
+                e.copy_buffer_to_buffer(differ[i], 0u32, answers[i], 0u32, 24u32)
+                e.read_later(step * 2u32 + i.to_u32(), answers[i], 0u32, 24u32)
+            }
+            let sent = k.dev.queue_submit(e)?
+            send(ctx, mut k.dev)
+            for i in 0u32..2u32 {
+                let found = answer(ctx, step * 2u32 + i, 6u64)
+                for layer in 0u64..(2u32 + i).to_u64() {
+                    // A wide map without a kept depth waits for its turn, whatever moves in between.
+                    if !views.frustums[(i * 2u32).to_u64() + layer].active { continue }
+                    std.test.assert_eq("texels that differ in picture ${step}, map ${i * 2u32 + layer.to_u32()}", found[layer * 2u64], 0u32)
+                    filled[(i * 2u32).to_u64() + layer] += found[layer * 2u64 + 1u64]
+                }
+            }
+            assert k.dev.complete_fence(sent)
+        }
+        for c in 0u64..5u64 { assert filled[c] > 10000u32 }
+        // The wide maps were kept, patched and put together, and the pair at least kept.
+        for c in 2u64..4u64 { assert taken[c][3u64] > 10u32 && taken[c][4u64] > 5u32 }
+        assert taken[0u64][3u64] > 5u32 && taken[1u64][3u64] > 5u32
+        assert taken[2u64][2u64] > 0u32
+    }
+}

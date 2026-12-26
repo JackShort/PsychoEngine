@@ -16,17 +16,19 @@ fn Card.open(features: u32) -> Option<Card> needs { WgpuRaw } {
 }
 
 /// Send everything off that `d` holds. Nothing in it may be refused.
-fn Card.run(mut c: Card) needs { WgpuRaw, std.test.Asserts } {
+fn send(ctx: u64, mut d: pe_gpu_abi.GpuDevice) needs { WgpuRaw, std.test.Asserts } {
     let report = PeWgpuExecReport.zero()
-    let status = WgpuRaw.execute_stream(c.ctx, c.d.stream.cmds.view_of(), c.d.stream.payload.view_of(), mut report)
+    let status = WgpuRaw.execute_stream(ctx, d.stream.cmds.view_of(), d.stream.payload.view_of(), mut report)
     if status != 0i32 || report.validation_errors != 0u32 {
         let why = Vec.filled<u8>(2000u64, 0u8)
-        let n = WgpuRaw.context_last_error(c.ctx, mut why.items.slice_mut(0u64, 2000u64))
+        let n = WgpuRaw.context_last_error(ctx, mut why.items.slice_mut(0u64, 2000u64))
         std.test.assert_eq("refused", why.to_str_range(0u64, std.num.min(n, 2000u64)) ?? "?", "")
     }
     assert status == 0i32
-    c.d.begin_frame()
+    d.begin_frame()
 }
+
+fn Card.run(mut c: Card) needs { WgpuRaw, std.test.Asserts } { send(c.ctx, mut c.d) }
 
 /// Ask for the first bytes of `from`, by way of a buffer that the computer can read.
 fn Card.ask(mut c: Card, mut e: pe_gpu_abi.CommandEncoder, request: u32, from: pe_gpu_abi.Buffer, size: u32) fails { pe_gpu_abi.AbiError } {
@@ -36,18 +38,20 @@ fn Card.ask(mut c: Card, mut e: pe_gpu_abi.CommandEncoder, request: u32, from: p
 }
 
 /// The words of a buffer that was asked for as `request`.
-fn Card.answer(c: Card, request: u32, words: u64) -> Vec<u32> needs { WgpuRaw, std.test.Asserts } {
+fn answer(ctx: u64, request: u32, words: u64) -> Vec<u32> needs { WgpuRaw, std.test.Asserts } {
     let bytes = Vec.filled<u8>(words * 4u64, 0u8)
     for _ in 0..5000 {
-        let n = WgpuRaw.take_readback(c.ctx, request, mut bytes.items.slice_mut(0u64, words * 4u64))
+        let n = WgpuRaw.take_readback(ctx, request, mut bytes.items.slice_mut(0u64, words * 4u64))
         if n != -3i64 {
             assert n == (words * 4u64).to_i64()
             break
         }
-        let _ = WgpuRaw.context_poll_timeout(c.ctx, 0u64, 1u32)
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
     }
     [read_u32_le(bytes.view_of(), i * 4u64) for i in 0u64..words]
 }
+
+fn Card.answer(c: Card, request: u32, words: u64) -> Vec<u32> needs { WgpuRaw, std.test.Asserts } { answer(c.ctx, request, words) }
 
 fn Card.buffer(mut c: Card, words: [u32], usage: u32) -> pe_gpu_abi.Buffer fails { pe_gpu_abi.AbiError } {
     let bytes = Vec.new<u8>()
