@@ -1,0 +1,157 @@
+/// Two services on one folder: only the one with the lock changes the project.
+namespace engine
+
+/// A service that has just started on the project, as the program does it.
+priv fn service_at(root: str, seed: str) -> Result<(SqliteProjectStore, EngineService), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let svc = EngineService.local(root, Project.blank("demo", "Demo"))
+    svc.jobs.seed = seed.clone()
+    svc.jobs.now = 100u64
+    let db = svc.open_history(root)?
+    db.load_jobs(mut svc.jobs)?
+    .Ok((move db, move svc))
+}
+
+priv fn open_here(mut svc: EngineService) -> Result<str, EngineFault> { text_named(svc.call("session.open", "{\"branch\":\"main\"}")?, "session") }
+
+/// Adds something to the project, and gives the new revision.
+priv fn build_here(mut svc: EngineService, sid: str, name: str, more: str) -> Result<str, EngineFault> {
+    let base = svc.store.branch_head("main")?
+    let ops = "[{\"op\":\"create\",\"id\":\"${name}\"}]"
+    let _ = svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${base}\",\"requestKey\":\"${name}\",\"ops\":${ops}${more}}")?
+    svc.store.branch_head("main")
+}
+
+priv fn is_session(st: ProjectStore, sid: str) -> bool { match st.sessions.get_view(sid) { .Some(s) => s.active, .None => false } }
+
+test "a session in a second service costs the first one nothing" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(keeps_the_first_one_saving()) }
+}
+
+fn keeps_the_first_one_saving() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = job_project("two-services")
+    let (db, first) = service_at(root, "a")?
+    let (db2, second) = service_at(root, "b")?
+    assert first.jobs.hold.ours && !second.jobs.hold.ours
+    // Both begin with the same history, and still no two sessions have one ID
+    let (a, b) = (open_here(mut first)?, open_here(mut second)?)
+    let private = text_named(second.call("session.open", "{}")?, "session")?
+    assert a != b && a != private && second.has_passing_sessions() && !first.has_passing_sessions()
+    save_all(db, mut first)?
+
+    let one = build_here(mut first, a, "one", "")?
+    save_all(db, mut first)?
+    // Refused before it runs, and nothing of it is left
+    let before = second.store.changed.len()
+    for op in ["scene.patch", "branch.undo", "workspace.sync", "runtime.draft"] {
+        assert second.call(op, "{\"session\":\"${b}\"}") is .Err(EngineFault { code: "project_in_use", .. })
+    }
+    assert second.store.changed.len() == before && second.check_unsaved() is .None
+    // To see what it would do is no change
+    assert build_here(mut second, b, "maybe", ",\"dryRun\":true") is .Ok(_)
+
+    // The second one reads what the first has saved, and keeps its own sessions
+    assert !db2.watch(mut second)?
+    assert second.store.branch_head("main")? == one && is_session(second.store, a) && is_session(second.store, b)
+    assert db2.watch(mut second) is .Ok(false) && second.has_passing_sessions()
+    let two = build_here(mut first, a, "two", "")?
+    save_all(db, mut first)?
+
+    // The first one ends
+    db.close()
+    first.jobs.hold.give_back()
+    assert db2.watch(mut second)?
+    assert second.jobs.hold.ours && second.store.branch_head("main")? == two && !second.has_passing_sessions()
+    // Its sessions are saved now, with the branch of the private one
+    let seen = SqliteProjectStore.look(root, "local", .Full)?
+    assert is_session(seen.store, a) && is_session(seen.store, b) && is_session(seen.store, private)
+    let own_branch = match seen.store.sessions.get_view(private) { .Some(s) => s.branch.clone(), .None => "" }
+    assert seen.store.branches.contains(own_branch)
+    seen.close()
+    let three = build_here(mut second, b, "three", "")?
+    save_all(db2, mut second)?
+    db2.close()
+    second.jobs.hold.give_back()
+    let last = SqliteProjectStore.open(root, .None, "local", .Full)?
+    assert last.store.branch_head("main")? == three
+    last.close()
+    .Ok(())
+}
+
+test "a save that finds a newer state leaves nothing on the disk" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(leaves_nothing_behind()) }
+}
+
+fn leaves_nothing_behind() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = job_project("newer-state")
+    let (db, svc) = service_at(root, "a")?
+    let sid = open_here(mut svc)?
+    save_all(db, mut svc)?
+    // A program that does not know the lock
+    let other = SqliteProjectStore.open(root, .None, "alice", .Full)?
+    let theirs = add_entity(mut other, "theirs")?.id.clone()
+    let ours = build_here(mut svc, sid, "ours", "")?
+    assert save_all(db, mut svc) is .Err(EngineFault { code: "project_in_use", .. })
+    let seen = SqliteProjectStore.look(root, "local", .Full)?
+    assert seen.store.branch_head("main")? == theirs && !seen.store.revisions.contains(ours)
+    seen.close()
+    other.close()
+    db.close()
+    svc.jobs.hold.give_back()
+    .Ok(())
+}
+
+test "nobody looks at a history that is not there yet" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } {
+        let root = job_project("no-history")
+        let hold = JobHold.take(root)
+        assert hold.ours && SqliteProjectStore.look(root, "local", .Full) is .Err(EngineFault { code: "project_in_use", .. })
+        assert !has_history(root)
+        hold.give_back()
+    }
+}
+
+test "the lock of a service that was killed is free at once" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let root = job_project("killed")
+        let hold = JobHold.take(root)
+        assert hold.ours
+        hold.give_back()
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+        let child = std.sys.spawn_io(holds_the_lock("${root}/.engine/jobs.lock"), options) catch { _ => { assert false; return } }
+        // It says so once it has the lock
+        let said = std.bytes.Bytes.with_capacity(64u64)
+        let began = std.perf.now_ns()
+        while said.len() == 0u64 && std.perf.now_ns() - began < 20_000_000_000u64 {
+            let _ = child.read_stdout_within(mut said, 100_000_000u64) catch { _ => 0u64 }
+        }
+        let refused = JobHold.take(root)
+        child.abort()
+        assert said.len() > 0u64 && !refused.ours
+
+        // It could give nothing back itself
+        let next = JobHold.take(root)
+        let ended = std.perf.now_ns()
+        while !next.ours && std.perf.now_ns() - ended < 5_000_000_000u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+            next = JobHold.take(root)
+        }
+        assert next.ours
+        next.give_back()
+    }
+}
+
+/// Another program that takes the same lock as [[JobHold.take]], says so and then waits to be killed. On
+/// Windows that is the byte that `std.sys.Fs.lock` takes for a whole file.
+priv fn holds_the_lock(path: str) -> std.sys.Command {
+    if std.os.target() is .Windows {
+        let c = std.sys.command("powershell.exe")
+        for word in ["-NoProfile", "-NonInteractive", "-Command"] { std.sys.arg(mut c, word) }
+        std.sys.arg(mut c, "Set-Variable f ([IO.File]::Open('${path}','Open','ReadWrite','ReadWrite,Delete')); (Get-Variable f -ValueOnly).Lock(9223372032559808512,1); 'held'; Start-Sleep 60")
+        return c
+    }
+    let c = std.sys.command("/usr/bin/perl")
+    std.sys.arg(mut c, "-e")
+    std.sys.arg(mut c, "use Fcntl \":flock\"; open(F, \"+<\", shift) or die; flock(F, LOCK_EX|LOCK_NB) or die; syswrite(STDOUT, \"held\"); sleep 60;")
+    std.sys.arg(mut c, path)
+    c
+}

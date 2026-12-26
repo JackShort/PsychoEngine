@@ -381,6 +381,58 @@ pub struct ProjectStore {
     /// Every row that has changed since the store was made or loaded, in order. It only grows, so
     /// whoever saves remembers how far it was and writes the rest.
     pub changed: Vec<ChangedRow>
+    /// Goes into new IDs if another service may give IDs for the same project.
+    pub token_seed: str = ""
+}
+
+/// Whether anything but sessions, their branches, receipts and events is new since it was loaded.
+fn ProjectStore.has_new_work(st: ProjectStore) -> bool {
+    for i in 0u64..st.changed.len() { if st.changed[i].kind is .Revision | .Stage { return true } }
+    false
+}
+
+/// Takes over what a service had only in memory, as it could not save: its sessions with their private
+/// branches, what it has answered, and its events. This store was read since then, and where both know
+/// something, this one is right.
+fn ProjectStore.take_sessions(mut st: ProjectStore, old: ProjectStore) {
+    let known = pe_codec.SortedMap.new<bool>()
+    // A session needs its branch
+    for i in 0u64..old.changed.len() {
+        if !(old.changed[i].kind is .Branch) { continue }
+        let name = old.changed[i].key.clone()
+        if st.branches.contains(name) { continue }
+        let .Some(b) = old.branches.get_view(name) else { continue }
+        if !st.revisions.contains(b.head) { continue }
+        let _ = st.branches.insert(name.clone(), b.clone_branch())
+        st.touch(.Branch, name)
+    }
+    for i in 0u64..old.changed.len() {
+        let kind = old.changed[i].kind
+        let key = old.changed[i].key.clone()
+        match kind {
+            .Session => {
+                if known.insert(key.clone(), true) is .Some(_) { continue }
+                let .Some(s) = old.sessions.get_view(key) else { continue }
+                // One of the other service may have been closed here
+                let ends = match st.sessions.get_view(key) { .Some(there) => there.active && !s.active, .None => st.branches.contains(s.branch) }
+                if !ends { continue }
+                let _ = st.sessions.insert(key.clone(), s.clone_session())
+                st.touch(.Session, key)
+            }
+            .Receipt => {
+                if st.receipts.contains(key) { continue }
+                let .Some(r) = old.receipts.get_view(key) else { continue }
+                let _ = st.receipts.insert(key.clone(), r.clone_receipt())
+                st.touch(.Receipt, key)
+            }
+            .Event => {
+                let n = parse_u64_or(key, 0u64)
+                if n == 0u64 || n > old.events.len() { continue }
+                let _ = st.emit_event(old.events[n - 1u64].kind, old.events[n - 1u64].actor, old.events[n - 1u64].data_json)
+            }
+            _ => {}
+        }
+    }
 }
 
 priv fn ProjectStore.touch(mut st: ProjectStore, kind: RowKind, key: str) {
@@ -478,6 +530,7 @@ pub fn ProjectStore.clone_store(st: ProjectStore) -> ProjectStore {
         saved_checkpoint: .None
         rollback_count: st.rollback_count
         changed: clone_changes(st.changed, 0u64)
+        token_seed: st.token_seed.clone()
     }
 }
 
@@ -555,7 +608,8 @@ pub fn ProjectStore.open_in_memory(root_label: str, initial: Project, actor: str
 pub fn ProjectStore.mint_token(mut st: ProjectStore, prefix: str) -> str {
     let n = st.next_token
     st.next_token += 1u64
-    let d = pe_codec.digest_str("${st.root_label}:${prefix}:${n}:${st.clock_tick}")
+    let label = if st.token_seed.is_empty() { st.root_label.clone() } else { "${st.root_label}:${st.token_seed}" }
+    let d = pe_codec.digest_str("${label}:${prefix}:${n}:${st.clock_tick}")
     "${prefix}_${short_digest(d, 16u64)}"
 }
 

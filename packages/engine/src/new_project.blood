@@ -71,10 +71,27 @@ pub fn create_in_folder(what: NewProject) -> Result<str, EngineFault> needs { st
     if !std.path.is_abs_in(flavor, what.path) { return .Err(EngineFault.new("invalid_request", "The `path` of a new project must be absolute.")) }
     let root = std.path.normalize_in(flavor, what.path)
     claim_folder(root, pe_codec.digest_str("${what.actor}\n${what.input}"))?
-    let db = SqliteProjectStore.open(root, .Some(what.project.clone_project()), what.actor, .Full)?
-    let answer = write_new_project(mut db, what)
-    db.close()
+    let hold = JobHold.take(root)
+    if !hold.ours { return told_before(root, what) }
+    let answer = match SqliteProjectStore.open(root, .Some(what.project.clone_project()), what.actor, .Full) {
+        .Ok(opened) => {
+            let db = move opened
+            let told = write_new_project(mut db, what)
+            db.close()
+            told
+        }
+        .Err(f) => .Err(f)
+    }
+    hold.give_back()
     answer
+}
+
+/// The answer to a request that has made this project before, and which a service has open now.
+priv fn told_before(root: str, what: NewProject) -> Result<str, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let db = SqliteProjectStore.look(root, what.actor, .Full)?
+    let before = db.store.check_receipt(what.actor, "project.create", what.request_key, what.input)
+    db.close()
+    match before? { .Some(answer) => .Ok(answer), .None => .Err(held_elsewhere()) }
 }
 
 /// Notes in an empty folder for whom it is. One that is noted for the same request already is fine too.

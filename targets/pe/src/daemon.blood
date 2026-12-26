@@ -403,11 +403,15 @@ priv fn cli_envelope(actor: str, id_json: str, schema: str, code: u8, json: Opti
 /// Saves what a request has changed. Its answer must be this error if there is one: a request that
 /// is not on the disk has not succeeded. Jobs come second, as they refer to sessions and revisions, and
 /// drafts last, as they refer to builds.
+///
+/// If another service has the project, nothing is saved. Its sessions are only in memory then, and
+/// changes have been refused before they ran.
 priv fn save_changes(
     sqlite_db: Option<engine.SqliteProjectStore>,
     mut svc: engine.EngineService,
 ) -> Option<engine.EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
     let .Some(db) = sqlite_db else { return .None }
+    if !svc.jobs.hold.ours { return svc.check_unsaved() }
     if db.save_service(svc.store, mut svc.jobs) is .Err(f) { return .Some(f) }
     match db.save_drafts(mut svc.live.drafts, svc.jobs.now) { .Ok(_) => .None, .Err(f) => .Some(f) }
 }
@@ -417,11 +421,7 @@ priv fn open_project_database(
     folder: str,
     mut svc: engine.EngineService,
 ) -> Result<engine.SqliteProjectStore, engine.EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
-    let db = engine.SqliteProjectStore.open(folder, .None, svc.actor, .Full)?
-    svc.store = db.store.clone_store()
-    svc.toolsets = engine.ToolsetState.of_history(svc.store)
-    svc.folder = .Some(db.folder())
-    svc.jobs.hold = engine.JobHold.take(folder)
+    let db = svc.open_history(folder)?
     let loaded: Result<(), engine.EngineFault> = match db.load_jobs(mut svc.jobs) {
         .Ok(_) => db.load_drafts(mut svc.live.drafts)
         .Err(f) => .Err(f)
@@ -435,7 +435,7 @@ priv fn open_project_database(
     }
 }
 
-/// After the last save. From here on another service may work on the jobs.
+/// After the last save. From here on another service may have the project.
 priv fn close_project_database(db: engine.SqliteProjectStore, mut svc: engine.EngineService) needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
     db.close()
     svc.jobs.hold.give_back()
