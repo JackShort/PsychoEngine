@@ -2,30 +2,91 @@
  * Replaces crates/desktop/src/{backdrop.rs, console.rs, system.rs} Win32 boilerplate:
  * - Black initial class brush before first GPU frame (backdrop.rs)
  * - Parent console attachment & headless window-station check (console.rs)
- * - WM_QUERYENDSESSION / WM_ENDSESSION clean shutdown via SDL_SetWindowsMessageHook (system.rs)
+ * - WM_QUERYENDSESSION / WM_ENDSESSION: time to write the saves before Windows ends the game (system.rs)
  */
 #if defined(_WIN32)
 #include "pe_sdl3_shim.h"
+#include <SDL3/SDL_events.h>
 #include <SDL3/SDL_system.h>
+#include <SDL3/SDL_video.h>
 #include <windows.h>
 
-static bool SDLCALL pe_win_msg_hook(void *userdata, MSG *msg) {
-    (void)userdata;
-    if (!msg) return true;
-    if (msg->message == WM_QUERYENDSESSION) {
-        return true;
+/* In pe_sdl3_shim.c. */
+void pe_sdl_system_ends(void);
+void pe_sdl_win_watch_session(SDL_Window *win);
+bool pe_sdl_win_fetch(void (*fetch)(void *), void *arg);
+
+/* When somebody signs out or shuts down, Windows sends WM_ENDSESSION straight to the window's
+ * procedure and may end the program as soon as that returns. It comes in the middle of fetching
+ * events. So events are fetched on a stack of their own: the message stays open there, and
+ * pe_sdl_win_fetch returns to the game, which saves and exits as for a closed window. Windows waits
+ * for that about five seconds.
+ */
+#define PE_FETCH_STACK (1024u * 1024u) /* as much as a program has, since drivers hook into windows */
+
+static void  *g_game_stack;
+static void  *g_fetch_stack;
+static bool   g_fetching;
+static bool   g_held;
+static void (*g_fetch)(void *);
+static void  *g_fetch_arg;
+
+static const wchar_t PE_SDL_PROC[] = L"PsychoEngine.SdlProc";
+
+static LRESULT CALLBACK pe_win_proc(HWND hwnd, UINT msg, WPARAM wide, LPARAM lng) {
+    WNDPROC sdl = (WNDPROC)GetPropW(hwnd, PE_SDL_PROC);
+    switch (msg) {
+        case WM_QUERYENDSESSION:
+            return TRUE; /* A game has nothing to object. The player already chose to leave. */
+        case WM_ENDSESSION:
+            if (wide == 0) return 0; /* Another program called it off. */
+            pe_sdl_system_ends();
+            if (g_fetching && !g_held && GetCurrentFiber() == g_fetch_stack) {
+                g_held = true;
+                SwitchToFiber(g_game_stack);
+            }
+            return 0;
+        case WM_NCDESTROY:
+            RemovePropW(hwnd, PE_SDL_PROC);
+            break;
+        default:
+            break;
     }
-    if (msg->message == WM_ENDSESSION && msg->wParam != 0) {
-        SDL_Event ev;
-        SDL_zero(ev);
-        ev.type = SDL_EVENT_TERMINATING;
-        SDL_PushEvent(&ev);
-    }
-    return true;
+    return sdl ? CallWindowProcW(sdl, hwnd, msg, wide, lng) : DefWindowProcW(hwnd, msg, wide, lng);
 }
 
-void pe_sdl_win_install_endsession_hook(void) {
-    SDL_SetWindowsMessageHook(pe_win_msg_hook, NULL);
+void pe_sdl_win_watch_session(SDL_Window *win) {
+    HWND hwnd = (HWND)SDL_GetPointerProperty(SDL_GetWindowProperties(win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+    if (!hwnd || GetPropW(hwnd, PE_SDL_PROC)) return;
+    LONG_PTR sdl = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+    if (sdl && SetPropW(hwnd, PE_SDL_PROC, (HANDLE)sdl)) SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)pe_win_proc);
+}
+
+static void CALLBACK pe_fetch_loop(void *arg) {
+    (void)arg;
+    for (;;) {
+        g_fetch(g_fetch_arg);
+        g_fetching = false;
+        SwitchToFiber(g_game_stack);
+    }
+}
+
+bool pe_sdl_win_fetch(void (*fetch)(void *), void *arg) {
+    if (g_held) return false;
+    if (!g_fetch_stack) {
+        if (!g_game_stack) g_game_stack = IsThreadAFiber() ? GetCurrentFiber() : ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH);
+        if (g_game_stack) g_fetch_stack = CreateFiberEx(0, PE_FETCH_STACK, FIBER_FLAG_FLOAT_SWITCH, pe_fetch_loop, NULL);
+    }
+    if (!g_fetch_stack || GetCurrentFiber() != g_game_stack) {
+        /* Without a stack of their own events still come, only the end of the session does not wait. */
+        fetch(arg);
+        return true;
+    }
+    g_fetch = fetch;
+    g_fetch_arg = arg;
+    g_fetching = true;
+    SwitchToFiber(g_fetch_stack);
+    return !g_held;
 }
 
 void pe_sdl_win_attach_console(void) {
