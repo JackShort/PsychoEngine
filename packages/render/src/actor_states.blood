@@ -1,0 +1,206 @@
+/// Where all actors are in a picture that lies between two ticks of the world.
+///
+/// Each tick tells which of them move, and each picture blends only those. Who rests keeps the exact
+/// place of the last tick, so that its shadows can be told to be the same, and costs nothing until it
+/// moves again. An actor that the world shows or hides is one whose pose says so. One without a pose
+/// stands where its scene has it.
+namespace pe_render
+
+/// What the lists take of a pose.
+@derive(Copy, Eq)
+priv struct PoseLook {
+    translation: [f32; 3]
+    rotation: [f32; 4]
+    scale: [f32; 3]
+    tint: [f32; 3]
+    emission: f32
+    opacity: f32
+    visible: bool
+}
+
+@inline
+priv fn PoseLook.of(p: world.ActorPose) -> PoseLook {
+    PoseLook {
+        translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale, tint: p.tint, emission: p.emission, opacity: p.opacity, visible: p.visible
+    }
+}
+
+@inline
+priv fn PoseLook.state(p: PoseLook) -> ActorState {
+    let place = ActorState {
+        translation: pe_math.Vec3.from_array(p.translation), scale: pe_math.Vec3.from_array(p.scale)
+        rotation: pe_math.Quat.from_xyzw(p.rotation[0u64], p.rotation[1u64], p.rotation[2u64], p.rotation[3u64]), visible: p.visible
+    }
+    // Many games keep more actors ready than they show. There is nothing to tell of those but their place.
+    if !p.visible { return place }
+    place.tint = pe_math.Vec3.from_array(p.tint)
+    place.emission = p.emission
+    place.opacity = p.opacity
+    place
+}
+
+/// Blending two equal values may still change their last bit, and another one for every `t`. So these stay.
+@inline
+priv fn mixed_pose(a: [f32; 3], b: [f32; 3], t: f32) -> pe_math.Vec3 {
+    let to = pe_math.Vec3.from_array(b)
+    if a == b { to } else { pe_math.Vec3.from_array(a).scale(1.0f32 - t).add(to.scale(t)) }
+}
+
+/// The way from `a` to `b`, both of which show. `t` is below 1.
+@inline
+priv fn PoseLook.between(a: PoseLook, b: PoseLook, t: f32) -> ActorState {
+    let turned = pe_math.Quat.from_xyzw(b.rotation[0u64], b.rotation[1u64], b.rotation[2u64], b.rotation[3u64])
+    if a.rotation != b.rotation {
+        turned = pe_math.Quat.from_xyzw(a.rotation[0u64], a.rotation[1u64], a.rotation[2u64], a.rotation[3u64]).toward(turned, t)
+    }
+    ActorState {
+        translation: mixed_pose(a.translation, b.translation, t), rotation: turned, scale: mixed_pose(a.scale, b.scale, t), tint: mixed_pose(a.tint, b.tint, t)
+        emission: a.emission + (b.emission - a.emission) * t, opacity: a.opacity + (b.opacity - a.opacity) * t
+    }
+}
+
+@derive(Copy)
+priv struct MovingRow {
+    row: u32
+    from: PoseLook
+    to: PoseLook
+}
+
+priv const NO_PLACE: u32 = std.u32.MAX
+
+pub struct ActorStates {
+    /// For `InstanceLists.prepare`
+    pub rows: Vec<ActorState>
+    /// Whom each row belongs to, sorted
+    ids: Vec<str>
+    /// Where the map of poses has each of them, or `NO_PLACE`, and who is at each place of that map
+    places: Vec<u32>
+    at_place: Vec<u32>
+    moving: Vec<MovingRow>
+    /// Those of the tick before
+    moved: Vec<MovingRow>
+    /// Of each row, whether it is among `moving`
+    moves: Vec<bool>
+    /// The `t` of the last picture since the last tick
+    shown: Option<f32>
+}
+
+/// `ids` are `SceneCast.controllers`.
+pub fn ActorStates.new(ids: [str]) -> ActorStates {
+    ActorStates {
+        rows: Vec.filled<ActorState>(ids.len(), ActorState { known: false }), ids: [id.clone() for id in ids]
+        places: Vec.filled<u32>(ids.len(), NO_PLACE), at_place: [], moving: [], moved: [], moves: Vec.filled<bool>(ids.len(), false), shown: .None
+    }
+}
+
+/// How many move between the last two ticks.
+pub fn ActorStates.moving_count(s: ActorStates) -> u64 { s.moving.len() }
+
+/// Whether every row is still where it was in the map.
+priv fn ActorStates.placed(s: ActorStates, poses: pe_codec.SortedMap<world.ActorPose>) -> bool {
+    if s.at_place.len() != poses.len() { return false }
+    let keys = poses.keys_view()
+    for k in 0u64..s.ids.len() {
+        if s.places[k] != NO_PLACE { if keys[s.places[k].to_u64()] != s.ids[k] { return false } }
+    }
+    true
+}
+
+/// Finds everyone in the map. Both are sorted.
+priv fn ActorStates.place(mut s: ActorStates, poses: pe_codec.SortedMap<world.ActorPose>) {
+    let keys = poses.keys_view()
+    s.at_place.clear()
+    for _ in 0u64..keys.len() { s.at_place.push(NO_PLACE) }
+    let i = 0u64
+    for k in 0u64..s.ids.len() {
+        while i < keys.len() && keys[i].cmp(s.ids[k]) == .Less { i += 1u64 }
+        let found = i < keys.len() && keys[i] == s.ids[k]
+        s.places[k] = if found { i.to_u32() } else { NO_PLACE }
+        if found { s.at_place[i] = k.to_u32() }
+    }
+}
+
+/// Takes over where an actor is after a tick, and whether it is on its way there.
+@inline
+priv fn ActorStates.follow(mut s: ActorStates, k: u64, previous: pe_codec.SortedMap<world.ActorPose>, poses: pe_codec.SortedMap<world.ActorPose>) {
+    let place = s.places[k]
+    if place == NO_PLACE {
+        if s.rows[k].known { s.rows[k] = ActorState { known: false } }
+        s.moves[k] = false
+        return
+    }
+    let .Some(new) = poses.val_at_view(place.to_u64()) else { return }
+    let to = PoseLook.of(new)
+    let from = to
+    // Both maps nearly always hold the same actors.
+    if previous.key_at(place.to_u64()) == .Some(s.ids[k]) {
+        if previous.val_at_view(place.to_u64()) is .Some(old) { from = PoseLook.of(old) }
+    } else if previous.get_view(s.ids[k]) is .Some(old) {
+        from = PoseLook.of(old)
+    }
+    let moves = from != to && from.visible && to.visible
+    s.moves[k] = moves
+    if moves { s.moving.push(MovingRow { row: k.to_u32(), from, to }) } else { s.rows[k] = to.state() }
+}
+
+/// The world has gone on by a tick. `previous` and `poses` are the poses before and after it.
+pub fn ActorStates.tick(mut s: ActorStates, previous: pe_codec.SortedMap<world.ActorPose>, poses: pe_codec.SortedMap<world.ActorPose>) {
+    if !s.placed(poses) { s.place(poses) }
+    s.shown = .None
+    s.moving.clear()
+    for k in 0u64..s.ids.len() { s.follow(k, previous, poses) }
+}
+
+/// The same for a world that knows who changed: `changed` has the places in `poses` of all whose pose is
+/// not that of `previous`. Nobody else is looked at but those that moved until now. The map holds the
+/// same actors as in the last tick.
+pub fn ActorStates.tick_changed(mut s: ActorStates, previous: pe_codec.SortedMap<world.ActorPose>, poses: pe_codec.SortedMap<world.ActorPose>, changed: [u32]) {
+    if s.at_place.len() != poses.len() { s.tick(previous, poses); return }
+    s.shown = .None
+    std.mem.swap(mut s.moving, mut s.moved)
+    s.moving.clear()
+    for i in 0u64..s.moved.len() { s.moves[s.moved[i].row.to_u64()] = false }
+    for place in changed {
+        let k = s.at_place[place.to_u64()]
+        if k != NO_PLACE { s.follow(k.to_u64(), previous, poses) }
+    }
+    for i in 0u64..s.moved.len() {
+        let k = s.moved[i].row.to_u64()
+        if !s.moves[k] { s.follow(k, previous, poses) }
+    }
+}
+
+/// Puts everyone where they are in a picture, `t` of the way from the last tick but one to the last, and
+/// says how many rows it wrote. The world may have more to say about a row, which has to be written again
+/// after this.
+pub fn ActorStates.blend(mut s: ActorStates, t: f32) -> u64 {
+    let part = pe_math.f32_clamp(t, 0.0f32, 1.0f32)
+    if s.shown == .Some(part) { return 0u64 }
+    s.shown = .Some(part)
+    for i in 0u64..s.moving.len() {
+        let m: view MovingRow = s.moving[i]
+        s.rows[m.row.to_u64()] = if part >= 1.0f32 { m.to.state() } else { m.from.between(m.to, part) }
+    }
+    s.moving.len()
+}
+
+/// The seconds that the clip of an actor has run in the picture of the last `blend`. A clip that has
+/// just begun starts at its own time.
+fn ActorStates.seconds(s: ActorStates, row: u64, previous: pe_codec.SortedMap<world.ActorPose>, poses: pe_codec.SortedMap<world.ActorPose>) -> f32 {
+    let place = s.places[row]
+    if place == NO_PLACE { return 0.0f32 }
+    let .Some(new) = poses.val_at_view(place.to_u64()) else { return 0.0f32 }
+    let part = s.shown ?? 1.0f32
+    let .Some(old) = previous.get_view(s.ids[row]) else { return new.seconds }
+    if part >= 1.0f32 || old.visible != new.visible || old.clip != new.clip || new.seconds < old.seconds { return new.seconds }
+    old.seconds + (new.seconds - old.seconds) * part
+}
+
+/// Paints one part of an actor anew and gives back what it wore, for `SlabRows.leave`. `actor` counts
+/// through all of them, in the order that `set_actors` took.
+pub fn InstanceLists.repaint(mut l: InstanceLists, actor: u64, part: u64, move paints: Vec<PiecePaint>) -> Vec<PiecePaint> {
+    let (g, a) = (actor / ACTORS_PER_GROUP, actor % ACTORS_PER_GROUP)
+    let old = std.mem.replace(mut l.groups[g].actors[a].parts[part].paints, move paints)
+    l.groups[g].actors[a].forget()
+    old
+}

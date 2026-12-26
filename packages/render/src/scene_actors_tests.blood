@@ -1,0 +1,323 @@
+/// The actors of a scene of chance and the way between two ticks, against commit 01d63e8e: 300 entities
+/// that hang on each other, and 16,000 blends. The digests come from a run of that commit.
+namespace pe_render
+
+priv struct SceneDice { state: u32 }
+@overflow(wrap)
+priv fn SceneDice.next(mut r: SceneDice) -> u32 {
+    r.state = r.state * 1664525u32 + 1013904223u32
+    r.state >> 8u32
+}
+priv fn SceneDice.unit(mut r: SceneDice) -> f32 { (r.next() >> 8u32).to_f32() / 65536.0f32 }
+priv fn SceneDice.span(mut r: SceneDice, a: f32, b: f32) -> f32 { a + (b - a) * r.unit() }
+priv fn SceneDice.one(mut r: SceneDice, n: u32) -> u32 { (r.next() >> 4u32) % n }
+priv fn SceneDice.spot(mut r: SceneDice, a: f32, b: f32) -> [f32; 3] {
+    let x = r.span(a, b)
+    let y = r.span(a, b)
+    [x, y, r.span(a, b)]
+}
+priv fn SceneDice.turn(mut r: SceneDice) -> [f32; 4] {
+    let p = r.spot(-1.0f32, 1.0f32)
+    [p[0u64], p[1u64], p[2u64], r.span(0.25f32, 1.0f32)]
+}
+priv fn SceneDice.material(mut r: SceneDice) -> str {
+    match r.one(3u32) { 0u32 => "rock", 1u32 => "leaf", _ => "paint" }
+}
+
+priv struct SceneSum { sum: u64 = 0xcbf2_9ce4_8422_2325u64 }
+@overflow(wrap)
+priv fn SceneSum.word(mut d: SceneSum, w: u32) { d.sum = (d.sum ^ w.to_u64()) * 0x100000001b3u64 }
+priv fn SceneSum.flag(mut d: SceneSum, b: bool) { d.word(if b { 1u32 } else { 0u32 }) }
+priv fn SceneSum.reals(mut d: SceneSum, v: [f32]) { for x in v { d.word(std.f32.to_bits(x)) } }
+priv fn SceneSum.text(mut d: SceneSum, t: str) {
+    for b in std.bytes.of_str(t) { d.word(b.to_u32()) }
+    d.word(999u32)
+}
+
+priv fn SceneDice.look(mut r: SceneDice, entity: str, path: str, depth: u32, mut more: SceneMore) -> world.VisualSpec {
+    let v = world.VisualSpec.default()
+    v.kind = match r.one(6u32) { 0u32 => "group", 1u32 => "box", 2u32 => "sphere", 5u32 => "box", _ => "model" }
+    if v.kind == "model" { v.asset = .Some("car") }
+    v.translation = r.spot(-3.0f32, 3.0f32)
+    v.rotation = r.turn()
+    v.scale = r.spot(0.5f32, 2.0f32)
+    if r.one(2u32) == 0u32 { v.size = r.spot(0.5f32, 2.0f32) }
+    v.color = match r.one(3u32) { 0u32 => "#ffffff", 1u32 => "#8040c0", _ => "#102030" }
+    if r.one(2u32) == 0u32 { v.roughness = r.unit() }
+    if r.one(3u32) == 0u32 { v.metallic = r.unit() }
+    if r.one(3u32) == 0u32 { v.wetness = .Some(r.unit()) }
+    if r.one(3u32) == 0u32 { v.emission = r.unit() }
+    if r.one(3u32) == 0u32 { v.opacity = r.unit() }
+    if r.one(4u32) == 0u32 { v.repeat = r.span(0.5f32, 3.0f32) }
+    v.casts_shadow = r.one(5u32) != 0u32
+    v.receives_decals = r.one(5u32) != 0u32
+    v.gi = r.one(5u32) != 0u32
+    v.visible = r.one(6u32) != 0u32
+    if r.one(4u32) == 0u32 { v.material = .Some(r.material()) }
+    if r.one(3u32) == 0u32 {
+        let m = PartMore { shadow_only: r.one(4u32) == 0u32 }
+        m.sort_offset = r.span(-2.0f32, 2.0f32)
+        m.held = r.one(4u32) == 0u32
+        m.held_shadow = r.one(2u32) == 0u32
+        m.sections = r.next()
+        m.broken = match r.one(4u32) { 1u32 => .Some(false), 2u32 => .Some(true), _ => .None }
+        for slot in ["*", "hull", "1", "rim"] { if r.one(4u32) == 0u32 { m.materials.push((slot.clone(), r.material())) } }
+        if r.one(5u32) == 0u32 { m.screen = .Some("e0") }
+        more.say(entity, path, move m)
+    }
+    if depth < 3u32 {
+        let n = r.one(3u32)
+        for i in 0u32..n { v.parts.push(r.look(entity, "${path}.parts.${i}", depth + 1u32, mut more)) }
+    }
+    v
+}
+
+priv fn scene_of_chance(mut more: SceneMore) -> world.Project {
+    let r = SceneDice { state: 11u32 }
+    let scene = world.SceneData.new("main")
+    for i in 0u32..300u32 {
+        let e = world.Entity.new("e${i * 7u32 % 300u32}", "E")
+        if i > 0u32 && r.one(2u32) == 0u32 { e.parent = .Some("e${r.one(i) * 7u32 % 300u32}") }
+        e.transform.translation = r.spot(-20.0f32, 20.0f32)
+        e.transform.rotation = r.turn()
+        e.transform.scale = r.spot(0.5f32, 2.0f32)
+        let kind = r.one(8u32)
+        if kind >= 1u32 && kind <= 3u32 {
+            let body = world.Body.default()
+            body.kind = match kind { 1u32 => .Static, 2u32 => .Dynamic, _ => .Kinematic }
+            e.body = .Some(move body)
+        }
+        if kind == 4u32 { more.drive(e.id) }
+        if r.one(4u32) != 0u32 { e.visual = .Some(r.look(e.id, "Visual", 0u32, mut more)) }
+        scene.entities.push(move e)
+    }
+    let game = world.Game.default("t", "T")
+    game.terrain = .Some(world.Terrain.default())
+    world.Project.new(move game, move scene)
+}
+
+/// A triangle of each shape, and a car of three pieces.
+priv fn chance_models() -> Vec<ShownModel> {
+    let one = |source: str| -> ShownModel {
+        let m = art.Model.none()
+        m.source = source.clone()
+        m.pieces.push(art.Piece { first: 0u32, count: 3u32, min: [-1.0f32, 0.0f32, 0.0f32], max: [1.0f32, 1.0f32, 0.0f32] })
+        ShownModel { model: move m, means: [pe_math.Vec3.one()] }
+    }
+    let car = one("car")
+    car.model.pieces.clear()
+    car.means.clear()
+    car.model.correction = .Some(pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.splat(0.5f32), pe_math.Quat.from_rotation_y(0.5f32), pe_math.vec3(0.0f32, 1.0f32, 0.0f32)))
+    for i in 0u32..3u32 {
+        let own = art.Finish { color: [0.5f32, 0.25f32, 1.0f32, 0.75f32], texture: .Some(i), average: [0.25f32, 0.5f32, 0.75f32] }
+        if i == 1u32 { own.cutoff = 0.5f32; own.material_ref = .Some("paint") }
+        if i == 2u32 { own.material_ref = .Some("rock") }
+        let name = match i { 0u32 => "hull", 1u32 => "glass", _ => "rim" }
+        car.model.pieces.push(art.Piece { first: 0u32, count: 3u32, min: [-1.0f32, 0.0f32, 0.0f32], max: [1.0f32, 1.0f32, 0.0f32], material: move own, material_name: .Some(name) })
+        car.means.push(pe_math.Vec3.one())
+        car.slots.push(3u32 + i)
+    }
+    let all: Vec<ShownModel> = []
+    all.push(one("box"))
+    all.push(one("sphere"))
+    all.push(move car)
+    all
+}
+
+priv fn chance_book() -> MaterialBook {
+    let layers: Vec<art.MaterialLayer> = []
+    for (slot, id, flags) in [(3u32, "rock", 0u32), (4u32, "leaf", art.MAT_FLAG_ALPHA), (5u32, "other", 0u32)] {
+        let l = art.MaterialLayer.default_slot(slot, id, flags)
+        l.average = .Some([0.5f32, 0.25f32, 0.125f32])
+        layers.push(move l)
+    }
+    let book = MaterialBook.of(layers)
+    book.know("paint", KnownMaterial { material: PieceMaterial {
+        color: .Some(art.linear(art.to_rgb("#3366cc")).to_array()), roughness: .Some(0.25f32), metallic: .Some(0.75f32), blend: .Some(.Masked), cutoff: 0.375f32
+    } })
+    book.know_screen("e0", 0u32)
+    book
+}
+
+priv fn chance_slot(v: world.VisualSpec) -> Option<u32> { .Some(if v.kind == "box" { 0u32 } else if v.kind == "sphere" { 1u32 } else { 2u32 }) }
+
+priv fn chance_cast(p: world.Project, more: SceneMore, models: [ShownModel]) -> SceneCast {
+    match SceneCast.of(p, more, models, chance_book(), chance_slot) {
+        .Ok(c) => c
+        .Err(why) => { assert why == ""; SceneCast { actors: [], shown: [], controllers: [], slabs: SlabRows.new(), posed: 0u32 } }
+    }
+}
+
+test "the actors of a scene of chance are what they were" {
+    let more = SceneMore.none()
+    let p = scene_of_chance(mut more)
+    let models = chance_models()
+    let c = chance_cast(p, more, models)
+    let sums = [SceneSum {}, SceneSum {}, SceneSum {}]
+    let (parts, moving) = (0u32, 0u32)
+    for i in 0u64..c.actors.len() {
+        let a: view SceneActor = c.actors[i]
+        let s: view ShownActor = c.shown[i]
+        sums[0u64].text(s.id)
+        if a.state is .Some(k) { sums[0u64].text(c.controllers[k.to_u64()]) } else { sums[0u64].text("-") }
+        sums[0u64].word(a.tag)
+        for b in [s.movable, a.visible, a.direct, s.breaks] { sums[0u64].flag(b) }
+        sums[0u64].word(a.parts.len().to_u32())
+        sums[0u64].reals(a.relative.to_cols_array())
+        sums[0u64].reals(a.fallback.to_cols_array())
+        if s.movable { moving += 1u32 }
+        for k in 0u64..a.parts.len() {
+            let part: view ActorPart = a.parts[k]
+            let shown: view ShownPart = s.parts[k]
+            parts += 1u32
+            sums[1u64].word(part.model)
+            for b in [part.casts, part.shadow_only, part.decals, shown.gi, part.held, shown.primary] { sums[1u64].flag(b) }
+            sums[1u64].word(part.sections)
+            sums[1u64].flag(part.shown)
+            sums[1u64].word(match part.broken { .None => 0u32, .Some(b) => if b { 2u32 } else { 1u32 } })
+            sums[1u64].reals([part.sort_offset])
+            sums[1u64].reals(part.local.to_cols_array())
+            let state = ActorState {}
+            for n in 0u64..part.paints.len() {
+                let o = part.paints[n]
+                let color = o.tinted(state.tint)
+                let bounce = shown.gives[n].under(o, state)
+                sums[2u64].reals(color.to_array())
+                sums[2u64].reals([o.fades(1.0f32), o.cutoff, o.roughness, o.metallic, o.wetness, o.repeat])
+                sums[2u64].reals(o.shines(color, state).to_array())
+                sums[2u64].reals(bounce.albedo)
+                sums[2u64].word(o.texture ?? 9999u32)
+                for b in [o.screen, o.blend, o.masked_blend] { sums[2u64].flag(b) }
+            }
+        }
+    }
+    assert (c.actors.len(), parts, moving) == (225u64, 707u32, 119u32)
+    // Whom they follow and where they stand, how their parts hang, and what those wear.
+    assert sums[0u64].sum == 11796893259176043599u64
+    assert sums[1u64].sum == 14648118165613243441u64
+    assert sums[2u64].sum == 6530841062774587697u64
+}
+
+priv fn SceneDice.pose(mut r: SceneDice, like: Option<world.ActorPose>) -> world.ActorPose {
+    let first = like is .None
+    let p = world.ActorPose.new(world.Presentation.default())
+    if like is .Some(l) { p = l.clone_pose() }
+    if first || r.one(2u32) == 0u32 { p.at.translation = r.spot(-20.0f32, 20.0f32) }
+    if first || r.one(2u32) == 0u32 {
+        let q = r.turn()
+        p.at.rotation = pe_math.Quat.from_xyzw(q[0u64], q[1u64], q[2u64], q[3u64]).normalize().to_array()
+    }
+    if first || r.one(2u32) == 0u32 { p.at.scale = r.spot(0.5f32, 2.0f32) }
+    if first || r.one(2u32) == 0u32 { p.tint = r.spot(0.0f32, 1.0f32) }
+    if first || r.one(2u32) == 0u32 { p.emission = r.unit() }
+    if first || r.one(2u32) == 0u32 { p.opacity = r.unit() }
+    p.visible = r.one(8u32) != 0u32
+    p
+}
+
+test "between two ticks everyone is where they were" {
+    let (r, d) = (SceneDice { state: 12u32 }, SceneSum {})
+    let states = ActorStates.new(["one"])
+    for _ in 0u32..4000u32 {
+        let (previous, poses) = (pe_codec.SortedMap.new<world.ActorPose>(), pe_codec.SortedMap.new<world.ActorPose>())
+        let old = r.pose(.None)
+        let _ = previous.insert("one", old.clone_pose())
+        let _ = poses.insert("one", r.pose(.Some(move old)))
+        states.tick(previous, poses)
+        for t in [0.0f32, 0.25f32, r.unit(), 1.0f32] {
+            states.blend(t)
+            let s = states.rows[0u64]
+            for v in [s.translation.to_array(), s.scale.to_array(), s.tint.to_array()] { d.reals(v) }
+            d.reals(s.rotation.to_array())
+            d.reals([s.emission, s.opacity])
+            d.flag(s.visible)
+        }
+    }
+    assert d.sum == 16687630022955470811u64
+}
+
+priv fn chain_of(n: u32) -> world.Project {
+    let scene = world.SceneData.new("main")
+    for i in 0u32..n {
+        let e = world.Entity.new("n$i", "Link")
+        if i > 0u32 { e.parent = .Some("n${i - 1u32}") }
+        scene.entities.push(move e)
+    }
+    world.Project.new(world.Game.default("t", "T"), move scene)
+}
+
+test "a part moves only with something above it, however deep it lies" {
+    for n in [3u32, 40u32, 4096u32] {
+        let p = chain_of(n)
+        let more = SceneMore.none()
+        let up = Upward.of(p)
+        assert !up.movable(p, more, n.to_u64() - 1u64)
+        let still = world.Body.default()
+        still.kind = .Static
+        p.scene.entities[0u64].body = .Some(move still)
+        assert !up.movable(p, more, n.to_u64() - 1u64)
+        more.drive("n0")
+        assert up.movable(p, more, n.to_u64() - 1u64)
+    }
+}
+
+test "a loop of parents, one that is missing and a place that is no number are told" {
+    let more = SceneMore.none()
+    let why = |p: world.Project| -> str {
+        let up = Upward.of(p)
+        match up.anchor(p, more, 2u64) { .Ok(_) => "", .Err(e) => e }
+    }
+    let p = chain_of(3u32)
+    assert why(p) == ""
+    p.scene.entities[1u64].parent = .Some("nobody")
+    assert why(p) == "missing visual parent"
+    p.scene.entities[1u64].parent = .Some("n0")
+    p.scene.entities[0u64].parent = .Some("n2")
+    assert why(p) == "visual parent cycle detected at n2"
+    p.scene.entities[0u64].parent = .None
+    p.scene.entities[0u64].transform.scale = [std.f32.MAX, 1.0f32, 1.0f32]
+    p.scene.entities[1u64].transform.translation = [std.f32.MAX, 0.0f32, 0.0f32]
+    assert why(p) == "nonfinite model parent"
+}
+
+test "whoever is told who changed finds the same as one that looks at all, and who rests is not written" {
+    let r = SceneDice { state: 13u32 }
+    let ids = ["b", "c", "e", "f"]
+    let poses = pe_codec.SortedMap.new<world.ActorPose>()
+    // One without an actor lies in between, and one actor has no pose.
+    for id in ["a", "b", "c", "d", "f"] { let _ = poses.insert(id.clone(), r.pose(.None)) }
+    let previous = world.clone_pose_map(poses)
+    let (all, some) = (ActorStates.new(ids), ActorStates.new(ids))
+    all.tick(previous, poses)
+    some.tick(previous, poses)
+    assert some.moving_count() == 0u64
+    assert some.blend(0.5f32) == 0u64
+    assert !some.rows[2u64].known
+    assert some.rows[0u64].known
+    for turn in 0u32..200u32 {
+        previous = world.clone_pose_map(poses)
+        let changed: Vec<u32> = []
+        for k in 0u32..5u32 {
+            if r.one(3u32) != 0u32 { continue }
+            let id = match k { 0u32 => "a", 1u32 => "b", 2u32 => "c", 3u32 => "d", _ => "f" }
+            let old = poses.get_view(id)
+            let new = world.ActorPose.new(world.Presentation.default())
+            if old is .Some(o) { new = r.pose(.Some(o.clone_pose())) }
+            let _ = poses.insert(id, move new)
+            changed.push(k)
+        }
+        all.tick(previous, poses)
+        some.tick_changed(previous, poses, changed)
+        for t in [0.25f32, 0.75f32, 1.0f32] {
+            let written = all.blend(t)
+            assert some.blend(t) == written
+            assert some.blend(t) == 0u64
+            for k in 0u64..4u64 {
+                assert all.rows[k].translation == some.rows[k].translation
+                assert all.rows[k].rotation == some.rows[k].rotation
+                assert all.rows[k].opacity == some.rows[k].opacity
+                assert all.rows[k].visible == some.rows[k].visible
+            }
+        }
+    }
+}

@@ -1,0 +1,482 @@
+/// The actors of a scene as the lists of a picture take them: one for each entity with a look, its
+/// parts with all that they take over from those above them, and the paint of every piece.
+///
+/// `SceneCast` keeps what each piece is painted from. When a script lays something over the slots of
+/// an actor, that actor alone is painted again. The poses of skeletons, blend shapes, hair and cloth
+/// are made elsewhere, and so are the actors of streamed cells.
+namespace pe_render
+
+/// The tag of the first actor. Lower ones belong to the ground and what grows on it.
+priv const ACTOR_TAGS: u32 = 2000u32
+
+/// What a part says beyond the fields of `world.VisualSpec`.
+pub struct PartMore {
+    pub shadow_only: bool = false
+    /// Metres to add to the distance by which its see-through pieces are sorted
+    pub sort_offset: f32 = 0.0f32
+    /// Whether the player holds it, and whether it casts a shadow all the same
+    pub held: bool = false
+    pub held_shadow: bool = false
+    pub sections: u32 = std.u32.MAX
+    /// Of a model that can break: whether this is it whole or broken. The parts below follow it.
+    pub broken: Option<bool> = .None
+    /// The materials of single slots: `*` for every piece, the number of a piece, or the name that its
+    /// material has in the file
+    pub materials: Vec<(str, str)> = Vec.new<(str, str)>()
+    /// The camera in the game whose picture it shows
+    pub screen: Option<str> = .None
+}
+
+/// The same without what stands for something else.
+@derive(Copy)
+priv struct PartSays {
+    shadow_only: bool = false
+    sort_offset: f32 = 0.0f32
+    held: bool = false
+    held_shadow: bool = false
+    sections: u32 = std.u32.MAX
+    broken: Option<bool> = .None
+}
+
+priv fn PartMore.says(m: PartMore) -> PartSays {
+    PartSays { shadow_only: m.shadow_only, sort_offset: m.sort_offset, held: m.held, held_shadow: m.held_shadow, sections: m.sections, broken: m.broken }
+}
+
+/// What a scene says beyond the fields of `world.Project`.
+pub struct SceneMore {
+    parts: Vec<PartMore>
+    at: std.Map<str, u32>
+    drivers: std.Map<str, bool>
+}
+
+pub fn SceneMore.none() -> SceneMore { SceneMore { parts: [], at: std.Map.new<str, u32>(), drivers: std.Map.new<str, bool>() } }
+
+/// `path` is `Visual` or, for parts, `Visual.parts.0.parts.2`.
+pub fn SceneMore.say(mut m: SceneMore, entity: str, path: str, move more: PartMore) {
+    m.at.insert("${entity} ${path}", m.parts.len().to_u32())
+    m.parts.push(move more)
+}
+
+/// The entity has a `Driver`, which moves it.
+pub fn SceneMore.drive(mut m: SceneMore, entity: str) { m.drivers.insert(entity.clone(), true) }
+
+priv fn SceneMore.find(m: SceneMore, entity: str, path: str) -> Option<u32> {
+    if m.parts.is_empty() { return .None }
+    m.at.lookup("${entity} ${path}")
+}
+
+/// A material of the project as far as a paint needs it, and its program if it has one.
+@derive(Copy)
+pub struct KnownMaterial {
+    pub material: PieceMaterial
+    /// The rows that the table of these programs has for it. Its own actors may have others.
+    pub program: Option<ProgramRow> = .None
+}
+
+/// The materials of a project by their ids.
+pub struct MaterialBook {
+    pub tables: PaintTables
+    surfaces: Vec<SurfaceLook>
+    surface_at: std.Map<str, u32>
+    known: Vec<KnownMaterial>
+    known_at: std.Map<str, u32>
+    screens: std.Map<str, u32>
+}
+
+pub fn MaterialBook.of(layers: [art.MaterialLayer]) -> MaterialBook {
+    let b = MaterialBook {
+        tables: PaintTables.new(), surfaces: [], surface_at: std.Map.new<str, u32>(), known: [], known_at: std.Map.new<str, u32>()
+        screens: std.Map.new<str, u32>()
+    }
+    for i in 0u64..layers.len() {
+        let l: view art.MaterialLayer = layers[i]
+        b.tables.take(l)
+        // The first of two with one id counts.
+        if b.surface_at.lookup(l.id) is .Some(_) { continue }
+        b.surface_at.insert(l.id.clone(), b.surfaces.len().to_u32())
+        b.surfaces.push(SurfaceLook.of(l.slot, l.flags, l.average))
+    }
+    b
+}
+
+/// Enters a material that the project writes itself, or changes it.
+pub fn MaterialBook.know(mut b: MaterialBook, id: str, k: KnownMaterial) {
+    if b.known_at.lookup(id) is .Some(at) { b.known[at.to_u64()] = k; return }
+    b.known_at.insert(id.clone(), b.known.len().to_u32())
+    b.known.push(k)
+}
+
+/// Enters a camera whose picture surfaces can show, by its number.
+pub fn MaterialBook.know_screen(mut b: MaterialBook, entity: str, number: u32) { b.screens.insert(entity.clone(), number) }
+
+pub fn MaterialBook.surface(b: MaterialBook, id: str) -> Option<SurfaceLook> {
+    match b.surface_at.lookup(id) { .Some(at) => .Some(b.surfaces[at.to_u64()]), .None => .None }
+}
+
+pub fn MaterialBook.material(b: MaterialBook, id: str) -> Option<KnownMaterial> {
+    match b.known_at.lookup(id) { .Some(at) => .Some(b.known[at.to_u64()]), .None => .None }
+}
+
+pub fn MaterialBook.screen(b: MaterialBook, entity: str) -> Option<u32> { b.screens.lookup(entity) }
+
+/// A model that actors can show, with what only a look at its triangles tells.
+pub struct ShownModel {
+    /// Its `source` is the file that it comes from, or the kind of shape.
+    pub model: art.Model
+    /// Where its textures are
+    pub slots: Vec<u32> = Vec.new<u32>()
+    /// The mean colour of the vertices of each piece, linear
+    pub means: Vec<pe_math.Vec3>
+}
+
+/// What a piece is painted with.
+@derive(Copy)
+priv struct PieceFrom {
+    /// `None` leaves it to the piece itself and to its part.
+    known: Option<KnownMaterial> = .None
+}
+
+/// What is known of a part beyond what the lists take.
+pub struct ShownPart {
+    pub path: str
+    /// Whether it takes part in bounced light
+    pub gi: bool
+    /// Whether it is the look itself and not one of its parts
+    pub primary: bool
+    /// The clip of its model that it plays, how fast, and whether that starts over
+    pub clip: Option<u64>
+    pub speed: f32
+    pub looping: bool
+    pub finish: PartFinish
+    from: Vec<PieceFrom>
+    /// What bounced light takes from each of its paints
+    pub gives: Vec<PieceGives>
+}
+
+/// What is known of an actor beyond what the lists take, at the same place as that.
+pub struct ShownActor {
+    pub id: str
+    /// Its number among the entities
+    pub entity: u32
+    /// Whether anything can move it while the game runs. One with a body that stands still has a pose
+    /// but stays where it is.
+    pub movable: bool
+    /// Whether a part of it shows the pieces of a broken model
+    pub breaks: bool
+    pub parts: Vec<ShownPart>
+}
+
+pub struct SceneCast {
+    /// For `InstanceLists`, which takes them out of here
+    pub actors: Vec<SceneActor>
+    pub shown: Vec<ShownActor>
+    /// The ids of all that move an actor, sorted. The row of each in the table of states has the same place.
+    pub controllers: Vec<str>
+    pub slabs: SlabRows
+    /// How many rows the table of posed pieces has.
+    pub posed: u32
+}
+
+/// Where an actor stands and what moves it.
+struct ActorAnchor {
+    controller: Option<u32>
+    relative: pe_math.Mat4
+    fallback: pe_math.Mat4
+}
+
+priv fn placing(t: [f32; 3], q: [f32; 4], s: [f32; 3]) -> pe_math.Mat4 {
+    pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.from_array(s), pe_math.Quat.from_xyzw(q[0u64], q[1u64], q[2u64], q[3u64]).normalize(), pe_math.Vec3.from_array(t)
+    )
+}
+
+priv fn finite_place(m: pe_math.Mat4) -> bool {
+    m.x_axis.is_finite() && m.y_axis.is_finite() && m.z_axis.is_finite() && m.w_axis.is_finite()
+}
+
+/// Whether a look or a part of it is a model that can break.
+priv fn SceneMore.breaks(m: SceneMore, entity: str, v: world.VisualSpec, path: str) -> bool {
+    if m.parts.is_empty() { return false }
+    if m.find(entity, path) is .Some(at) { if m.parts[at.to_u64()].broken == .Some(true) { return true } }
+    for i in 0u64..v.parts.len() { if m.breaks(entity, v.parts[i], "${path}.parts.${i}") { return true } }
+    false
+}
+
+/// The way from one entity up to its root.
+struct Upward {
+    ids: std.Map<str, u32>
+    /// The walk that last came by an entity, to find a loop
+    seen: Vec<u32>
+    turn: u32
+    ground: world.Terrain
+}
+
+fn Upward.of(p: world.Project) -> Upward {
+    let u = Upward { ids: std.Map.new<str, u32>(), seen: Vec.filled<u32>(p.scene.entities.len(), 0u32), turn: 0u32, ground: p.game.terrain_or_default() }
+    for i in 0u64..p.scene.entities.len() { u.ids.insert(p.scene.entities[i].id.clone(), i.to_u32()) }
+    u
+}
+
+fn Upward.anchor(mut u: Upward, p: world.Project, more: SceneMore, entity: u64) -> Result<ActorAnchor, str> {
+    let relative = pe_math.Mat4.identity()
+    let controller: Option<u32> = .None
+    let above = Vec.new<pe_math.Mat4>()
+    u.turn += 1u32
+    u.seen[entity] = u.turn
+    let at = entity
+    while true {
+        let e: view world.Entity = p.scene.entities[at]
+        if controller is .None {
+            let breaks = match e.visual { .Some(v) => more.breaks(e.id, v, "Visual"), .None => false }
+            if more.drivers.lookup(e.id) is .Some(_) || !(e.body is .None) || breaks { controller = .Some(at.to_u32()) }
+        }
+        let t = e.transform
+        let pos = t.translation
+        if e.parent is .None { pos[1u64] += u.ground.height(pos[0u64], pos[2u64]) }
+        let local = placing(pos, t.rotation, t.scale)
+        above.push(local)
+        let .Some(parent) = e.parent else { break }
+        let .Some(next) = u.ids.lookup(parent) else { return .Err("missing visual parent") }
+        if u.seen[next.to_u64()] == u.turn { return .Err("visual parent cycle detected at ${parent}") }
+        u.seen[next.to_u64()] = u.turn
+        if controller is .None { relative = local.mul_mat4(relative) }
+        at = next.to_u64()
+    }
+    let k = above.len() - 1u64
+    let fallback = above[k]
+    while k > 0u64 {
+        k -= 1u64
+        fallback = fallback.mul_mat4(above[k])
+    }
+    if !finite_place(fallback) || !finite_place(relative) { return .Err("nonfinite model parent") }
+    .Ok(ActorAnchor { controller, relative, fallback })
+}
+
+/// Whether anything from an entity up to its root moves it. Without a loop, which `anchor` refuses.
+fn Upward.movable(u: Upward, p: world.Project, more: SceneMore, entity: u64) -> bool {
+    let at = entity
+    while true {
+        let e: view world.Entity = p.scene.entities[at]
+        if more.drivers.lookup(e.id) is .Some(_) { return true }
+        if e.body is .Some(b) { if b.kind != .Static { return true } }
+        let .Some(parent) = e.parent else { return false }
+        let .Some(next) = u.ids.lookup(parent) else { return false }
+        at = next.to_u64()
+    }
+    false
+}
+
+/// What a part takes over from those that it belongs to.
+@derive(Copy)
+priv struct PartFrom {
+    place: pe_math.Mat4 = pe_math.Mat4.identity()
+    alpha: f32 = 1.0f32
+    casts: bool = true
+    shadow_only: bool = false
+    decals: bool = true
+    sort_offset: f32 = 0.0f32
+    gi: bool = true
+    held: bool = false
+    held_shadow: bool = false
+    broken: Option<bool> = .None
+}
+
+/// What a piece is painted from: the material that the part names for its slot, or the one of the whole
+/// part, or the one that the piece itself asks for. What a part names has to exist.
+priv fn MaterialBook.piece_from(b: MaterialBook, v: world.VisualSpec, more: SceneMore, own: Option<u32>, i: u64, piece: art.Piece) -> Result<PieceFrom, str> {
+    let id: Option<str> = .None
+    if own is .Some(at) {
+        let m: view PartMore = more.parts[at.to_u64()]
+        let number = "${i}"
+        for turn in 0u64..3u64 {
+            for k in 0u64..m.materials.len() {
+                let fits = match turn {
+                    0u64 => m.materials[k].0 == "*"
+                    1u64 => m.materials[k].0 == number
+                    _ => (match piece.material_name { .Some(n) => m.materials[k].0 == n, .None => false })
+                }
+                if fits { id = .Some(m.materials[k].1.clone()) }
+            }
+        }
+    }
+    let (for_slot, strict) = (!(id is .None), !(id is .None) || !(v.material is .None))
+    if id is .None { id = v.material.clone() }
+    if id is .None { id = piece.material.material_ref.clone() }
+    let .Some(name) = id else { return .Ok(PieceFrom {}) }
+    if b.material(name) is .Some(k) {
+        let known = k
+        known.material.for_slot = for_slot
+        return .Ok(PieceFrom { known: .Some(known) })
+    }
+    if b.surface(name) is .Some(s) {
+        // For the whole part this is in its finish already.
+        if !for_slot { return .Ok(PieceFrom {}) }
+        return .Ok(PieceFrom { known: .Some(KnownMaterial { material: PieceMaterial { surface: .Some(s), for_slot: true } }) })
+    }
+    if strict { .Err("model surface missing") } else { .Ok(PieceFrom {}) }
+}
+
+/// How many levels of a model wear something of their own: one, or the finest, each coarser one and the
+/// one that is always there.
+priv fn paint_levels(m: art.Model) -> u64 {
+    let most = 0u64
+    for i in 0u64..m.pieces.len() { most = std.num.max(most, m.pieces[i].level_materials.len()) }
+    most + 1u64
+}
+
+/// The paints of a part in the order that `ActorPart.paints` has. `over` is what a script laid over the
+/// slots of its actor.
+pub fn ShownPart.painted(mut part: ShownPart, m: ShownModel, over: WornSlots, book: MaterialBook, mut slabs: SlabRows) -> Vec<PiecePaint> {
+    let (levels, count) = (paint_levels(m.model), m.model.pieces.len())
+    let paints = Vec.with_capacity<PiecePaint>(levels * count)
+    part.gives.clear()
+    for step in 0u64..levels {
+        let level: art.Level = if step + 1u64 == levels { .Base } else { .Fine { step } }
+        for i in 0u64..count {
+            let piece: view art.Piece = m.model.pieces[i]
+            let ask = PaintAsk { part: part.finish, over: over.at(i, piece.material_name), vertex_mean: m.means[i], strands: piece.tress == .Some(.Strands) }
+            if part.finish.imported { ask.slots.append_copy(m.slots) }
+            if part.from[i].known is .Some(k) {
+                ask.material = .Some(k.material)
+                ask.program = k.program
+            }
+            let (paint, gives) = paint_piece(ask, piece.finish(level), piece.material, book.tables, mut slabs)
+            paints.push(paint)
+            part.gives.push(gives)
+        }
+    }
+    paints
+}
+
+/// Whether anything but its actor can move a piece.
+fn piece_poses(p: art.Piece) -> bool { !(p.node is .None) || !(p.skin is .None) || !(p.morph is .None) }
+
+/// All actors of a scene. `which` finds the model that a part shows, which has to be there for each
+/// that is no `group`.
+pub fn SceneCast.of(p: world.Project, more: SceneMore, models: [ShownModel], book: MaterialBook, which: |world.VisualSpec| -> Option<u32>) -> Result<SceneCast, str> {
+    let up = Upward.of(p)
+    let c = SceneCast { actors: [], shown: [], controllers: [], slabs: SlabRows.new(), posed: 0u32 }
+    let moved_by: Vec<Option<u32>> = []
+    for i in 0u64..p.scene.entities.len() {
+        let e: view world.Entity = p.scene.entities[i]
+        let .Some(v) = e.visual else { continue }
+        let anchor = up.anchor(p, more, i)?
+        let direct = anchor.controller == .Some(i.to_u32())
+        let actor = SceneActor {
+            tag: ACTOR_TAGS + i.to_u32(), parts: [], relative: anchor.relative, fallback: anchor.fallback, visible: v.visible, direct
+        }
+        let shown = ShownActor {
+            id: e.id.clone(), entity: i.to_u32(), movable: !(anchor.controller is .None) && up.movable(p, more, i), breaks: more.breaks(e.id, v, "Visual")
+            parts: []
+        }
+        c.attach(v, more, models, book, which, PartFrom {}, "Visual", mut actor, mut shown)?
+        let rows = 0u32
+        let poses = false
+        for k in 0u64..actor.parts.len() {
+            let m: view art.Model = models[actor.parts[k].model.to_u64()].model
+            rows += m.pieces.len().to_u32()
+            for n in 0u64..m.pieces.len() { if piece_poses(m.pieces[n]) { poses = true } }
+        }
+        if poses {
+            actor.posed = .Some(c.posed)
+            c.posed += rows
+        }
+        moved_by.push(anchor.controller)
+        c.actors.push(move actor)
+        c.shown.push(move shown)
+    }
+    c.name_controllers(p, moved_by)
+    .Ok(move c)
+}
+
+/// Gives each of those that move an actor a row.
+priv fn SceneCast.name_controllers(mut c: SceneCast, p: world.Project, moved_by: [Option<u32>]) {
+    let wanted = Vec.filled<bool>(p.scene.entities.len(), false)
+    for by in moved_by { if by is .Some(e) { wanted[e.to_u64()] = true } }
+    let order: Vec<u32> = []
+    for i in 0u64..wanted.len() { if wanted[i] { order.push(i.to_u32()) } }
+    let names: Vec<str> = [e.id.clone() for e in p.scene.entities]
+    order.sort_by({ a: u32, b: u32 => names[a.to_u64()].cmp(names[b.to_u64()]) })
+    let row = Vec.filled<u32>(wanted.len(), 0u32)
+    for k in 0u64..order.len() {
+        row[order[k].to_u64()] = k.to_u32()
+        c.controllers.push(names[order[k].to_u64()].clone())
+    }
+    for i in 0u64..c.actors.len() {
+        if moved_by[i] is .Some(e) { c.actors[i].state = .Some(row[e.to_u64()]) }
+    }
+}
+
+priv fn SceneCast.attach(mut c: SceneCast, v: world.VisualSpec, more: SceneMore, models: [ShownModel], book: MaterialBook, which: |world.VisualSpec| -> Option<u32>, from: PartFrom, path: str, mut actor: SceneActor, mut shown: ShownActor) -> Result<(), str> {
+    let primary = path == "Visual"
+    let own = more.find(shown.id, path)
+    let m = PartSays {}
+    if own is .Some(at) { m = more.parts[at.to_u64()].says() }
+    let here = PartFrom {
+        place: from.place.mul_mat4(placing(v.translation, v.rotation, v.scale))
+        alpha: if primary || v.visible { from.alpha * v.opacity } else { 0.0f32 }
+        casts: from.casts && v.casts_shadow
+        shadow_only: from.shadow_only || m.shadow_only
+        decals: from.decals && v.receives_decals
+        sort_offset: from.sort_offset + m.sort_offset
+        held: from.held || m.held
+        held_shadow: from.held_shadow || m.held_shadow
+        broken: if m.broken is .None { from.broken } else { m.broken }
+    }
+    here.gi = from.gi && v.gi && !here.shadow_only
+    if v.kind != "group" {
+        let .Some(number) = which(v) else { return .Err("missing visual slot") }
+        if number.to_u64() >= models.len() { return .Err("invalid visual slot") }
+        let model: view ShownModel = models[number.to_u64()]
+        let source = match v.asset { .Some(a) => model.model.source == a, .None => model.model.source == v.kind }
+        if !source { return .Err("visual slot identity mismatch") }
+        let place = here.place.mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.from_array(v.size))).mul_mat4(model.model.correction ?? pe_math.Mat4.identity())
+        if !finite_place(place) { return .Err("nonfinite model placement") }
+        let surface: Option<SurfaceLook> = .None
+        if v.material is .Some(id) {
+            if book.material(id) is .None {
+                surface = book.surface(id)
+                if surface is .None { return .Err("model surface missing") }
+            }
+        }
+        let worn = Vec.with_capacity<PieceFrom>(model.model.pieces.len())
+        for i in 0u64..model.model.pieces.len() { worn.push(book.piece_from(v, more, own, i, model.model.pieces[i])?) }
+        let clip: Option<u64> = .None
+        if v.clip is .Some(name) {
+            clip = model.model.rig.clip(name)
+            if clip is .None { return .Err("missing visual clip") }
+        }
+        let screen: Option<u32> = .None
+        if own is .Some(at) {
+            if more.parts[at.to_u64()].screen is .Some(id) {
+                screen = book.screen(id)
+                if screen is .None { return .Err("missing renderTarget ${id}") }
+            }
+        }
+        let part = ShownPart {
+            path: path.clone(), gi: here.gi && !here.held, primary, clip, speed: v.speed, looping: v.looping
+            finish: PartFinish.of(v, here.alpha, surface, screen), from: move worn, gives: []
+        }
+        let paints = part.painted(model, WornSlots {}, book, mut c.slabs)
+        let piece = ActorPart.new(number, place, move paints)
+        piece.shown = here.alpha > 0.0f32
+        piece.casts = here.casts && (!here.held || here.held_shadow)
+        piece.shadow_only = here.shadow_only
+        piece.decals = here.decals
+        piece.sort_offset = here.sort_offset
+        piece.held = here.held
+        piece.sections = m.sections
+        piece.broken = here.broken
+        actor.parts.push(move piece)
+        shown.parts.push(move part)
+    }
+    for i in 0u64..v.parts.len() { c.attach(v.parts[i], more, models, book, which, here, "${path}.parts.${i}", mut actor, mut shown)? }
+    .Ok(())
+}
+
+/// Paints an actor again, with what a script now lays over its slots. One set of paints for each part.
+pub fn SceneCast.repaint(mut c: SceneCast, actor: u64, models: [ShownModel], numbers: [u32], over: WornSlots, book: MaterialBook) -> Vec<Vec<PiecePaint>> {
+    let all: Vec<Vec<PiecePaint>> = []
+    for k in 0u64..c.shown[actor].parts.len() { all.push(c.shown[actor].parts[k].painted(models[numbers[k].to_u64()], over, book, mut c.slabs)) }
+    all
+}
