@@ -3,9 +3,9 @@
 //!
 //! Authoring, GPU erosion, 3D SDF caves/arches/overhangs, gameplay constraints,
 //! and topographic inspection compile exclusively into `pe` (`author` feature).
-//! Shipped game runtimes render the cooked spatial mesh partitions through the
-//! standard clustered mesh / Visibility Buffer / collision pipeline with zero
-//! authoring code linked in.
+//! A shipped game draws the cooked partitions as ordinary models, collides with
+//! them as ordinary meshes and links no authoring code. The cook writes no
+//! clusters for them.
 
 pub mod author;
 pub mod cache;
