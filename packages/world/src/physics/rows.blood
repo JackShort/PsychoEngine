@@ -1,0 +1,152 @@
+/// Bodies by number, for a plugin that moves thousands of them in every tick. It asks for the number of
+/// each body once, then hands over all changes of a tick in one list.
+///
+/// The way by name (`Physics.apply`) stays beside it. Both make the same changes with the same code, so
+/// they give the same state.
+namespace world
+
+/// The number of a body. It stays the same as long as the body is in the world, whatever comes or goes
+/// beside it. A number is given again after its body has left, and `generation` then tells the two
+/// apart.
+///
+/// Numbers are no part of the state's text, which is that of the Rust version. A world that is read
+/// from such a text counts its bodies anew. So a plugin must not keep them in the bytes of its state,
+/// and asks for them again in `refresh`. Copies of a world in memory keep them.
+@derive(Copy, Eq, Show)
+pub struct BodyRef {
+    pub index: u32
+    pub generation: u32
+}
+
+/// Where the body of each number stands in `Physics.entries`.
+struct BodyIndices {
+    places: Vec<u32>
+    generations: Vec<u32>
+    free: Vec<u32>
+}
+
+priv const GONE: u32 = 4294967295u32
+
+fn BodyIndices.new() -> BodyIndices {
+    BodyIndices { places: Vec.new<u32>(), generations: Vec.new<u32>(), free: Vec.new<u32>() }
+}
+
+fn BodyIndices.copy(s: BodyIndices) -> BodyIndices {
+    let out = BodyIndices {
+        places: Vec.with_capacity<u32>(s.places.len())
+        generations: Vec.with_capacity<u32>(s.places.len())
+        free: Vec.with_capacity<u32>(s.free.len())
+    }
+    for i in 0u64..s.places.len() {
+        out.places.push(s.places[i])
+        out.generations.push(s.generations[i])
+    }
+    for i in 0u64..s.free.len() { out.free.push(s.free[i]) }
+    out
+}
+
+/// A number for the body at `place`: the one that became free last, or a new one.
+fn BodyIndices.take(mut s: BodyIndices, place: u64) -> u32 {
+    let n = s.free.len()
+    if n > 0u64 {
+        let again = s.free[n - 1u64]
+        s.free.truncate(n - 1u64)
+        s.places[again.to_u64()] = place.to_u32()
+        return again
+    }
+    let index = s.places.len().to_u32()
+    s.places.push(place.to_u32())
+    s.generations.push(0u32)
+    index
+}
+
+/// The body of this number has left.
+fn BodyIndices.release(mut s: BodyIndices, index: u32) {
+    let i = index.to_u64()
+    s.places[i] = GONE
+    s.generations[i] += 1u32
+    s.free.push(index)
+}
+
+@inline
+fn BodyIndices.moved(mut s: BodyIndices, index: u32, place: u64) {
+    s.places[index.to_u64()] = place.to_u32()
+}
+
+@inline
+fn BodyIndices.place_of(s: BodyIndices, body: BodyRef) -> Option<u64> {
+    let i = body.index.to_u64()
+    if i >= s.places.len() || s.generations[i] != body.generation || s.places[i] == GONE { return .None }
+    .Some(s.places[i].to_u64())
+}
+
+/// The number of a body, found by its name.
+pub fn Physics.body_ref(w: Physics, id: str) -> Option<BodyRef> {
+    let (found, place) = w.find_body(id)
+    if !found { return .None }
+    let index = w.entries[place].index
+    .Some(BodyRef { index: index, generation: w.indices.generations[index.to_u64()] })
+}
+
+/// How many numbers were ever given. All bodies in the order of their numbers are `ref_at` of 0 up to
+/// this.
+pub fn Physics.ref_count(w: Physics) -> u64 { w.indices.places.len() }
+
+/// None if no body has the number `index` now.
+pub fn Physics.ref_at(w: Physics, index: u64) -> Option<BodyRef> {
+    if index >= w.indices.places.len() || w.indices.places[index] == GONE { return .None }
+    .Some(BodyRef { index: index.to_u32(), generation: w.indices.generations[index] })
+}
+
+/// A body with its pose, to be read where it stands. Nothing is copied.
+pub fn Physics.body_at(w: Physics, body: BodyRef) -> Option<view BodyEntry> {
+    let .Some(place) = w.indices.place_of(body) else { return .None }
+    w.entries.get_view(place)
+}
+
+/// One change of one body.
+@derive(Copy, Eq, Show)
+pub struct BodyRow {
+    pub body: BodyRef
+    pub change: BodyChange
+    /// The velocity in m/s, the spin in rad/s, the impulse in N s or N m s, or the place in metres.
+    pub vector: [f32; 3]
+    /// Where the body faces. It counts for a target only.
+    pub rotation: [f32; 4]
+}
+
+priv fn row_of(body: BodyRef, change: BodyChange, v: [f32; 3]) -> BodyRow {
+    BodyRow { body: body, change: change, vector: v, rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+}
+
+pub fn BodyRow.velocity(body: BodyRef, v: [f32; 3]) -> BodyRow { row_of(body, .Velocity, v) }
+pub fn BodyRow.spin(body: BodyRef, v: [f32; 3]) -> BodyRow { row_of(body, .Spin, v) }
+pub fn BodyRow.impulse(body: BodyRef, v: [f32; 3]) -> BodyRow { row_of(body, .Impulse, v) }
+pub fn BodyRow.angular_impulse(body: BodyRef, v: [f32; 3]) -> BodyRow { row_of(body, .AngularImpulse, v) }
+
+/// Where a led body has to be after the tick.
+pub fn BodyRow.target(body: BodyRef, place: [f32; 3], rotation: [f32; 4]) -> BodyRow {
+    BodyRow { body: body, change: .Target, vector: place, rotation: rotation }
+}
+
+/// Makes all changes in the order of the list, as `apply` would one after the other. If one of them is
+/// refused, none is made, and the error names its row.
+pub fn Physics.apply_rows(mut w: Physics, rows: [BodyRow]) -> Result<(), str> {
+    // No row alters what the check of a later one looks at, so all can be checked first
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let .Some(place) = w.indices.place_of(r.body) else {
+            return .Err("Row ${i}: there is no body ${r.body.index} of generation ${r.body.generation}")
+        }
+        if w.entries[place].check_change(r.change, r.vector, r.rotation) is .Err(why) {
+            return .Err("Row ${i}, ${w.entries[place].id}: ${why}")
+        }
+    }
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        if w.indices.place_of(r.body) is .Some(place) {
+            w.entries[place].make_change(r.change, r.vector, r.rotation)
+        }
+    }
+    .Ok(())
+}
