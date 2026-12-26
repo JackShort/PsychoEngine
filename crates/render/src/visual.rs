@@ -333,7 +333,7 @@ struct Volume {
     /// pane, see `find_panes`.
     panes: Option<art::visual::pane::Panes>,
     /// Of glass, what hangs together. A piece of several draws them from back to
-    /// front by triangles of their own, which `first` counts from the model's.
+    /// front. `first` counts as that of a piece does.
     bodies: Vec<art::visual::bodies::Body>,
 }
 /// A piece's blend entry holds the depth of its glass up to one quarter. A thin
@@ -443,8 +443,8 @@ impl Volume {
         volume.include_alpha(stream, [p.first, p.count]);
         volume
     }
-    /// Look at a piece that the level draws as glass. Returns the triangles of
-    /// one with several bodies in their order.
+    /// Look at a piece that the level draws as glass. Returns its triangles in
+    /// the order of its bodies if they lie in another.
     fn find_panes(&mut self, p: &Piece, shading: world::shading::Shading, stream: &Stream) -> Vec<u32> {
         if shading.transmission() <= 0. || !self.bodies.is_empty() {
             return vec![];
@@ -455,13 +455,12 @@ impl Volume {
         }
         let Some((bodies, order)) = art::visual::bodies::split(&stream.vertices, indices) else { return vec![] };
         self.bodies = bodies;
-        if let [whole] = &mut self.bodies[..] {
-            whole.first = p.first;
-            return vec![];
+        if order.is_empty() {
+            self.bodies.iter_mut().for_each(|b| b.first += p.first);
         }
         order
     }
-    /// The same, and give several bodies their triangles behind all others.
+    /// The same, and put such triangles behind all others.
     fn split_glass(&mut self, p: &Piece, shading: world::shading::Shading, stream: &mut Stream) {
         let order = self.find_panes(p, shading, stream);
         if !order.is_empty() {

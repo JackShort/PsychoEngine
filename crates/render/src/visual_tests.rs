@@ -404,6 +404,24 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
     planner.place_page(&manifest.visuals, pages[0], &pane, 300);
     let found = planner.models[slots[0]].volume[0].panes.as_ref().unwrap().at(&Mat4::IDENTITY).unwrap();
     assert!(found.axis == 2 && (found.depth - 0.02).abs() < 1e-4, "{found:?}");
+    // Two of them in one piece draw by themselves if each lies in one run, as
+    // the cook leaves them. From where they lie, a page can't bring them there.
+    for v in pane.vertices.clone() {
+        pane.vertices.push(ModelVertex { pos: [v.pos[0], v.pos[1], v.pos[2] - 1.], ..v });
+    }
+    pane.indices.extend(pane.indices.clone().iter().map(|i| 24 + i));
+    let shading = manifest.visuals.models[slots[0]].pieces[0].material.shading;
+    let model = &mut manifest.visuals.models[slots[0]];
+    model.pieces[0] = Piece::measure(&pane, 0).unwrap();
+    model.pieces[0].material.shading = shading;
+    let mut bodies = |pane: &Stream| {
+        let mut planner = Planner::new(&shell, &manifest, &mut stream).unwrap();
+        planner.place_page(&manifest.visuals, pages[0], pane, 300);
+        planner.models[slots[0]].volume[0].bodies.iter().map(|b| (b.first, b.count)).collect::<Vec<_>>()
+    };
+    assert_eq!(bodies(&pane), [(0, 36), (36, 36)]);
+    pane.indices.rotate_left(18);
+    assert_eq!(bodies(&pane), []);
 
     // The renderer hears of no cut, and every camera glides on in the tick that moves the origin.
     drop(region);

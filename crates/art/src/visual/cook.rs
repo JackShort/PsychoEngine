@@ -161,6 +161,9 @@ impl Cook<'_> {
         self.base.keys.append(&mut data.stream.keys);
         self.base.packed.append(&mut data.stream.packed);
         if own {
+            for p in data.model.pieces.iter().filter(|p| p.material.shading.is_some_and(|s| s.transmission() > 0.)) {
+                bodies::arrange(&data.stream.vertices, &mut data.stream.indices[p.first as usize..][..p.count as usize]);
+            }
             let page = FIRST_DETAIL + self.details.len() as u32;
             data.model.page = Some(page);
             self.cell_pages.insert(page);

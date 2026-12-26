@@ -262,11 +262,13 @@ Most of the frame with the full-screen pane is the shading of the glass itself, 
 
 Glass draws from back to front. The panes of a lantern, or all windows of a house, are often one piece, so the player splits the mesh of a glass piece into its bodies when the level loads (`crates/art/src/visual/bodies.rs`). A body is what hangs together by shared points, along with anything inside its bounds, such as the inner wall of a bottle. The bodies are sorted by their middles, among each other and with all other glass. A body that draws both of its sides draws the faces that look away from the eye first and the others over them. In a small lantern whose four panes are one piece, the light of the glass was 1 to 8 percent off before, and is now within 0.2 percent of a lantern with four pieces.
 
+For a model with a page of its own in a cell of a [streamed world](streaming.md), the cook puts the triangles of each body in one run (`bodies::arrange`). Such a page comes and goes, and has no room for a second list of them.
+
 These draw in the order of the mesh:
 
 * a piece of more than 32 bodies or 20,000 triangles
 * a piece whose bodies are less than about 24 pixels wide, since each body is a draw of its own
-* a piece of several bodies in a cell of a [streamed world](streaming.md), or with a custom material, a skin, a morph or a loaded detail page
+* a piece of several bodies with a custom material, a skin, a morph or a loaded detail page
 
 ### Limits
 

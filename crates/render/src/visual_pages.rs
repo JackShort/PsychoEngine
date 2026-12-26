@@ -115,7 +115,8 @@ impl Planner {
             }
             match part {
                 Part::Own if gpu.loaded.is_none() => {
-                    // A page has no room for the triangles of single bodies.
+                    // The cook puts the bodies in order. A page made before
+                    // that has no room for it, and draws them as one.
                     if !volume.find_panes(piece, piece.material.shading.unwrap_or_default(), stream).is_empty() {
                         volume.bodies.clear();
                     }

@@ -10,7 +10,8 @@ const MOST: usize = 32;
 /// Triangles a mesh may have before it is left whole unseen.
 const TRIANGLES: usize = 20_000;
 
-/// One body of a piece, and its triangles in the list that [`split`] returns.
+/// One body of a piece, and its triangles in the list that [`split`] returns,
+/// or in that of the mesh if it returns none.
 #[derive(Clone, Debug)]
 pub struct Body {
     pub middle: Vec3,
@@ -20,9 +21,10 @@ pub struct Body {
     pub panes: Option<Panes>,
 }
 
-/// The bodies of a mesh, and its triangles in their order. Points at the same
-/// place join triangles, and what lies within the bounds of a body belongs to
-/// it, as the inside of a bottle does. `None` for more bodies than can draw by
+/// The bodies of a mesh, and its triangles in their order. That list is empty
+/// if each body already lies in one run of the mesh. Points at the same place
+/// join triangles, and what lies within the bounds of a body belongs to it, as
+/// the inside of a bottle does. `None` for more bodies than can draw by
 /// themselves.
 pub fn split(vertices: &[ModelVertex], indices: &[u32]) -> Option<(Vec<Body>, Vec<u32>)> {
     fn root(up: &mut [u32], mut i: u32) -> u32 {
@@ -51,7 +53,7 @@ pub fn split(vertices: &[ModelVertex], indices: &[u32]) -> Option<(Vec<Body>, Ve
     for (i, triangle) in corners.chunks_exact(3).enumerate() {
         let (bounds, list) = found.entry(root(&mut up, i as u32)).or_insert((Bounds::EMPTY, vec![]));
         *bounds = bounds.union(Bounds::of(triangle));
-        list.extend(&indices[i * 3..][..3]);
+        list.push(i as u32);
         if found.len() > MOST * 2 {
             return None;
         }
@@ -71,19 +73,37 @@ pub fn split(vertices: &[ModelVertex], indices: &[u32]) -> Option<(Vec<Body>, Ve
     if whole.len() > MOST {
         return None;
     }
-    let mut order = Vec::with_capacity(indices.len());
-    let bodies = whole.into_iter().map(|(bounds, list)| {
+    // Triangles are listed once each, so a run is as long as it reaches.
+    let run = |list: &[u32]| Some((*list.iter().min()?, *list.iter().max()? + 1));
+    let placed = whole.iter().all(|(_, list)| run(list).is_some_and(|(from, to)| (to - from) as usize == list.len()));
+    let mut order = Vec::with_capacity(if placed { 0 } else { indices.len() });
+    let bodies = whole.into_iter().map(|(bounds, mut list)| {
+        if placed {
+            list.sort_unstable();
+        }
+        let own: Vec<u32> = list.iter().flat_map(|&t| &indices[t as usize * 3..][..3]).copied().collect();
         let body = Body {
             middle: (bounds.lo + bounds.hi) * 0.5,
-            first: order.len() as u32,
-            count: list.len() as u32,
-            depth: Depth::measure(vertices, &list),
-            panes: Panes::find(vertices, &list),
+            first: if placed { list[0] * 3 } else { order.len() as u32 },
+            count: own.len() as u32,
+            depth: Depth::measure(vertices, &own),
+            panes: Panes::find(vertices, &own),
         };
-        order.extend(list);
+        if !placed {
+            order.extend(own);
+        }
         body
     });
     Some((bodies.collect(), order))
+}
+/// Put the triangles of each body into one run, where a piece of glass has
+/// several. A page that comes and goes has no room for another list of them.
+pub fn arrange(vertices: &[ModelVertex], indices: &mut [u32]) {
+    if let Some((_, order)) = split(vertices, indices)
+        && !order.is_empty()
+    {
+        indices.copy_from_slice(&order);
+    }
 }
 
 #[cfg(test)]
@@ -126,14 +146,26 @@ mod tests {
             let pane = body.panes.as_ref().unwrap().at(&Mat4::IDENTITY).unwrap();
             assert!((pane.depth - 0.003).abs() < 1e-5 && panes.iter().any(|p| p.0.distance(body.middle) < 1e-5));
         }
-        let (mut a, mut b) = (order, indices);
+        let (mut a, mut b) = (order.clone(), indices.clone());
         a.sort_unstable();
         b.sort_unstable();
         assert_eq!(a, b);
+        // In that order nothing has to move, whichever body comes first.
+        arrange(&vertices, &mut indices);
+        assert_eq!(indices, order);
+        indices.rotate_left(72);
+        let (placed, none) = split(&vertices, &indices).unwrap();
+        assert!(none.is_empty() && placed.len() == 4);
+        for body in &placed {
+            let own = &indices[body.first as usize..][..body.count as usize];
+            assert!(own.len() == 36 && own.iter().all(|&i| i / 24 == own[0] / 24), "{own:?}");
+            let corner = Vec3::from_array(vertices[own[0] as usize].pos);
+            assert!(corner.distance(body.middle) < 0.15);
+        }
 
         let (vertices, indices) = mesh(&[(Vec3::ZERO, Vec3::splat(0.096)), (Vec3::ZERO, Vec3::splat(0.1))]);
         let (bodies, order) = split(&vertices, &indices).unwrap();
-        assert!(bodies.len() == 1 && order.len() == indices.len());
+        assert!(bodies.len() == 1 && order.is_empty() && (bodies[0].first, bodies[0].count) == (0, 72));
 
         let row: Vec<_> = (0..40).map(|k| (Vec3::X * k as f32, wide)).collect();
         let (vertices, indices) = mesh(&row);
