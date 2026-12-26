@@ -76,6 +76,16 @@ test "a queued build outlives the service that took it" {
     }
 }
 
+const MADE_BUILD: str = "0123456789abcdef0123"
+
+/// Puts a build into the project for a worker to copy, and returns what the worker says of it.
+priv fn write_made_build(root: str) -> str needs { std.sys.Fs } {
+    let manifest = "{\"build\":\"${MADE_BUILD}\"}"
+    let _ = try std.sys.Fs.make_dir_all("${root}/.engine/made")
+    let _ = try std.sys.Fs.write("${root}/.engine/made/manifest.json", std.bytes.of_str(manifest))
+    "{\"result\":{\"build\":\"${MADE_BUILD}\",\"manifestSha256\":\"${pe_codec.sha256_str(manifest)}\"}}"
+}
+
 /// Writes the program that works on jobs for this test into the folder of the project, one for each
 /// system. It is called like the real one: `__job`, then the folder of the job.
 priv fn write_worker(root: str, posix: str, windows: str) -> JobWorker needs { std.sys.Env, std.sys.Fs } {
@@ -108,10 +118,11 @@ test "a job runs to its end without another request" {
         let _ = try std.sys.Fs.remove_tree(root)
         assert (try std.sys.Fs.make_dir_all(root)).is_ok()
         assert engine.write_project_dir(root, engine.Project.blank("jobs", "Jobs")) is .Ok(_)
+        let said = write_made_build(root)
         let worker = write_worker(
             root,
-            "cp \"$2/input.json\" seen.json\necho '{\"result\":{\"build\":\"b1\"}}'\n",
-            "@echo off\r\ncopy /y \"%~f2\\input.json\" seen.json >nul\r\necho {\"result\":{\"build\":\"b1\"}}\r\n",
+            "cp \"$2/input.json\" seen.json\ncp -r .engine/made \"$2/out\"\necho '${said}'\n",
+            "@echo off\r\ncopy /y \"%~f2\\input.json\" seen.json >nul\r\nxcopy /e /i /q .engine\\made \"%~f2\\out\" >nul\r\necho ${said}\r\n",
         )
         let opts = options_for(root, .Some(move worker))
         let svc = engine.EngineService.local(root, engine.Project.blank("jobs", "Jobs"))
@@ -137,11 +148,14 @@ test "a job runs to its end without another request" {
         }
         let ask = "{\"session\":\"${session}\",\"job\":\"${id}\"}"
         let told = match svc.call("job.status", ask) { .Ok(t) => t, .Err(f) => f.message.clone() }
-        assert text_of_answer(told, "state") == "succeeded" && text_of_answer(told, "build") == "b1"
+        assert text_of_answer(told, "state") == "succeeded" && text_of_answer(told, "build") == MADE_BUILD
+        assert (std.sys.Fs.exists("${engine.build_place(root, MADE_BUILD)}/manifest.json") catch { _ => false })
+        assert !(std.sys.Fs.exists("${root}/.engine/work/${id}") catch { _ => true })
         assert svc.jobs.unsaved_jobs.is_empty()
         let seen = std.sys.Fs.read_text("${root}/seen.json") catch { _ => "" }
         assert text_of_answer(seen, "job") == id && text_of_answer(seen, "operation") == "build.create"
         assert text_of_answer(seen, "revision").len() > 0u64 && seen.contains("\"requestKey\":\"one\"")
+        assert engine.Project.from_json(text_of_answer(seen, "project")) is .Ok(_)
 
         jobs.end(mut svc)
         if db is .Some(d) { close_project_database(d, mut svc) }
@@ -164,10 +178,11 @@ test "two services on one project build a job once" {
         let _ = try std.sys.Fs.remove_tree(root)
         assert (try std.sys.Fs.make_dir_all(root)).is_ok()
         assert engine.write_project_dir(root, engine.Project.blank("jobs", "Jobs")) is .Ok(_)
+        let said = write_made_build(root)
         let opts = options_for(root, .Some(write_worker(
             root,
-            "echo x >> .engine/starts.txt\nsleep 1\necho '{\"result\":{\"build\":\"b1\"}}'\n",
-            "@echo off\r\necho x>>.engine\\starts.txt\r\nping -n 2 127.0.0.1 >nul\r\necho {\"result\":{\"build\":\"b1\"}}\r\n",
+            "echo x >> .engine/starts.txt\nsleep 1\ncp -r .engine/made \"$2/out\"\necho '${said}'\n",
+            "@echo off\r\necho x>>.engine\\starts.txt\r\nping -n 2 127.0.0.1 >nul\r\nxcopy /e /i /q .engine\\made \"%~f2\\out\" >nul\r\necho ${said}\r\n",
         )))
         let (first, first_db) = service_on(root, "a", 100u64)
         let first_jobs = ServiceJobs.new(mut first, opts)
