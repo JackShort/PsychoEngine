@@ -789,7 +789,8 @@ export function installStudio() {
         return
       }
       inspectorBox.classList.remove('hidden')
-      const sig = JSON.stringify(st.selection.map(s => [s.entity, s.tag, s.materialSlot, s.components?.Prop?.tint, s.components?.Prop?.roughness, s.components?.Prop?.metallic, s.components?.Light?.lumens]))
+      const sig = JSON.stringify(st.selection.map(s => [s.entity, s.tag, s.materialSlot, s.components?.Prop?.tint, s.components?.Prop?.roughness, s.components?.Prop?.metallic,
+        s.components?.Visual?.color, s.components?.Visual?.roughness, s.components?.Visual?.metallic, s.components?.Light?.lumens]))
       if (sig === lastSelectionSig) return
       lastSelectionSig = sig
       inspector.replaceChildren()
@@ -800,65 +801,65 @@ export function installStudio() {
       selHdr.textContent = `Selection (${st.selection.length})`
       selSec.appendChild(selHdr)
       const chips = document.createElement('div'); chips.className = 'chips'
-      for (const s of st.selection) {
+      const CHIPS = 12
+      for (const s of st.selection.slice(0, CHIPS)) {
         const c = document.createElement('span'); c.className = 'chip'
         c.textContent = (s.entity || ('#' + s.tag)) + (s.materialSlot != null ? ` · m${s.materialSlot}` : '')
         const x = document.createElement('button'); x.textContent = '×'
+        x.setAttribute('aria-label', `Leave out ${s.entity || '#' + s.tag}`)
         x.onclick = () => edit.selectItem(s, true)
         c.appendChild(x)
         chips.appendChild(c)
+      }
+      if (st.selection.length > CHIPS) {
+        const more = document.createElement('span'); more.className = 'chip'
+        more.textContent = `and ${st.selection.length - CHIPS} more`
+        chips.appendChild(more)
       }
       selSec.appendChild(chips)
       inspector.appendChild(selSec)
 
       const primary = st.selection[0]
-      const entityIds = st.selection.map(s => s.entity).filter(Boolean)
 
-      // Color / Material controls across all selected Prop entities
-      if (entityIds.length) {
-        const prop = primary.components?.Prop
+      // Color / Material controls across all selected objects that have a surface.
+      const surface = s => s.components?.Prop ? 'Prop' : s.components?.Visual && s.components.Visual.kind !== 'group' ? 'Visual' : null
+      const painted = st.selection.filter(s => s.entity && surface(s))
+      const paint = async (key, value, what, shown) => {
+        const ops = painted.map(s => ({
+          op: 'set', entity: s.entity, component: surface(s), field: key === 'tint' && surface(s) === 'Visual' ? 'color' : key, value,
+        }))
+        const res = await callBroker({ op: 'patch', ops, message: hands?.say(what, painted.map(s => s.entity), shown) })
+        if (res?.ok) notify(`${what[0].toUpperCase() + what.slice(1)} ${shown} → ${res.revision}`)
+      }
+      if (painted.length) {
+        const look = painted[0].components[surface(painted[0])]
         const matSec = document.createElement('div'); matSec.className = 'sec'
         const matHdr = document.createElement('div'); matHdr.className = 'hdr'
-        matHdr.textContent = entityIds.length > 1 ? `Material (${entityIds.length} items)` : 'Material / Tint'
+        matHdr.textContent = painted.length > 1 ? `Material (${painted.length} items)` : 'Material / Tint'
         matSec.appendChild(matHdr)
 
         const colorRow = document.createElement('div')
         colorRow.style.cssText = 'display:flex;gap:6px;align-items:center;margin-bottom:6px'
         const colorInp = document.createElement('input')
         colorInp.type = 'color'
-        colorInp.value = /^#[0-9a-f]{6}$/i.test(prop?.tint || '') ? prop.tint : '#cccccc'
+        colorInp.setAttribute('aria-label', 'Colour')
+        const color = look.tint ?? look.color
+        colorInp.value = /^#[0-9a-f]{6}$/i.test(color || '') ? color : '#cccccc'
         const hexInp = document.createElement('input')
         hexInp.type = 'text'; hexInp.value = colorInp.value
-        const applyTint = async hex => {
-          if (!/^#[0-9a-f]{6}$/i.test(hex)) return
-          const ops = st.selection.filter(s => s.entity).map(s => ({
-            op: 'set',
-            entity: s.entity,
-            component: 'Prop',
-            field: 'tint',
-            value: hex,
-          }))
-          const res = await callBroker({ op: 'patch', ops })
-          if (res?.ok) notify(`Tint ${hex} → ${res.revision}`)
-        }
-        colorInp.onchange = () => { hexInp.value = colorInp.value; applyTint(colorInp.value) }
-        hexInp.onchange = () => { if (/^#[0-9a-f]{6}$/i.test(hexInp.value)) { colorInp.value = hexInp.value; applyTint(hexInp.value) } }
+        hexInp.setAttribute('aria-label', 'Colour as #RRGGBB')
+        colorInp.onchange = () => { hexInp.value = colorInp.value; paint('tint', colorInp.value, 'colour', colorInp.value) }
+        hexInp.onchange = () => { if (/^#[0-9a-f]{6}$/i.test(hexInp.value)) { colorInp.value = hexInp.value; paint('tint', hexInp.value, 'colour', hexInp.value) } }
         colorRow.append(colorInp, hexInp)
         matSec.appendChild(colorRow)
 
-        for (const [label, key, defVal] of [['Roughness', 'roughness', prop?.roughness ?? 0.72], ['Metallic', 'metallic', prop?.metallic ?? 0]]) {
+        for (const [label, key, defVal] of [['Roughness', 'roughness', look.roughness ?? 0.72], ['Metallic', 'metallic', look.metallic ?? 0]]) {
           const f = document.createElement('div'); f.className = 'field'
           const l = document.createElement('label'); l.textContent = `${label}: ${Number(defVal).toFixed(2)}`
           const r = document.createElement('input'); r.type = 'range'; r.min = '0'; r.max = '1'; r.step = '0.02'; r.value = String(defVal)
+          r.setAttribute('aria-label', label)
           r.oninput = () => { l.textContent = `${label}: ${Number(r.value).toFixed(2)}` }
-          r.onchange = async () => {
-            const val = Number(r.value)
-            const ops = st.selection.filter(s => s.entity).map(s => ({
-              op: 'set', entity: s.entity, component: 'Prop', field: key, value: val,
-            }))
-            const res = await callBroker({ op: 'patch', ops })
-            if (res?.ok) notify(`${label} ${val.toFixed(2)} → ${res.revision}`)
-          }
+          r.onchange = () => paint(key, Number(r.value), label.toLowerCase(), Number(r.value).toFixed(2))
           f.append(l, r); matSec.appendChild(f)
         }
         inspector.appendChild(matSec)
@@ -875,7 +876,8 @@ export function installStudio() {
         const lumR = document.createElement('input'); lumR.type = 'range'; lumR.min = '0'; lumR.max = '20000'; lumR.step = '50'; lumR.value = String(light.lumens || 800)
         lumR.oninput = () => { lumL.textContent = `Lumens: ${Math.round(Number(lumR.value))}` }
         lumR.onchange = async () => {
-          const res = await callBroker({ op: 'patch', ops: [{ op: 'set', entity: primary.entity, component: 'Light', field: 'lumens', value: Number(lumR.value) }] })
+          const res = await callBroker({ op: 'patch', ops: [{ op: 'set', entity: primary.entity, component: 'Light', field: 'lumens', value: Number(lumR.value) }],
+            message: hands?.say('light', [primary.entity], Math.round(Number(lumR.value)) + ' lumens') })
           if (res?.ok) notify('Light updated → ' + res.revision)
         }
         lumF.append(lumL, lumR); lSec.appendChild(lumF)

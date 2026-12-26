@@ -226,7 +226,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ## Editing in a live game
 
-- **More tools for a hand in the F1 editor.** *Owner: Claude (Windows), in progress. Medium.* Moving, turning and scaling have [handles](live.md#editing-by-hand). Several objects at once, duplicating and deleting, placing a model from a list, and snapping to the ground, to edges and to a grid follow in this order.
+- **More tools for a hand in the F1 editor.** *Owner: Claude (Windows), in progress. Medium.* Moving, turning and scaling have [handles](live.md#editing-by-hand). Several objects can be changed at once. Duplicating and deleting, placing a model from a list, and snapping to the ground, to edges and to a grid follow in this order.
 
 ## Startup and long frames
 

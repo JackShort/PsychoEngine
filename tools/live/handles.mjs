@@ -7,7 +7,7 @@ export function installHandles() {
     if (!H) return null
     const NAMES = ['X', 'Y', 'Z'], COLORS = ['#ff7a87', '#63e685', '#6db3ff'], AXES = [H.AXES.x, H.AXES.y, H.AXES.z]
     const MODES = [['translate', 'Move (G)'], ['rotate', 'Rotate (R)'], ['scale', 'Scale (T)']]
-    const REACH = 92, STEPS = { move: 0.1, turn: 15, size: 0.1 }
+    const MOST = 256, REACH = 92, STEPS = { move: 0.1, turn: 15, size: 0.1 }
 
     const style = document.createElement('style')
     style.textContent = `
@@ -15,6 +15,9 @@ export function installHandles() {
       .hand-row{display:grid;grid-template-columns:54px 1fr 1fr 1fr;gap:4px;align-items:center;margin-bottom:4px;font-size:11px;color:#cfe2f7}
       .hand-row input{min-width:0}
       .hand-axis{display:flex;align-items:center;gap:3px}
+      .hand-frame{position:fixed;border:1.5px dashed #fff;outline:1.5px solid #05080f;background:rgba(74,226,255,.12);pointer-events:none}
+      .tools form{margin:0}
+      .tools input{width:96px}
       .hand-note{font-size:10px;color:#a9bfd6}
       .pill:focus-visible,input:focus-visible,select:focus-visible,button:focus-visible{outline:2px solid #fff;outline-offset:1px}
       svg.gizmo text{font:700 12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;paint-order:stroke;stroke:#05080f;stroke-width:4px;stroke-linejoin:round}
@@ -25,7 +28,7 @@ export function installHandles() {
     let at = null, readFor = null, reading = null
     let own = false
     let drag = null, waiting = null, stepping = null
-    let drawn = '', handles = []
+    let drawn = '', handles = [], choosing = 0
 
     const chosen = () => at ? at.topmost(edit.selected().filter(id => at.rows.has(id))) : []
     const kindOf = () => ({ translate: 'move', rotate: 'turn', scale: 'size' })[edit.state().gizmoMode]
@@ -353,18 +356,55 @@ export function installHandles() {
         }
         to ??= list[0]
       }
-      if (to) choose([to.id], `Chose ${H.naming([to])}`)
+      if (to) choose([to.id])
     }
     const diagonal = id => { const b = at.around([id]); return [b.lo, b.hi] }
-    async function choose(ids, message) {
-      const res = await edit.requestScene(ids)
+    async function choose(ids, { append = false } = {}) {
+      finishSteps()
+      choosing++
+      const res = await edit.requestScene(ids.slice(0, MOST), false).finally(() => choosing--)
       if (!res?.selection) return
-      edit.setSelection(res.selection)
-      if (message) notify(message)
+      edit.setSelection(res.selection, { append })
+      const rows = rowsOf(edit.selected().filter(id => at.rows.has(id)))
+      notify(!rows.length ? 'Nothing chosen' : ids.length > MOST ? `Chose ${MOST} of ${ids.length} objects. More are not possible at once.`
+        : `Chose ${H.naming(rows).split(': ')[0]}`)
+    }
+
+    // A frame pulled over the picture.
+    const frame = document.createElement('div')
+    frame.className = 'hand-frame hidden'
+    shadow.appendChild(frame)
+    const sides = (a, b) => [Math.min(a.x, b.x), Math.min(a.y, b.y), Math.max(a.x, b.x), Math.max(a.y, b.y)]
+    globalThis.__studioFrame = {
+      show(a, b) {
+        const [x0, y0, x1, y1] = sides(a, b)
+        frame.classList.remove('hidden')
+        frame.style.cssText = `left:${x0}px;top:${y0}px;width:${x1 - x0}px;height:${y1 - y0}px`
+      },
+      hide() { frame.classList.add('hidden') },
+      take(a, b, append) {
+        this.hide()
+        const c = camera(), [x0, y0, x1, y1] = sides(a, b)
+        if (at && c) choose(H.within(at, [x0 - c.x, y0 - c.y, x1 - c.x, y1 - c.y], c.m, c.w, c.h), { append })
+      },
+    }
+    /** The box around what is chosen, for looking at it. */
+    globalThis.__studioAround = () => { const ids = chosen(); return ids.length ? at.around(ids) : null }
+    function find(text) {
+      const words = text.toLowerCase().split(/\s+/).filter(Boolean)
+      if (!at || !words.length) return
+      choose(at.topmost([...at.rows.values()].filter(e => words.every(w => (e.id + ' ' + e.name).toLowerCase().includes(w))).map(e => e.id)))
     }
 
     /** Takes a key while the game is paused. True if it meant something here. */
     globalThis.__studioHandKey = e => {
+      if (e.ctrlKey || e.metaKey) {
+        const c = camera()
+        if (e.code !== 'KeyA' || !c) return false
+        globalThis.__studioFrame.take({ x: c.x, y: c.y }, { x: c.x + c.w, y: c.y + c.h }, false)
+        return true
+      }
+      if (e.code === 'Slash') { search.focus(); search.select?.(); return true }
       if (e.code === 'Escape') return cancel()
       if (e.code === 'KeyG' || e.code === 'KeyR' || e.code === 'KeyT') {
         finishSteps()
@@ -410,7 +450,15 @@ export function installHandles() {
     ownBtn.dataset.hand = 'own'
     ownBtn.title = 'Move and turn one object along its own axes instead of those of the world.'
     const setOwn = v => { own = v; render() }
-    tools.append(...modeBtns.map(b => b[1]), ownBtn)
+    const finder = document.createElement('form')
+    const search = document.createElement('input')
+    search.type = 'text'
+    search.placeholder = 'Find (/)'
+    search.setAttribute('aria-label', 'Choose objects by their name')
+    search.dataset.hand = 'find'
+    finder.appendChild(search)
+    finder.onsubmit = e => { e.preventDefault(); find(search.value); search.blur() }
+    tools.append(...modeBtns.map(b => b[1]), ownBtn, finder)
     shadow.appendChild(tools)
 
     // The numbers of what is chosen. They stay in place while the rest of the panel is made anew.
@@ -446,6 +494,7 @@ export function installHandles() {
 
     // Escape gives a number back unchanged. Without its old value the browser would report a change.
     globalThis.__studioLeaveField = input => {
+      if (input === search) return search.blur()
       if (!input?.dataset?.hand) return
       input.onchange = null
       input.blur()
@@ -510,7 +559,7 @@ export function installHandles() {
     /** Called with each change of the editor's state. */
     function update(st) {
       if (!st.paused) {
-        if (wasPaused) { drag = null; clearTimeout(stepping?.timer); stepping = null }
+        if (wasPaused) { globalThis.__studioFrame.hide(); drag = null; clearTimeout(stepping?.timer); stepping = null }
         wasPaused = false
         return render()
       }
@@ -531,8 +580,13 @@ export function installHandles() {
 
     /** For an agent that looks on: what is chosen and where on the page the handles are. */
     const state = () => ({ tool: { move: 'move', turn: 'rotate', size: 'scale' }[kindOf()], ownAxes: own, objects: chosen(),
-      busy: Boolean(waiting || reading || stepping || drag),
+      busy: Boolean(waiting || reading || stepping || drag || choosing),
       handles: handles.map(h => ({ name: h.name, at: (h.tip ?? h.ring[8]).slice(0, 2).map(Math.round) })), numbers: chosen().length ? shown : null })
-    return { panel, update, state }
+    /** A line for the history about another change of the same objects. */
+    const say = (what, ids, to) => {
+      const rows = at ? rowsOf(ids.filter(id => at.rows.has(id))) : []
+      return rows.length ? H.sentence('set', { field: what, to }, rows) : undefined
+    }
+    return { panel, update, state, say }
   }
 }

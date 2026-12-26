@@ -105,6 +105,8 @@ Open the game with `editable: true` and `controls: true` and press **F1**. Click
 | **Rotate (R)** | Pull a ring | Left and right about the upright axis, up and down tip it, <kbd>PgUp</kbd> and <kbd>PgDn</kbd> roll it, 15° each |
 | **Scale (T)** | Pull an axis, or the yellow middle for all three | One axis, <kbd>+</kbd> and <kbd>-</kbd> all three, a tenth each |
 
+- **Several objects.** Hold <kbd>Shift</kbd> and click to add or leave out one. Or pull a frame over the picture: it takes the objects that lie wholly inside. <kbd>Shift</kbd> adds them to those already chosen. Up to 256 objects move, turn and scale together around their common middle, and what hangs on one of them follows it. **Frame (F)** brings them all into view.
+- **By name.** <kbd>/</kbd> goes to the **Find** box. <kbd>Enter</kbd> chooses every object whose name or ID has these words. <kbd>Ctrl</kbd>+<kbd>A</kbd> takes all that lie wholly in the picture.
 - **Steps.** Hold <kbd>Ctrl</kbd> (or <kbd>⌘</kbd>) while you pull to move and scale by tenths and to turn by 15°. With the arrow keys, <kbd>Shift</kbd> makes a step larger and <kbd>Alt</kbd> smaller.
 - **Numbers.** Type into the panel. They are the ones the project stores: without a parent, Y counts from the ground, and with one, everything counts from the parent.
 - **Axes.** Move and rotate use the axes of the world. **Own axes (L)** uses those of the object. Scaling always does.

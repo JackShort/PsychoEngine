@@ -126,6 +126,51 @@ test('objects are edited by hand like an agent edits them',{timeout:400_000},asy
       assert.equal(first.length,1);assert.equal(second.length,1);assert.notDeepEqual(first,second)
     })
 
+    await t.test('several objects are chosen with a frame and changed as one',async()=>{
+      const ids=['desk-1','desk-2','desk-3'],places=async()=>Promise.all(ids.map(async id=>(await stands(id)).translation))
+      await choose();await press('g')
+      /** Pull a frame over a part of the page. */
+      const frame=async(x0,y0,x1,y1,held)=>{
+        await input({type:'pointer',x:x0,y:y0},...(held?[{type:'down',key:held}]:[]),{type:'pointerdown'},
+          {type:'pointer',x:x1,y:y1,steps:8},{type:'pointerup'},...(held?[{type:'up',key:held}]:[]))
+        await delay(400)
+        return settled()
+      }
+      const middle=[]
+      for(const id of ids)middle.push((await choose(id)).hand.handles.find(h=>h.name==='all').at)
+      await choose()
+      const all=await frame(20,200,1100,600)
+      assert.deepEqual([...all.hand.objects].sort(),ids,'a child comes with its parent')
+      // Around the left one alone, then the right one as well.
+      const [l,,r]=middle
+      assert.deepEqual((await frame(20,200,l[0]+100,600)).hand.objects,['desk-1'])
+      assert.deepEqual([...(await frame(r[0]-150,200,1100,600,'Shift')).hand.objects].sort(),['desk-1','desk-3'])
+      assert.deepEqual((await frame(20,200,60,260)).hand.objects,[],'an empty frame chooses nothing')
+
+      await choose(...ids)
+      const before=await places(),total=(await pe('revision.list',{limit:1},sid)).total
+      await pull('Z',-30,30,'Control')
+      const after=await places(),by=after[0][2]-before[0][2]
+      assert.ok(Math.abs(by)>.05,'it moved by '+by)
+      after.forEach((p,i)=>near(p,[before[i][0],before[i][1],before[i][2]+by],2e-3,ids[i]))
+      assert.equal((await pe('revision.list',{limit:1},sid)).total,total+1,'one change for all')
+      assert.match((await history())[0],/^Moved 3 × Desk by -?[\d.]+ m along Z: desk-/)
+
+      await press('r','ArrowRight','ArrowRight','ArrowRight','Enter');await settled()
+      assert.match((await history())[0],/^Turned 3 × Desk by 45° about Y: desk-/)
+      const turned=await places(),gap=(a,b)=>Math.hypot(a[0]-b[0],a[2]-b[2])
+      for(const [i,k] of [[0,1],[1,2],[0,2]])assert.ok(Math.abs(gap(turned[i],turned[k])-gap(after[i],after[k]))<2e-3,'the distances stay')
+      assert.ok(Math.abs(turned[0][2]-after[0][2])>.5,'they turn about their common middle')
+
+      // Without a mouse: by name, or all that is in the picture.
+      await press('Slash');await input({type:'press',key:'l'},{type:'press',key:'a'},{type:'press',key:'m'},{type:'press',key:'Enter'});await delay(400)
+      assert.deepEqual((await settled()).hand.objects,['lamp-1'])
+      await input({type:'down',key:'Control'},{type:'press',key:'a'},{type:'up',key:'Control'});await delay(400)
+      const seen=(await settled()).hand.objects
+      assert.ok(ids.every(id=>seen.includes(id)),'chosen: '+seen)
+      await press('Escape')
+    })
+
   }finally{
     if(instance)await pe('runtime.close',{instance,requestKey:key()},sid).catch(()=>{})
     if(sid)await pe('session.close',{requestKey:key()},sid).catch(()=>{})

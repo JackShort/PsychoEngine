@@ -115,6 +115,7 @@ export function handMath() {
       const row = { id: e.id, name: e.name, parent: e.parent ?? null, tag: tags.get(e.id) ?? 2000 + i,
         t: at?.translation ?? [0, 0, 0], r: at?.rotation ?? [0, 0, 0, 1], s: at?.scale ?? [1, 1, 1] }
       if (body?.kind && body.kind !== 'static') row.body = body.kind
+      if (e.components.Light) row.light = true
       const box = visual && visualBox(visual, () => models?.[slots[slot++]])
       if (box) Object.assign(row, box)
       else if (prop?.kind === 'box') Object.assign(row, { lo: (prop.size ?? [1, 1, 1]).map(v => -v / 2), hi: (prop.size ?? [1, 1, 1]).map(v => v / 2) })
@@ -305,7 +306,7 @@ export function handMath() {
       const s = spread(by, '°', 1)
       text = s ? `Turned ${head} by ${s.amount}${s.axis ? ` about ${own ? 'its own ' : ''}${s.axis}` : ''}` : `Turned ${head}`
     } else if (kind === 'set') {
-      text = `Set the ${by.field} of ${head} to ${['X', 'Y', 'Z'].map((a, i) => a + ' ' + plain(by.value[i], 3)).join(', ')}${by.unit ?? ''}`
+      text = `Set the ${by.field} of ${head} to ${by.to ?? ['X', 'Y', 'Z'].map((a, i) => a + ' ' + plain(by.value[i], 3)).join(', ')}${by.unit ?? ''}`
     } else {
       const same = by.every(v => plain(v, 3) === plain(by[0], 3))
       text = `Scaled ${head} by ${same ? plain(by[0], 3) : ['X', 'Y', 'Z'].map((a, i) => [a, plain(by[i], 3)]).filter(p => p[1] !== '1').map(p => p.join(' ')).join(', ')}`
@@ -361,8 +362,27 @@ export function handMath() {
     const t = dot(normal, sub(origin, r.o)) / d
     return t > 0 ? add(r.o, mul(r.d, t)) : null
   }
+  /**
+   * The objects that lie wholly inside a frame of the picture, the nearest first. Without a box
+   * only a light counts, by its place. What hangs on one of them comes along with it.
+   */
+  const within = (at, [x0, y0, x1, y1], m, w, h) => {
+    const found = []
+    for (const e of at.rows.values()) {
+      if (!e.lo && !e.light) continue
+      let near = Infinity
+      const whole = at.corners(e.id).every(c => {
+        const p = project(c, m, w, h)
+        if (p) near = Math.min(near, p[2])
+        return p && p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1
+      })
+      if (whole) found.push([near, e.id])
+    }
+    const ids = found.sort((a, b) => a[0] - b[0]).map(f => f[1])
+    return at.topmost(ids)
+  }
   const snap = (v, step) => step > 0 ? Math.round(v / step) * step : v
 
-  return { AXES, add, sub, mul, dot, cross, norm, qmul, qinv, qnorm, qaxis, qrot, qbetween, toEuler, fromEuler, wrap, linear, apply,
+  return { AXES, within, add, sub, mul, dot, cross, norm, qmul, qinv, qnorm, qaxis, qrot, qbetween, toEuler, fromEuler, wrap, linear, apply,
     scene, rowsOf, change, operations, naming, sentence, plain, tidy, project, edge, pixels, ray, along, across, snap }
 }

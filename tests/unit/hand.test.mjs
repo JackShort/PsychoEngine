@@ -119,6 +119,16 @@ test('rows take boxes from models, parts and props, and poses from the game',()=
   near(crate.hi,[.5,1,1.5]);assert.equal(crate.tag,2000)
 })
 
+test('a frame takes what lies wholly inside, the nearest first',()=>{
+  const f=1/Math.tan(.4),aspect=16/9,m=[f/aspect,0,0,0, 0,f,0,0, 0,0,0,-1, 0,-2*f,.05,10]
+  const s=flat([row('far',[1,1,-6]),row('desk',[0,1,0]),row('lamp',[0,1,0],{parent:'desk'}),row('wall',[0,0,-9],{lo:[-40,-1,0],hi:[40,20,1]}),
+    row('light',[-1,2,0],{lo:undefined,hi:undefined,light:true}),row('camera',[0,2,2],{lo:undefined,hi:undefined}),row('behind',[0,1,30])])
+  assert.deepEqual(H.within(s,[0,0,1280,720],m,1280,720),['desk','light','far'])
+  const [x,y]=H.project([0,1,0],m,1280,720)
+  assert.deepEqual(H.within(s,[x-60,y-60,x+60,y+60],m,1280,720),['desk'])
+  assert.deepEqual(H.within(s,[x-40,y-60,x+40,y+60],m,1280,720),[])
+})
+
 test('operations name only what changed',()=>{
   const s=flat([row('desk',[1,1,1]),row('chair',[2,1,1])])
   const ops=H.operations(s,new Map([['desk',{translation:[3,1,1],rotation:[0,0,0,1]}],['chair',{scale:[1,1,1]}]]))

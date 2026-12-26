@@ -8,6 +8,8 @@ export function installLiveEdit(config = {}) {
     'fog', 'emission', 'localRadiance', 'airVisibility',
     'depth', 'velocity', 'ids', 'materialIds', 'wireframe', 'cost',
   ]
+  // As many as the renderer can mark at once.
+  const MOST = 256
   const OVERLAYS = ['bounds', 'colliders', 'navigation', 'skeleton', 'joints', 'shadowCasters']
 
   const audioContexts = new Set()
@@ -154,13 +156,13 @@ export function installLiveEdit(config = {}) {
   }
 
   /** What stands where in the revision that is being drawn. `ids` get full rows for a selection. */
-  function requestScene(ids = []) {
+  function requestScene(ids = [], entities = true) {
     if (!workerRef) return Promise.resolve(null)
     const id = ++pickSeq
     return new Promise(resolve => {
       const timer = setTimeout(() => { pendingPicks.delete(id); resolve(null) }, 30000)
       pendingPicks.set(id, result => { clearTimeout(timer); resolve(result) })
-      workerRef.postMessage({ op: 'liveScene', id, ids })
+      workerRef.postMessage({ op: 'liveScene', id, ids, entities })
     })
   }
 
@@ -189,7 +191,7 @@ export function installLiveEdit(config = {}) {
     if (shift) {
       const idx = state.selection.findIndex(x => key(x) === key(item))
       if (idx >= 0) state.selection.splice(idx, 1)
-      else if (state.selection.length < 64) state.selection.push(item)
+      else if (state.selection.length < MOST) state.selection.push(item)
     } else {
       state.selection = [item]
     }
@@ -238,6 +240,15 @@ export function installLiveEdit(config = {}) {
   }
 
   function frameSelection() {
+    const around = globalThis.__studioAround?.()
+    if (around) {
+      const dir = norm(sub(state.camera.eye, state.camera.target))
+      state.camera.target = scale(add(around.lo, around.hi), 0.5)
+      state.camera.eye = add(state.camera.target, scale(dir, Math.max(2.5, len(sub(around.hi, around.lo)) * 1.2)))
+      syncYawPitchFromCamera()
+      emit()
+      return true
+    }
     const pts = state.selection.map(s => s.worldPos).filter(p => Array.isArray(p) && p.length === 3)
     if (pts.length) {
       const center = [0, 0, 0]
@@ -397,11 +408,15 @@ export function installLiveEdit(config = {}) {
         e.preventDefault()
         e.stopImmediatePropagation()
         globalThis.__studioRedo?.()
+      } else if (globalThis.__studioHandKey?.(e)) {
+        e.preventDefault()
+        e.stopImmediatePropagation()
       }
       return
     }
     e.preventDefault()
     e.stopImmediatePropagation()
+    if (e.code === 'Escape' && pointerDown?.framing) { pointerDown = null; globalThis.__studioFrame?.hide(); return }
     if (globalThis.__studioHandKey?.(e)) return
     if (e.code === 'BracketRight') { cycleMode(1); return }
     if (e.code === 'BracketLeft') { cycleMode(-1); return }
@@ -454,6 +469,14 @@ export function installLiveEdit(config = {}) {
       e.stopImmediatePropagation()
       return
     }
+    // Pulling over the picture opens a frame around the objects to choose.
+    if (pointerDown && globalThis.__studioFrame && (pointerDown.framing || Math.hypot(e.clientX - pointerDown.x, e.clientY - pointerDown.y) > 6)) {
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      pointerDown.framing = true
+      globalThis.__studioFrame.show(pointerDown, { x: e.clientX, y: e.clientY })
+      return
+    }
     if (looking && lastMouse) {
       e.preventDefault()
       e.stopImmediatePropagation()
@@ -504,6 +527,12 @@ export function installLiveEdit(config = {}) {
     if (e.button === 0 && pointerDown) {
       const start = pointerDown
       pointerDown = null
+      if (start.framing) {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+        globalThis.__studioFrame?.take(start, { x: e.clientX, y: e.clientY }, start.shift || e.shiftKey)
+        return
+      }
       if (isStudioEvent(e)) return
       e.preventDefault()
       e.stopImmediatePropagation()
@@ -656,7 +685,7 @@ export function installLiveEdit(config = {}) {
         }
         const idx = next.findIndex(x => key(x) === key(item))
         if (idx >= 0) next[idx] = item
-        else if (next.length < 64) next.push(item)
+        else if (next.length < MOST) next.push(item)
       }
       state.selection = next
       emit()
