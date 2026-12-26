@@ -36,24 +36,50 @@ pub struct Keeper {
     pub dev: pe_gpu_abi.GpuDevice
     pub bytes: [u64; 4]
     pub limit: u64
-    leaving: Vec<Leaving>
+    /// What was counted for each buffer and image, by its number on the device
+    held: Vec<Option<Held>>
+    /// What was given back and goes with the next submission
+    leaving: Vec<Held>
 }
 
-/// Something that was given back, with the memory that it frees.
+/// A thing on the card, the pool that it came from, and the bytes that were counted there.
 @derive(Copy)
-priv struct Leaving { lease: gpu.ResourceId, slot: u64, bytes: u64 }
+priv struct Held { lease: gpu.ResourceId, slot: u64, bytes: u64 }
 
 pub fn Keeper.new(width: u32, height: u32, limit: u64) -> Keeper {
-    Keeper { dev: pe_gpu_abi.GpuDevice.new(width, height, 1u64), bytes: [0u64; 4], limit, leaving: [] }
+    Keeper { dev: pe_gpu_abi.GpuDevice.new(width, height, 1u64), bytes: [0u64; 4], limit, held: [], leaving: [] }
 }
 
 pub fn Keeper.total(k: Keeper) -> u64 { k.bytes[0u64] + k.bytes[1u64] + k.bytes[2u64] + k.bytes[3u64] }
 
-priv fn Keeper.take(mut k: Keeper, pool: Pool, label: str, wanted: u64) fails { KeepError } {
+/// Refuses what does not fit. It is counted by `hold`, once the device has it.
+priv fn Keeper.fits(k: Keeper, label: str, wanted: u64) fails { KeepError } {
     let used = k.total()
     let left = if k.limit > used { k.limit - used } else { 0u64 }
     if wanted > left { fail .Full { label: label.clone(), wanted, left } }
-    k.bytes[pool.slot()] += wanted
+}
+
+priv fn Keeper.hold(mut k: Keeper, id: u32, lease: gpu.ResourceId, pool: Pool, bytes: u64) {
+    let at = id.to_u64()
+    while k.held.len() <= at { k.held.push(.None) }
+    k.held[at] = .Some(Held { lease, slot: pool.slot(), bytes })
+    k.bytes[pool.slot()] += bytes
+}
+
+/// Takes out what was counted for a thing. The second time, and for what the keeper never made,
+/// that is nothing.
+priv fn Keeper.let_out(mut k: Keeper, id: u32, lease: gpu.ResourceId) {
+    let out = Held { lease, slot: 0u64, bytes: 0u64 }
+    let at = id.to_u64()
+    if at < k.held.len() {
+        if k.held[at] is .Some(own) {
+            if own.lease == lease {
+                out = own
+                k.held[at] = .None
+            }
+        }
+    }
+    k.leaving.push(out)
 }
 
 /// Bytes of a block of a format, and how many texels a side it has.
@@ -91,8 +117,10 @@ pub fn image_bytes(desc: pe_gpu_abi.ImageDesc) -> Option<u64> {
 /// the smallest buffer that can be bound.
 pub fn Keeper.buffer(mut k: Keeper, pool: Pool, label: str, size: u64, usage: u32) -> pe_gpu_abi.Buffer fails { KeepError, pe_gpu_abi.AbiError } {
     let whole = (if size < 16u64 { 16u64 } else { size } + 3u64) / 4u64 * 4u64
-    k.take(pool, label, whole)?
-    k.dev.create_buffer(label, gpu.BufferDesc { size: whole, usage: gpu.BufferUsage.from_bits(usage | gpu.BUF_COPY_DST) })?
+    k.fits(label, whole)?
+    let made = k.dev.create_buffer(label, gpu.BufferDesc { size: whole, usage: gpu.BufferUsage.from_bits(usage | gpu.BUF_COPY_DST) })?
+    k.hold(made.id, made.lease, pool, whole)
+    made
 }
 
 /// A buffer with its first contents.
@@ -107,8 +135,10 @@ pub fn Keeper.filled(mut k: Keeper, pool: Pool, label: str, usage: u32, bytes: [
 
 pub fn Keeper.image(mut k: Keeper, pool: Pool, label: str, desc: pe_gpu_abi.ImageDesc) -> pe_gpu_abi.Image fails { KeepError, pe_gpu_abi.AbiError } {
     let Some(size) = image_bytes(desc) else { fail .Format { label: label.clone(), format: desc.format } }
-    k.take(pool, label, size)?
-    k.dev.create_image(label, desc)?
+    k.fits(label, size)?
+    let made = k.dev.create_image(label, desc)?
+    k.hold(made.id, made.lease, pool, size)
+    made
 }
 
 /// An image with the view of all of it.
@@ -118,20 +148,17 @@ pub fn Keeper.seen(mut k: Keeper, pool: Pool, label: str, desc: pe_gpu_abi.Image
     (image, view)
 }
 
-/// Gives an image back. What is recorded already may still read it: it goes with the next
-/// `submit`, and the card keeps it until every picture that reads it is done.
-pub fn Keeper.release(mut k: Keeper, pool: Pool, image: pe_gpu_abi.Image) {
-    let desc = pe_gpu_abi.ImageDesc { width: image.width, height: image.height, layers: image.layers, mips: image.mips, format: image.format, usage: 0u32 }
-    k.leaving.push(Leaving { lease: image.lease, slot: pool.slot(), bytes: image_bytes(desc) ?? 0u64 })
-}
+/// Gives an image back, with the bytes that were counted for it and to the pool that they came
+/// from. What is recorded already may still read it: it goes with the next `submit`, and the card
+/// keeps it until every picture that reads it is done.
+pub fn Keeper.release(mut k: Keeper, _pool: Pool, image: pe_gpu_abi.Image) { k.let_out(image.id, image.lease) }
 
-pub fn Keeper.release_buffer(mut k: Keeper, pool: Pool, buffer: pe_gpu_abi.Buffer) {
-    k.leaving.push(Leaving { lease: buffer.lease, slot: pool.slot(), bytes: buffer.size })
-}
+/// The same for a buffer.
+pub fn Keeper.release_buffer(mut k: Keeper, _pool: Pool, buffer: pe_gpu_abi.Buffer) { k.let_out(buffer.id, buffer.lease) }
 
 /// Gives back views and groups, which take no memory of their own.
 pub fn Keeper.let_go(mut k: Keeper, leases: [gpu.ResourceId]) {
-    for i in 0u64..leases.len() { k.leaving.push(Leaving { lease: leases[i], slot: 0u64, bytes: 0u64 }) }
+    for i in 0u64..leases.len() { k.leaving.push(Held { lease: leases[i], slot: 0u64, bytes: 0u64 }) }
 }
 
 /// Sends what was recorded, and lets go of all that was given back until now. An encoder that is
@@ -140,7 +167,8 @@ pub fn Keeper.submit(mut k: Keeper, e: pe_gpu_abi.CommandEncoder) -> gpu.Fence f
     let fence = k.dev.queue_submit(e)?
     for i in 0u64..k.leaving.len() {
         let l = k.leaving[i]
-        if k.dev.retire_resource(l.lease) { k.bytes[l.slot] -= l.bytes }
+        let _ = k.dev.retire_resource(l.lease)
+        k.bytes[l.slot] -= l.bytes
     }
     k.leaving.clear()
     fence
