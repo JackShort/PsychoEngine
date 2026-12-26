@@ -1,4 +1,4 @@
-/// Which settings and joints `main` accepts, and its sentence for those that it refuses
+/// Which settings, joints, shapes and bodies `main` accepts, and its sentence for those that it refuses
 /// (`crates/world/src/physics.rs`). The first fault counts.
 namespace world
 
@@ -10,6 +10,157 @@ priv const HALF_TURN: f32 = 3.1415927f32
 @inline
 fn physics_within(x: f32, lo: f32, hi: f32) -> bool {
     x >= lo && x <= hi
+}
+
+@deterministic
+@inline
+priv fn shape_size(x: f32) -> bool { physics_within(x, 0.001f32, 1000.0f32) }
+
+pub fn Shape.validate(s: Shape) -> Result<(), str> {
+    let fits = match s {
+        .Sphere { radius } => shape_size(radius)
+        .Box { half_extents } => shape_size(half_extents[0u64]) && shape_size(half_extents[1u64]) && shape_size(half_extents[2u64])
+        .Capsule { radius, half_height } => shape_size(radius) && physics_within(half_height, 0.0f32, 1000.0f32)
+        .Mesh { vertices, triangles } => return check_mesh(vertices.view_of(), triangles.view_of())
+    }
+    if fits { return .Ok(()) }
+    .Err("Shape dimensions must be 0.001–1000 m. Capsule halfHeight may be zero")
+}
+
+priv fn check_mesh(vertices: [[f32; 3]], triangles: [[u16; 3]]) -> Result<(), str> {
+    let near = vertices.len() >= 3u64 && vertices.len() <= 65536u64 && triangles.len() >= 1u64 && triangles.len() <= 131072u64
+    for i in 0u64..vertices.len() { if !bounded3(vertices[i], 10000.0f32) { near = false; break } }
+    if !near { return .Err("Mesh requires 3–65,536 local vertices (±10,000 m) and 1–131,072 triangles") }
+    for i in 0u64..triangles.len() {
+        let t = triangles[i]
+        for k in 0u64..3u64 {
+            if t[k].to_u64() >= vertices.len() { return .Err("Mesh index outside vertices") }
+        }
+        let a = vec3_d(vertices[t[0u64].to_u64()])
+        let b = vec3_d(vertices[t[1u64].to_u64()])
+        let c = vec3_d(vertices[t[2u64].to_u64()])
+        if b.sub(a).cross(c.sub(a)).length_squared() < 1.0e-16 { return .Err("Mesh contains a degenerate triangle") }
+    }
+    .Ok(())
+}
+
+/// Mass properties that a body states instead of leaving them to its shape.
+priv fn check_mass(b: Body) -> Result<(), str> {
+    if !physics_within(b.mass, 0.001f32, 1.0e6f32) { return .Err("Mass must be 0.001–1000000 kg") }
+    if b.inertia_orientation is .Some(q) {
+        if b.inertia is .None || !valid_rotation(q) {
+            return .Err("inertiaOrientation requires explicit inertia and a unit XYZW quaternion")
+        }
+    }
+    if b.inertia is .Some(i) {
+        let v = vec3_d(i)
+        let most = pe_math.f64_max(v.x, pe_math.f64_max(v.y, v.z))
+        let fits = 2.0 * most <= (v.x + v.y + v.z) * (1.0 + 1.0e-7)
+        for k in 0u64..3u64 { if !physics_within(i[k], 1.0e-12f32, 1.0e13f32) { fits = false } }
+        if !fits {
+            return .Err("Expected positive local principal moments 1e-12–1e13 kg m² satisfying the triangle inequalities")
+        }
+    }
+    if !bounded3(b.center_of_mass, 1000.0f32) { return .Err("Expected local centerOfMass in metres within ±1000") }
+    .Ok(())
+}
+
+@deterministic
+priv fn at_rest(v: [f32; 3]) -> bool {
+    v[0u64] == 0.0f32 && v[1u64] == 0.0f32 && v[2u64] == 0.0f32
+}
+
+/// All of a body but its shape.
+fn Body.check_around(b: Body) -> Result<(), str> {
+    if !(b.inertia is .None) || !(b.inertia_orientation is .None) || !at_rest(b.center_of_mass) {
+        if !(b.kind is .Dynamic) { return .Err("Only dynamic bodies can override mass properties") }
+        check_mass(b)?
+    }
+    if b.shape is .Mesh { .. } && b.kind is .Dynamic {
+        return .Err("Mesh collision shapes require a static or kinematic body")
+    }
+    if b.surface is .Some(s) {
+        if !valid_surface(s) { return .Err("Invalid body surface identifier \"${s}\"") }
+    }
+    if b.layer == 0u32
+        || !physics_within(b.mass, 0.001f32, 1.0e6f32)
+        || !physics_within(b.friction, 0.0f32, 8.0f32)
+        || !physics_within(b.restitution, 0.0f32, 1.0f32)
+        || !physics_within(b.gravity_scale, -100.0f32, 100.0f32)
+        || !physics_within(b.buoyancy, 0.0f32, 100.0f32)
+        || !physics_within(b.linear_damping, 0.0f32, 1000.0f32)
+        || !physics_within(b.angular_damping, 0.0f32, 1000.0f32)
+    {
+        return .Err("Expected nonzero layer, mass 0.001–1000000, friction 0–8, restitution 0–1, gravityScale ±100, buoyancy 0–100 and damping 0–1000")
+    }
+    if b.frame is .Some(id) {
+        if !valid_id(id) { return .Err("Invalid body reference frame identifier \"${id}\"") }
+        if b.kind is .Static { return .Err("Static bodies cannot ride a moving reference frame") }
+    }
+    if !bounded3(b.velocity, MAX_SPEED) || !bounded3(b.angular_velocity, MAX_SPIN)
+        || (b.kind is .Static && !(at_rest(b.velocity) && at_rest(b.angular_velocity)))
+        || (b.lock_rotation && !at_rest(b.angular_velocity))
+    {
+        return .Err("Expected velocity ±10000 m/s and spin ±1000 rad/s. Static bodies cannot move, locked bodies cannot spin")
+    }
+    .Ok(())
+}
+
+pub fn Body.validate(b: Body) -> Result<(), str> {
+    b.shape.validate()?
+    b.check_around()
+}
+
+/// Why a world refuses `ccd` where it would matter. With it, `main` stops a fast body at whatever is
+/// in its way within a tick. Where no contact moves a body and no sensor tells of one, it changes
+/// nothing.
+const CCD_LATER: str = "ccd needs to be false in a world with a dynamic body or a sensor, since this version cannot sweep a fast body yet"
+
+/// Whether a body moves by contacts or tells of them.
+@inline
+fn Body.feels_contacts(b: Body) -> bool {
+    b.kind is .Dynamic || b.sensor
+}
+
+/// Refuses a world in which `ccd` would matter.
+fn Physics.check_ccd(w: Physics) -> Result<(), str> {
+    let swept: Option<str> = .None
+    let felt = false
+    for i in 0u64..w.entries.len() {
+        let b = w.entries[i].body
+        if b.ccd && swept is .None { swept = .Some(w.entries[i].id.clone()) }
+        if b.feels_contacts() { felt = true }
+    }
+    if swept is .Some(id) { if felt { return .Err("Body ${id}: ${CCD_LATER}") } }
+    .Ok(())
+}
+
+/// What holds between bodies once all of them are in: the ends of joints and the frames that bodies
+/// ride.
+pub fn Physics.check_links(w: Physics) -> Result<(), str> {
+    for i in 0u64..w.config.joints.len() {
+        let j = w.config.joints[i]
+        let (has_a, a) = w.find_body(j.a)
+        if !has_a { return .Err("Unknown joint body ${j.a}") }
+        let (has_b, b) = w.find_body(j.b)
+        if !has_b { return .Err("Unknown joint body ${j.b}") }
+        if !(w.entries[a].body.kind is .Dynamic) && !(w.entries[b].body.kind is .Dynamic) {
+            return .Err("At least one end of a joint must be dynamic")
+        }
+    }
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i]
+        if e.pose.frame is .Some(ship) {
+            if ship == e.id { return .Err("Body ${e.id} cannot use itself as a reference frame") }
+            if e.body.kind is .Static { return .Err("Static body ${e.id} cannot ride reference frame ${ship}") }
+            let (has_ship, at) = w.find_body(ship)
+            if !has_ship { return .Err("Unknown reference frame body ${ship} for ${e.id}") }
+            if !(w.entries[at].pose.frame is .None) {
+                return .Err("Reference frame ${ship} cannot itself ride another reference frame")
+            }
+        }
+    }
+    w.check_ccd()
 }
 
 /// `rest` is as far as the spring may rest from the middle.

@@ -41,7 +41,7 @@ test "first_game_state_texts_have_the_digests_of_rust" {
     }
 }
 
-test "the first game is understood but for its bodies" {
+test "the first game is understood" {
     provide { std.sys.SystemFs } {
         let .Some(r) = read_world_project(FIRST_GAME) else { assert false; return }
         let game = r.project.game
@@ -49,20 +49,48 @@ test "the first game is understood but for its bodies" {
         assert game.play is .Some(play) && play.state_json == "{\"n\":0}"
         let camera = r.project.scene.entities[0u64].camera
         assert camera is .Some(c) && c.fov == 50.0f32
+        assert r.issues.is_empty()
+    }
+}
 
-        // These go one by one, until none is left
-        let missing = ""
-        for i in 0u64..r.issues.len() { missing = "${missing}${r.issues[i].path}\n" }
-        assert missing == "scenes/main: entities.crate.components.Body
-scenes/main: entities.floor.components.Body
-"
+test "the bodies of the first game fall as in Rust" {
+    provide { std.sys.SystemFs } {
+        let .Some(r) = read_world_project(FIRST_GAME) else { assert false; return }
+        let .Ok(run) = world.Run.start(r.project, "", world.StillModule.new(), r.project.game.seed) else { assert false; return }
+        for tick in [0u32, 1u32, 2u32, 60u32, 300u32] {
+            let ahead = tick - run.state.tick
+            assert run.step_n(ahead) is .Ok(_) && run.state.tick == tick
+            let snapshot = run.state.play.physics.snapshot_json()
+            let state = std.sys.Fs.read_text("${FIRST_GAME}.states/state-${tick}.json") catch {
+                _ => { assert false; return }
+            }
+            assert state.contains("\"physics\":${snapshot},\"poses\":")
+        }
+    }
+}
+
+test "of the bodies in real projects only a fast ball is missing" {
+    provide { std.sys.SystemFs } {
+        for folder in [
+            "tests/fixtures/bell-yard", "examples/periastron", "examples/after-hours",
+            "examples/low-signal", "examples/witchlight",
+        ] {
+            let .Some(r) = read_world_project(folder) else { assert false; return }
+            let missing = ""
+            for i in 0u64..r.issues.len() {
+                let path = r.issues[i].path
+                if path.contains(".Body") || path.starts_with("game.play.physics") { missing = "${missing}${path}\n" }
+            }
+            let ball = if folder == "examples/after-hours" { "scenes/main: entities.ball.components.Body.ccd\n" } else { "" }
+            assert missing == ball
+        }
     }
 }
 
 test "the first game starts with the camera and the state of its files" {
     provide { std.sys.SystemFs } {
         let .Some(r) = read_world_project(FIRST_GAME) else { assert false; return }
-        // Its bodies are not in the world yet, see above. Camera and state are those of `state-0.json`.
+        // Those of `state-0.json`
         let .Ok(run) = world.Run.start(r.project, "", world.StillModule.new(), r.project.game.seed) else { assert false; return }
         assert run.state.tick == 0u32 && run.state.limit == 600u32 && run.state.seed == 1u32
         assert run.module.state_json == "{\"n\":0}"

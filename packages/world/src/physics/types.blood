@@ -144,8 +144,24 @@ pub fn Body.clone_body(b: Body) -> Body {
     }
 }
 
+/// The principal axes of a body in one form: of `q` and `-q` the one whose last number other than 0
+/// is positive, and none if they turn nothing (`crates/world/src/physics/inertia_frame.rs::canonical`).
+@deterministic
+priv fn canonical_axes(value: Option<[f32; 4]>) -> Option<[f32; 4]> {
+    let .Some(q) = value else { return .None }
+    let raw = pe_math.DQuat { x: q[0u64].to_f64(), y: q[1u64].to_f64(), z: q[2u64].to_f64(), w: q[3u64].to_f64() }
+    // A little more than rounding, so that a saved rotation stays the same when it is read again
+    if std.f64.abs(raw.length_squared() - 1.0) > 2.0e-7 { q = unit_quat(q) }
+    let last = 0.0f32
+    for i in 0u64..4u64 { if q[i] != 0.0f32 { last = q[i] } }
+    if last < 0.0f32 { q = [-q[0u64], -q[1u64], -q[2u64], -q[3u64]] }
+    q = zero4(q)
+    if q == IDENTITY_QUAT { .None } else { .Some(q) }
+}
+
 pub fn Body.canonicalize(mut b: Body) {
     b.center_of_mass = zero3(b.center_of_mass)
+    b.inertia_orientation = canonical_axes(b.inertia_orientation)
     b.velocity = zero3(b.velocity)
     b.angular_velocity = zero3(b.angular_velocity)
     b.friction = zero_f32(b.friction)
@@ -624,6 +640,8 @@ pub struct Physics {
     pub callbacks_consumed: bool
     pub body_limit: Option<u64>
     pub pair_limit: Option<u64>
+    /// Whether a body with `ccd` ever came in. It spares every other world the search for one.
+    holds_ccd: bool
     pub fixed_bvh: QueryBvh
     pub fixed_bvh_valid: bool
     pub resting_bvh: QueryBvh
@@ -651,6 +669,7 @@ pub fn Physics.new(move config: PhysicsConfig) -> Result<Physics, str> {
         callbacks_consumed: false
         body_limit: .None
         pair_limit: .None
+        holds_ccd: false
         fixed_bvh: QueryBvh.empty()
         fixed_bvh_valid: false
         resting_bvh: QueryBvh.empty()
@@ -677,6 +696,7 @@ pub fn Physics.default() -> Physics {
         callbacks_consumed: false
         body_limit: .None
         pair_limit: .None
+        holds_ccd: false
         fixed_bvh: QueryBvh.empty()
         fixed_bvh_valid: false
         resting_bvh: QueryBvh.empty()
@@ -700,6 +720,19 @@ pub fn Physics.forget_sleep_groups(mut w: Physics) {
 
 pub fn Physics.len(w: Physics) -> u64 { w.entries.len() }
 pub fn Physics.is_empty(w: Physics) -> bool { w.entries.is_empty() }
+
+/// A world for at most so many bodies (`crates/world/src/physics.rs::with_body_limit`).
+pub fn Physics.with_body_limit(move config: PhysicsConfig, bodies: u64) -> Result<Physics, str> {
+    if bodies == 0u64 { return .Err("physics body limit must be at least 1") }
+    let w = Physics.new(move config)?
+    // Only a limit that means something goes into the state
+    if bodies < UNLIMITED_COUNT { w.body_limit = .Some(bodies) }
+    .Ok(move w)
+}
+
+pub fn Physics.max_bodies(w: Physics) -> u64 {
+    w.body_limit ?? UNLIMITED_COUNT
+}
 
 /// Set the limit on overlapping pairs in one tick (`crates/world/src/physics.rs::limit_pairs`).
 pub fn Physics.limit_pairs(mut w: Physics, pairs: Option<u64>) {
@@ -823,21 +856,25 @@ pub fn Physics.insert(
     translation: [f32; 3],
     rotation: [f32; 4],
 ) -> Result<(), str> {
-    if !valid_id(id) {
-        return .Err("invalid body ID")
-    }
-    if !bounded3(translation, MAX_POSITION) {
-        return .Err("Physics position outside position bounds or not a number")
-    }
-    if !valid_rotation(rotation) {
-        return .Err("invalid physics rotation")
-    }
-    if !bounded3(body_in.velocity, MAX_SPEED) || !bounded3(body_in.angular_velocity, MAX_SPIN) {
-        return .Err("Physics velocity or spin outside bounds")
-    }
+    let limit = w.max_bodies()
     let (found, idx) = w.find_body(id)
-    if found {
-        return .Err("duplicate body ID")
+    if !valid_id(id) || found || w.entries.len() >= limit {
+        return .Err("Expected a unique body ID and at most ${limit} bodies, got \"${id}\"")
+    }
+    if !bounded3(translation, MAX_POSITION) || !valid_rotation(rotation) {
+        return .Err("Expected finite world position within ±100 km and a unit XYZW quaternion")
+    }
+    body_in.validate()?
+    if body_in.ccd || w.holds_ccd {
+        // Whichever of the two comes last is refused, so their order does not matter
+        let ccd = body_in.ccd
+        let felt = body_in.feels_contacts()
+        for i in 0u64..w.entries.len() {
+            if w.entries[i].body.ccd { ccd = true }
+            if w.entries[i].body.feels_contacts() { felt = true }
+        }
+        if ccd && felt { return .Err("Body ${id}: ${CCD_LATER}") }
+        w.holds_ccd = true
     }
     let body = body_in.clone_body()
     body.canonicalize()
@@ -1742,6 +1779,7 @@ pub fn Physics.clone_physics(w: Physics) -> Physics {
         callbacks_consumed: w.callbacks_consumed
         body_limit: w.body_limit
         pair_limit: w.pair_limit
+        holds_ccd: w.holds_ccd
         fixed_bvh: QueryBvh.empty()
         fixed_bvh_valid: false
         resting_bvh: QueryBvh.empty()
