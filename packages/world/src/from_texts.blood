@@ -29,6 +29,8 @@ pub struct Reading {
     pub physics: str
     /// `components.Body` of each entity as it stands in the scene, by ID.
     pub bodies: pe_codec.SortedMap<str>
+    /// The materials that the project writes itself
+    pub library: MaterialLibrary
 }
 
 /// The project, or everything that is wrong with it.
@@ -43,7 +45,7 @@ pub fn read_project(texts: ProjectTexts) -> Reading {
     let bodies = pe_codec.SortedMap.new<str>()
     let .Some(f) = Fields.of_text(texts.game, "game", mut issues) else {
         // Nothing else means anything without it
-        return Reading { project: Project.new(Game.default("", ""), SceneData.new("")), issues: move issues, physics: "", bodies: move bodies }
+        return Reading { project: Project.new(Game.default("", ""), SceneData.new("")), issues: move issues, physics: "", bodies: move bodies, library: MaterialLibrary {} }
     }
     let g = read_game(move f, mut physics, mut issues)
     let scene = match texts.scenes.get_view(g.scene) {
@@ -66,6 +68,37 @@ pub fn read_project(texts: ProjectTexts) -> Reading {
         issues.push(Issue { path: "game.rules", message: "there is no script '${g.rules}'" })
     }
     let project = Project.new(move g, move scene)
+    project.scripts = clone_str_map(texts.scripts)
+    project.ui = texts.ui.clone()
+    read_assets(texts.assets, false, mut project.assets, mut issues)
+    project.checked(MaterialLibrary {}, mut issues)
+    Reading { project: move project, issues: move issues, physics: move physics, bodies: move bodies, library: MaterialLibrary {} }
+}
+
+/// The project of an export from its `world.json`, one text with all that takes part in a run. Its
+/// surfaces have `surface` only if the settings are there too.
+pub fn read_world(text: str) -> Reading {
+    let issues = Vec.new<Issue>()
+    let physics = ""
+    let bodies = pe_codec.SortedMap.new<str>()
+    let project = Project.new(Game.default("", ""), SceneData.new(""))
+    let .Some(f) = Fields.of_text(text, "world", mut issues) else {
+        return Reading { project: move project, issues: move issues, physics: "", bodies: move bodies, library: MaterialLibrary {} }
+    }
+    f.needs(["game", "scene"])
+    if f.object("game") is .Some(g) { project.game = read_game(move g, mut physics, mut issues) }
+    if f.object("scene") is .Some(s) { project.scene = read_scene(move s, mut bodies, mut issues) }
+    project.scripts = f.raw_texts("scripts")
+    read_assets(f.raw_texts("assets"), true, mut project.assets, mut issues)
+    let library = MaterialLibrary.from_texts(f.raw_texts("materialFunctions"), f.raw_texts("materials"), f.raw_texts("materialInstances"), mut issues)
+    project.checked(library, mut issues)
+    // The interface has a file of its own there.
+    f.end(["routes", "kits", "ui"], mut issues)
+    Reading { project: move project, issues: move issues, physics: move physics, bodies: move bodies, library: move library }
+}
+
+/// What concerns the scene as a whole, and what it takes from elsewhere.
+priv fn Project.checked(project: Project, library: MaterialLibrary, mut issues: Vec<Issue>) {
     let limit = project.budgets().world.entities
     if project.scene.entities.len() > limit {
         issues.push(Issue {
@@ -73,19 +106,16 @@ pub fn read_project(texts: ProjectTexts) -> Reading {
             message: "Too many entities: ${project.scene.entities.len()} exceeds configured limit ${limit} (raise game.budgets.world.entities)"
         })
     }
-    project.scripts = clone_str_map(texts.scripts)
-    project.ui = texts.ui.clone()
-    read_assets(texts.assets, mut project.assets, mut issues)
     let list = "scenes/${project.game.scene}: entities"
     for i in 0u64..project.scene.entities.len() {
         let e = project.scene.entities[i]
-        if e.visual is .Some(v) { check_materials(v, project.assets, "${list}.${e.id}.components.Visual", mut issues) }
+        if e.visual is .Some(v) { check_materials(v, project.assets, library, "${list}.${e.id}.components.Visual", mut issues) }
     }
     check_lights(project, list, mut issues)
-    Reading { project: move project, issues: move issues, physics: move physics, bodies: move bodies }
 }
 
-priv fn read_assets(texts: pe_codec.SortedMap<str>, mut assets: pe_codec.SortedMap<Asset>, mut issues: Vec<Issue>) {
+/// An export tells the slots of its surfaces in `scenery.json`, so there they may be missing.
+priv fn read_assets(texts: pe_codec.SortedMap<str>, exported: bool, mut assets: pe_codec.SortedMap<Asset>, mut issues: Vec<Issue>) {
     let slots = std.Map.new<u32, str>()
     for i in 0u64..texts.len() {
         let id = texts.keys_view()[i]
@@ -98,7 +128,8 @@ priv fn read_assets(texts: pe_codec.SortedMap<str>, mut assets: pe_codec.SortedM
             settings: "", surface: .None
         }
         a.settings = f.raw_text("settings")
-        if a.format == "surface" && f.of_settings(a.settings) is .Some(own) {
+        let told = !(exported && a.settings.is_empty())
+        if a.format == "surface" && told && f.of_settings(a.settings) is .Some(own) {
             if slots.lookup(own.slot) is .Some(other) { f.issue("settings.slot", "is the one of '${other}' too") }
             slots.insert(own.slot, id.clone())
             a.surface = .Some(own)
@@ -140,13 +171,14 @@ priv fn check_lights(p: Project, list: str, mut issues: Vec<Issue>) {
     }
 }
 
-/// Whether every part wears a surface that the project has.
-priv fn check_materials(v: VisualSpec, assets: pe_codec.SortedMap<Asset>, path: str, mut issues: Vec<Issue>) {
+/// Whether every part wears a surface or a material that the project has.
+priv fn check_materials(v: VisualSpec, assets: pe_codec.SortedMap<Asset>, library: MaterialLibrary, path: str, mut issues: Vec<Issue>) {
     if v.material is .Some(id) {
-        let worn = match assets.get_view(id) { .Some(a) => a.surface is .Some(_), .None => false }
-        if !worn { issues.push(Issue { path: "${path}.material", message: "there is no surface '${id}', and this version reads no other materials yet" }) }
+        // What is wrong with a surface was said where it was read.
+        let worn = library.masters.contains(id) || library.instances.contains(id) || (match assets.get_view(id) { .Some(a) => a.format == "surface", .None => false })
+        if !worn { issues.push(Issue { path: "${path}.material", message: "there is no surface and no material '${id}'" }) }
     }
-    for i in 0u64..v.parts.len() { check_materials(v.parts[i], assets, "${path}.parts[${i}]", mut issues) }
+    for i in 0u64..v.parts.len() { check_materials(v.parts[i], assets, library, "${path}.parts[${i}]", mut issues) }
 }
 
 priv fn read_game(move f: Fields, mut physics: str, mut issues: Vec<Issue>) -> Game {
