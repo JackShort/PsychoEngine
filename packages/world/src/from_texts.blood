@@ -1,0 +1,439 @@
+/// A project from the texts of its files: `game.json`, the scenes, the scripts and the interface.
+/// It opens no files itself. What this version cannot read is an issue with its path, never a
+/// default in its place.
+namespace world
+
+/// A project as far as this version understands it, with everything it does not.
+pub struct Reading {
+    pub project: Project
+    pub issues: Vec<Issue>
+    /// `game.play` as it stands in the file. Empty without one.
+    pub play: str
+    /// `components.Body` of each entity as it stands in the scene, by ID.
+    pub bodies: pe_codec.SortedMap<str>
+}
+
+/// The project, or everything that is wrong with it.
+pub fn Project.from_texts(
+    game: str,
+    scenes: pe_codec.SortedMap<str>,
+    scripts: pe_codec.SortedMap<str>,
+    ui: str,
+) -> Result<Project, Vec<Issue>> {
+    let Reading { project, issues, .. } = read_project(game, scenes, scripts, ui)
+    if issues.is_empty() { .Ok(move project) } else { .Err(move issues) }
+}
+
+/// `scenes` holds the text of `scenes/<name>.scene.json` by name. Only the one that the game
+/// starts with counts, as in `main`.
+pub fn read_project(
+    game: str,
+    scenes: pe_codec.SortedMap<str>,
+    scripts: pe_codec.SortedMap<str>,
+    ui: str,
+) -> Reading {
+    let issues = Vec.new<Issue>()
+    let play = ""
+    let bodies = pe_codec.SortedMap.new<str>()
+    let .Some(f) = Fields.of_text(game, "game", mut issues) else {
+        // Nothing else means anything without it
+        return Reading { project: Project.new(Game.default("", ""), SceneData.new("")), issues: move issues, play: "", bodies: move bodies }
+    }
+    let g = read_game(move f, mut play, mut issues)
+    let scene = match scenes.get_view(g.scene) {
+        .Some(text) => {
+            let path = "scenes/${g.scene}"
+            match move Fields.of_text(text, path, mut issues) {
+                .Some(f) => read_scene(move f, mut bodies, mut issues)
+                .None => SceneData.new(g.scene)
+            }
+        }
+        .None => {
+            issues.push(Issue { path: "game.scene", message: "there is no scene '${g.scene}'" })
+            SceneData.new(g.scene)
+        }
+    }
+    if g.scene != scene.scene {
+        issues.push(Issue { path: "game.scene", message: "names '${g.scene}', but that file holds the scene '${scene.scene}'" })
+    }
+    if !scripts.contains(g.rules) {
+        issues.push(Issue { path: "game.rules", message: "there is no script '${g.rules}'" })
+    }
+    let project = Project.new(move g, move scene)
+    project.scripts = clone_str_map(scripts)
+    project.ui = ui.clone()
+    Reading { project: move project, issues: move issues, play: move play, bodies: move bodies }
+}
+
+priv fn read_game(move f: Fields, mut play: str, mut issues: Vec<Issue>) -> Game {
+    f.needs(["schema", "id", "name", "scene", "seed", "tickLimit", "rules", "environment"])
+    let g = Game.default(f.text("id", ""), f.text("name", ""))
+    g.schema = f.count("schema", ENGINE_API)
+    if g.schema != ENGINE_API { f.issue("schema", "needs to be ${ENGINE_API}") }
+    if !valid_id(g.id) { f.issue("id", "needs 1 to 96 letters, digits, dots, dashes or underscores") }
+    if g.name.is_empty() || g.name.len() > 100u64 { f.issue("name", "needs 1 to 100 characters") }
+    g.scene = f.text("scene", "main")
+    if !valid_id(g.scene) { f.issue("scene", "needs the name of a scene") }
+    g.seed = f.count("seed", g.seed)
+    g.tick_limit = f.whole("tickLimit", g.tick_limit.to_i64(), 1i64, 2147483647i64).to_u32()
+    g.rules = f.text("rules", "")
+    g.description = f.text("description", "")
+    g.requirements = f.texts("requirements")
+    g.plugin_configs = f.raw_texts("pluginConfigs")
+    if f.object("environment") is .Some(e) { g.environment = read_environment(move e, mut f.found) }
+    match move f.object("terrain") {
+        .Some(t) => g.terrain = .Some(read_terrain(move t, mut f.found))
+        .None => f.issue("terrain", "is missing, and the valley that takes its place cannot be played yet")
+    }
+    if f.maybe("play") is .Some(v) {
+        play = std.json.encode<std.json.Value>(v)
+        f.issue("play", "this version cannot read it yet")
+    }
+    // What an export says about the game. No part of a run
+    let _ = f.take("release")
+    // From before the battle mode went. An empty list, or the project belongs to it
+    if !f.list("armies").is_empty() { f.issue("armies", "belong to the battle mode, which the engine no longer has") }
+    f.end(["gpu", "budgets"], mut issues)
+    g
+}
+
+priv fn read_environment(move f: Fields, mut issues: Vec<Issue>) -> Environment {
+    let e = Environment.default()
+    e.sun = f.triple("sun", e.sun)
+    let long = 0.0f32
+    for i in 0u64..3u64 { long += e.sun[i] * e.sun[i] }
+    if !(long >= 0.00000001f32 && within_reach(e.sun, 5.0f32)) { f.issue("sun", "needs a direction with numbers from -5 to 5") }
+    e.sun_strength = f.within("sunStrength", e.sun_strength, 0.0f32, 1000.0f32)
+    e.fog = f.within("fog", e.fog, 0.0f32, 4.0f32)
+    e.exposure = f.within("exposure", e.exposure, 0.1f32, 64.0f32)
+    e.wind = f.within("wind", e.wind, -340.0f32, 340.0f32)
+    if f.member_is_object("clouds") {
+        let _ = f.take("clouds")
+        f.issue("clouds", "this version reads their cover as a number, and cannot read more yet")
+    } else {
+        e.clouds = f.within("clouds", e.clouds, 0.0f32, 1.0f32)
+    }
+    e.rain = f.within("rain", e.rain, 0.0f32, 1.0f32)
+    e.water_y = f.within("waterY", e.water_y, -100000.0f32, 100000.0f32)
+    e.vegetation = f.within("vegetation", e.vegetation, 0.0f32, 2.0f32)
+    e.day_cycle = f.within("dayCycle", e.day_cycle, 0.0f32, 60.0f32)
+    e.terrain_seed = f.count("terrainSeed", e.terrain_seed)
+    if f.object("sky") is .Some(s) { e.sky = .Some(read_sky(move s, mut f.found)) }
+    f.end(["grade", "reflectionProbes", "atmosphere"], mut issues)
+    e
+}
+
+/// Whether no number of a direction is further from 0 than `most`.
+@deterministic
+priv fn within_reach(v: [f32; 3], most: f32) -> bool {
+    for i in 0u64..3u64 { if !(std.f32.abs(v[i]) <= most) { return false } }
+    true
+}
+
+priv fn read_sky(move f: Fields, mut issues: Vec<Issue>) -> Sky {
+    let s = Sky.default()
+    s.asset = f.maybe_text("asset")
+    s.tint = f.color_text("tint", s.tint)
+    s.brightness = f.within("brightness", s.brightness, 0.0f32, 64.0f32)
+    s.yaw = f.within("yaw", s.yaw, -100.0f32, 100.0f32)
+    s.ambient = f.within("ambient", s.ambient, 0.0f32, 64.0f32)
+    if f.has("filter") {
+        s.filter = .Some(if f.choice("filter", ["ggx", "box"], 0u64) == 0u64 { SkyFilter.Ggx } else { SkyFilter.Box })
+    }
+    f.end([], mut issues)
+    s
+}
+
+priv fn read_terrain(move f: Fields, mut issues: Vec<Issue>) -> Terrain {
+    let t = Terrain.default()
+    let forms: [Landform; 5] = [.Flat, .Hills, .Island, .Valley, .Void]
+    t.form = forms[f.choice("form", ["flat", "hills", "island", "valley", "void"], 0u64)]
+    if t.form is .Valley { f.issue("form", "the valley cannot be played yet") }
+    let waters: [Water; 3] = [.Dry, .Sea, .River]
+    t.water = waters[f.choice("water", ["dry", "sea", "river"], 0u64)]
+    t.seed = f.count("seed", t.seed)
+    t.elevation = f.number("elevation", t.elevation)
+    t.relief = f.number("relief", t.relief)
+    t.wavelength = f.number("wavelength", t.wavelength)
+    t.center = f.pair("center", t.center)
+    t.radius = f.pair("radius", t.radius)
+    t.shore = f.number("shore", t.shore)
+    t.max_grade = f.number("maxGrade", t.max_grade)
+    t.wade_depth = f.number("wadeDepth", t.wade_depth)
+    t.turf = f.color("turf", t.turf)
+    t.beach = f.color("beach", t.beach)
+    t.trail = f.color("trail", t.trail)
+    t.water_color = f.color("waterColor", t.water_color)
+    for part in move f.objects("paths") {
+        part.needs(["points", "width"])
+        let points = part.pairs("points")
+        t.paths.push(Trail { points: move points, width: part.number("width", 1.0f32) })
+        part.end([], mut f.found)
+    }
+    for part in move f.objects("brushes") {
+        part.needs(["center", "radius"])
+        t.brushes.push(Brush {
+            center: part.pair("center", [0.0f32, 0.0f32])
+            radius: part.number("radius", 1.0f32)
+            core: part.number("core", 0.0f32)
+            add: part.number("add", 0.0f32)
+            level: part.maybe_number("level")
+        })
+        part.end([], mut f.found)
+    }
+    if f.object("field") is .Some(h) {
+        h.needs(["origin", "spacing", "columns", "rows", "cm"])
+        let samples = h.list("cm")
+        let cm = Vec.with_capacity<i16>(samples.len())
+        let whole = true
+        for i in 0u64..samples.len() {
+            match i64_of(samples[i]) {
+                .Some(v) if v >= -32767i64 && v <= 32767i64 => cm.push(v.to_i16())
+                _ => { whole = false; break }
+            }
+        }
+        if !whole { h.issue("cm", "needs whole centimetres from -32767 to 32767") }
+        t.field = .Some(HeightField {
+            columns: h.count("columns", 2u32).to_u64()
+            rows: h.count("rows", 2u32).to_u64()
+            spacing: h.number("spacing", 1.0f32)
+            origin: h.pair("origin", [0.0f32, 0.0f32])
+            cm: move cm
+        })
+        h.end([], mut f.found)
+    }
+    if t.validate() is .Err(why) { f.found.push(Issue { path: f.path.clone(), message: why }) }
+    f.end(["surfaces"], mut issues)
+    t
+}
+
+priv fn read_scene(move f: Fields, mut bodies: pe_codec.SortedMap<str>, mut issues: Vec<Issue>) -> SceneData {
+    f.needs(["schema", "scene", "entities"])
+    let s = SceneData.new(f.text("scene", ""))
+    s.schema = f.count("schema", ENGINE_API)
+    if s.schema != ENGINE_API { f.issue("schema", "needs to be ${ENGINE_API}") }
+    let base = f.path.clone()
+    f.path = "${base}: entities"
+    let items = f.list("entities")
+    for i in 0u64..items.len() {
+        let v = std.mem.replace(mut items[i], std.json.Value.Null)
+        if Fields.of(move v, "${f.path}[${i}]", mut f.found) is .Some(e) {
+            s.entities.push(read_entity(move e, f.path, mut bodies, mut f.found))
+        }
+    }
+    check_parents(s, f.path, mut f.found)
+    f.path = move base
+    f.end(["prefabs", "recipes", "instances"], mut issues)
+    s
+}
+
+priv fn read_entity(move f: Fields, list: str, mut bodies: pe_codec.SortedMap<str>, mut issues: Vec<Issue>) -> Entity {
+    f.needs(["id", "name", "components"])
+    let named = f.has("id")
+    let id = f.text("id", "")
+    // From here on the path names the entity and not its number
+    if valid_id(id) { f.path = "${list}.${id}" } else if named { f.issue("id", "needs 1 to 96 letters, digits, dots, dashes or underscores") }
+    let e = Entity.new(id, f.text("name", ""))
+    e.parent = f.maybe_text("parent")
+    e.tags = f.texts("tags")
+    if f.object("components") is .Some(c) { read_components(move c, mut e, mut bodies, mut f.found) }
+    f.end([], mut issues)
+    e
+}
+
+priv fn read_components(move c: Fields, mut e: Entity, mut bodies: pe_codec.SortedMap<str>, mut issues: Vec<Issue>) {
+    if c.object("Transform") is .Some(t) {
+        e.transform.translation = t.triple("translation", e.transform.translation)
+        e.transform.rotation = t.unit("rotation", e.transform.rotation, 0.001f32)
+        e.transform.scale = t.triple("scale", e.transform.scale)
+        for i in 0u64..3u64 {
+            if !(e.transform.scale[i] > 0.0f32) { t.issue("scale", "needs 3 numbers above 0"); break }
+        }
+        t.end([], mut c.found)
+    }
+    if c.object("Visual") is .Some(v) {
+        let parts = 0u64
+        e.visual = .Some(read_visual(move v, 0u64, mut parts, mut c.found))
+    }
+    if c.object("Light") is .Some(l) { e.light = .Some(read_light(move l, mut c.found)) }
+    if c.object("Camera") is .Some(v) { e.camera = .Some(read_camera(move v, mut c.found)) }
+    if c.maybe("Body") is .Some(v) {
+        let _ = bodies.insert(e.id.clone(), std.json.encode<std.json.Value>(v))
+        c.issue("Body", "this version cannot read it yet")
+    }
+    e.plugin_data = c.raw_texts("PluginData")
+    e.custom_json = c.raw_texts("Custom")
+    e.has_prop = c.has("Prop")
+    e.has_clearing = c.has("Clearing")
+    e.has_render_target = c.has("RenderTarget")
+    e.has_emitter = c.has("Emitter")
+    e.has_decal = c.has("Decal")
+    e.has_bend_volume = c.has("BendVolume")
+    c.end([
+        "Prop", "Clearing", "RenderTarget", "Emitter", "Decal", "BendVolume",
+        "Driver", "Ragdoll", "Collider", "Policy", "Spot", "Visibility", "visibility",
+    ], mut issues)
+}
+
+/// The count of parts once a Visual has more than it may have.
+priv const TOO_MANY: u64 = 1000000u64
+
+priv fn read_visual(move f: Fields, depth: u64, mut count: u64, mut issues: Vec<Issue>) -> VisualSpec {
+    let v = VisualSpec.default()
+    count += 1u64
+    if depth > 16u64 || count > 2048u64 {
+        // Said once for a whole tree
+        if count < TOO_MANY { f.found.push(Issue { path: f.path.clone(), message: "a Visual may nest 16 levels and hold up to 2048 parts" }) }
+        count = TOO_MANY
+        f.leave(mut issues)
+        return v
+    }
+    let kinds = ["group", "box", "plane", "sphere", "cylinder", "cone", "capsule", "tube", "torus", "model", "mesh"]
+    let before = f.found.len()
+    v.kind = kinds[f.choice("kind", kinds, 0u64)].clone()
+    let known = f.found.len() == before
+    v.asset = f.maybe_text("asset")
+    v.translation = f.triple("translation", v.translation)
+    if !within_reach(v.translation, 2000.0f32) { f.issue("translation", "needs numbers from -2000 to 2000") }
+    v.rotation = f.unit("rotation", v.rotation, 0.001f32)
+    v.scale = f.sizes("scale", v.scale)
+    v.size = f.sizes("size", v.size)
+    v.color = f.color_text(if f.has("tint") { "tint" } else { "color" }, v.color)
+    v.roughness = f.within("roughness", v.roughness, 0.0f32, 1.0f32)
+    v.metallic = f.within("metallic", v.metallic, 0.0f32, 1.0f32)
+    v.wetness = f.maybe_within("wetness", 0.0f32, 1.0f32)
+    v.emission = f.within("emission", v.emission, 0.0f32, 128.0f32)
+    v.opacity = f.within("opacity", v.opacity, 0.0f32, 1.0f32)
+    v.casts_shadow = f.flag("castsShadow", v.casts_shadow)
+    v.receives_decals = f.flag("receivesDecals", v.receives_decals)
+    v.gi = f.flag("gi", v.gi)
+    v.visible = f.flag("visible", v.visible)
+    v.segments = f.whole("segments", v.segments.to_i64(), 3i64, 128i64).to_u32()
+    v.tube = f.within("tube", v.tube, 0.001f32, if v.kind == "torus" { 0.24999f32 } else { 0.49999f32 })
+    v.bevel = f.within("bevel", v.bevel, 0.0f32, 2048.0f32)
+    v.repeat = f.within("repeat", v.repeat, 0.001f32, 1024.0f32)
+    v.uv_meters = f.maybe_pair("uvMeters")
+    if v.uv_meters is .Some(m) {
+        let shaped = v.kind == "box" || v.kind == "plane" || v.kind == "cylinder" || v.kind == "tube" || v.kind == "cone"
+        if !shaped || !(m[0u64] >= 0.001f32 && m[0u64] <= 4096.0f32 && m[1u64] >= 0.001f32 && m[1u64] <= 4096.0f32) {
+            f.issue("uvMeters", "needs 2 distances from 0.001 to 4096 on a box, plane, cylinder, cone or tube")
+        }
+    }
+    for part in move f.objects("parts") { v.parts.push(read_visual(move part, depth + 1u64, mut count, mut f.found)) }
+    if known && v.kind == "group" && v.parts.is_empty() { f.issue("parts", "a group needs at least one") }
+    if v.kind == "group" && v.wetness is .Some(_) { f.issue("wetness", "belongs on geometry, not on a group") }
+    if v.kind == "model" && v.asset is .None { f.issue("asset", "a model needs one") }
+    if known && v.kind != "model" && v.asset is .Some(_) { f.issue("asset", "belongs on a model") }
+    f.end([
+        "shading", "shadowOnly", "sortOffset", "viewmodel", "viewmodelShadow", "sectionMask", "form",
+        "material", "materials", "renderTarget", "clip", "speed", "looping",
+        "positions", "indices", "normals", "uv",
+    ], mut issues)
+    v
+}
+
+priv fn read_light(move f: Fields, mut issues: Vec<Issue>) -> LightSpec {
+    f.needs(["color", "lumens", "radius"])
+    let l = LightSpec.default()
+    l.color = f.color_text("color", l.color)
+    l.lumens = f.within("lumens", l.lumens, 0.0f32, 3.4028235e38f32)
+    l.radius = f.number("radius", l.radius)
+    if !(l.radius > 0.0f32) { f.issue("radius", "needs a distance above 0") }
+    l.scattering = f.maybe_within("scattering", 0.0f32, 4.0f32)
+    if f.has("shadow") {
+        let modes: [LightShadowMode; 3] = [.Proxy, .Map, .None]
+        l.shadow = .Some(modes[f.choice("shadow", ["proxy", "map", "none"], 0u64)])
+    }
+    if f.object("spot") is .Some(s) {
+        s.needs(["inner", "outer"])
+        let spot = SpotSpec {
+            direction: s.triple("direction", [0.0f32, 0.0f32, -1.0f32])
+            inner: s.within("inner", 0.0f32, 0.0f32, 88.9f32)
+            outer: s.within("outer", 45.0f32, 0.1f32, 89.0f32)
+        }
+        let d = spot.direction
+        let long = d[0u64] * d[0u64] + d[1u64] * d[1u64] + d[2u64] * d[2u64]
+        if !(long >= 0.00000001f32 && long <= 100000000.0f32) { s.issue("direction", "needs a direction other than 0, 0, 0") }
+        if !(spot.outer - spot.inner >= 0.09999f32) { s.issue("outer", "needs to be at least 0.1 degrees past inner") }
+        l.spot = .Some(spot)
+        s.end([], mut f.found)
+    }
+    if f.object("source") is .Some(s) {
+        s.needs(["kind"])
+        let kind = s.choice("kind", ["sphere", "rect", "tube"], 0u64)
+        let (shape, reach) = if kind == 0u64 {
+            s.needs(["radius"])
+            let r = s.within("radius", 0.05f32, 0.001f32, 2.0f32)
+            (LightSourceShape.Sphere { radius: r }, r)
+        } else if kind == 1u64 {
+            s.needs(["width", "height"])
+            let w = s.within("width", 1.0f32, 0.01f32, 20.0f32)
+            let h = s.within("height", 1.0f32, 0.01f32, 20.0f32)
+            (LightSourceShape.Rect { width: w, height: h }, 0.5f32 * std.f32.hypot(w, h))
+        } else {
+            s.needs(["length"])
+            let len = s.within("length", 1.0f32, 0.01f32, 20.0f32)
+            let r = s.within("radius", 0.0f32, 0.0f32, 1.0f32)
+            (LightSourceShape.Tube { length: len, radius: r }, 0.5f32 * len + r)
+        }
+        if kind != 0u64 && l.spot is .Some(_) { s.issue("kind", "a rectangle or tube cannot also be a spot") }
+        l.source = .Some(shape)
+        s.end([], mut f.found)
+        if reach >= l.radius { f.issue("radius", "needs to reach past the light's source") }
+    }
+    f.end(["profile", "emissive"], mut issues)
+    l
+}
+
+priv fn read_camera(move f: Fields, mut issues: Vec<Issue>) -> CameraSpec {
+    f.needs(["target", "fov"])
+    let c = CameraSpec {
+        target: f.triple("target", [0.0f32, 0.0f32, 0.0f32])
+        fov: f.within("fov", 49.0f32, 1.0f32, 175.0f32)
+        near_meters: f.maybe_within("nearMeters", 0.01f32, 10000000.0f32)
+        far_meters: f.maybe_within("farMeters", 0.01f32, 10000000.0f32)
+    }
+    let near = c.near_meters ?? 0.07f32
+    let far = c.far_meters ?? 490.0f32
+    if !(far >= near * 1.0001f32 && far <= near * 1000000000.0f32) { f.issue("farMeters", "needs to be past nearMeters") }
+    f.end(["grade", "optics", "viewmodelFov", "viewmodelNearMeters", "viewmodel"], mut issues)
+    c
+}
+
+/// Every ID once, every parent there and of unit scale, and no way up that comes back to itself.
+priv fn check_parents(s: SceneData, path: str, mut issues: Vec<Issue>) {
+    let places = std.Map.new<str, u64>()
+    for i in 0u64..s.entities.len() {
+        let id = s.entities[i].id
+        if places.contains(id) {
+            issues.push(Issue { path: "${path}.${id}", message: "is there twice" })
+        } else {
+            let _ = places.insert(id.clone(), i)
+        }
+    }
+    // 0 is not looked at yet, 1 is on the way up that we follow, 2 is done
+    let state = Vec.filled<u8>(s.entities.len(), 0u8)
+    for first in 0u64..s.entities.len() {
+        let way = Vec.new<u64>()
+        let at = first
+        while state[at] == 0u8 {
+            state[at] = 1u8
+            way.push(at)
+            let .Some(parent) = s.entities[at].parent else { break }
+            let where_to = "${path}.${s.entities[at].id}.parent"
+            let .Some(next) = places.lookup(parent) else {
+                issues.push(Issue { path: move where_to, message: "there is no entity '${parent}'" })
+                break
+            }
+            if s.entities[next].transform.scale != [1.0f32, 1.0f32, 1.0f32] {
+                issues.push(Issue { path: where_to.clone(), message: "a parent needs a scale of 1" })
+            }
+            if state[next] == 1u8 {
+                issues.push(Issue { path: move where_to, message: "leads back to itself" })
+                break
+            }
+            at = next
+        }
+        for i in 0u64..way.len() { state[way[i]] = 2u8 }
+    }
+}

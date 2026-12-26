@@ -280,7 +280,7 @@ pub fn Environment.clone_env(e: Environment) -> Environment {
     }
 }
 
-priv fn clone_str_map(m: pe_codec.SortedMap<str>) -> pe_codec.SortedMap<str> {
+fn clone_str_map(m: pe_codec.SortedMap<str>) -> pe_codec.SortedMap<str> {
     let out = pe_codec.SortedMap.new<str>()
     for i in 0u64..m.len() {
         let k = match m.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
@@ -290,7 +290,7 @@ priv fn clone_str_map(m: pe_codec.SortedMap<str>) -> pe_codec.SortedMap<str> {
     out
 }
 
-/// Visual look specification on an entity (`crates/world/src/schema.rs::Visual`, `599cf247c`).
+/// How an entity looks (`crates/world/src/visual.rs::Visual`): one shape, a model, or a group of parts.
 pub struct VisualSpec {
     pub kind: str
     pub asset: Option<str>
@@ -301,24 +301,45 @@ pub struct VisualSpec {
     pub color: str
     pub roughness: f32
     pub metallic: f32
+    /// How much rain darkens and smooths it. Without one its material decides.
+    pub wetness: Option<f32>
+    pub emission: f32
     pub opacity: f32
+    pub casts_shadow: bool
+    pub receives_decals: bool
     pub gi: bool
+    pub visible: bool
+    pub segments: u32
+    pub tube: f32
+    pub bevel: f32
+    pub uv_meters: Option<[f32; 2]>
+    pub repeat: f32
     pub parts: Vec<VisualSpec>
 }
 
 pub fn VisualSpec.default() -> VisualSpec {
     VisualSpec {
-        kind: "box"
+        kind: "group"
         asset: .None
         translation: [0.0f32, 0.0f32, 0.0f32]
         rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
         scale: [1.0f32, 1.0f32, 1.0f32]
         size: [1.0f32, 1.0f32, 1.0f32]
         color: "#ffffff"
-        roughness: 0.5f32
+        roughness: 0.55f32
         metallic: 0.0f32
+        wetness: .None
+        emission: 0.0f32
         opacity: 1.0f32
+        casts_shadow: true
+        receives_decals: true
         gi: true
+        visible: true
+        segments: 24u32
+        tube: 0.12f32
+        bevel: 0.0f32
+        uv_meters: .None
+        repeat: 1.0f32
         parts: Vec.new<VisualSpec>()
     }
 }
@@ -330,7 +351,7 @@ pub fn VisualSpec.clone_visual(v: VisualSpec) -> VisualSpec {
     }
     VisualSpec {
         kind: v.kind.clone()
-        asset: match v.asset { .Some(a) => .Some(a.clone()), .None => .None }
+        asset: v.asset.clone()
         translation: v.translation
         rotation: v.rotation
         scale: v.scale
@@ -338,10 +359,37 @@ pub fn VisualSpec.clone_visual(v: VisualSpec) -> VisualSpec {
         color: v.color.clone()
         roughness: v.roughness
         metallic: v.metallic
+        wetness: v.wetness
+        emission: v.emission
         opacity: v.opacity
+        casts_shadow: v.casts_shadow
+        receives_decals: v.receives_decals
         gi: v.gi
+        visible: v.visible
+        segments: v.segments
+        tube: v.tube
+        bevel: v.bevel
+        uv_meters: v.uv_meters
+        repeat: v.repeat
         parts: move parts
     }
+}
+
+/// What a camera looks at and how wide, in degrees. Without distances it sees from 0.07 to 490 m.
+@derive(Copy, Eq, Show)
+pub struct CameraSpec {
+    pub target: [f32; 3]
+    pub fov: f32
+    pub near_meters: Option<f32>
+    pub far_meters: Option<f32>
+}
+
+/// The beam of a lamp: full inside `inner` degrees, dark past `outer`.
+@derive(Copy, Eq, Show)
+pub struct SpotSpec {
+    pub direction: [f32; 3]
+    pub inner: f32
+    pub outer: f32
 }
 
 /// Entity light component specification (`crates/world/src/illumination.rs::Light`, `599cf247c`).
@@ -351,6 +399,8 @@ pub struct LightSpec {
     pub radius: f32
     pub source: Option<LightSourceShape>
     pub shadow: Option<LightShadowMode>
+    pub spot: Option<SpotSpec>
+    pub scattering: Option<f32>
 }
 
 pub fn LightSpec.default() -> LightSpec {
@@ -360,6 +410,8 @@ pub fn LightSpec.default() -> LightSpec {
         radius: 6.0f32
         source: .None
         shadow: .None
+        spot: .None
+        scattering: .None
     }
 }
 
@@ -370,6 +422,8 @@ pub fn LightSpec.clone_light(l: LightSpec) -> LightSpec {
         radius: l.radius
         source: l.source
         shadow: l.shadow
+        spot: l.spot
+        scattering: l.scattering
     }
 }
 
@@ -382,6 +436,7 @@ pub struct Entity {
     pub body: Option<Body>
     pub visual: Option<VisualSpec>
     pub light: Option<LightSpec>
+    pub camera: Option<CameraSpec>
     pub has_prop: bool
     pub has_clearing: bool
     pub has_render_target: bool
@@ -402,6 +457,7 @@ pub fn Entity.new(id: str, name: str) -> Entity {
         body: .None
         visual: .None
         light: .None
+        camera: .None
         has_prop: false
         has_clearing: false
         has_render_target: false
@@ -425,6 +481,7 @@ pub fn Entity.clone_entity(e: Entity) -> Entity {
         body: match e.body { .Some(b) => .Some(b.clone_body()), .None => .None }
         visual: match e.visual { .Some(v) => .Some(v.clone_visual()), .None => .None }
         light: match e.light { .Some(l) => .Some(l.clone_light()), .None => .None }
+        camera: e.camera
         has_prop: e.has_prop
         has_clearing: e.has_clearing
         has_render_target: e.has_render_target
@@ -482,6 +539,8 @@ pub struct Game {
     pub budgets: Option<Budgets>
     pub terrain: Option<Terrain>
     pub plugin_configs: pe_codec.SortedMap<str>
+    /// The kits that the game needs.
+    pub requirements: Vec<str>
     pub description: str
 }
 
@@ -498,6 +557,7 @@ pub fn Game.default(id: str, name: str) -> Game {
         budgets: .None
         terrain: .None
         plugin_configs: pe_codec.SortedMap.new<str>()
+        requirements: Vec.new<str>()
         description: ""
     }
 }
@@ -527,6 +587,7 @@ pub fn Game.clone_game(g: Game) -> Game {
         budgets: move bcopy
         terrain: match g.terrain { .Some(t) => .Some(t.clone_terrain()), .None => .None }
         plugin_configs: clone_str_map(g.plugin_configs)
+        requirements: g.requirements.clone()
         description: g.description.clone()
     }
 }
@@ -542,6 +603,8 @@ pub struct Project {
     pub game: Game
     pub scene: SceneData
     pub scripts: pe_codec.SortedMap<str>
+    /// The settings of the interface as their text. Empty without one.
+    pub ui: str
 }
 
 pub fn Project.new(move game: Game, move scene: SceneData) -> Project {
@@ -549,6 +612,7 @@ pub fn Project.new(move game: Game, move scene: SceneData) -> Project {
         game: move game
         scene: move scene
         scripts: pe_codec.SortedMap.new<str>()
+        ui: ""
     }
 }
 
@@ -557,6 +621,7 @@ pub fn Project.clone_project(p: Project) -> Project {
         game: p.game.clone_game()
         scene: p.scene.clone_scene()
         scripts: clone_str_map(p.scripts)
+        ui: p.ui.clone()
     }
 }
 

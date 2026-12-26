@@ -1,0 +1,411 @@
+/// Taking the fields out of a project's text one by one. A field that nobody took is an issue with
+/// its path, so nothing in a project is ever left out without a word.
+namespace world
+
+/// What is wrong with a project, and where: `game.environment.fog` and `needs a number`.
+@derive(Eq, Show)
+pub struct Issue {
+    pub path: str
+    pub message: str
+}
+
+/// One object of a project whose fields are being taken. It has to go into `Fields.end`, which
+/// looks at what is left: the compiler refuses code that forgets it.
+pub linear struct Fields {
+    pub path: str
+    names: Vec<str>
+    values: Vec<std.json.Value>
+    left: Vec<bool>
+    found: Vec<Issue>
+}
+
+/// The fields of a value, or none and an issue if it is no object.
+pub fn Fields.of(move v: std.json.Value, path: str, mut issues: Vec<Issue>) -> Option<Fields> {
+    match move v {
+        .Object { keys, values } => {
+            let f = Fields {
+                path: path.clone()
+                names: Vec.with_capacity<str>(keys.len())
+                values: Vec.with_capacity<std.json.Value>(keys.len())
+                left: Vec.with_capacity<bool>(keys.len())
+                found: Vec.new<Issue>()
+            }
+            let seen = std.Set.with_capacity<str>(keys.len())
+            for i in 0u64..keys.len() {
+                let name = keys[i].clone()
+                let first = seen.insert(name.clone())
+                if !first { f.found.push(Issue { path: "${path}.${name}", message: "is there twice" }) }
+                f.left.push(first)
+                f.names.push(move name)
+                f.values.push(std.mem.replace(mut values[i], std.json.Value.Null))
+            }
+            .Some(move f)
+        }
+        _ => {
+            issues.push(Issue { path: path.clone(), message: "needs an object" })
+            .None
+        }
+    }
+}
+
+/// An object from its text.
+pub fn Fields.of_text(text: str, path: str, mut issues: Vec<Issue>) -> Option<Fields> {
+    match (try std.json.decode<std.json.Value>(text)) {
+        .Ok(v) => Fields.of(move v, path, mut issues)
+        .Err(e) => {
+            issues.push(Issue { path: path.clone(), message: "is no JSON: ${e.format()}" })
+            .None
+        }
+    }
+}
+
+pub fn Fields.issue(mut f: Fields, name: str, message: str) {
+    f.found.push(Issue { path: "${f.path}.${name}", message: message.clone() })
+}
+
+/// The end of an object. What nobody took is an issue: `later` names the fields that `main` has and
+/// this version cannot read yet, everything else is unknown. A field of `later` that is empty
+/// (`null`, `[]` or `{}`) says nothing and is none.
+pub fn Fields.end(move f: Fields, later: [str], mut issues: Vec<Issue>) {
+    let Fields { path, names, values, left, found } = move f
+    for issue in move found { issues.push(move issue) }
+    for i in 0u64..names.len() {
+        if !left[i] { continue }
+        let known = false
+        for k in 0u64..later.len() { if later[k] == names[i] { known = true } }
+        if known && empty_value(values[i]) { continue }
+        issues.push(Issue {
+            path: "${path}.${names[i]}"
+            message: if known { "this version cannot read it yet" } else { "unknown field" }
+        })
+    }
+}
+
+/// The end of an object that is not worth reading on. What was wrong so far still counts.
+pub fn Fields.leave(move f: Fields, mut issues: Vec<Issue>) {
+    let Fields { path: _, names: _, values: _, left: _, found } = move f
+    for issue in move found { issues.push(move issue) }
+}
+
+priv fn empty_value(v: std.json.Value) -> bool {
+    match v {
+        .Null => true
+        .List { items } => items.len() == 0u64
+        .Object { keys, .. } => keys.len() == 0u64
+        _ => false
+    }
+}
+
+pub fn Fields.has(f: Fields, name: str) -> bool {
+    for i in 0u64..f.names.len() {
+        if f.left[i] && f.names[i] == name { return true }
+    }
+    false
+}
+
+/// Fields without which the object means nothing.
+pub fn Fields.needs(mut f: Fields, names: [str]) {
+    for i in 0u64..names.len() {
+        if !f.has(names[i]) { f.issue(names[i], "is missing") }
+    }
+}
+
+/// A field as it stands, `null` too.
+pub fn Fields.take(mut f: Fields, name: str) -> Option<std.json.Value> {
+    for i in 0u64..f.names.len() {
+        if f.left[i] && f.names[i] == name {
+            f.left[i] = false
+            return .Some(std.mem.replace(mut f.values[i], std.json.Value.Null))
+        }
+    }
+    .None
+}
+
+/// A field that may be left out or `null`.
+pub fn Fields.maybe(mut f: Fields, name: str) -> Option<std.json.Value> {
+    match move f.take(name) {
+        .Some(.Null) => .None
+        v => move v
+    }
+}
+
+/// A number as `f32`, rounded as `main` does it: to `f64` first.
+priv fn f32_of(v: std.json.Value) -> Option<f32> {
+    if v is .Number { value } {
+        if (try std.num.parse_f64(value.text)) is .Ok(x) {
+            let y = x.to_f32()
+            if std.f32.is_finite(y) { return .Some(y) }
+        }
+    }
+    .None
+}
+
+fn i64_of(v: std.json.Value) -> Option<i64> {
+    if v is .Number { value } {
+        let x: Option<i64> = try std.num.parse_i64(value.text)
+        return x
+    }
+    .None
+}
+
+pub fn Fields.maybe_number(mut f: Fields, name: str) -> Option<f32> {
+    let .Some(v) = f.maybe(name) else { return .None }
+    let x = f32_of(v)
+    if x is .None { f.issue(name, "needs a number") }
+    x
+}
+
+pub fn Fields.number(mut f: Fields, name: str, default: f32) -> f32 {
+    let .Some(v) = f.take(name) else { return default }
+    match f32_of(v) {
+        .Some(x) => x
+        .None => { f.issue(name, "needs a number"); default }
+    }
+}
+
+/// A number within `lo..=hi`.
+pub fn Fields.within(mut f: Fields, name: str, default: f32, lo: f32, hi: f32) -> f32 {
+    let x = f.number(name, default)
+    if x >= lo && x <= hi { return x }
+    f.issue(name, "needs a number from ${lo} to ${hi}")
+    default
+}
+
+pub fn Fields.maybe_within(mut f: Fields, name: str, lo: f32, hi: f32) -> Option<f32> {
+    let .Some(x) = f.maybe_number(name) else { return .None }
+    if x >= lo && x <= hi { return .Some(x) }
+    f.issue(name, "needs a number from ${lo} to ${hi}")
+    .None
+}
+
+/// A whole number within `lo..=hi`.
+pub fn Fields.whole(mut f: Fields, name: str, default: i64, lo: i64, hi: i64) -> i64 {
+    let .Some(v) = f.take(name) else { return default }
+    if i64_of(v) is .Some(x) {
+        if x >= lo && x <= hi { return x }
+    }
+    f.issue(name, "needs a whole number from ${lo} to ${hi}")
+    default
+}
+
+pub fn Fields.count(mut f: Fields, name: str, default: u32) -> u32 {
+    f.whole(name, default.to_i64(), 0i64, 4294967295i64).to_u32()
+}
+
+pub fn Fields.flag(mut f: Fields, name: str, default: bool) -> bool {
+    match f.take(name) {
+        .None => default
+        .Some(.Bool { value }) => value
+        .Some(_) => { f.issue(name, "needs true or false"); default }
+    }
+}
+
+pub fn Fields.text(mut f: Fields, name: str, default: str) -> str {
+    match move f.take(name) {
+        .None => default.clone()
+        .Some(.Str { value }) => move value
+        .Some(_) => { f.issue(name, "needs a text"); default.clone() }
+    }
+}
+
+pub fn Fields.maybe_text(mut f: Fields, name: str) -> Option<str> {
+    match move f.maybe(name) {
+        .None => .None
+        .Some(.Str { value }) => .Some(move value)
+        .Some(_) => { f.issue(name, "needs a text"); .None }
+    }
+}
+
+/// A list, empty where there is none.
+pub fn Fields.list(mut f: Fields, name: str) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    match move f.take(name) {
+        .None => {}
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() { out.push(std.mem.replace(mut items[i], std.json.Value.Null)) }
+        }
+        .Some(_) => f.issue(name, "needs a list")
+    }
+    out
+}
+
+pub fn Fields.texts(mut f: Fields, name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let items = f.list(name)
+    for i in 0u64..items.len() {
+        match items[i] {
+            .Str { value } => out.push(value.clone())
+            _ => f.issue("${name}[${i}]", "needs a text")
+        }
+    }
+    out
+}
+
+/// Whether a field is there and holds an object.
+pub fn Fields.member_is_object(f: Fields, name: str) -> bool {
+    for i in 0u64..f.names.len() {
+        if f.left[i] && f.names[i] == name { return f.values[i] is .Object { .. } }
+    }
+    false
+}
+
+/// An object in a field that may be left out or `null`. Its `end` goes into `f.found`.
+pub fn Fields.object(mut f: Fields, name: str) -> Option<Fields> {
+    let .Some(v) = f.maybe(name) else { return .None }
+    Fields.of(move v, "${f.path}.${name}", mut f.found)
+}
+
+/// A list of objects. Each one's `end` goes into `f.found`.
+pub fn Fields.objects(mut f: Fields, name: str) -> Vec<Fields> {
+    let items = f.list(name)
+    let out = Vec.with_capacity<Fields>(items.len())
+    for i in 0u64..items.len() {
+        let v = std.mem.replace(mut items[i], std.json.Value.Null)
+        if Fields.of(move v, "${f.path}.${name}[${i}]", mut f.found) is .Some(part) { out.push(move part) }
+    }
+    out
+}
+
+/// The members of an object as they stand: names that the project chose, each with its text.
+pub fn Fields.members(mut f: Fields, name: str) -> Vec<(str, std.json.Value)> {
+    let out = Vec.new<(str, std.json.Value)>()
+    let .Some(inner) = f.object(name) else { return out }
+    let Fields { path: _, names, values, left, found } = move inner
+    for issue in move found { f.found.push(move issue) }
+    for i in 0u64..names.len() {
+        if left[i] { out.push((names[i].clone(), std.mem.replace(mut values[i], std.json.Value.Null))) }
+    }
+    out
+}
+
+/// The same with every member as JSON text, for whoever knows what it means.
+pub fn Fields.raw_texts(mut f: Fields, name: str) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.new<str>()
+    let members = f.members(name)
+    for i in 0u64..members.len() {
+        let _ = out.insert(members[i].0.clone(), std.json.encode<std.json.Value>(members[i].1))
+    }
+    out
+}
+
+/// A list of exactly as many numbers as `out` has. `out` stays as it was if it is anything else.
+priv fn fill_numbers(v: std.json.Value, mut out: [f32]) -> bool {
+    match v {
+        .List { items } => {
+            if items.len() != out.len() { return false }
+            for i in 0u64..items.len() { if f32_of(items[i]) is .None { return false } }
+            for i in 0u64..items.len() { out[i] = f32_of(items[i]) ?? 0.0f32 }
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn Fields.maybe_pair(mut f: Fields, name: str) -> Option<[f32; 2]> {
+    let .Some(v) = f.maybe(name) else { return .None }
+    let out = [0.0f32, 0.0f32]
+    if fill_numbers(v, mut out) { return .Some(out) }
+    f.issue(name, "needs 2 numbers")
+    .None
+}
+
+pub fn Fields.pair(mut f: Fields, name: str, default: [f32; 2]) -> [f32; 2] {
+    let .Some(v) = f.take(name) else { return default }
+    let out = default
+    if !fill_numbers(v, mut out) { f.issue(name, "needs 2 numbers") }
+    out
+}
+
+pub fn Fields.triple(mut f: Fields, name: str, default: [f32; 3]) -> [f32; 3] {
+    let .Some(v) = f.take(name) else { return default }
+    let out = default
+    if !fill_numbers(v, mut out) { f.issue(name, "needs 3 numbers") }
+    out
+}
+
+pub fn Fields.quad(mut f: Fields, name: str, default: [f32; 4]) -> [f32; 4] {
+    let .Some(v) = f.take(name) else { return default }
+    let out = default
+    if !fill_numbers(v, mut out) { f.issue(name, "needs 4 numbers") }
+    out
+}
+
+/// A rotation: 4 numbers whose squares add up to 1, give or take `slack`.
+pub fn Fields.unit(mut f: Fields, name: str, default: [f32; 4], slack: f32) -> [f32; 4] {
+    let q = f.quad(name, default)
+    let sum = q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64]
+    if std.f32.abs(sum - 1.0f32) <= slack { return q }
+    f.issue(name, "needs a rotation as a unit quaternion x, y, z, w")
+    default
+}
+
+/// 3 lengths above 0.
+pub fn Fields.sizes(mut f: Fields, name: str, default: [f32; 3]) -> [f32; 3] {
+    let v = f.triple(name, default)
+    for i in 0u64..3u64 {
+        if !(v[i] >= 0.00001f32 && v[i] <= 4096.0f32) {
+            f.issue(name, "needs 3 numbers from 0.00001 to 4096")
+            return default
+        }
+    }
+    v
+}
+
+/// A list of places, each of 2 numbers.
+pub fn Fields.pairs(mut f: Fields, name: str) -> Vec<[f32; 2]> {
+    let items = f.list(name)
+    let out = Vec.with_capacity<[f32; 2]>(items.len())
+    for i in 0u64..items.len() {
+        let p = [0.0f32, 0.0f32]
+        if !fill_numbers(items[i], mut p) { f.issue("${name}[${i}]", "needs 2 numbers") }
+        out.push(p)
+    }
+    out
+}
+
+/// Which of `names` a field has.
+pub fn Fields.choice(mut f: Fields, name: str, names: [str], default: u64) -> u64 {
+    if !f.has(name) { return default }
+    if f.take(name) is .Some(.Str { value }) {
+        for i in 0u64..names.len() { if names[i] == value { return i } }
+    }
+    let all = ""
+    for i in 0u64..names.len() { all = if i == 0u64 { names[i].clone() } else { "${all}, ${names[i]}" } }
+    f.issue(name, "needs one of ${all}")
+    default
+}
+
+/// The number of a colour such as `#789741`.
+@deterministic
+pub fn color_of(text: str) -> Option<u32> {
+    let b: [u8] = text
+    if b.len() != 7u64 || b[0u64] != 35u8 { return .None }
+    let out = 0u32
+    for i in 1u64..7u64 {
+        let c = b[i]
+        let digit = if c >= 48u8 && c <= 57u8 { c - 48u8 }
+            else if c >= 97u8 && c <= 102u8 { c - 87u8 }
+            else if c >= 65u8 && c <= 70u8 { c - 55u8 }
+            else { return .None }
+        out = (out << 4u32) | digit.to_u32()
+    }
+    .Some(out)
+}
+
+pub fn Fields.color(mut f: Fields, name: str, default: u32) -> u32 {
+    if !f.has(name) { return default }
+    let text = f.text(name, "")
+    match color_of(text) {
+        .Some(rgb) => rgb
+        .None => { f.issue(name, "needs a colour such as #789741"); default }
+    }
+}
+
+/// The same as it is written, for those who keep the text.
+pub fn Fields.color_text(mut f: Fields, name: str, default: str) -> str {
+    if !f.has(name) { return default.clone() }
+    let text = f.text(name, default)
+    if color_of(text) is .Some(_) { return text }
+    f.issue(name, "needs a colour such as #789741")
+    default.clone()
+}

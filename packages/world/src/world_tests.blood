@@ -131,6 +131,44 @@ test "the ground has the heights and slopes that main gives it, to the last bit"
     assert ground_bits(measured) == ("139585f484792ec66194ebcd00a0b185417168fad6ed1c4ed2e794394babc17c", "c1e9dd1352cb24eeac1aecca55d9e986a0f9d1b981a6c29f873d696fc137141e")
 }
 
+/// Three boxes fall on hills, roll and go to sleep. The numbers are those of `main`, which gives
+/// the same with 1, 3 and 16 threads and in WebAssembly.
+test "boxes on hills fall, roll and rest as in main" {
+    let hills = Terrain.default()
+    hills.form = .Hills
+    hills.relief = 3.0f32
+    hills.wavelength = 60.0f32
+    let w = Physics.default()
+    let starts: [(str, [f32; 3]); 3] = [
+        ("crate", [20.0f32, 3.9522604942321777f32, 8.0f32]),
+        ("other", [28.0f32, 4.186012268066406f32, 8.0f32]),
+        ("moved", [-6.0f32, 1.814104676246643f32, 4.0f32]),
+    ]
+    for i in 0u64..3u64 {
+        let (id, at) = starts[i]
+        let above = if i == 2u64 { 2.0f32 } else { 3.0f32 }
+        assert at[1u64] == hills.height(at[0u64], at[2u64]) + above
+        let b = Body.default()
+        b.kind = .Dynamic
+        b.mass = 5.0f32
+        b.shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+        assert w.insert(id, b, at, IDENTITY_QUAT) is .Ok(_)
+    }
+    let marks: [(u32, u64); 6] = [
+        (10u32, 0x7ba55a6ad99a211fu64), (40u32, 0xb490f4e1e569058eu64), (50u32, 0x28f698d303dbeaf7u64),
+        (60u32, 0x4df70ba035c26de1u64), (90u32, 0xff2cd4da1190b98cu64), (400u32, 0x9aef5be94a0cfdf3u64),
+    ]
+    let next = 0u64
+    for tick in 1u32..401u32 {
+        assert w.step(hills, 0.0f32) is .Ok(_)
+        let (at, state) = marks[next]
+        if tick == at {
+            assert w.digest_u64() == state
+            next += 1u64
+        }
+    }
+}
+
 test "terrain sampling and plugin WaterField buoyancy integration" {
     let terr = Terrain.default()
     terr.water = .Sea
@@ -1126,4 +1164,110 @@ test "origin/main 599cf247c: rearranged it_names_what_moved_with_all_that_hangs_
     p_mat.scene.entities[1u64].transform.translation = [1.0f32, 1.0f32, 0.0f32]
     let wm = entity_world_matrix(p_mat, p_mat.scene.entities[1u64])
     assert std.f32.abs(wm.w_axis.x - 3.0f32) < 1e-5f32 && std.f32.abs(wm.w_axis.y - 1.0f32) < 1e-5f32
+}
+
+// ---------------------------------------------------------------------------
+// A project from its texts
+// ---------------------------------------------------------------------------
+
+/// A project with the given pieces of `game.json` and of its scene in the place of the usual ones.
+priv fn read_test_project(environment: str, terrain: str, more: str, entities: str) -> Reading {
+    let game = "{\"schema\":1,\"id\":\"t\",\"name\":\"T\",\"scene\":\"main\",\"seed\":7,\"tickLimit\":600,\"rules\":\"game\",\"environment\":${environment},\"terrain\":${terrain}${more}}"
+    let scenes = pe_codec.SortedMap.new<str>()
+    let _ = scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[${entities}]}")
+    let scripts = pe_codec.SortedMap.new<str>()
+    let _ = scripts.insert("game", "")
+    read_project(game, scenes, scripts, "")
+}
+
+/// What is wrong with it, one line each.
+priv fn complaints(r: Reading) -> str {
+    let out = ""
+    for i in 0u64..r.issues.len() { out = "${out}${r.issues[i].path}: ${r.issues[i].message}\n" }
+    out
+}
+
+test "a project's texts become typed data, and defaults fill what they leave out" {
+    let r = read_test_project(
+        "{\"sun\":[0.45,0.5,0.55],\"fog\":0.25,\"sky\":{\"tint\":\"#a0B0c0\",\"filter\":\"box\"},\"grade\":null,\"reflectionProbes\":[]}",
+        "{\"form\":\"island\",\"water\":\"sea\",\"relief\":3,\"turf\":\"#102030\",\"paths\":[{\"points\":[[0,1],[2,3.5]],\"width\":2.4}],\"brushes\":[{\"center\":[4,6],\"radius\":12,\"level\":2}],\"field\":{\"origin\":[-4,-4],\"spacing\":4,\"columns\":2,\"rows\":2,\"cm\":[0,-100,250,32767]}}",
+        ",\"description\":\"One\",\"requirements\":[],\"pluginConfigs\":{\"ocean\":{\"swell\":1.50}}",
+        "{\"id\":\"post\",\"name\":\"Post\",\"tags\":[\"a\",\"b\"],\"components\":{\"Transform\":{\"translation\":[1,2,3]},\"Visual\":{\"kind\":\"box\",\"size\":[2,1.6,2],\"tint\":\"#b5723c\",\"bevel\":0.12}}},{\"id\":\"lamp\",\"name\":\"Lamp\",\"parent\":\"post\",\"components\":{\"Light\":{\"color\":\"#ffeecc\",\"lumens\":800,\"radius\":9,\"spot\":{\"inner\":20,\"outer\":60},\"source\":{\"kind\":\"sphere\",\"radius\":0.05}},\"Custom\":{\"hp\":3}}},{\"id\":\"eye\",\"name\":\"Eye\",\"components\":{\"Camera\":{\"target\":[0,1,0],\"fov\":49}}}",
+    )
+    assert complaints(r) == ""
+    let g = r.project.game
+    assert g.id == "t" && g.seed == 7u32 && g.tick_limit == 600u32 && g.description == "One"
+    assert g.environment.sun == [0.45f32, 0.5f32, 0.55f32] && g.environment.fog == 0.25f32 && g.environment.exposure == 1.05f32
+    assert g.environment.sky is .Some(sky) && sky.tint == "#a0B0c0" && sky.filter == .Some(SkyFilter.Box) && sky.brightness == 1.0f32
+    assert g.plugin_configs.get_view("ocean") is .Some(ocean) && ocean == "{\"swell\":1.50}"
+    let t = g.terrain_or_default()
+    assert t.form is .Island && t.water is .Sea && t.relief == 3.0f32 && t.wavelength == 19.0f32
+    assert t.turf == 0x102030u32 && t.beach == 0xd8be81u32
+    assert t.paths[0u64].points[1u64] == [2.0f32, 3.5f32] && t.brushes[0u64].level == .Some(2.0f32) && t.brushes[0u64].core == 0.0f32
+    assert t.field is .Some(f) && f.cm[3u64] == 32767i16 && f.columns == 2u64
+    let e = r.project.scene.entities
+    assert e.len() == 3u64 && e[0u64].tags.len() == 2u64 && e[0u64].transform.translation == [1.0f32, 2.0f32, 3.0f32]
+    assert e[0u64].visual is .Some(v) && v.color == "#b5723c" && v.roughness == 0.55f32 && v.bevel == 0.12f32
+    assert e[1u64].parent == .Some("post") && e[1u64].custom_json.get_view("hp") is .Some(hp) && hp == "3"
+    assert e[1u64].light is .Some(l) && l.spot is .Some(s) && s.outer == 60.0f32 && s.direction == [0.0f32, 0.0f32, -1.0f32]
+    assert e[2u64].camera is .Some(c) && c.fov == 49.0f32 && c.near_meters is .None
+}
+
+test "nothing in a project is left out without a word" {
+    // A wrong kind, a slip of the pen, a doubled field, a limit, and what main has and we don't
+    let r = read_test_project(
+        "{\"fog\":\"thick\",\"wnid\":2,\"rain\":0,\"rain\":1,\"exposure\":900,\"clouds\":{\"coverage\":0.5},\"grade\":{\"bloom\":1}}",
+        "{\"form\":\"valley\",\"beach\":\"sand\",\"paths\":[{\"points\":[[0,1],[2]],\"width\":2,\"depth\":1}]}",
+        ",\"play\":{\"state\":{}},\"sequences\":[]",
+        "",
+    )
+    assert complaints(r) == "game.environment.rain: is there twice
+game.environment.fog: needs a number
+game.environment.exposure: needs a number from 0.1 to 64.0
+game.environment.clouds: this version reads their cover as a number, and cannot read more yet
+game.environment.wnid: unknown field
+game.environment.grade: this version cannot read it yet
+game.terrain.form: the valley cannot be played yet
+game.terrain.beach: needs a colour such as #789741
+game.terrain.paths[0].points[1]: needs 2 numbers
+game.terrain.paths[0].depth: unknown field
+game.terrain: Use flat, hills or island to edit elevation, paths and water
+game.play: this version cannot read it yet
+game.sequences: unknown field
+"
+    assert r.play == "{\"state\":{}}"
+
+    let r = read_test_project("{}", "{}", "",
+        "{\"id\":\"a\",\"name\":\"A\",\"parent\":\"b\",\"transform\":{},\"components\":{\"Body\":{\"mass\":2},\"Transform\":{\"rotation\":[0,0,0,2]}}},{\"id\":\"b\",\"name\":\"B\",\"parent\":\"a\",\"components\":{\"Transform\":{\"scale\":[2,1,1]}}},{\"id\":\"b\",\"name\":\"B\",\"parent\":\"nobody\",\"components\":{\"Emitter\":{\"kind\":\"smoke\"}}},{\"id\":\"c\",\"name\":\"C\",\"components\":{\"Visual\":{\"parts\":[{\"kind\":\"box\",\"roughness\":2},{\"kind\":\"ball\",\"clip\":\"run\"}]}}},7,{\"name\":\"D\",\"components\":{\"Light\":{\"color\":\"red\",\"lumens\":5}}}",
+    )
+    assert complaints(r) == "scenes/main: entities.a.components.Transform.rotation: needs a rotation as a unit quaternion x, y, z, w
+scenes/main: entities.a.components.Body: this version cannot read it yet
+scenes/main: entities.a.transform: unknown field
+scenes/main: entities.b.components.Emitter: this version cannot read it yet
+scenes/main: entities.c.components.Visual.parts[0].roughness: needs a number from 0.0 to 1.0
+scenes/main: entities.c.components.Visual.parts[1].kind: needs one of group, box, plane, sphere, cylinder, cone, capsule, tube, torus, model, mesh
+scenes/main: entities.c.components.Visual.parts[1].clip: this version cannot read it yet
+scenes/main: entities[4]: needs an object
+scenes/main: entities[5].id: is missing
+scenes/main: entities[5].components.Light.radius: is missing
+scenes/main: entities[5].components.Light.color: needs a colour such as #789741
+scenes/main: entities.b: is there twice
+scenes/main: entities.a.parent: a parent needs a scale of 1
+scenes/main: entities.b.parent: leads back to itself
+scenes/main: entities.b.parent: there is no entity 'nobody'
+"
+    assert r.bodies.get_view("a") is .Some(body) && body == "{\"mass\":2}"
+
+    // Whole files that are not there or no JSON
+    let none = pe_codec.SortedMap.new<str>()
+    assert complaints(read_project("{", none, none, "")) == "game: is no JSON: expected str, found Token.End at byte 1\n"
+    assert complaints(read_project("[]", none, none, "")) == "game: needs an object\n"
+    let bare = "{\"schema\":1,\"id\":\"t\",\"name\":\"T\",\"scene\":\"main\",\"seed\":7,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{}}"
+    match Project.from_texts(bare, none, none, "") {
+        .Ok(_) => assert false
+        .Err(why) => {
+            assert why.len() == 3u64 && why[0u64].path == "game.terrain"
+            assert why[1u64].path == "game.scene" && why[2u64].path == "game.rules"
+        }
+    }
 }
