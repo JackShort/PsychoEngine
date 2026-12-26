@@ -380,7 +380,7 @@ mod tests {
     #[test]
     fn a_compiled_shader_comes_back_from_disk_and_a_damaged_one_is_replaced() {
         // Only where DXC is on the search path: Windows does not have it.
-        let Ok(dxc) = dxc() else { return };
+        let Ok(dxc) = dxc() else { return println!("skipped: dxcompiler.dll is not on the search path") };
         let folder = temp("compile");
         let inner = unsafe { instance::<IDxcCompiler3>(dxc.create, &CLSID_DxcCompiler) }.unwrap();
         let compiler: IDxcCompiler3 = Compiler { inner, build: "test".into(), folder: folder.clone() }.into();

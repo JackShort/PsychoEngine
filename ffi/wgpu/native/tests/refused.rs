@@ -1,8 +1,10 @@
 //! What the library says when the card refuses something, through its C interface
 //! and on every interface that this computer has a card for. Unlike
 //! every_shader.rs, this opens the card.
+mod card;
+
 use pe_wgpu::*;
-use std::ptr::null;
+use std::path::Path;
 
 /// Vulkan, Metal and Direct3D 12, as bits of `pe_wgpu_context_create`.
 const INTERFACES: [(u32, &str); 3] = [(1, "Vulkan"), (2, "Metal"), (4, "Direct3D 12")];
@@ -61,8 +63,7 @@ impl Stream {
 
 fn on_every_card(test: impl Fn(&Card)) {
     for (backend, name) in INTERFACES {
-        // SAFETY: there is no path and no window.
-        match unsafe { pe_wgpu_context_create(backend, 0, 0, null(), 0, 0, 0, 0, 0, 0, 0) } {
+        match card::open(backend, Path::new("off")) {
             0 => println!("{name}: skipped, no card"),
             id => {
                 println!("{name}");
