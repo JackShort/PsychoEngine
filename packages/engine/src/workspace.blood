@@ -5,6 +5,9 @@ namespace engine
 /// Runs an operation of the engine, also one that needs the folder.
 pub fn EngineService.run(mut svc: EngineService, op: str, args_json: str) -> Result<str, EngineFault> needs { Errands } {
     if op == "workspace.sync" { return svc.sync_workspace(args_json) }
+    if op == "workspace.status" { return svc.workspace_status(args_json) }
+    if op == "workspace.import" { return svc.import_workspace(args_json) }
+    if op == "workspace.compact" { return svc.compact_workspace(args_json) }
     if op == "project.create" { return svc.create_project(args_json) }
     if op == "asset.inspect" { return svc.inspect_asset_file(args_json) }
     svc.call(op, args_json)
@@ -15,9 +18,7 @@ pub fn EngineService.run(mut svc: EngineService, op: str, args_json: str) -> Res
 priv fn EngineService.sync_workspace(mut svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
     let op = "workspace.sync"
     let args = parse_json_obj(args_json)?
-    let sess = svc.store.get_session(svc.actor, j_req_str(args, "session")?)?
-    sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
-    sess.require_grant(.Commit)?
+    let sess = svc.session_with(args, .Commit)?
     let key = extract_request_key(args)?
     let rhash = request_hash(args_json)
     if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
@@ -33,15 +34,12 @@ priv fn EngineService.sync_workspace(mut svc: EngineService, args_json: str) -> 
     svc.folder = .Some(move folder)
     let _ = done?
 
-    let paths = pe_codec.SortedMap.new<bool>()
-    let changed = changed_files(before, svc.store.checkout_files)
-    for i in 0u64..changed.len() { let _ = paths.insert(changed[i].clone(), true) }
-    let in_order = paths.keys_cloned()
+    let changed = changes_in_order(before, svc.store.checkout_files)
     let jb = JsonOut.with_capacity(256u64)
     jb.push_raw("{\"revision\":")
     jb.push_str(base)
     jb.push_raw(",\"paths\":")
-    jb.push_str_list(in_order.view_of())
+    jb.push_str_list(changed.view_of())
     jb.push_raw(",\"disk\":")
     jb.push_str(folder_digest(svc.store.checkout_files))
     jb.push_raw(",\"head\":")
@@ -49,6 +47,149 @@ priv fn EngineService.sync_workspace(mut svc: EngineService, args_json: str) -> 
     jb.push_byte(125u8)
     let out = jb.into_str()
     let _ = svc.store.emit_event("workspace.synced", svc.actor, out)
+    svc.store.save_receipt(svc.actor, op, key, rhash, out)
+    .Ok(out)
+}
+
+/// The session of a request, if it may do that.
+priv fn EngineService.session_with(svc: EngineService, args: std.json.Value, grant: pe_plugin.Grant) -> Result<Session, EngineFault> {
+    let sess = svc.store.get_session(svc.actor, j_req_str(args, "session")?)?
+    sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
+    sess.require_grant(grant)?
+    .Ok(move sess)
+}
+
+/// The files that differ, in the order of their paths.
+priv fn changes_in_order(before: pe_codec.SortedMap<str>, after: pe_codec.SortedMap<str>) -> Vec<str> {
+    let paths = pe_codec.SortedMap.new<bool>()
+    let changed = changed_files(before, after)
+    for i in 0u64..changed.len() { let _ = paths.insert(changed[i].clone(), true) }
+    paths.keys_cloned()
+}
+
+priv fn EngineService.root(svc: EngineService) -> Result<str, EngineFault> {
+    match svc.folder { .Some(folder) => .Ok(folder.root.clone()), .None => .Err(no_folder()) }
+}
+
+/// `workspace.status`: which revision the files are, and which of them somebody has changed since.
+priv fn EngineService.workspace_status(svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let sess = svc.session_with(parse_json_obj(args_json)?, .Read)?
+    let disk = Errands.look(svc.root()?)?
+    let pending = match svc.folder {
+        .Some(folder) => match folder.unfinished { .Some(save) => text_value(save.revision), .None => std.json.Value.Null }
+        .None => std.json.Value.Null
+    }
+    let out = empty_object()
+    set_member(mut out, "checkout", text_value("main"))
+    set_member(mut out, "revision", text_value(svc.store.checkout_revision))
+    set_member(mut out, "head", text_value(svc.store.branch_head("main")?))
+    set_member(mut out, "active", text_value(sess.branch))
+    set_member(mut out, "branchHead", text_value(svc.store.branch_head(sess.branch)?))
+    set_member(mut out, "disk", text_value(folder_digest(disk)))
+    set_member(mut out, "dirty", texts_value(changes_in_order(svc.store.checkout_files, disk).view_of()))
+    set_member(mut out, "pending", move pending)
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+/// `workspace.import`: takes what somebody has changed in the files into `main`, beside what `main` has
+/// changed itself since they were written. `disk` is the digest that `workspace.status` gives, so nothing
+/// comes in that the caller has not seen.
+priv fn EngineService.import_workspace(mut svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let op = "workspace.import"
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Commit)?
+    let only_shown = j_opt_bool(args, "dryRun", false)
+    let key = if only_shown { "" } else { extract_request_key(args)? }
+    let rhash = request_hash(args_json)
+    if !only_shown && svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+    if sess.branch != "main" {
+        return .Err(EngineFault.new("invalid_request", "Only `main` owns the files of the project. Ask in a session on `main`."))
+    }
+    let base = j_req_str(args, "base")?
+    let head = svc.store.branch_head("main")?
+    if base != head { return .Err(branch_advanced(base, head)) }
+    let root = svc.root()?
+    let disk = Errands.look(root)?
+    if svc.folder is .Some(folder) && folder.unfinished is .Some(save) {
+        // With somebody else's changes in between, the save cannot go on, and this is the way out
+        if save_progress(svc.store.checkout_files, save.files, disk).foreign.is_empty() {
+            return .Err(EngineFault.with_detail("save_incomplete", "Saving into these files has not ended. Ask for `workspace.sync` with its revision as base first.", "{\"base\":\"${save.revision}\"}"))
+        }
+    }
+    if j_req_str(args, "disk")? != folder_digest(disk) {
+        return .Err(EngineFault.new("disk_changed", "The files have changed since then. Read `workspace.status` first."))
+    }
+    let files = Errands.read_files(root, disk)?
+    let written = svc.store.checkout_revision.clone()
+    let original = svc.store.read_revision(written)?
+    let ours = svc.store.read_revision(head)?
+    if files.validate() is .Err(_) { files.validate_since(original)? }
+    let next = if head == written { files.clone_project() } else { merge_projects(original, ours, files)? }
+    if next.validate() is .Err(_) { next.validate_since(ours)? }
+
+    let rows = diff_projects(ours, next)?
+    let shown = Vec.new<std.json.Value>()
+    for i in 0u64..rows.len() { if i < 16u64 { shown.push(parse_json_obj(rows[i].to_json())?) } }
+    let out = empty_object()
+    set_member(mut out, "base", text_value(base))
+    set_member(mut out, "revision", text_value(base))
+    set_member(mut out, "changedFiles", texts_value(changes_in_order(svc.store.checkout_files, disk).view_of()))
+    set_member(mut out, "changes", std.json.Value.from_u64(rows.len()))
+    set_member(mut out, "diff", list_value(move shown))
+    if only_shown {
+        set_member(mut out, "dryRun", std.json.Value.Bool { value: true })
+        return .Ok(std.json.encode<std.json.Value>(out))
+    }
+
+    let .Some(folder) = svc.folder.take() else { return .Err(no_folder()) }
+    svc.store.checkpoint()
+    let message = j_opt_str(args, "message") ?? op
+    let done = take_files(mut svc.store, mut folder, sess, original, ours, files, next, disk, message, mut out)
+    svc.folder = .Some(move folder)
+    if done is .Err(f) {
+        let _ = svc.store.rollback()
+        return .Err(f)
+    }
+    let answer = std.json.encode<std.json.Value>(out)
+    svc.store.save_receipt(svc.actor, op, key, rhash, answer)
+    .Ok(answer)
+}
+
+/// Puts `next` on `main`. What the files hold becomes a revision of its own if `main` has more than that.
+/// So the next save still writes the rest, and knows what it replaces.
+priv fn take_files(
+    mut st: ProjectStore, mut folder: ProjectFolder, sess: Session, original: Project, ours: Project, files: Project, next: Project,
+    disk: pe_codec.SortedMap<str>, message: str, mut out: std.json.Value,
+) -> Result<(), EngineFault> needs { Errands } {
+    let base = st.branch_head("main")?
+    let written = st.checkout_revision.clone()
+    let external = if base == written || files.to_json() == original.to_json() { written.clone() } else { st.add_snapshot(sess.actor, written, files, "What the files of the project hold") }
+    let now = base.clone()
+    if next.to_json() != ours.to_json() {
+        let other: Option<str> = if external == written { .None } else { .Some(external.clone()) }
+        let rev = st.commit_tree(sess, base, other, next, message)?
+        now = rev.id.clone()
+        set_member(mut out, "revision", text_value(rev.id))
+        set_member(mut out, "tree", text_value(rev.tree))
+    }
+    st.checkout_revision = if next.to_json() == files.to_json() { now.clone() } else { external }
+    st.checkout_files = disk.clone_map()
+    let more = Errands.note_files(mut st, mut folder, now)?
+    set_member(mut out, "syncNeeded", std.json.Value.Bool { value: more })
+    .Ok(())
+}
+
+/// `workspace.compact`: gives the space back that deleted rows have left in the history. Every revision
+/// is stored in pieces from the start here, so there are no `trees` to write anew.
+priv fn EngineService.compact_workspace(mut svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let op = "workspace.compact"
+    let args = parse_json_obj(args_json)?
+    let _ = svc.session_with(args, .Commit)?
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+    let (before, after) = match svc.folder { .Some(folder) => Errands.compact(folder)?, .None => return .Err(no_folder()) }
+    let out = "{\"trees\":0,\"bytesBefore\":${before},\"bytesAfter\":${after}}"
     svc.store.save_receipt(svc.actor, op, key, rhash, out)
     .Ok(out)
 }
