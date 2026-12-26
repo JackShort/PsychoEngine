@@ -53,6 +53,8 @@ pub(crate) trait LocalStream: Send + 'static {
 /// Cleanup helper for `<dir>/gpu` and `<dir>` (best effort).
 pub(crate) fn cleanup_endpoint(dir: &Path) {
     let _ = fs::remove_file(dir.join("gpu"));
+    // The engine sends standard error there. See crates/engine/src/last_words.rs.
+    let _ = fs::remove_file(dir.join("stderr"));
     let _ = fs::remove_dir(dir);
 }
 

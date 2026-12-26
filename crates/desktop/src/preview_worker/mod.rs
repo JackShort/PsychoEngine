@@ -478,6 +478,8 @@ mod tests {
     #[test]
     fn ipc_roundtrip_channel_rejection_heartbeats_and_clean_close() {
         let (dir, channel) = temp_channel_dir("rt");
+        // What the engine opens for standard error goes with the folder.
+        fs::write(dir.join("stderr"), "a warning").unwrap();
         let server_dir = dir.clone();
         let cfg = WorkerConfig {
             idle_timeout: Duration::from_secs(30),

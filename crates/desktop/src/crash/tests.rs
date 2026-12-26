@@ -451,29 +451,6 @@ fn a_fault_among_busy_threads_leaves_a_dump() {
     }
 }
 #[test]
-fn paths_and_names_stay_out() {
-    let hidden = Hidden {
-        folders: [(r"C:\Users\Bo Li\AppData\Roaming\game", "<game data>"), (r"C:\Users\Bo Li", "<user folder>")].map(|(p, l)| (p.to_string(), l)).to_vec(),
-        names: vec![("Bo Li".into(), "<user>"), ("PC-7".into(), "<computer>")],
-    };
-    for (text, want) in [
-        ("nothing to hide: a/b.rs:12:3", "nothing to hide: a/b.rs:12:3"),
-        (r"read C:\Users\Bo Li\AppData\Roaming\game\storage\a.json (os error 2)", r"read <game data>\storage\a.json (os error 2)"),
-        (r#"read "c:/users/bo li\\x.json""#, r#"read "<user folder>\\x.json""#),
-        (r"D:\Private Games\Echo\x.mesh: missing", r"<folder>\x.mesh: missing"),
-        (r"D:\Games (new)\a b.txt and E:\c\d.txt", r"<folder>\a b.txt and <folder>\d.txt"),
-        (r"\\?\D:\deep\er\x", r"\\?\<folder>\x"),
-        (r"from \\server\share\x.bin", r"from <folder>\x.bin"),
-        ("/home/bo/games/x.pak, https://example.com/a", "<folder>/x.pak, https://example.com/a"),
-        ("saved by bo li on pc-7", "saved by <user> on <computer>"),
-        ("Bo Lisa stays", "Bo Lisa stays"),
-        (r"C:\Users\Bo Li2\x", r"<folder>\x"),
-        ("Zoë • 日本 C:", "Zoë • 日本 C:"),
-    ] {
-        assert_eq!(hidden.clean(text), want, "{text}");
-    }
-}
-#[test]
 fn old_reports_go_and_other_files_stay() {
     let dir = scratch("tidy");
     let write = |name: &str| fs::write(dir.join(name), "x").unwrap();

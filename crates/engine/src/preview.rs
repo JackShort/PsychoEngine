@@ -4,7 +4,9 @@ use crate::{
     error::Args,
     evidence::{self, layers::{self, Layers}},
     interface_layer::{self, Interface, Mode},
-    jobs, pack, path_trace, project, runner,
+    jobs,
+    last_words::LastWords,
+    pack, path_trace, project, runner,
     store::{self, Db, Session},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -454,7 +456,14 @@ fn send(
     };
     let connect = |key: &str| ipc::Stream::connect(ipc::directory(key).join("gpu"));
     let (key, mut socket) = if let Some((key, socket)) = previous
-        .and_then(|key| connect(&key).ok().map(|x| (key, x)))
+        .and_then(|key| match connect(&key) {
+            Ok(x) => Some((key, x)),
+            Err(_) => {
+                // It ended while nobody waited for it.
+                last_words(&key).clear();
+                None
+            }
+        })
         .or_else(|| legacy_previous.and_then(|key| connect(&key).ok().map(|x| (key, x))))
     {
         tx.execute(
@@ -470,13 +479,14 @@ fn send(
         let dir = ipc::directory(&key);
         store::private_dir(&dir)?;
         let mut startup = Scratch(dir.clone());
+        let words = last_words(&key);
         let mut child = match resolved.backend {
             Backend::Native => command
                 .arg("--preview-worker")
                 .arg(&dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(words.stderr())
                 .spawn()
                 .context("Could not launch native preview worker. Check psychoengine-player")?,
             Backend::Browser => command
@@ -484,7 +494,7 @@ fn send(
                 .arg(&dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(words.stderr())
                 .spawn()
                 .context("Could not launch preview. Check browser verify")?,
         };
@@ -494,27 +504,26 @@ fn send(
                 break x;
             }
             if child.try_wait()?.is_some() {
+                let told = words.quote_child(&mut child);
                 match resolved.backend {
                     Backend::Native => {
                         let player = resolved.player_bin.as_deref().unwrap_or(Path::new("psychoengine-player"));
-                        return Err(explain(anyhow::anyhow!("{UNBORN}. Check {} --preview-worker", player.display())));
+                        return Err(explain(anyhow::anyhow!("{UNBORN}. Check {} --preview-worker.{told}", player.display())));
                     }
                     Backend::Browser => {
-                        bail!("Preview worker failed to start. Check Node and tools/preview.mjs")
+                        bail!("Preview worker failed to start. Check Node and tools/preview.mjs.{told}")
                     }
                 }
             }
             if start.elapsed() > Duration::from_secs(6) {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(explain(anyhow::anyhow!(LATE)));
+                return Err(explain(anyhow::anyhow!("{LATE}.{}", words.quote(Duration::ZERO))));
             }
             thread::sleep(Duration::from_millis(25));
         };
         startup.0.clear(); // Worker now owns its socket directory.
-        thread::spawn(move || {
-            let _ = child.wait();
-        });
+        words.follow(child);
         tx.execute(
             "insert or replace into preview_workers(session, backend, channel) values(?,?,?)",
             params![s.id, backend_name, key],
@@ -531,10 +540,26 @@ fn send(
     socket.set_read_timeout(Some(PATIENCE.silence))?;
     socket.set_write_timeout(Some(Duration::from_secs(10)))?;
     work["channel"] = json!(key);
-    writeln!(&mut socket, "{}", work)?;
+    match writeln!(&mut socket, "{}", work) {
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Err(e.into()),
+        // A worker that ended meanwhile is reported below.
+        _ => {}
+    }
     let mut lost = false;
-    let result = follow(socket, &PATIENCE, &mut lost, watch);
+    let words = last_words(&key);
+    let mut result = follow(socket, &PATIENCE, &mut lost, &mut |progress| {
+        words.trim();
+        watch(progress)
+    });
     if lost {
+        result = result.map_err(|e| {
+            let gone = e.to_string().starts_with(GONE);
+            let told = words.quote(if gone { Duration::from_secs(3) } else { Duration::ZERO });
+            if gone {
+                words.clear();
+            }
+            anyhow::anyhow!("{e}{told}")
+        });
         // The next request starts a fresh worker instead of finding this one.
         db.sql.execute(
             "delete from preview_workers where session=? and backend=? and channel=?",
@@ -542,6 +567,10 @@ fn send(
         )?;
     }
     result.map_err(explain)
+}
+/// What the worker of this channel writes when something goes wrong.
+fn last_words(channel: &str) -> LastWords {
+    LastWords::new(crate::browser::ipc::directory(channel).join(crate::last_words::FILE))
 }
 /// Which player a file is: its place, when it was written and its size.
 fn program(path: &Path) -> Option<String> {
@@ -636,6 +665,7 @@ fn close_all(db: &Db, s: &Session, detach: bool) -> Result<Value> {
     let mut closed_any = false;
     for key in channels {
         let Ok(mut socket) = ipc::Stream::connect(ipc::directory(&key).join("gpu")) else {
+            last_words(&key).clear();
             continue;
         };
         let _ = socket.set_read_timeout(Some(PATIENCE.silence));
@@ -1731,6 +1761,40 @@ mod tests {
         let resolved = ResolvedBackend { backend: Backend::Native, player_bin: Some(player.clone()), fallback: None };
         let told = send(&db, &s, &resolved, json!({}), &mut |_| Ok(())).unwrap_err().to_string();
         assert!(told.starts_with(UNBORN) && told.contains(&player.display().to_string()), "{told}");
+        // This program is no player and says so.
+        assert!(told.contains("It ended (") && told.contains("Unrecognized option"), "{told}");
+        Ok(())
+    }
+
+    /// A worker that ends in the middle of a request, after a panic for example.
+    #[test]
+    fn a_worker_that_is_gone_is_quoted_and_its_folder_goes() -> Result<()> {
+        let tmp = TempProject::new("preview_gone", &project::template("blank")?)?;
+        let db = Db::open(&tmp.0, "ada")?;
+        let s = open_session(&db)?;
+        ensure_worker_tables(&db.sql)?;
+        let player = std::env::current_exe()?;
+        let resolved = ResolvedBackend { backend: Backend::Native, player_bin: Some(player.clone()), fallback: None };
+        let said = "thread 'preview-gpu' panicked at a.rs:1:2:\nno such page\n\n== ended: exit code: 101\n";
+        for (left, says) in [(Some(said), "It ended (exit code: 101) and last said: thread 'preview-gpu' panicked at a.rs:1:2: | no such page"), (None, "closed in order")] {
+            let key = store::token(&db.sql, "preview")?;
+            let dir = crate::browser::ipc::directory(&key);
+            store::private_dir(&dir)?;
+            let listener = crate::browser::ipc::Listener::bind(dir.join("gpu"))?;
+            db.sql.execute("insert or replace into preview_workers(session, backend, channel) values(?,?,?)", params![s.id, "native", key])?;
+            db.sql.execute("insert into preview_players(channel, player) values(?,?)", params![key, program(&player)])?;
+            if let Some(said) = left {
+                fs::write(dir.join(crate::last_words::FILE), said)?;
+            }
+            let worker = thread::spawn(move || {
+                let client = listener.incoming().next().unwrap().unwrap();
+                BufReader::new(client).read_line(&mut String::new()).unwrap();
+            });
+            let told = send(&db, &s, &resolved, json!({}), &mut |_| Ok(())).unwrap_err().to_string();
+            worker.join().unwrap();
+            assert!(told.starts_with(GONE) && told.contains(says), "{told}");
+            assert!(!dir.exists(), "{}", dir.display());
+        }
         Ok(())
     }
 

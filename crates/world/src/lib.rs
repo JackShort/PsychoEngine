@@ -1,6 +1,8 @@
 //! Authoritative, platform-independent game data. No platform clock or renderer lives here.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod broken_off;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hidden;
 pub mod parallel;
 pub mod typed_json;
 pub mod controls;

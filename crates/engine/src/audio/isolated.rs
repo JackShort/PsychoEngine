@@ -5,6 +5,7 @@
 //! as `__audio`. It reads one request on stdin and writes one framed answer
 //! on stdout. Unit tests start the test binary instead, filtered to `child`.
 use super::*;
+use crate::last_words;
 use std::{
     io::{Read, Write},
     process::{Command, Stdio},
@@ -108,11 +109,12 @@ fn run(header: &Value, payload: &[u8]) -> Result<(Value, Vec<u8>)> {
     let mut child = command()?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .context("the audio decoder could not start")?;
-    let (mut input, output) = (child.stdin.take(), child.stdout.take());
-    let output = std::thread::scope(|scope| {
+    let (mut input, output, errors) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let (output, said) = std::thread::scope(|scope| {
+        let said = scope.spawn(|| errors.map(last_words::tail).unwrap_or_default());
         // A child that stops early closes its input. Its exit status reports that.
         scope.spawn(move || {
             if let Some(input) = &mut input {
@@ -124,13 +126,13 @@ fn run(header: &Value, payload: &[u8]) -> Result<(Value, Vec<u8>)> {
         if answer.len() as u64 > MAX_ANSWER {
             let _ = child.kill();
         }
-        read.map(|read| read.map(|_| answer))
+        (read.map(|read| read.map(|_| answer)), said.join().unwrap_or_default())
     });
     let status = child.wait().context("the audio decoder could not finish")?;
     let output = output.context("the audio decoder gave no answer")??;
     ensure!(output.len() as u64 <= MAX_ANSWER, "the audio decoder answer exceeds {} MiB", MAX_ANSWER >> 20);
     // A panic ends the child with a failure status, or a signal when panics abort.
-    ensure!(status.success(), STOPPED);
+    ensure!(status.success(), "{STOPPED}.{}", last_words::quote(&said, Some(&status.to_string())));
     // The test harness prints its own lines around the answer.
     let start = output.windows(MAGIC.len()).position(|w| w == MAGIC).context("the audio decoder gave no answer")?;
     let mut code = 0;
