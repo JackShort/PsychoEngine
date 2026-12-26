@@ -100,6 +100,11 @@ impl Arcade {
             } else if let Some(grid) = rebase {
                 pose.translation = shift(grid, pose.translation)?;
             }
+            if let (Some(grid), Some(staged)) = (rebase, &mut pose.staged) {
+                for at in staged.places() {
+                    *at = shift(grid, *at)?;
+                }
+            }
             if let Some(v) = place.and_then(|p| p.rotation) {
                 pose.rotation = glam::Quat::from_array(v).normalize().to_array()
             }

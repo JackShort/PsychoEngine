@@ -113,6 +113,15 @@ impl History {
 }
 
 impl<'a> Blend<'a> {
+    /// With the joints that a running sequence poses, unless a film does.
+    pub fn staged(mut self, state: &'a crate::Presentation) -> Self {
+        if self.directed.is_empty()
+            && let Some(pose) = &state.staged
+        {
+            self.directed = &pose.joints;
+        }
+        self
+    }
     #[cfg(test)]
     pub(crate) fn exact(layers: Option<&'a Layers>, base: bool) -> Self {
         Self {

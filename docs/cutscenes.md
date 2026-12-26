@@ -196,6 +196,39 @@ The tracks `gain.master`, `gain.music`, `gain.ambient`, `gain.effects`, `gain.di
 - **At the end, after a skip or a stop, and in a new run** everything is as loud as before. Nothing stays behind. The players take about a tenth of a second for it, so it doesn't click.
 - **A pause** holds the values, and a saved game comes back with them.
 
+## Pose an actor
+
+A clip rarely fits a scene to the last finger. With `pose` a shot turns a head, bends an arm or moves a face on top of the clip that the actor plays. Here the guard looks over to the door, lifts the left arm within half a second and smiles:
+
+```json
+{
+  "id": "greet", "range": [0, 96],
+  "tracks": {"eye": [1.2, 1.6, 2.4], "target": [0, 1.5, 0]},
+  "actors": {"guard": {"clip": "idle", "pose": {
+    "look": [{"node": "role:head", "target": [2, 1.7, 1], "limit": 1.2,
+      "weight": {"interpolation": "cubic", "keys": [{"frame": 0, "value": 0}, {"frame": 12, "value": 1}, {"frame": 84, "value": 1}, {"frame": 96, "value": 0}]}}],
+    "joints": [{"node": "LeftArm", "rotation": [0, 0, 0.383, 0.924],
+      "weight": {"keys": [{"frame": 0, "value": 0}, {"frame": 12, "value": 1}]}}],
+    "morphs": [{"node": "Face", "target": "smile", "weight": 0.7}]
+  }}}
+}
+```
+
+| Part of a pose | What it does |
+| --- | --- |
+| `look` | Turns a bone so that it points at `target`, a place in the world in metres. `axis` is the direction of the bone that points there, `[0, 0, 1]` if you leave it out, and `limit` is the most that it turns, in radians. For someone who moves, set the `look` of the actor's `animation` from a script while the sequence plays. |
+| `ik` | Bends two bones, `root` and `joint`, so that `end` reaches `target`, for example a hand to a door handle. `pole` is a place that the elbow or knee points to. |
+| `joints` | Sets `translation`, `rotation` or `scale` of a bone in the space of the one above it. With `additive: true` it goes on from what the clip says. |
+| `morphs` | Sets a shape of a face or body. `weight` is how much of the shape shows, and `mix` is how much of this counts against the clip. |
+| `layers` | Plays another `clip` on top, on the bones below `mask` if you name one. Without `seconds` it runs from the start of the shot. |
+| `inherit` | `false` takes away what the script set as the `animation` of the actor. The clip stays. |
+
+Every number, place and rotation can have keys. Each part but the morphs has a `weight` from 0 to 1, which is 1 if you leave it out. A bone goes by its name, by `#4` or by `role:hand.L`. The limits and all details are those of a [film](cinema-actors.md#direct-a-pose).
+
+The pose belongs to the shot. It lies over the `animation` that the script gave the actor, and the script neither sees nor changes it. When the shot ends, also by a skip, it is gone at once, so let `weight` go to 0 for a soft end. While it lasts it counts everywhere: `bone` queries, hit regions, ragdolls, and cameras and lights that are bound to a bone all find the actor as it is seen.
+
+The model needs a pose binding, as for a `rig`. `project.validate` looks every bone, clip and shape up in it.
+
 ## Light a shot
 
 `lights` belong to one shot. They come and go with its picture, so nothing has to stand in the scene for them. This shot lights a face from the side, adds some blue from the camera and turns a lamp of the scene down:
@@ -332,7 +365,7 @@ out.ui = {message: vote?.seats.length ? vote.seats.length + " of " + vote.of + "
 - **Camera.** The sequence's picture replaces the game's. The script goes on setting its own camera underneath, and the picture returns to that. Split screen shows one picture while a sequence plays, without a blend.
 - **Sound.** The `gain` tracks of a shot multiply the mix of the game. They never replace it, and scripts go on starting and stopping sounds as they like.
 - **Parameters.** While a shot with a track for a parameter is on screen, what scripts write to that parameter is ignored.
-- **Actors and weather.** Tracks are laid over what the scripts set in the same tick. Fields without a track stay with the script. A moved body behaves as if a script had moved it. The values stay after the sequence.
+- **Actors and weather.** Tracks are laid over what the scripts set in the same tick. Fields without a track stay with the script. A moved body behaves as if a script had moved it. The values stay after the sequence, but a [pose](#pose-an-actor) goes with its shot.
 - **Pause.** The sequence counts in ticks of the world. It stands still while the game is paused, and while `scripts` is frozen.
 - **Cuts.** A cut between two shots is marked as such. No picture lies between the two, and both players start their smoothing over time and motion blur anew. Actors that the new shot sets jump there as well.
 - **Levels.** A sequence goes on in the next level. An actor that the level doesn't have is passed over. Without the camera of a shot, or the thing that it follows, the game's camera shows. Places count from where the level opened, like those of scene cameras.
@@ -354,13 +387,13 @@ The format is version 1 of the [film sequences](cinema.md#time-and-tracks), with
 | Sound tracks | `gain.master`, `gain.music`, `gain.ambient`, `gain.effects`, `gain.dialogue`, `gain.ui` |
 | Weather tracks | `sun`, `strength`, `fog`, `rain`, `wind`, `exposure` |
 | Light | `follow`, `lookAt`, `local`, `cameraRelative`, `color`, `source` and the tracks `position`, `target`, `lumens`, `radius`, `scattering`, `linearRgb`, `inner`, `outer`, `dimmer`. Up to 16 in a shot. |
-| Actor | `clip` and the tracks `translation`, `rotation`, `scale`, `seconds`, `tint`, `emission`, `opacity`. The entity needs a `Driver`, which can be empty. |
+| Actor | `clip`, `pose` and the tracks `translation`, `rotation`, `scale`, `seconds`, `tint`, `emission`, `opacity`. The entity needs a `Driver`, which can be empty. |
 | Cue | `frame`, `cue`, `gain`, `pitch`, `bus`, `at` |
 | Subtitle | `range`, `text` |
 
 `sensorMm`, `crop` and `aspect` only turn `focalMm` into an angle, so they add no black bars. `aspect` is also the picture that `framing` reckons with. With `aperture` the picture has depth of field. The focus is at `target` unless `focusMeters` or `focusOn` says otherwise. `grade` holds the [colours](grading.md) of the shot. The tracks change single values of it, or of the game's own if the shot has none. A blend in or out takes the colours along. `shutter` adds motion blur. Both show on the quality levels that have them. A `dissolve` becomes a cut at its middle, because a live game draws one view. Per project there are up to 64 sequences. Each has up to 256 shots, 32 triggers, 64 markers and 1,024 cues with 8 on a frame, 1,024 subtitles, and lasts up to an hour.
 
-`project.validate` refuses anything else and gives the reason, for example `intro: shot "wide": startTick is for a recorded take`. Two things of a film are among them. The `pose` of an actor, which bends single joints, only works in a film. In a game, set the `animation` of the actor from a script while the shot shows. And `rig.part` finds bones only in the entity's own model. If the model is a part of a bigger visual, make it an entity of its own. `qa.check` also reports cues and clips that the project doesn't have. An export takes the sequences along. `play.inspect` shows what plays as `sequence`, with the `subtitle` of the tick.
+`project.validate` refuses anything else and gives the reason, for example `intro: shot "wide": startTick is for a recorded take`. One thing of a film is among them: `rig.part` finds bones, and `pose.part` bends them, only in the entity's own model. If the model is a part of a bigger visual, make it an entity of its own. `qa.check` also reports cues and clips that the project doesn't have. An export takes the sequences along. `play.inspect` shows what plays as `sequence`, with the `subtitle` of the tick.
 
 ## Cost
 

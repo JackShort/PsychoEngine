@@ -2299,7 +2299,7 @@ impl Planner {
                             speed: part.speed,
                             looping,
                         };
-                        let layers = ready::Names::new(joints, &root.id, part.part_key, model).blend(joints);
+                        let layers = ready::Names::new(joints, &root.id, part, model).blend(joints, &state);
                         let (stats, clock, reused) = gpu.samples.clips.sample(&model.rig, &self.keys, controls, &mut part.pose, layers);
                         if !reused {
                             self.ready.weight += ready::weight(&model.rig, animation);

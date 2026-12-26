@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod aim;
 pub mod framing;
 pub mod lights;
+pub mod pose;
 pub mod steady;
 
 /// The volumes that a shot can turn down with a track `gain.` and the name.
@@ -155,6 +156,9 @@ pub struct Shot {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Actor {
+    /// Bends bones and shapes on top of the clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pose: Option<pose::PoseTrack<Track>>,
     #[serde(default)]
     pub clip: Option<String>,
     #[serde(default)]
@@ -612,6 +616,9 @@ impl Sequence {
                     .map_err(|e| format!("shot {} track {k}: {e}", shot.id))?;
             }
             for (id, actor) in &shot.actors {
+                if let Some(pose) = &actor.pose {
+                    pose.validate(shot.range).map_err(|e| format!("shot {} actor {id}.pose: {e}", shot.id))?;
+                }
                 for (k, track) in &actor.tracks {
                     let (dim, is_rot) = match k.as_str() {
                         "translation" | "scale" | "tint" => (3, false),

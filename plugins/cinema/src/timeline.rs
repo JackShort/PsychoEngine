@@ -257,6 +257,12 @@ impl Track {
         }
         v
     }
+    pub fn key_frames(&self) -> Vec<u32> {
+        match self {
+            Self::Constant(_) => vec![],
+            Self::Animated(curve) => curve.keys.iter().map(|k| k.frame).collect(),
+        }
+    }
     pub(super) fn validate(&self, range: [u32; 2], dim: u8) -> Result<()> {
         self.validate_inner(range, dim, dim == 4)
     }
@@ -494,7 +500,9 @@ impl Shot {
                 "presentation overrides need a Driver or Body on {id}"
             );
             if let Some(pose) = &actor.pose {
-                pose.validate(self.range).with_context(|| format!("actor {id}.pose"))?;
+                pose.validate(self.range)
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| format!("actor {id}.pose"))?;
             }
             if let Some(clip) = &actor.clip {
                 ensure!(

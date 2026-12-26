@@ -272,9 +272,12 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
     play.sequences=serde_json::from_value(json!({"ride":{"version":1,"fps":[60,1],"shots":[
         {"id":"a","range":[0,100],"camera":"high","lights":{"key":{"tracks":{"position":[3,4,5],"target":[1,0,2],"lumens":90}}}},
         {"id":"b","range":[100,200],"tracks":{"eye":{"keys":[{"frame":100,"value":[5,9,9]},{"frame":200,"value":[50,9,9]}]},"target":[0,0,0]},
-            "actors":{"mover":{"tracks":{"translation":{"keys":[{"frame":100,"value":[0,5,0]},{"frame":200,"value":[30,5,0]}]}}}}}]},
+            "actors":{"mover":{"pose":{"look":[{"node":"Head","target":[40,6,7],"limit":3}]},"tracks":{"translation":{"keys":[{"frame":100,"value":[0,5,0]},{"frame":200,"value":[30,5,0]}]}}}}}]},
         "tail":{"version":1,"fps":[60,1],"shots":[{"id":"c","range":[0,150],"follow":"mover","lookAt":"high","dampingFrames":9,"tracks":{"eye":[0,1,5],"clearance":2},
             "lights":{"key":{"follow":"mover","lookAt":"high","tracks":{"position":[1,1,1],"lumens":90}}}}]}})).unwrap();
+    p.assets.insert("guard".into(),fixtures::nodding_model());
+    let mover=p.scene.entities.iter_mut().find(|e|e.id=="mover").unwrap();
+    mover.components.visual=Some(serde_json::from_value(json!({"kind":"model","asset":"guard"})).unwrap());
     let src="return {step(f){const out={state:f.state};if(f.tick===5)out.sequence={play:TICK5,blendIn:60,blendOut:40};return out}}";
     // Once with its own path and once behind an actor.
     for name in ["'ride'","'tail'"]{
@@ -286,6 +289,11 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
         let mut lamp=g.camera.film_lights.first().cloned();
         let mut lit=lamp.iter_mut().flat_map(|cue|cue.places()).map(|at|*at).collect::<Vec<_>>();
         lit.resize(2,g.camera.eye);
+        // The head goes on looking at the same place, also between two ticks.
+        let shown=r.state.presentation("mover",0.5).unwrap();
+        let sight=shown.animation.map_or(g.camera.eye,|a|a.look[0].target);
+        let head=g.bone(r.nav.stage.as_ref().unwrap(),r.state.tick,"mover","Head").unwrap();
+        lit.extend([sight,head.transform_point3(Vec3::Z).to_array()]);
         [vec![g.camera.eye,g.camera.target,g.poses["mover"].translation],lit].concat()
     });
     }
@@ -1170,7 +1178,9 @@ fn sides(lens:&Lens)->[Vec3;3]{
         ("/shots/0/framing",json!({"subjects":["mover","lamp"],"zoom":1}),"zoom"),
         ("/shots/0/stabilization",json!({"version":1,"mode":"gimbal"}),"gimbal"),
         ("/shots/0/stabilization",json!({"version":1,"mode":"worldUp","up":[0,20,1]}),"parallel to view"),
-        ("/shots/0/actors/mover/pose",json!({"look":[]}),"set the animation of the actor from a script"),
+        ("/shots/0/actors/mover/pose",json!({"look":[]}),"mover.pose: empty pose track"),
+        ("/shots/0/actors/mover/pose",json!({"joints":[{"node":"head","scale":[1,2,1]}]}),"mover has no model with bones"),
+        ("/shots/0/actors/mover/pose",json!({"joints":[{"node":"head","scale":{"keys":[{"frame":99,"value":[1,2,1]}]}}]}),"key at frame 99 lies outside shot"),
         ("/bindings",json!({"face":{"entity":"mover","offset":[0,2000,0]}}),"within 1000 m"),
         ("/shots/0/follow",json!("nobody"),"the scene has no nobody"),
         ("/shots/0/focusOn",json!("mover"),"focusOn needs a track for aperture"),

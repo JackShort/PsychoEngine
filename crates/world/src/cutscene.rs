@@ -1,15 +1,20 @@
 //! Sequences that a game starts itself, from `game.play.sequences`: which part of the film format a
 //! running game can show, the check of a project, and what a sequence says at one of its frames.
 //! How the world plays them is in `arcade/cutscene.rs`.
-use crate::sequence::{Cue, MAX_GAIN, Marker, Sequence, SequenceTrigger, Shot, Track, aim};
+use crate::sequence::{
+    Cue, MAX_GAIN, Marker, Sequence, SequenceTrigger, Shot, Track, aim,
+    pose::{self, PoseTrack},
+};
 use crate::{
     Lens, ParamValue, Project, Result,
     climate::Weather,
     grading::{Grade, Optics},
     valid_id,
+    visual::{evaluator::Rig, film},
 };
 use aim::{Mounts, Sight, Trail};
 use glam::{DQuat, DVec3, DVec4, Vec3};
+use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -53,6 +58,26 @@ pub struct Program {
     cameras: BTreeMap<String, Lens>,
     /// The things that shots follow, look at or focus on.
     mounts: Mounts,
+    /// The models of the actors that shots pose.
+    models: BTreeMap<String, Posed>,
+}
+/// The model of an actor that a shot poses.
+#[derive(Clone, Debug)]
+struct Posed {
+    asset: String,
+    /// The bones that have a role in it.
+    roles: BTreeMap<String, usize>,
+}
+impl Posed {
+    fn new(p: &Project, id: &str) -> Option<Self> {
+        let asset = p.by_id(id)?.components.visual.as_ref()?.asset.clone()?;
+        let roles = p.assets.get(&asset)?.settings["character"]["skeleton"]["roles"].as_object();
+        let roles = roles.into_iter().flatten().filter_map(|(role, i)| Some((role.clone(), usize::try_from(i.as_u64()?).ok()?)));
+        Some(Self { roles: roles.collect(), asset })
+    }
+    fn bone(&self, rig: &Rig, label: &str) -> Result<usize> {
+        pose::bone(rig, label, |role| self.roles.get(role).copied())
+    }
 }
 
 /// What a shot sets of one actor. A field without a track stays with the game.
@@ -113,7 +138,9 @@ impl Program {
             }
         }
         let mounts = Mounts::new(p, &sequence, &|id| posed.contains(id));
-        Ok(Self { sequence, cuts, cameras, mounts })
+        let bent = sequence.shots.iter().flat_map(|s| &s.actors).filter(|(_, a)| a.pose.is_some());
+        let models = bent.filter_map(|(id, _)| Some((id.clone(), Posed::new(p, id)?))).collect();
+        Ok(Self { sequence, cuts, cameras, mounts, models })
     }
     pub fn end(&self) -> f64 {
         f64::from(self.sequence.end_frame())
@@ -247,6 +274,24 @@ impl Program {
             }
         }
     }
+    /// How the shot on screen at a frame poses its actors. `rig` has the bones of an actor's model.
+    pub fn poses<'a>(&self, frame: f64, rig: impl Fn(&str) -> Option<&'a Rig>, shift: [f32; 3]) -> BTreeMap<String, film::Pose> {
+        let shot = &self.sequence.shots[self.shot(frame)];
+        let bent = shot.actors.iter().filter_map(|(id, actor)| Some((id, actor.pose.as_ref()?, self.models.get(id)?, rig(id)?)));
+        let posed = bent.filter_map(|(id, track, model, rig)| {
+            let mut pose = self.bend(shot, frame, (track, model, rig)).ok()?;
+            pose.places().for_each(|at| *at = (Vec3::from_array(*at) + Vec3::from_array(shift)).to_array());
+            let pose = pose.bounded();
+            pose.validate().ok()?;
+            Some((id.clone(), pose))
+        });
+        posed.collect()
+    }
+    fn bend(&self, shot: &Shot, frame: f64, (track, model, rig): (&PoseTrack<Track>, &Posed, &Rig)) -> Result<film::Pose> {
+        let [start, end] = shot.range.map(f64::from);
+        let t = frame.clamp(start, end);
+        track.sample(&model.asset, |label| model.bone(rig, label), t, self.sequence.seconds_from_frame(t - start))
+    }
     /// Whether the shot on screen at a frame sets this parameter.
     pub fn owns_param(&self, frame: f64, name: &str) -> bool {
         self.sequence.shots[self.shot(frame)].params.contains_key(name)
@@ -320,8 +365,14 @@ fn sources(p: &Project) -> Option<&BTreeMap<String, Value>> {
 }
 /// The roles of bones that the sequences name. An export keeps these of its models.
 pub fn roles(p: &Project) -> BTreeSet<String> {
-    let bindings = sources(p).into_iter().flat_map(BTreeMap::values).filter_map(|raw| raw["bindings"].as_object());
-    bindings.flat_map(|all| all.values()).filter_map(|b| Some(b["rig"]["role"].as_str()?.to_string())).collect()
+    let all = || sources(p).into_iter().flat_map(BTreeMap::values);
+    let bound = all().filter_map(|raw| raw["bindings"].as_object()).flat_map(|all| all.values());
+    let bound = bound.filter_map(|b| Some(b["rig"]["role"].as_str()?.to_string()));
+    let shots = all().filter_map(|raw| raw["shots"].as_array()).flatten();
+    let actors = shots.filter_map(|shot| shot["actors"].as_object()).flat_map(|all| all.values());
+    let poses = actors.filter_map(|a| PoseTrack::<Track>::deserialize(a.get("pose")?).ok());
+    let bent = poses.flat_map(|pose| pose.bones().filter_map(|b| Some(b.strip_prefix("role:")?.to_string())).collect::<Vec<_>>());
+    bound.chain(bent).collect()
 }
 /// The sequences of a checked project.
 pub fn programs(p: &Project) -> Programs {
@@ -376,12 +427,13 @@ fn check_fields(raw: &Value) -> Result<()> {
             return Err(format!("shot {id}: a running game can't show the track {k}"));
         }
         for (actor, v) in shot["actors"].as_object().into_iter().flatten() {
-            if !v["pose"].is_null() {
+            let part = v["pose"]["part"].as_str().unwrap_or(pose::PRIMARY);
+            if part != pose::PRIMARY {
                 return Err(format!(
-                    "shot {id}, actor {actor}: only a film plays pose. In a game set the animation of the actor from a script while the shot shows"
+                    "shot {id}, actor {actor}: only a film poses the part {part}. Make the part an entity of its own, and pose that"
                 ));
             }
-            if let Some(k) = stray(v, &["clip", "tracks"]).or_else(|| stray(&v["tracks"], &ACTOR)) {
+            if let Some(k) = stray(v, &["clip", "pose", "tracks"]).or_else(|| stray(&v["tracks"], &ACTOR)) {
                 return Err(format!("shot {id}, actor {actor}: a running game doesn't read {k}"));
             }
         }
@@ -403,6 +455,8 @@ fn samples(shot: &Shot) -> Vec<f64> {
             at.extend(curve.keys.iter().take(4096).map(|k| f64::from(k.frame)))
         }
     }
+    let poses = shot.actors.values().filter_map(|a| a.pose.as_ref());
+    at.extend(poses.flat_map(|pose| pose.frames().take(4096)).map(f64::from));
     at.sort_by(f64::total_cmp);
     at.dedup();
     at
@@ -504,6 +558,18 @@ fn check(p: &Project, raw: &Value, actors: &BTreeSet<String>, whole: bool) -> Re
             }
             if v.clip.as_ref().is_some_and(|c| c.is_empty() || c.len() > 160) {
                 return Err(format!("shot {id}, actor {actor}: invalid clip name"));
+            }
+            if let Some(track) = &v.pose
+                && p.by_id(actor).is_some()
+            {
+                let fail = |e: String| format!("shot {id}, actor {actor}.pose: {e}");
+                let bound = crate::physics::animated::find_model(p, actor, &mut models).map_err(fail)?;
+                let model = program.models.get(actor).ok_or_else(|| fail("the model is missing".into()))?;
+                track.resolve(&bound.rig, |label| model.bone(&bound.rig, label)).map_err(fail)?;
+                for t in samples(shot) {
+                    let pose = program.bend(shot, t, (track, model, &bound.rig)).map_err(fail)?;
+                    pose.validate().map_err(|e| format!("shot {id}, actor {actor}.pose, frame {t}: {e}"))?;
+                }
             }
         }
         for (name, light) in &shot.lights {

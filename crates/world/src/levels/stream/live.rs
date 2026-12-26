@@ -214,7 +214,8 @@ impl Arcade {
             }
         };
         for pose in self.poses.values_mut().chain(self.previous.values_mut()) {
-            add(&mut pose.translation)
+            add(&mut pose.translation);
+            pose.staged.iter_mut().flat_map(|staged| staged.places()).for_each(add);
         }
         self.physics.shift(delta)?;
         for lens in [&mut self.camera, &mut self.previous_camera] {

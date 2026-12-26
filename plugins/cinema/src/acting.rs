@@ -8,7 +8,7 @@ use timeline::{Actor, Shot, Track};
 use world::{
     Presentation,
     plugin::entity_key as key,
-    visual::{self, evaluator, film, joints::History, placement},
+    visual::{evaluator, film, joints::History, placement},
 };
 
 mod controls;
@@ -354,8 +354,10 @@ impl Catalog {
                             "unknown base clip {clip} on {id}"
                         );
                     }
+                    let rig = &bank.models[part.slot].rig;
                     track
-                        .resolve(part, &bank.models[part.slot].rig)
+                        .resolve(rig, |label| controls::bone(part, rig, label))
+                        .map_err(anyhow::Error::msg)
                         .with_context(|| format!("actor {id} shot {}", s.id))?;
                 }
             }
@@ -432,7 +434,10 @@ impl Catalog {
         if let Some(track) = &layer.pose {
             let part = &self.parts[&(id.to_owned(), track.part.clone())];
             let elapsed = (frame - f64::from(shot.range[0])).max(0.) * self.seconds_per_frame;
-            let controls = track.sample(part, &self.models[part.slot], frame, elapsed)?;
+            let model = &self.models[part.slot];
+            let controls = track
+                .sample(&model.source, |label| controls::bone(part, &model.rig, label), frame, elapsed)
+                .map_err(anyhow::Error::msg)?;
             controls.validate().map_err(anyhow::Error::msg)?;
             pose["pose"] = serde_json::to_value(controls)?;
         }

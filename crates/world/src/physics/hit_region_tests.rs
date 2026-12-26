@@ -361,6 +361,127 @@ fn a_sequence_looks_at_a_bone_and_keeps_it_in_focus() {
     }
     assert!(lowest < 1.45, "the head ducks: {lowest}");
 }
+/// The pose of a shot lies over the script's animation while the shot is on screen, wherever bones
+/// are asked for, and leaves nothing behind.
+#[test]
+fn a_shot_poses_an_actor_and_gives_it_back() {
+    use glam::{Mat4, Quat, Vec3};
+    let script = "return {step(f){const out={state:{seen:JSON.stringify(f.actors.enemy)}};if(f.tick===1){out.sequence={play:'wave',skip:true};out.actors={enemy:{animation:{morphs:[],rate:0.5}}}};if(f.tick===40)out.sequence={skip:true};return out}}";
+    let turn = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2).to_array();
+    let pose = json!({
+        "look": [{"node": "role:head", "target": {"keys": [{"frame": 0, "value": [2, 1.7, 4]}, {"frame": 20, "value": [-2, 1.7, 4]}]}, "limit": 3}],
+        "joints": [{"node": "LeftArm", "rotation": turn, "weight": {"keys": [{"frame": 0, "value": 0}, {"frame": 10, "value": 1}]}}]
+    });
+    let shots = |pose: Option<serde_json::Value>| {
+        let camera = json!({"eye": [0, 2, 6], "target": [0, 1, 0]});
+        let mut list = json!([
+            {"id": "wave", "range": [0, 20], "tracks": camera, "actors": {"enemy": {}}},
+            {"id": "rest", "range": [20, 30], "tracks": camera},
+            {"id": "again", "range": [30, 90], "tracks": camera, "actors": {"enemy": {}}}
+        ]);
+        if let Some(pose) = pose {
+            list[0]["actors"]["enemy"]["pose"] = pose.clone();
+            list[2]["actors"]["enemy"]["pose"] = pose;
+            list[2]["actors"]["enemy"]["pose"]["look"][0]["target"] = json!([0, 1.7, 4]);
+            list[2]["actors"]["enemy"]["pose"]["joints"][0]["weight"] = json!(1);
+        }
+        json!({"version": 1, "fps": [60, 1], "shots": list})
+    };
+    let link = serde_json::from_value::<Link>(json!({"actor": "enemy", "regions": [
+        {"name": "hand", "bone": "socket.muzzle", "shape": {"type": "sphere", "radius": 0.1}}]})).unwrap();
+    let project = |sequence: serde_json::Value| {
+        let mut p = project_with_enemy(script, vec![link.clone()], None, false);
+        p.assets.get_mut("guard_rig").unwrap().settings["character"] = json!({"skeleton": {"roles": {"head": 2}}});
+        p.game.play.as_mut().unwrap().sequences.insert("wave".into(), sequence);
+        p
+    };
+    let refused = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut bad = pose.clone();
+        change(&mut bad);
+        project(shots(Some(bad))).validate().unwrap_err()
+    };
+    for (e, says) in [
+        (refused(&|v| v["look"][0]["node"] = json!("Nose")), "shot wave, actor enemy.pose: unknown or ambiguous rig node Nose"),
+        (refused(&|v| v["look"][0]["node"] = json!("role:tail")), "unknown prepared role tail"),
+        (refused(&|v| v["layers"] = json!([{"clip": "jump"}])), "unknown animation layer clip jump"),
+        (refused(&|v| v["joints"][0]["weight"] = json!(2)), "shot wave, actor enemy.pose, frame 0: invalid joint layer"),
+        (refused(&|v| v["joints"][0]["node"] = json!("socket.muzzle")), "uses a fixed matrix"),
+        (refused(&|v| v["part"] = json!("Visual.parts.0")), "only a film poses the part Visual.parts.0"),
+        (refused(&|v| v["joint"] = json!([])), "unknown field `joint`"),
+    ] {
+        assert!(e.contains(says), "{e}");
+    }
+    let posed = project(shots(Some(pose.clone())));
+    posed.validate().unwrap();
+    assert_eq!(crate::cutscene::roles(&posed), ["head".to_string()].into());
+    let start = |p: &crate::Project| crate::Run::new(p, &crate::cook_rules(script).unwrap(), 7, 0).unwrap();
+    let (mut run, mut plain) = (start(&posed), start(&project(shots(None))));
+    let bone = |run: &crate::Run, name: &str| {
+        let play = run.state.play.as_ref().unwrap();
+        let found = play.query_bone(run.nav.stage.as_deref().unwrap(), run.state.tick, "enemy", name).unwrap().unwrap();
+        Mat4::from_cols_array(&found.matrix)
+    };
+    // Tick 2 shows the first frame.
+    for tick in 1..=60_u32 {
+        run.step().unwrap();
+        plain.step().unwrap();
+        let (play, other) = (run.state.play.as_ref().unwrap(), plain.state.play.as_ref().unwrap());
+        assert_eq!(play.state, other.state, "tick {tick}: scripts see their own animation");
+        let frame = tick as f32 - 2.;
+        let on = (2..22).contains(&tick) || (32..41).contains(&tick);
+        assert_eq!(play.poses["enemy"].staged.is_some(), on, "tick {tick}");
+        let (head, hand) = (bone(&run, "Head"), bone(&run, "socket.muzzle"));
+        if !on {
+            assert_eq!(play.poses, other.poses, "tick {tick}");
+            assert_eq!((head, hand), (bone(&plain, "Head"), bone(&plain, "socket.muzzle")));
+        } else {
+            let x = if tick < 22 { 2. - 0.2 * frame } else { 0. };
+            let at = head.w_axis.truncate();
+            let to = (Vec3::new(x, 1.7, 4.) - at).normalize();
+            assert!(head.z_axis.truncate().normalize().dot(to) > 0.99999, "tick {tick}: the head looks elsewhere");
+            let arm = bone(&run, "LeftArm").to_scale_rotation_translation().1;
+            if frame >= 10. {
+                assert!(arm.dot(Quat::from_array(turn)).abs() > 0.99999, "tick {tick}: {arm}");
+            }
+        }
+        // What can be hit is where the hand is seen.
+        let hits = play.query_hit_regions(run.nav.stage.as_deref().unwrap(), tick, "enemy").unwrap();
+        assert!(Vec3::from(hits[0].translation).distance(hand.w_axis.truncate()) < 1e-4, "tick {tick}");
+        // Between two ticks the pose is in between, but never across a cut.
+        let half = run.state.presentation("enemy", 0.5).unwrap();
+        let look = half.animation.as_ref().and_then(|a| a.look.first()).map(|l| l.target[0]);
+        assert_eq!(look.is_some(), on, "tick {tick}");
+        if (3..22).contains(&tick) {
+            assert!((look.unwrap() - (2.1 - 0.2 * frame)).abs() < 1e-4, "tick {tick}");
+            let weight = [frame - 1., frame].map(|f| (f * 0.1).min(1.)).iter().sum::<f32>() / 2.;
+            assert!((half.staged.unwrap().joints[0].weight - weight).abs() < 1e-5, "tick {tick}");
+        }
+        if tick == 32 {
+            assert_eq!(look, Some(0.));
+        }
+        // It is state like the rest.
+        if tick == 12 {
+            let saved = serde_json::to_string(&run.state).unwrap();
+            assert!(!serde_json::to_string(&plain.state).unwrap().contains("staged"));
+            run.state = serde_json::from_str(&saved).unwrap();
+        }
+    }
+    assert!(run.state.play.as_ref().unwrap().cutscene.is_none());
+    // Whoever stands still keeps the pose, and it goes once time goes on.
+    let mut run = start(&posed);
+    run.advance(10).unwrap();
+    let staged = |run: &crate::Run| run.state.play.as_ref().unwrap().poses["enemy"].staged.clone();
+    let pose = staged(&run).unwrap();
+    for (locks, ticks) in [(json!({"systems": ["scripts"]}), 30), (json!({"systems": ["animation"]}), 30), (json!({"actors": ["enemy"]}), 5)] {
+        run.state.play.as_mut().unwrap().locks = Some(serde_json::from_value(locks.clone()).unwrap());
+        run.advance(ticks).unwrap();
+        assert_eq!(staged(&run).as_ref(), Some(&pose), "{locks}");
+    }
+    run.state.play.as_mut().unwrap().locks = None;
+    run.step().unwrap();
+    assert_ne!(staged(&run), Some(pose));
+}
+
 #[test]
 fn animated_bone_movement_moves_hit_regions_across_ticks_and_caches_per_tick() {
     let script = "return {step(f){return {}}}";

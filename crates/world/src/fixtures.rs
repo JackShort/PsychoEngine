@@ -176,3 +176,30 @@ mod tests {
     bad.advance(3).unwrap();let snap=bad.state.clone();assert!(bad.step().is_err());assert_eq!(snap,bad.state);
  }
 }
+
+/// A model with a pose binding of two bones and the clip `nod`.
+#[cfg(test)]
+pub(crate) fn nodding_model() -> crate::Asset {
+    use crate::visual::evaluator::{Channel, Clip, Curve, Key, Node, Path, Rig};
+    let node = |name: &str, parent| Node { name: name.into(), parent, rest: Default::default(), matrix: None };
+    let channel = Channel { node: 1, path: Path::Translation, curve: Curve::Linear, first: 0, count: 2 };
+    let rig = Rig {
+        nodes: vec![node("Hips", None), node("Head", Some(0))],
+        clips: vec![Clip { name: "nod".into(), length: 1., channels: vec![channel] }],
+        ..Default::default()
+    };
+    let keys = [Key { time: 0., value: [0., 0.6, 0., 0.] }, Key { time: 1., value: [0., 0.5, 0.1, 0.] }];
+    let mut asset = crate::Asset {
+        format: "model".into(),
+        digest: crate::digest(b"guard"),
+        license: "CC0".into(),
+        author: "test".into(),
+        distribute: true,
+        bytes: 0,
+        source: "test".into(),
+        settings: serde_json::json!({"motion": {"nod": {"seconds": 1.0}}}),
+    };
+    let binding = crate::visual::bones::asset::encode(&asset, &crate::digest(b"mesh"), &rig, &keys[..], None).unwrap();
+    asset.settings[crate::visual::bones::asset::FIELD] = binding;
+    asset
+}

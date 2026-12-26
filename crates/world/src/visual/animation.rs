@@ -1046,6 +1046,48 @@ pub fn interpolate_batch(pairs: &[(&Presentation, &Presentation)], t: f32) -> Ve
     })
 }
 
+fn mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+fn mix_point(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    Vec3::from_array(a).lerp(Vec3::from_array(b), t).to_array()
+}
+pub(super) fn mix_layers(last: &[Layer], now: &mut [Layer], t: f32) {
+    for (a, b) in last.iter().zip(now) {
+        if a.clip == b.clip && a.mask == b.mask {
+            b.seconds = mix(a.seconds, b.seconds, t);
+            b.weight = mix(a.weight, b.weight, t);
+        }
+    }
+}
+pub(super) fn mix_morphs(last: &[MorphControl], now: &mut [MorphControl], t: f32) {
+    for b in now {
+        if let Some(a) = last.iter().find(|a| a.node == b.node && a.target == b.target) {
+            b.weight = mix(a.weight, b.weight, t);
+            b.mix = mix(a.mix, b.mix, t);
+        }
+    }
+}
+pub(super) fn mix_look(last: &[Look], now: &mut [Look], t: f32) {
+    for (a, b) in last.iter().zip(now) {
+        if a.node == b.node {
+            b.target = mix_point(a.target, b.target, t);
+            b.weight = mix(a.weight, b.weight, t);
+        }
+    }
+}
+pub(super) fn mix_ik(last: &[Ik], now: &mut [Ik], t: f32) {
+    for (a, b) in last.iter().zip(now) {
+        if a.root == b.root && a.joint == b.joint && a.end == b.end {
+            b.target = mix_point(a.target, b.target, t);
+            b.weight = mix(a.weight, b.weight, t);
+            if let (Some(p), Some(q)) = (a.pole, b.pole) {
+                b.pole = Some(mix_point(p, q, t));
+            }
+        }
+    }
+}
+
 pub fn interpolate(current: &Presentation, old: &Presentation, t: f32) -> Option<Animation> {
     let mut pose = current.animation.clone()?;
     pose.subframe(current, old, t);
@@ -1059,40 +1101,10 @@ pub fn interpolate(current: &Presentation, old: &Presentation, t: f32) -> Option
     let Some(last) = &old.animation else {
         return Some(pose);
     };
-    let mix = |a: f32, b: f32| a + (b - a) * t;
-    let xyz =
-        |a: [f32; 3], b: [f32; 3]| Vec3::from_array(a).lerp(Vec3::from_array(b), t).to_array();
-    for (a, b) in last.layers.iter().zip(&mut pose.layers) {
-        if a.clip == b.clip && a.mask == b.mask {
-            b.seconds = mix(a.seconds, b.seconds);
-            b.weight = mix(a.weight, b.weight);
-        }
-    }
-    for b in &mut pose.morphs {
-        if let Some(a) = last
-            .morphs
-            .iter()
-            .find(|a| a.node == b.node && a.target == b.target)
-        {
-            b.weight = mix(a.weight, b.weight);
-            b.mix = mix(a.mix, b.mix);
-        }
-    }
-    for (a, b) in last.look.iter().zip(&mut pose.look) {
-        if a.node == b.node {
-            b.target = xyz(a.target, b.target);
-            b.weight = mix(a.weight, b.weight);
-        }
-    }
-    for (a, b) in last.ik.iter().zip(&mut pose.ik) {
-        if a.root == b.root && a.joint == b.joint && a.end == b.end {
-            b.target = xyz(a.target, b.target);
-            b.weight = mix(a.weight, b.weight);
-            if let (Some(p), Some(q)) = (a.pole, b.pole) {
-                b.pole = Some(xyz(p, q));
-            }
-        }
-    }
+    mix_layers(&last.layers, &mut pose.layers, t);
+    mix_morphs(&last.morphs, &mut pose.morphs, t);
+    mix_look(&last.look, &mut pose.look, t);
+    mix_ik(&last.ik, &mut pose.ik, t);
     if let (Some(a), Some(b)) = (last.fbik.as_deref(), pose.fbik.as_deref_mut()) {
         b.interpolate(a, t);
     }

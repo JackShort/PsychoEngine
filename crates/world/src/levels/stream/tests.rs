@@ -528,32 +528,6 @@ fn extent_volume_saturates_instead_of_overflowing_or_wrapping() {
     assert_eq!(inverted.volume(), 0);
 }
 
-/// A model with a pose binding of two bones and the clip `nod`.
-fn nodding_model() -> crate::Asset {
-    use crate::visual::evaluator::{Channel, Clip, Curve, Key, Node, Path, Rig};
-    let node = |name: &str, parent| Node { name: name.into(), parent, rest: Default::default(), matrix: None };
-    let channel = Channel { node: 1, path: Path::Translation, curve: Curve::Linear, first: 0, count: 2 };
-    let rig = Rig {
-        nodes: vec![node("Hips", None), node("Head", Some(0))],
-        clips: vec![Clip { name: "nod".into(), length: 1., channels: vec![channel] }],
-        ..Default::default()
-    };
-    let keys = [Key { time: 0., value: [0., 0.6, 0., 0.] }, Key { time: 1., value: [0., 0.5, 0.1, 0.] }];
-    let mut asset = crate::Asset {
-        format: "model".into(),
-        digest: crate::digest(b"guard"),
-        license: "CC0".into(),
-        author: "test".into(),
-        distribute: true,
-        bytes: 0,
-        source: "test".into(),
-        settings: json!({"motion": {"nod": {"seconds": 1.0}}}),
-    };
-    let binding = crate::visual::bones::asset::encode(&asset, &crate::digest(b"mesh"), &rig, &keys[..], None).unwrap();
-    asset.settings[crate::visual::bones::asset::FIELD] = binding;
-    asset
-}
-
 #[test]
 fn play_sdk_and_scene_graph_work_in_streamed_worlds_across_load_rebase_release_and_seek() {
     let sdk_config = json!({
@@ -759,7 +733,7 @@ fn play_sdk_and_scene_graph_work_in_streamed_worlds_across_load_rebase_release_a
             "orbMod": orb_mod
         }
     })).unwrap();
-    p.assets.insert("guard_rig".into(), nodding_model());
+    p.assets.insert("guard_rig".into(), crate::fixtures::nodding_model());
     p.validate().unwrap();
 
     let mut r = run(&p);

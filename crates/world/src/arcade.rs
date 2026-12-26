@@ -113,6 +113,8 @@ pub struct Presentation{
  #[serde(default,skip_serializing_if="Option::is_none")] pub light:Option<Light>,
  #[serde(default,skip_serializing_if="Option::is_none")] pub emitter:Option<illumination::Emission>,
  #[serde(default,skip_serializing_if="Option::is_none")] pub animation:Option<crate::visual::Animation>,
+ /// How the shot of a running sequence poses the model, on top of `animation`. Scripts don't see it.
+ #[serde(default,skip_serializing_if="Option::is_none")] pub staged:Option<Box<crate::visual::film::Pose>>,
  pub translation:[f32;3],pub rotation:[f32;4],pub scale:[f32;3],pub visible:bool,
  #[serde(default="all_sections",skip_serializing_if="is_all_sections")] pub section_mask:u32,
  pub clip:Option<String>,pub seconds:f32,pub tint:[f32;3],pub emission:f32,pub opacity:f32,
@@ -128,11 +130,11 @@ pub struct Presentation{
  /// Set only in what [`State::presentation`] returns, for a model that has broken.
  #[serde(skip)] pub pieces:Option<crate::visual::Pieces>,
 }
-crate::refill!(Presentation{light,emitter,animation,translation,rotation,scale,visible,section_mask,clip,seconds,tint,emission,opacity,sort_offset,
+crate::refill!(Presentation{light,emitter,animation,staged,translation,rotation,scale,visible,section_mask,clip,seconds,tint,emission,opacity,sort_offset,
  roughness,metallic,wetness,wetness_direct,layer_blend,layer_blend_offset,materials,pieces});
-crate::refill!(Light,illumination::Emission,crate::visual::Animation,crate::visual::Pieces,MaterialOverride);
+crate::refill!(Light,illumination::Emission,crate::visual::Animation,Box<crate::visual::film::Pose>,crate::visual::Pieces,MaterialOverride);
 impl Default for Presentation{
- fn default()->Self{Self{light:None,emitter:None,animation:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,section_mask:u32::MAX,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.,sort_offset:0.,roughness:None,metallic:None,wetness:None,wetness_direct:None,layer_blend:None,layer_blend_offset:None,materials:BTreeMap::new(),pieces:None}}
+ fn default()->Self{Self{light:None,emitter:None,animation:None,staged:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,section_mask:u32::MAX,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.,sort_offset:0.,roughness:None,metallic:None,wetness:None,wetness_direct:None,layer_blend:None,layer_blend_offset:None,materials:BTreeMap::new(),pieces:None}}
 }
 impl State {
  pub fn presentation(&self,id:&str,alpha:f32)->Option<Presentation>{
@@ -796,7 +798,7 @@ impl Change {
 }
 impl Presentation{
     pub fn sample(&self,old:&Self,t:f32)->Self{
-        if t>=1.||self.visible!=old.visible{return self.clone()}
+        if t>=1.||self.visible!=old.visible{return self.shown()}
         // Blending two equal values may still change their last bit, a different
         // one for every t. What rests keeps its exact pose, so its shadow can
         // be told to be the same.
@@ -808,7 +810,7 @@ impl Presentation{
         let rotation=if old.rotation==self.rotation{self.rotation}else{Quat::from_array(old.rotation).slerp(Quat::from_array(self.rotation),t).to_array()};
         let jumped=self.animation.as_ref().and_then(|a|a.locomotion.as_ref()).is_some_and(|g|g.jumped);
         let sec=if !jumped&&self.clip==old.clip&&self.seconds>=old.seconds{old.seconds+(self.seconds-old.seconds)*t}else{self.seconds};
-        Self{light:self.light.as_ref().map(|v|v.interpolate(old.light.as_ref().unwrap_or(v),t)),animation:crate::visual::interpolate(self,old,t),translation:mix(old.translation,self.translation),rotation,scale:mix(old.scale,self.scale),
+        let mut shown=Self{light:self.light.as_ref().map(|v|v.interpolate(old.light.as_ref().unwrap_or(v),t)),animation:crate::visual::interpolate(self,old,t),translation:mix(old.translation,self.translation),rotation,scale:mix(old.scale,self.scale),
             seconds:sec,tint:mix(old.tint,self.tint),emission:old.emission+(self.emission-old.emission)*t,
             opacity:old.opacity+(self.opacity-old.opacity)*t,
             sort_offset:old.sort_offset+(self.sort_offset-old.sort_offset)*t,
@@ -818,7 +820,9 @@ impl Presentation{
             layer_blend:opt_lerp(old.layer_blend,self.layer_blend),
             layer_blend_offset:opt_lerp(old.layer_blend_offset,self.layer_blend_offset),
             materials:crate::visual::interpolate_material_overrides(&self.materials,&old.materials,t),
-            ..self.clone()}
+            ..self.clone()};
+        shown.stage(old.staged.as_deref(),t);
+        shown
     }
     fn validate(&self)->Result<()>{
         let ok=|a:&[f32],lo,hi|a.iter().all(|v| (lo..=hi).contains(v));
@@ -2162,6 +2166,7 @@ impl State{
             game.apply_in_stage(stage,&id,change,&mut snapped).map_err(|e|format!("actors.{id}: {e}"))?;
         }
         game.propagate_transforms(stage,&snapped)?;
+        game.pose_cutscene(&mut due,&locks);
         game.cut_actors(&due);
         if !locks.has("physics"){
             for(id,edit)in std::mem::take(&mut changes.joints){game.physics.apply_joint_edit(&id,&edit).map_err(|e|format!("joints.{id}: {e}"))?;}

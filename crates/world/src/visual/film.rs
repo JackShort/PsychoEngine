@@ -1,5 +1,7 @@
-//! Per-exposure animation edits. They operate exclusively on a private
-//! presentation sample. Runtime poses, guest state and saves stay pristine.
+//! The pose that a shot lays over the animation of an actor. A film lays it over
+//! a private sample, so runtime poses, guest state and saves stay pristine. A
+//! sequence of a running game keeps it in `Presentation::staged`, beside the
+//! animation of the script, and it is laid on where bones are worked out.
 use super::{evaluator::Local, Animation, Ik, Layer, Look, MorphControl};
 use crate::{Presentation, Result};
 use glam::{Quat, Vec3};
@@ -127,24 +129,102 @@ impl Pose {
         }
         Ok(())
     }
+    /// The nearest pose that is valid. Between two keys a curve can swing past both.
+    pub(crate) fn bounded(mut self) -> Self {
+        let weight = |w: &mut f32| *w = w.clamp(0., 1.);
+        let point = |v: &mut [f32; 3]| *v = v.map(|x| x.clamp(-1e5, 1e5));
+        for l in &mut self.layers {
+            weight(&mut l.weight);
+            l.seconds = l.seconds.clamp(-1e6, 1e6);
+        }
+        for j in &mut self.joints {
+            weight(&mut j.weight);
+            j.translation.iter_mut().for_each(point);
+            j.scale.iter_mut().for_each(|v| *v = v.map(|x| x.clamp(0.0001, 1000.)));
+        }
+        self.look.iter_mut().for_each(|l| weight(&mut l.weight));
+        self.ik.iter_mut().for_each(|v| weight(&mut v.weight));
+        for m in &mut self.morphs {
+            m.weight = m.weight.clamp(-super::MORPH_LIMIT, super::MORPH_LIMIT);
+            weight(&mut m.mix);
+        }
+        self.places().for_each(point);
+        self
+    }
+    /// All places in the world, for one that moves its origin.
+    pub(crate) fn places(&mut self) -> impl Iterator<Item = &mut [f32; 3]> {
+        let look = self.look.iter_mut().map(|l| &mut l.target);
+        look.chain(self.ik.iter_mut().flat_map(|v| [Some(&mut v.target), v.pole.as_mut()]).flatten())
+    }
+    /// The pose between that of the tick before and this one.
+    fn between(&self, old: &Self, t: f32) -> Self {
+        let mut pose = self.clone();
+        super::mix_layers(&old.layers, &mut pose.layers, t);
+        super::mix_morphs(&old.morphs, &mut pose.morphs, t);
+        super::mix_look(&old.look, &mut pose.look, t);
+        super::mix_ik(&old.ik, &mut pose.ik, t);
+        let mix = |a: Option<[f32; 3]>, b: &mut Option<[f32; 3]>| {
+            if let (Some(a), Some(b)) = (a, b) {
+                *b = Vec3::from_array(a).lerp(Vec3::from_array(*b), t).to_array();
+            }
+        };
+        for (a, b) in old.joints.iter().zip(&mut pose.joints) {
+            if (a.node, a.after_ik, a.additive) != (b.node, b.after_ik, b.additive) {
+                continue;
+            }
+            b.weight = a.weight + (b.weight - a.weight) * t;
+            mix(a.translation, &mut b.translation);
+            mix(a.scale, &mut b.scale);
+            if let (Some(a), Some(b)) = (a.rotation, &mut b.rotation) {
+                *b = Quat::from_array(a).slerp(Quat::from_array(*b), t).normalize().to_array();
+            }
+        }
+        pose
+    }
     fn apply(&self, p: &mut Presentation) -> Result<()> {
         self.validate()?;
+        self.lay(p);
+        Ok(())
+    }
+    fn lay(&self, p: &mut Presentation) {
         if !self.inherit {
             p.animation = None;
+            p.staged = None;
         }
         if self.layers.is_empty()
             && self.look.is_empty()
             && self.ik.is_empty()
             && self.morphs.is_empty()
         {
-            return Ok(());
+            return;
         }
         let v = p.animation.get_or_insert_with(Animation::default);
         v.layers.extend_from_slice(&self.layers);
         v.look.extend_from_slice(&self.look);
         v.ik.extend_from_slice(&self.ik);
         v.morphs.extend_from_slice(&self.morphs);
-        Ok(())
+    }
+}
+impl Presentation {
+    /// A copy as it is to be seen, with the pose of a running sequence laid over the animation.
+    pub fn shown(&self) -> Self {
+        let mut p = self.clone();
+        p.stage(None, 1.);
+        p
+    }
+    /// Lay the pose of a running sequence over the animation, between that of the tick before and
+    /// this one. Its joints stay in `staged`, for [`super::joints::Blend::staged`].
+    pub(crate) fn stage(&mut self, old: Option<&Pose>, t: f32) {
+        let Some(mut pose) = self.staged.take() else { return };
+        if let Some(old) = old.filter(|_| t < 1.) {
+            *pose = pose.between(old, t);
+        }
+        pose.lay(self);
+        if !pose.joints.is_empty() {
+            let Pose { part, asset, joints, .. } = *pose;
+            let (layers, look, ik, morphs) = Default::default();
+            self.staged = Some(Box::new(Pose { part, asset, joints, inherit: true, layers, look, ik, morphs }));
+        }
     }
 }
 

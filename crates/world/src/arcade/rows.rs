@@ -30,6 +30,7 @@ impl Arcade {
     }
     pub(crate) fn raw_actor(&self, key: &str) -> Option<Value> {
         let mut actor = json!(self.poses.get(key)?);
+        actor.as_object_mut()?.remove(STAGED);
         if let Some(r) = self.navigation.as_ref().and_then(|s| s.report(key)) {
             actor["navigation"] = r;
         }
@@ -73,6 +74,8 @@ const MASS: [&str; 6] = [
     "worldCenterOfMass",
     "autoInertia",
 ];
+/// What a running sequence lays over the animation. The script's own is still there.
+const STAGED: &str = "staged";
 const ANIMATION: [&str; 6] = ["animation", "clipTime", "clipDuration", "clipEnded", "rootDelta", "markers"];
 
 impl<'a> Rows<'a> {
@@ -115,7 +118,7 @@ impl<'a> Rows<'a> {
 
 impl Row<'_> {
     fn shows(&self, field: &str) -> bool {
-        self.view.is_none_or(|v| v.shows(field))
+        field != STAGED && self.view.is_none_or(|v| v.shows(field))
     }
     fn own(&self, field: &str) -> Take<'static> {
         if self.shows(field) { Take::Own } else { Take::Nothing }
@@ -159,6 +162,7 @@ impl Row<'_> {
     }
     fn json(&self) -> Result<Value> {
         let mut actor = json!(self.pose);
+        actor.as_object_mut().and_then(|a| a.remove(STAGED));
         if let Some(v) = self.animation.get("animation") {
             actor["animation"] = v.clone();
         }
