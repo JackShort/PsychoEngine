@@ -38,11 +38,11 @@ pub fn SettledPoseOp.to_json(op: SettledPoseOp) -> str {
     jb.into_str()
 }
 
-priv fn str_vec_contains(xs: [str], target: str) -> bool {
-    for i in 0u64..xs.len() {
-        if xs[i] == target { return true }
-    }
-    false
+/// The places of all entities by their ID. A live edit asks for each entity several times.
+priv fn entity_places(p: Project) -> std.Map<str, u64> {
+    let out = std.Map.new<str, u64>()
+    for i in 0u64..p.scene.entities.len() { let _ = out.insert(p.scene.entities[i].id.clone(), i) }
+    out
 }
 
 priv fn option_str_eq(a: Option<str>, b: Option<str>) -> bool {
@@ -68,8 +68,7 @@ priv fn transform_exact_eq(a: Transform, b: Transform) -> bool {
 
 /// The entities whose light the project has changed
 priv fn relit_entities(old: Project, new: Project) -> std.Set<str> {
-    let places = std.Map.new<str, u64>()
-    for i in 0u64..old.scene.entities.len() { let _ = places.insert(old.scene.entities[i].id.clone(), i) }
+    let places = entity_places(old)
     let out = std.Set.new<str>()
     for i in 0u64..new.scene.entities.len() {
         let id = new.scene.entities[i].id
@@ -81,23 +80,25 @@ priv fn relit_entities(old: Project, new: Project) -> std.Set<str> {
 
 /// The entities whose place the project has changed, by their own `Transform` or by that of
 /// what they hang on (`crates/world/src/run/reload.rs::moved`, `8aa169cd5`).
-pub fn moved_entities(old: Project, new: Project) -> Vec<str> {
-    let own = Vec.new<str>()
+pub fn moved_entities(old: Project, new: Project) -> std.Set<str> {
+    let before = entity_places(old)
+    let own = std.Set.new<str>()
     for i in 0u64..new.scene.entities.len() {
         let ne = new.scene.entities[i]
-        if old.find_entity(ne.id) is .Some(oi) {
+        if before.lookup(ne.id) is .Some(oi) {
             let oe = old.scene.entities[oi]
             let same_place = option_str_eq(oe.parent, ne.parent)
                 && transform_exact_eq(oe.transform, ne.transform)
             if !same_place {
-                own.push(ne.id.clone())
+                let _ = own.insert(ne.id.clone())
             }
         }
     }
-    if own.is_empty() { return Vec.new<str>() }
+    let out = std.Set.new<str>()
+    if own.is_empty() { return out }
 
+    let places = entity_places(new)
     let n = new.scene.entities.len()
-    let out = Vec.new<str>()
     for i in 0u64..n {
         let cur: Option<u64> = .Some(i)
         let steps: u64 = 0u64
@@ -105,26 +106,26 @@ pub fn moved_entities(old: Project, new: Project) -> Vec<str> {
         while cur is .Some(ci) && steps < n {
             steps += 1u64
             let ent = new.scene.entities[ci]
-            if str_vec_contains(own.view_of(), ent.id) {
+            if own.contains(ent.id) {
                 affected = true
                 break
             }
             cur = match ent.parent {
-                .Some(pid) => new.find_entity(pid)
+                .Some(pid) => places.lookup(pid)
                 .None => .None
             }
         }
         if affected {
-            out.push(new.scene.entities[i].id.clone())
+            let _ = out.insert(new.scene.entities[i].id.clone())
         }
     }
     out
 }
 
 priv fn live_actor_pose(play: Arcade, entity: Entity) -> Option<Presentation> {
-    let pose_opt: Option<Presentation> = match play.sdk.find_actor(entity.id) {
-        .Some(ai) => {
-            let act = play.sdk.actors[ai]
+    let pose_opt: Option<Presentation> = match play.poses.id_of(entity.id) {
+        .Some(who) => {
+            let act = play.sdk.actors[who.index.to_u64()]
             .Some(Presentation { translation: act.translation, rotation: act.rotation, scale: act.scale })
         }
         .None => .None
@@ -152,6 +153,7 @@ pub fn settled_poses_for(template: Project, play: Arcade) -> pe_codec.SortedMap<
     let out = pe_codec.SortedMap.new<Transform>()
     let terrain = template.game.terrain_or_default()
     let n = template.scene.entities.len()
+    let places = entity_places(template)
 
     for ei in 0u64..n {
         let entity = template.scene.entities[ei]
@@ -160,13 +162,13 @@ pub fn settled_poses_for(template: Project, play: Arcade) -> pe_codec.SortedMap<
         // Gather ancestor chain up to `n`
         let above = Vec.new<u64>()
         let parent_idx: Option<u64> = match entity.parent {
-            .Some(pid) => template.find_entity(pid)
+            .Some(pid) => places.lookup(pid)
             .None => .None
         }
         while parent_idx is .Some(pi) && above.len() < n {
             above.push(pi)
             parent_idx = match template.scene.entities[pi].parent {
-                .Some(pid) => template.find_entity(pid)
+                .Some(pid) => places.lookup(pid)
                 .None => .None
             }
         }
@@ -275,16 +277,16 @@ pub fn Run.swap_scene<M: GameplayModule, P: PluginSet>(
     let fresh_play = Arcade.from_project(effective)?
     let next_physics = fresh_play.physics.clone_physics()
     if r.is_game && PluginSet.start(r.plugins, effective, r.state.seed, fresh_play.terrain) is .Err(issues) {
-        return .Err("${issues[0u64].path}: ${issues[0u64].message}")
+        return .Err(all_reasons(issues))
     }
 
     // Baking only writes down where things are, so they stay as they are.
     let moved = if pose_mode == .BakeSettled {
-        Vec.new<str>()
+        std.Set.new<str>()
     } else {
         match r.template {
             .Some(old_tpl) => moved_entities(old_tpl, effective)
-            .None => Vec.new<str>()
+            .None => std.Set.new<str>()
         }
     }
 
@@ -294,7 +296,7 @@ pub fn Run.swap_scene<M: GameplayModule, P: PluginSet>(
             let id = old_e.id
             // What somebody has moved starts anew where the project has it now.
             if next_physics.body(id) is .Some(body) {
-                if !(body.kind is .Static) && !str_vec_contains(moved.view_of(), id) {
+                if !(body.kind is .Static) && !moved.contains(id) {
                     let _ = next_physics.inherit_motion(
                         id, old_e.pose, old_e.pose.translation, old_e.pose.rotation, false,
                     )
@@ -307,12 +309,12 @@ pub fn Run.swap_scene<M: GameplayModule, P: PluginSet>(
     for i in 0u64..fresh_play.sdk.actors.len() {
         let fresh_a = fresh_play.sdk.actors[i]
         let id = fresh_a.id
-        let is_moved = str_vec_contains(moved.view_of(), id)
-        let merged = match (pose_mode, r.state.play.sdk.find_actor(id)) {
+        let is_moved = moved.contains(id)
+        let merged = match (pose_mode, r.state.play.poses.id_of(id)) {
             (.Authored, _) => fresh_a.clone_actor()
             (_, .None) => fresh_a.clone_actor()
-            (_, .Some(ci)) => {
-                let m = r.state.play.sdk.actors[ci].clone_actor()
+            (_, .Some(who)) => {
+                let m = r.state.play.sdk.actors[who.index.to_u64()].clone_actor()
                 if is_moved {
                     m.translation = fresh_a.translation
                     m.rotation = fresh_a.rotation
@@ -333,7 +335,7 @@ pub fn Run.swap_scene<M: GameplayModule, P: PluginSet>(
     for i in 0u64..fresh_play.poses.len() {
         let id = match fresh_play.poses.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
         if fresh_play.poses.val_at_view(i) is .Some(fresh_pose) {
-            let is_moved = str_vec_contains(moved.view_of(), id)
+            let is_moved = moved.contains(id)
             let pose = fresh_pose.clone_pose()
             if pose_mode != .Authored {
                 if r.state.play.poses.get_view(id) is .Some(cur) {
@@ -362,7 +364,7 @@ pub fn Run.swap_scene<M: GameplayModule, P: PluginSet>(
         let id = match fresh_play.locals.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
         if fresh_play.locals.val_at_view(i) is .Some(fresh_loc) {
             let fl = Transform { translation: fresh_loc.translation, rotation: fresh_loc.rotation, scale: fresh_loc.scale }
-            if pose_mode == .Authored || str_vec_contains(moved.view_of(), id) {
+            if pose_mode == .Authored || moved.contains(id) {
                 let _ = next_locals.insert(id.clone(), move fl)
             } else {
                 match r.state.play.locals.get_view(id) {
@@ -383,6 +385,7 @@ pub fn Run.swap_scene<M: GameplayModule, P: PluginSet>(
     r.state.play.physics = move next_physics
     r.state.play.terrain = fresh_play.terrain.clone_terrain()
     r.state.play.water_y = fresh_play.water_y
+    r.state.play.progress.most = fresh_play.progress.most
     r.state.play.sdk.actors = move next_actors
     next_poses.jumped()
     r.state.play.poses = move next_poses
