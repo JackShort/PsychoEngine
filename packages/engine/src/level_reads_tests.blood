@@ -1,0 +1,67 @@
+/// The division of a scene into levels.
+namespace engine
+
+priv const HOUSE: str = r##"{"op":"create","id":"lift"},{"op":"create","id":"rope","parent":"lift"},{"op":"create","id":"chest","tags":["cellar"],"components":{"Visual":{"kind":"box"}}},{"op":"create","id":"torch","parent":"chest","components":{"Light":{"color":"#ffd48a","radius":6,"lumens":300}}},{"op":"level.configure","value":{"version":1,"initial":"yard","shared":["camera","lift"],"references":["chest"],"scenes":{"yard":{},"cellar":{"tags":["cellar"],"roots":["lamp"],"terrain":{"form":"void"}}}}}"##
+
+priv fn row_of(json: str, key: str, id: str) -> str {
+    let .Ok(v) = parse_json_obj(json) else { return "" }
+    if v.get_view(key) is .Some(.List { items }) {
+        for i in 0u64..items.len() { if id_of(items[i]) == id { return std.json.encode<std.json.Value>(items[i]) } }
+    }
+    ""
+}
+
+/// The row of an entity on one of two pages.
+priv fn row_on(first: str, rest: str, id: str) -> str {
+    let row = row_of(first, "rows", id)
+    if row.is_empty() { row_of(rest, "rows", id) } else { row }
+}
+
+test "each level has its own entities and those that all of them share" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        assert read_with(mut svc, sid, "level.inspect", "").contains("\"enabled\":false,\"scenes\":[]")
+        assert read_with(mut svc, sid, "level.members", ",\"id\":\"yard\"").contains("has no levels")
+        assert changed_with(mut svc, sid, HOUSE)
+
+        let all = read_with(mut svc, sid, "level.inspect", "")
+        assert all.contains("\"enabled\":true,\"initial\":\"yard\"") && all.contains("\"leadTicks\":2") && !all.contains("\"source\"")
+        let cellar = row_of(all, "scenes", "cellar")
+        // camera, lift, rope, chest, torch and lamp
+        assert cellar.contains("\"opening\":false,\"camera\":\"camera\",\"terrain\":\"void\",\"entities\":6,\"roots\":4")
+        assert cellar.contains("\"lights\":2") && cellar.contains("\"bodies\":0") && cellar.contains("\"folder\":\"levels/")
+        let yard = row_of(all, "scenes", "yard")
+        assert yard.contains("\"opening\":true") && yard.contains("\"terrain\":\"flat\"") && yard.contains("\"folder\":\"\"")
+        assert read_with(mut svc, sid, "level.inspect", ",\"id\":\"cellar\",\"source\":true").contains("\"source\":{\"version\":1")
+        assert read_with(mut svc, sid, "level.inspect", ",\"id\":\"attic\"").starts_with("not_found\n")
+
+        let first = read_with(mut svc, sid, "level.members", ",\"id\":\"cellar\",\"limit\":4")
+        assert first.contains("\"total\":6") && row_of(first, "rows", "camera").contains("\"owner\":null,\"shared\":true")
+        let cursor = value_in(first, "cursor")
+        let rest = read_with(mut svc, sid, "level.members", ",\"id\":\"cellar\",\"limit\":4,\"cursor\":\"${cursor}\"")
+        let torch = row_on(first, rest, "torch")
+        assert torch.contains("\"parent\":\"chest\"") && torch.contains("\"owner\":\"cellar\"") && torch.contains("\"light\":true")
+        assert row_on(first, rest, "rope").contains("\"shared\":true") && row_on(first, rest, "bell").is_empty()
+    }
+}
+
+test "levels that do not divide the scene cleanly are refused" {
+    provide { std.sys.SystemFs } {
+        let .Some(files) = yard() else { assert false; return }
+        let .Ok(p) = move Project.of_files(move files) else { assert false; return }
+        let wrong: [(str, str); 6] = [
+            (r##""scenes":{"yard":{"roots":["bell"]},"hall":{"roots":["bell"]}}"##, "'bell' is in more than one level"),
+            (r##""scenes":{"yard":{"roots":["nobody"]}}"##, "'nobody', which is no entity without a parent"),
+            (r##""references":["nobody"],"scenes":{"yard":{}}"##, "'nobody', which is not in the scene"),
+            (r##""leadTicks":0,"scenes":{"yard":{}}"##, "leadTicks needs 1 to 600"),
+            (r##""cancelInput":"uiEvents","scenes":{"yard":{}}"##, "cannot be 'uiEvents'"),
+            (r##""scenes":{"yard":{},"hall":{}}"##, "level 'hall' has no camera"),
+        ]
+        for i in 0u64..wrong.len() {
+            let (levels, why) = wrong[i]
+            let next = p.clone_project()
+            let answer = changed_by(mut next, "[{\"op\":\"level.configure\",\"value\":{\"version\":1,\"initial\":\"yard\",${levels}}}]")
+            std.test.assert_eq(why, if answer.contains(why) { "" } else { answer }, "")
+        }
+    }
+}

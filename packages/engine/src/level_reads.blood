@@ -1,0 +1,272 @@
+/// How a game divides its scene into levels, and what each of them has. Only one level is open at a
+/// time. A child is where its root is, and a root that nobody has given to a level opens with the first.
+namespace engine
+
+struct LevelMap {
+    config: std.json.Value
+    initial: str
+    /// The level of each entity, or an empty text for one that is in every level.
+    owners: pe_codec.SortedMap<str>
+}
+
+priv fn level_fault(message: str) -> EngineFault { EngineFault.new("invalid_request", message) }
+
+/// The levels of the project, or none if its whole scene is there at once.
+fn levels_of(p: Project) -> Result<Option<LevelMap>, EngineFault> {
+    let text = p.game.levels_json.trim()
+    if text.is_empty() || text == "null" || text == "{}" { return .Ok(.None) }
+    let config = parse_json_obj(text)?
+    let initial = check_settings(config)?
+    let map = LevelMap { config: move config, initial, owners: pe_codec.SortedMap.new<str>() }
+    map.divide(p)?
+    .Ok(.Some(move map))
+}
+
+priv fn is_label(name: str) -> bool {
+    world.valid_id(name) && name != "constructor" && name != "prototype" && name != "__proto__"
+}
+
+priv fn check_settings(config: std.json.Value) -> Result<str, EngineFault> {
+    let initial = j_opt_str(config, "initial") ?? ""
+    let names = match config.get_view("scenes") { .Some(scenes) => member_names(scenes), .None => Vec.new<str>() }
+    if j_opt_u64(config, "version", 0u64)? != 1u64 || names.len() > 4096u64 || !names.contains(initial) {
+        return .Err(level_fault("levels needs version 1, 1 to 4096 scenes, and the name of one of them as 'initial'"))
+    }
+    for i in 0u64..names.len() { if !is_label(names[i]) { return .Err(level_fault("a level cannot have the name '${names[i]}'")) } }
+    let lead = j_opt_u64(config, "leadTicks", 2u64)?
+    if lead < 1u64 || lead > 600u64 { return .Err(level_fault("levels.leadTicks needs 1 to 600")) }
+    if j_opt_str(config, "cancelInput") is .Some(action) && (!is_label(action) || action == "uiEvents") {
+        return .Err(level_fault("levels.cancelInput cannot be '${action}'"))
+    }
+    .Ok(initial)
+}
+
+priv fn LevelMap.divide(mut map: LevelMap, p: Project) -> Result<(), EngineFault> {
+    let places = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..p.scene.entities.len() { let _ = places.insert(p.scene.entities[i].id.clone(), i) }
+    let shared = texts_of(map.config, "shared")?
+    for i in 0u64..shared.len() { map.give(p, places, shared[i], "")? }
+    let scenes = match map.config.get_view("scenes") { .Some(found) => found.to_owned(), .None => empty_object() }
+    if scenes is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let roots = texts_of(values[i], "roots")?
+            for k in 0u64..roots.len() { map.give(p, places, roots[k], keys[i])? }
+            let tags = texts_of(values[i], "tags")?
+            for k in 0u64..tags.len() { if !is_label(tags[k]) { return .Err(level_fault("level '${keys[i]}' cannot have the tag '${tags[k]}'")) } }
+            if tags.is_empty() { continue }
+            for at in 0u64..p.scene.entities.len() {
+                let e = p.scene.entities[at]
+                if e.parent is .Some(_) { continue }
+                let wanted = false
+                for k in 0u64..e.tags.len() { if tags.contains(e.tags[k]) { wanted = true } }
+                if wanted { map.give(p, places, e.id, keys[i])? }
+            }
+        }
+    }
+    let given = map.owners.clone_map()
+    for i in 0u64..p.scene.entities.len() {
+        let at = i
+        for _ in 0u64..p.scene.entities.len() {
+            let .Some(above) = p.scene.entities[at].parent else { break }
+            let .Some(next) = places.get_view(above) else { return .Err(level_fault("there is no entity '${above}', the parent of '${p.scene.entities[at].id}'")) }
+            at = next
+        }
+        let root = p.scene.entities[at]
+        if root.parent is .Some(_) { return .Err(level_fault("the parents of '${p.scene.entities[i].id}' lead back to it")) }
+        let _ = map.owners.insert(p.scene.entities[i].id.clone(), given.get_cloned(root.id) ?? map.initial.clone())
+    }
+    let watched = texts_of(map.config, "references")?
+    if watched.len() > 4096u64 { return .Err(level_fault("levels.references has more than 4096 entities")) }
+    for i in 0u64..watched.len() { if !map.owners.contains(watched[i]) { return .Err(level_fault("levels.references names '${watched[i]}', which is not in the scene")) } }
+    .Ok(())
+}
+
+priv fn LevelMap.give(mut map: LevelMap, p: Project, places: pe_codec.SortedMap<u64>, root: str, level: str) -> Result<(), EngineFault> {
+    let is_root = match places.get_view(root) { .Some(at) => p.scene.entities[at].parent is .None, .None => false }
+    if !is_root { return .Err(level_fault("levels names '${root}', which is no entity without a parent")) }
+    if map.owners.get_cloned(root) is .Some(first) && first != level {
+        return .Err(level_fault("'${root}' is in more than one level. One that all of them have goes only into 'shared'"))
+    }
+    let _ = map.owners.insert(root.clone(), level.clone())
+    .Ok(())
+}
+
+priv fn LevelMap.has(map: LevelMap, id: str, level: str) -> bool {
+    match map.owners.get_view(id) { .Some(owner) => owner == level || owner == "", .None => false }
+}
+
+priv fn LevelMap.definition(map: LevelMap, level: str) -> Result<std.json.Value, EngineFault> {
+    if map.config.get_view("scenes") is .Some(scenes) && scenes.get_view(level) is .Some(found) { return .Ok(found.to_owned()) }
+    .Err(EngineFault.new("not_found", "there is no level '${level}'"))
+}
+
+/// The camera that the level opens with: the one that it names, else its own one before a shared one.
+priv fn LevelMap.camera(map: LevelMap, p: Project, level: str) -> Result<Option<str>, EngineFault> {
+    let told = j_opt_str(map.definition(level)?, "camera")
+    let found: Option<str> = .None
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        if !e.components.contains("Camera") || !map.has(e.id, level) { continue }
+        if told is .Some(name) && name != e.id { continue }
+        if (map.owners.get_cloned(e.id) ?? "") != "" { return .Ok(.Some(e.id.clone())) }
+        if found is .None { found = .Some(e.id.clone()) }
+    }
+    .Ok(found)
+}
+
+/// What is wrong with the levels, if anything. Without its camera a level cannot open.
+fn level_issues(p: Project) -> Vec<str> {
+    let out = Vec.new<str>()
+    let map = match move levels_of(p) {
+        .Ok(.Some(found)) => move found
+        .Ok(.None) => return move out
+        .Err(f) => { out.push("levels: ${f.message}"); return move out }
+    }
+    let names = match map.config.get_view("scenes") { .Some(scenes) => member_names(scenes), .None => Vec.new<str>() }
+    for i in 0u64..names.len() {
+        if map.camera(p, names[i]) is .Ok(.Some(_)) { continue }
+        out.push("level '${names[i]}' has no camera to open with, neither its own nor a shared one")
+    }
+    out
+}
+
+/// A world that comes cell by cell around the player is divided by where things stand.
+priv fn refuse_streams(map: LevelMap) -> Result<(), EngineFault> {
+    if map.config.get_view("cells") is .Some(cells) && cells.get_view("stream") is .Some(stream) && !stream.is_null() {
+        return .Err(EngineFault.new("not_ported", "this version cannot look into a world of streamed cells yet"))
+    }
+    .Ok(())
+}
+
+/// `level.inspect`
+fn inspect_levels(p: Project, revision: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let out = empty_object()
+    set_member(mut out, "revision", text_value(revision))
+    let only = j_opt_str(args, "id")
+    let .Some(map) = levels_of(p)? else {
+        if only is .Some(_) { return .Err(level_fault("this game has no levels")) }
+        set_member(mut out, "enabled", std.json.Value.Bool { value: false })
+        set_member(mut out, "scenes", list_value(Vec.new<std.json.Value>()))
+        return .Ok(std.json.encode<std.json.Value>(out))
+    }
+    refuse_streams(map)?
+    if args.get_view("segment") is .Some(way) && !way.is_null() {
+        return .Err(EngineFault.new("not_ported", "this version cannot follow a segment through the cells yet"))
+    }
+    let names = match map.config.get_view("scenes") { .Some(scenes) => member_names(scenes), .None => Vec.new<str>() }
+    pe_codec.sort_strings(mut names)
+    let rows = Vec.new<std.json.Value>()
+    for i in 0u64..names.len() {
+        if only is .Some(name) && name != names[i] { continue }
+        rows.push(map.level_row(p, names[i])?)
+    }
+    if only is .Some(name) && rows.is_empty() { return .Err(EngineFault.new("not_found", "there is no level '${name}'")) }
+    set_member(mut out, "enabled", std.json.Value.Bool { value: true })
+    set_member(mut out, "initial", text_value(map.initial))
+    set_member(mut out, "version", std.json.Value.from_u64(1u64))
+    set_member(mut out, "leadTicks", std.json.Value.from_u64(j_opt_u64(map.config, "leadTicks", 2u64)?))
+    set_member(mut out, "cancelInput", match j_opt_str(map.config, "cancelInput") { .Some(action) => text_value(action), .None => std.json.Value.Null })
+    set_member(mut out, "scenes", list_value(move rows))
+    for part in ["references", "shared"] { set_member(mut out, part, texts_value(texts_of(map.config, part)?.view_of())) }
+    if map.config.get_view("cells") is .Some(cells) && !cells.is_null() { set_member(mut out, "cells", cells.to_owned()) }
+    if j_opt_bool(args, "source", false) { set_member(mut out, "source", map.config.clone()) }
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+priv fn LevelMap.level_row(map: LevelMap, p: Project, level: str) -> Result<std.json.Value, EngineFault> {
+    let own = map.definition(level)?
+    // The project as it is while this level is open
+    let active = p.clone_project()
+    active.scene.entities.retain(|e: EntityDoc| -> bool { map.has(e.id, level) })
+    active.scene.recipes = pe_codec.SortedMap.new<str>()
+    active.ui_json = "null"
+    if own.get_view("environment") is .Some(around) && !around.is_null() {
+        active.game.sky_asset = match around.get_view("sky") { .Some(sky) => j_opt_str(sky, "asset"), .None => .None }
+    }
+    let assets = Vec.new<str>()
+    let ids = p.assets.keys_cloned()
+    for i in 0u64..ids.len() { if !asset_users(active, ids[i]).is_empty() { assets.push(ids[i].clone()) } }
+
+    let roots = 0u64
+    let actors = 0u64
+    let bodies = 0u64
+    let colliders = 0u64
+    let lights = 0u64
+    for i in 0u64..active.scene.entities.len() {
+        let has = active.scene.entities[i].components
+        if active.scene.entities[i].parent is .None { roots += 1u64 }
+        if has.contains("Driver") || has.contains("Body") { actors += 1u64 }
+        if has.contains("Body") { bodies += 1u64 }
+        if has.contains("Collider") { colliders += 1u64 }
+        if has.contains("Light") { lights += 1u64 }
+    }
+    let out = empty_object()
+    set_member(mut out, "id", text_value(level))
+    set_member(mut out, "opening", std.json.Value.Bool { value: level == map.initial })
+    set_member(mut out, "camera", match map.camera(p, level)? { .Some(id) => text_value(id), .None => std.json.Value.Null })
+    set_member(mut out, "terrain", text_value(ground_form(p, own)?))
+    for count in [("entities", active.scene.entities.len()), ("roots", roots), ("actors", actors), ("bodies", bodies), ("colliders", colliders), ("lights", lights)] {
+        set_member(mut out, count.0, std.json.Value.from_u64(count.1))
+    }
+    set_member(mut out, "assets", texts_value(assets.view_of()))
+    set_member(mut out, "scripts", texts_value(p.scripts.keys_cloned().view_of()))
+    set_member(mut out, "folder", text_value(if level == map.initial { "" } else { level_folder(level) }))
+    .Ok(move out)
+}
+
+/// Where an export puts a level. Names that differ only in capital letters stay apart on every disk.
+priv fn level_folder(level: str) -> str {
+    let digest = pe_codec.digest_str(level)
+    "levels/${digest[0u64..20u64]}/"
+}
+
+/// The form of the ground of a level, which is that of the game if it has none of its own.
+priv fn ground_form(p: Project, level: std.json.Value) -> Result<str, EngineFault> {
+    let game = file_value(p.files, "game.json")?
+    let found = match level.get_view("terrain") {
+        .Some(own) if !own.is_null() => own.to_owned()
+        _ => match game.get_view("terrain") { .Some(own) => own.to_owned(), .None => std.json.Value.Null }
+    }
+    if found.is_null() { return .Ok("valley") }
+    match move world.Terrain.from_text(std.json.encode<std.json.Value>(found)) {
+        .Ok(ground) => .Ok(match ground.form { .Flat => "flat", .Hills => "hills", .Island => "island", .Valley => "valley", .Void => "void" })
+        .Err(issues) => .Err(level_fault("${issues[0u64].path} ${issues[0u64].message}"))
+    }
+}
+
+/// `level.members`: the entities of one level, page by page.
+fn list_members(p: Project, revision: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let .Some(map) = levels_of(p)? else { return .Err(level_fault("this game has no levels")) }
+    refuse_streams(map)?
+    let level = j_req_str(args, "id")?
+    let _ = map.definition(level)?
+    let rows = Vec.new<str>()
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        if !map.has(e.id, level) { continue }
+        let owner = map.owners.get_cloned(e.id) ?? ""
+        let has = e.components
+        let row = empty_object()
+        set_member(mut row, "id", text_value(e.id))
+        set_member(mut row, "name", text_value(e.name))
+        set_member(mut row, "parent", match e.parent { .Some(above) => text_value(above), .None => std.json.Value.Null })
+        set_member(mut row, "tags", texts_value(e.tags.view_of()))
+        set_member(mut row, "owner", if owner == "" { std.json.Value.Null } else { text_value(owner) })
+        let body: Option<str> = match has.get_view("Body") { .Some(text) => .Some(j_opt_str(parse_json_obj(text)?, "kind") ?? "dynamic"), .None => .None }
+        for mark in [
+            ("shared", owner == ""),
+            ("actor", has.contains("Driver") || has.contains("Body")),
+            ("navigation", has.contains("Collider")),
+            ("camera", has.contains("Camera")),
+            ("light", has.contains("Light")),
+            ("visual", has.contains("Prop") || has.contains("Visual")),
+        ] { set_member(mut row, mark.0, std.json.Value.Bool { value: mark.1 }) }
+        set_member(mut row, "body", match body { .Some(kind) => text_value(kind), .None => std.json.Value.Null })
+        rows.push(std.json.encode<std.json.Value>(row))
+    }
+    let page = paginate_rows(rows.view_of(), "${revision}:level:${level}", j_opt_str(args, "cursor"), j_opt_u64(args, "limit", 25u64)?)?
+    let out = parse_json_obj(page.to_json())?
+    set_member(mut out, "revision", text_value(revision))
+    set_member(mut out, "id", text_value(level))
+    .Ok(std.json.encode<std.json.Value>(out))
+}
