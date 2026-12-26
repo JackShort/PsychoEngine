@@ -34,10 +34,13 @@ thread_local! {
     /// Lets a test draw a picture the ordinary way.
     pub(crate) static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-/// Whether the device can note triangles and fill the G-buffer from that.
+/// Whether the device can note triangles and fill the G-buffer from that. Not on Vulkan: with an
+/// NVIDIA driver, a normal that a material makes from slopes came out wrong there, though every
+/// slope was right. `gpu_geometry_that_draws_once_looks_the_same` shows it.
 pub(crate) fn served(d: &w::Device) -> bool {
     let limits = d.limits();
-    d.features().contains(w::Features::PRIMITIVE_INDEX)
+    d.adapter_info().backend != w::Backend::Vulkan
+        && d.features().contains(w::Features::PRIMITIVE_INDEX)
         && limits.max_storage_buffers_per_shader_stage >= 16
         && limits.max_color_attachment_bytes_per_sample >= 36
 }

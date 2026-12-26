@@ -3883,7 +3883,7 @@ fn gpu_geometry_that_draws_once_looks_the_same() {
             assert!(r.draw(&game, r#"{"eye":[2.2,1.4,3.0],"target":[-0.1,-0.1,0.3],"fov":46,"jitter":false,"shading":{"meshTracing":false}}"#).unwrap());
             let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
         }
-        assert_eq!(r.test_noting(), once);
+        assert_eq!(r.test_noting(), once && crate::notes::served(&r.device));
         let gbuf: Vec<_> = (0..SIZE).step_by(24).flat_map(|y| (0..SIZE).step_by(24).map(move |x| (x, y))).map(|(x, y)| r.test_read_custom_gbuf_pixel(x, y)).collect();
         let color = crate::render::native::wait(Some(&r.device), r.linear_pixels(0, 0, SIZE, SIZE)).unwrap();
         crate::notes::OFF.set(false);
