@@ -378,6 +378,50 @@ test "a query that makes no sense undoes the tick" {
     }
 }
 
+@derive(std.Json)
+struct Height { height: f64 }
+struct Looking {}
+impl ToyScripts<Nothing, Motion> for Looking {
+    fn root(_k: Looking) -> pe.WorldHooks<Nothing> { no_root() }
+    fn motion(_k: Looking) -> pe.Hooks<Motion, Choice> {
+        let h = pe.Hooks.none<Motion, Choice>()
+        h.on_tick = .Some({ mut o: pe.Own<Motion, Choice>, mut f: pe.Frame =>
+            let me = f.me()
+            f.write(me, "counter", Counter { n: 7i64 })
+            let kind = o.params.kind
+            let ground = GroundQuestion { type: "terrain", point: [0.0f32, 0.0f32] }
+            if kind == 0i64 && f.scene<GroundQuestion, Height>(ground) is .Some(g) { o.state.n = g.height.to_i64() + 1i64 }
+            if kind == 1i64 { let _ = f.ray(pe.Ray { origin: [0.0f32, 4.0f32, 0.0f32], direction: [0.0f32, -1.0f32, 0.0f32], distance: 9.0f32 }) }
+            if kind == 2i64 { let _ = f.scene<GroundQuestion, Height>(GroundQuestion { type: "ray", point: [0.0f32, 0.0f32] }) }
+            if kind == 3i64 { let _ = f.scene<Vec<GroundQuestion>, Vec<Height>>([]) }
+            if kind == 4i64 { let _ = f.scene<Vec<GroundQuestion>, Vec<Height>>([ground, GroundQuestion { type: "", point: [0.0f32, 0.0f32] }]) }
+        })
+        h
+    }
+}
+
+test "a script looks at the scene only with the right to, and a refusal undoes the tick" {
+    let cases = [
+        (1i64, "", "scene() requires Body read access"), (2i64, "", "scene() requires Body read access")
+        (0i64, "Transform", "scene() requires Transform read access"), (3i64, "", "nonempty query array")
+        (4i64, "", "scene[1]: scene item needs a query type")
+    ]
+    for (kind, denied, why) in cases {
+        let config = toy_config()?
+        if denied.len() > 0u64 { config.modules[0].read = ["counter"] }
+        let s = stage_of(plan_of(move config, toy_actors(kind))?, toy<Looking, Nothing, Motion>(Looking {}))?
+        let before = s.digest()
+        let _ = wrong(s.step(), why)
+        assert s.digest() == before
+        assert counter(s, "a") == "{\"n\":0}"
+    }
+    // The ground belongs to no actor, so `Transform` is enough for it.
+    let s = stage_of(toy_plan(0i64)?, toy<Looking, Nothing, Motion>(Looking {}))?
+    fine(s.step())
+    assert state(mut s, "a/move")? == "{\"starts\":0,\"n\":1}"
+    assert counter(s, "a") == "{\"n\":7}"
+}
+
 struct Waiting {}
 impl ToyScripts<Nothing, Motion> for Waiting {
     fn root(_k: Waiting) -> pe.WorldHooks<Nothing> {
