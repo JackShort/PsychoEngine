@@ -1,0 +1,687 @@
+/// How every actor is shown now and how it was a tick before, sorted by name.
+///
+/// A tick changes few of them, so it copies only those: whoever writes a pose keeps the old one first.
+/// All others were a tick ago what they are now, but for the clock, which has a list of its own. The
+/// same old poses undo a tick that failed. What was written is known, so a picture has to look at
+/// nothing else (`changed`).
+///
+/// Copies of a pose in a tick with 20,000 actors, of which 300 have a body that moves (counted in
+/// `poses_tests.blood`): 300. With a map for each of the two ticks it would be 60,300: both maps for a tick
+/// that may fail, one map more for the tick itself, and one pose for each body, also for one that rests.
+///
+/// A **place** is a position in the sorted list. It shifts when actors come or go. The **number** of an
+/// actor is its position in `sdk.actors`, which holds until a live edit builds the world anew.
+namespace world
+
+/// An actor by its number, in one of its lives: `generation` counts how often it came out of its pool.
+/// The number of an earlier life is refused everywhere. These are the same eight bytes as `pe.Id` of a
+/// script. A plugin asks for it in `refresh` (`Poses.ref_of`), and again for an actor that came out of
+/// its pool. It must not go into the bytes of a state, since a world that is read from a saved state
+/// counts anew.
+@derive(Copy, Eq, Show)
+pub struct ActorId {
+    pub index: u32
+    pub generation: u32
+}
+
+/// One of many places that are written at once
+@derive(Copy, Eq, Show)
+pub struct PoseRow {
+    pub who: ActorId
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+}
+
+priv const NOWHERE: u32 = 4294967295u32
+
+/// Written, but perhaps with what was there before
+priv const WRITTEN: u8 = 1u8
+/// Shown differently, whatever its fields say
+priv const SURE: u8 = 2u8
+
+/// A pose at a place, put aside
+priv struct KeptPose {
+    place: u32
+    pose: ActorPose
+}
+
+priv fn KeptPose.clone_all(kept: Vec<KeptPose>) -> Vec<KeptPose> {
+    let out = Vec.with_capacity<KeptPose>(kept.len())
+    for i in 0u64..kept.len() { out.push(KeptPose { place: kept[i].place, pose: kept[i].pose.clone_pose() }) }
+    out
+}
+
+/// What a tick that fails needs to leave no trace
+priv struct PoseUndo {
+    /// Whether a tick is on its way that may fail
+    on: bool
+    /// Poses from before the tick that `old` does not have, or has no longer. The first one of a place
+    /// counts.
+    more: Vec<KeptPose>
+    // What the tick before had. It is here once the poses have moved on.
+    old: Vec<KeptPose>
+    clocks: Vec<f32>
+    // What was gathered since the tick before, and actors that began a life
+    written: Vec<u32>
+    shifted: bool
+    lives: Vec<(u32, u32)>
+    /// Places whose body was switched on or off, once for each time
+    flipped: Vec<u32>
+    /// Everything as it was, only if actors came or went. One at most.
+    all: Vec<Poses>
+}
+
+priv fn PoseUndo.none() -> PoseUndo {
+    PoseUndo {
+        on: false, more: Vec.new<KeptPose>(), old: Vec.new<KeptPose>(), clocks: Vec.new<f32>()
+        written: Vec.new<u32>(), shifted: false, lives: Vec.new<(u32, u32)>(), flipped: Vec.new<u32>(), all: Vec.new<Poses>()
+    }
+}
+
+pub struct Poses {
+    /// Every actor, also one without a pose, with its number
+    names: pe_codec.SortedMap<u32>
+    /// By number: where its pose is, and its generation
+    places: Vec<u32>
+    lives: Vec<u32>
+    // By place, those with a pose
+    now: Vec<ActorPose>
+    numbers: Vec<u32>
+    /// Its position in `names`
+    rows: Vec<u32>
+    /// The clock of the tick before
+    clocks: Vec<f32>
+    /// Whether its body is switched off
+    off: Vec<bool>
+    /// `WRITTEN` or `SURE` for the places in `written`
+    marks: Vec<u8>
+    /// Where `old` has its pose of the tick before, or `NOWHERE` if that is the one of now
+    old_rows: Vec<u32>
+
+    old: Vec<KeptPose>
+    /// Gathered until the tick is over: places that were written, and whether all shifted
+    written: Vec<u32>
+    shifted: bool
+    // What came of it
+    changed: Vec<u32>
+    reordered: bool
+    /// Between `begin_tick` and `finish_tick`. A write at any other time changes the last tick.
+    moved_on: bool
+    undo: PoseUndo
+    /// For each body in the order of the physics: which one that was, and the place of its pose. Made
+    /// anew when either no longer fits.
+    bodies: Vec<BodyRef>
+    body_places: Vec<u32>
+    /// How often a pose was copied since the world began
+    copies: u64
+}
+
+pub fn Poses.new() -> Poses { Poses.of(Vec.new<str>(), Vec.new<Option<ActorPose>>()) }
+
+/// All actors by number, `.None` for one that has no pose. Nothing has moved yet, so the tick before
+/// was the same.
+pub fn Poses.of(move names: Vec<str>, move poses: Vec<Option<ActorPose>>) -> Poses {
+    let n = names.len()
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    order.sort_by(|x: u64, y: u64| -> Ordering { pe_codec.cmp_str_bytes(names[x], names[y]) })
+    let numbers = pe_codec.SortedMap.with_capacity<u32>(n)
+    for i in 0u64..n { let _ = numbers.insert(names[order[i]].clone(), order[i].to_u32()) }
+    let p = Poses {
+        names: move numbers
+        places: Vec.filled<u32>(n, NOWHERE)
+        lives: Vec.filled<u32>(n, 1u32)
+        now: Vec.new<ActorPose>()
+        numbers: Vec.new<u32>()
+        rows: Vec.new<u32>()
+        clocks: Vec.new<f32>()
+        off: Vec.new<bool>()
+        marks: Vec.new<u8>()
+        old_rows: Vec.new<u32>()
+        old: Vec.new<KeptPose>()
+        written: Vec.new<u32>()
+        shifted: false
+        changed: Vec.new<u32>()
+        reordered: true
+        moved_on: false
+        undo: PoseUndo.none()
+        bodies: Vec.new<BodyRef>()
+        body_places: Vec.new<u32>()
+        copies: 0u64
+    }
+    let by_number = move poses
+    p.lay_out(mut by_number)
+    p
+}
+
+/// Puts the poses, which come by number, into the order of the names. Nothing is known of the tick
+/// before.
+priv fn Poses.lay_out(mut p: Poses, mut poses: Vec<Option<ActorPose>>) {
+    p.now.clear()
+    p.numbers.clear()
+    p.rows.clear()
+    p.clocks.clear()
+    p.off.clear()
+    p.marks.clear()
+    p.old_rows.clear()
+    p.old.clear()
+    p.written.clear()
+    p.bodies.clear()
+    p.body_places.clear()
+    for row in 0u64..p.names.len() {
+        let .Some(number) = p.names.val_at_view(row) else { continue }
+        let index: u32 = number
+        p.places[index.to_u64()] = NOWHERE
+        let .Some(pose) = std.mem.replace(mut poses[index.to_u64()], Option<ActorPose>.None) else { continue }
+        p.places[index.to_u64()] = p.now.len().to_u32()
+        p.push_place(index, row.to_u32(), move pose)
+    }
+}
+
+priv fn Poses.push_place(mut p: Poses, number: u32, row: u32, move pose: ActorPose) {
+    p.clocks.push(pose.seconds)
+    p.now.push(move pose)
+    p.numbers.push(number)
+    p.rows.push(row)
+    p.off.push(false)
+    p.marks.push(0u8)
+    p.old_rows.push(NOWHERE)
+}
+
+/// A copy that shares nothing with this one. Nothing undoes it.
+pub fn Poses.clone_poses(p: Poses) -> Poses {
+    let now = Vec.with_capacity<ActorPose>(p.now.len())
+    for i in 0u64..p.now.len() { now.push(p.now[i].clone_pose()) }
+    Poses {
+        names: p.names.clone_map()
+        places: p.places.clone()
+        lives: p.lives.clone()
+        now: move now
+        numbers: p.numbers.clone()
+        rows: p.rows.clone()
+        clocks: p.clocks.clone()
+        off: p.off.clone()
+        marks: p.marks.clone()
+        old_rows: p.old_rows.clone()
+        old: KeptPose.clone_all(p.old)
+        written: p.written.clone()
+        shifted: p.shifted
+        changed: p.changed.clone()
+        reordered: p.reordered
+        moved_on: p.moved_on
+        undo: PoseUndo.none()
+        bodies: p.bodies.clone()
+        body_places: p.body_places.clone()
+        copies: p.copies + p.now.len() + p.old.len()
+    }
+}
+
+// --- Finding an actor
+
+/// The number of an actor that has a pose. A lamp and whatever else nothing can change has none.
+pub fn Poses.ref_of(p: Poses, id: str) -> Option<ActorId> {
+    let .Some(who) = p.id_of(id) else { return .None }
+    if p.places[who.index.to_u64()] == NOWHERE { return .None }
+    .Some(who)
+}
+
+/// The same for any actor, also one without a pose
+pub fn Poses.id_of(p: Poses, id: str) -> Option<ActorId> {
+    let .Some(index) = p.names.get_cloned(id) else { return .None }
+    .Some(ActorId { index: index, generation: p.lives[index.to_u64()] })
+}
+
+/// An actor came out of its pool.
+fn Poses.begin_life(mut p: Poses, index: u64, generation: u32) {
+    if index >= p.lives.len() { return }
+    if p.undo.on { p.undo.lives.push((index.to_u32(), p.lives[index])) }
+    p.lives[index] = generation
+}
+
+pub fn Poses.place_of(p: Poses, who: ActorId) -> Option<u64> {
+    let i = who.index.to_u64()
+    if i >= p.places.len() || p.places[i] == NOWHERE || p.lives[i] != who.generation { return .None }
+    .Some(p.places[i].to_u64())
+}
+
+pub fn Poses.contains(p: Poses, id: str) -> bool { p.ref_of(id) is .Some(_) }
+
+pub fn Poses.get_view(p: Poses, id: str) -> Option<view ActorPose> {
+    let .Some(who) = p.ref_of(id) else { return .None }
+    p.now.get_view(p.places[who.index.to_u64()].to_u64())
+}
+
+pub fn Poses.at(p: Poses, who: ActorId) -> Option<view ActorPose> {
+    let .Some(place) = p.place_of(who) else { return .None }
+    p.now.get_view(place)
+}
+
+// --- Going through all, or through those that changed
+
+/// How many actors have a pose
+@inline
+pub fn Poses.len(p: Poses) -> u64 { p.now.len() }
+
+@inline
+pub fn Poses.is_empty(p: Poses) -> bool { p.now.is_empty() }
+
+pub fn Poses.key_at(p: Poses, place: u64) -> Option<view str> {
+    if place >= p.rows.len() { return .None }
+    p.names.key_at(p.rows[place].to_u64())
+}
+
+pub fn Poses.val_at_view(p: Poses, place: u64) -> Option<view ActorPose> { p.now.get_view(place) }
+
+/// How the actor was shown a tick before. Its clock is not the one in here but `seconds_before`.
+pub fn Poses.before_at(p: Poses, place: u64) -> Option<view ActorPose> {
+    if place >= p.old_rows.len() { return .None }
+    if p.old_rows[place] == NOWHERE { return p.now.get_view(place) }
+    match p.old.get_view(p.old_rows[place].to_u64()) { .Some(kept) => .Some(kept.pose), .None => .None }
+}
+
+/// The whole pose of the tick before, with its own clock
+pub fn Poses.before(p: Poses, id: str) -> Option<ActorPose> {
+    let .Some(who) = p.ref_of(id) else { return .None }
+    let .Some(place) = p.place_of(who) else { return .None }
+    let .Some(pose) = p.before_at(place) else { return .None }
+    let out = pose.clone_pose()
+    out.seconds = p.clocks[place]
+    .Some(move out)
+}
+
+pub fn Poses.seconds_before(p: Poses, place: u64) -> f32 {
+    if place < p.clocks.len() { p.clocks[place] } else { 0.0f32 }
+}
+
+/// The places whose pose is not that of the tick before, rising, each of them once. The clock of an
+/// actor that plays a clip counts, any other clock runs unseen. A body that was switched on or off
+/// counts too, and so does what `touch` was told. It is about the last tick alone: whoever draws after
+/// several looks at each. If `reordered` says yes, this says nothing.
+pub fn Poses.changed(p: Poses) -> [u32] { p.changed.view_of() }
+
+/// Whether actors came or went in the last tick, or the run jumped: a start, a step back, a live edit.
+/// Then every place may belong to somebody else.
+pub fn Poses.reordered(p: Poses) -> bool { p.reordered }
+
+/// How often a pose was copied since the world began, for the tests
+pub fn Poses.copies(p: Poses) -> u64 { p.copies }
+
+// --- Writing
+
+priv fn Poses.mark(mut p: Poses, place: u64, how: u8) {
+    if p.marks[place] == 0u8 { p.written.push(place.to_u32()) }
+    if p.marks[place] < how { p.marks[place] = how }
+}
+
+/// Puts the pose that it has now aside, before it changes.
+priv fn Poses.keep(mut p: Poses, place: u64) {
+    if !p.moved_on {
+        // This is still the last tick. The next one will find both the same, and yet the picture is not.
+        if p.undo.on { p.keep_for_undo(place) }
+        p.mark(place, SURE)
+    } else {
+        p.mark(place, WRITTEN)
+    }
+    if p.old_rows[place] != NOWHERE { return }
+    let pose = p.now[place].clone_pose()
+    pose.seconds = p.clocks[place]
+    p.old_rows[place] = p.old.len().to_u32()
+    p.old.push(KeptPose { place: place.to_u32(), pose: move pose })
+    p.copies += 1u64
+}
+
+/// Remembers what the tick began with, where `old` alone will not say it.
+priv fn Poses.keep_for_undo(mut p: Poses, place: u64) {
+    let row = p.old_rows[place]
+    let pose = if p.moved_on && row != NOWHERE { p.old[row.to_u64()].pose.clone_pose() } else { p.now[place].clone_pose() }
+    if p.moved_on { pose.seconds = p.clocks[place] }
+    p.undo.more.push(KeptPose { place: place.to_u32(), pose: move pose })
+    p.copies += 1u64
+}
+
+/// Says that the actor was shown like this a tick ago.
+fn Poses.set_before(mut p: Poses, place: u64, move pose: ActorPose) {
+    if p.undo.on {
+        // `old` is still that of the last tick, and only the whole puts it back
+        if !p.moved_on { p.keep_all() }
+        p.keep_for_undo(place)
+    }
+    p.mark(place, SURE)
+    p.clocks[place] = pose.seconds
+    let row = p.old_rows[place]
+    if row != NOWHERE {
+        p.old[row.to_u64()].pose = move pose
+        return
+    }
+    p.old_rows[place] = p.old.len().to_u32()
+    p.old.push(KeptPose { place: place.to_u32(), pose: move pose })
+}
+
+/// The actor jumped to where it is now, so no picture blends the way there.
+fn Poses.jump(mut p: Poses, id: str) {
+    let .Some(who) = p.ref_of(id) else { return }
+    let .Some(place) = p.place_of(who) else { return }
+    let pose = p.now[place].clone_pose()
+    p.copies += 1u64
+    p.set_before(place, move pose)
+}
+
+/// Equal to the last bit. `==` takes -0 for 0, and the text of the state tells them apart.
+priv fn same_bits(a: [f32], b: [f32]) -> bool {
+    for i in 0u64..a.len() { if a[i].to_bits() != b[i].to_bits() { return false } }
+    true
+}
+
+priv fn Poses.place_at(mut p: Poses, place: u64, translation: [f32; 3], rotation: [f32; 4]) {
+    if same_bits(p.now[place].at.translation, translation) && same_bits(p.now[place].at.rotation, rotation) { return }
+    p.keep(place)
+    p.now[place].at.translation = translation
+    p.now[place].at.rotation = rotation
+}
+
+/// Puts an actor somewhere. An actor with a body is put where that is after the physics, whatever was
+/// written here before. The answer is whether it is there at all.
+pub fn Poses.place(mut p: Poses, who: ActorId, translation: [f32; 3], rotation: [f32; 4]) -> bool {
+    let .Some(place) = p.place_of(who) else { return false }
+    p.place_at(place, translation, rotation)
+    true
+}
+
+/// The same for many. One that is gone does not stop the others. The answer is how many were.
+pub fn Poses.place_rows(mut p: Poses, rows: [PoseRow]) -> u32 {
+    let gone: u32 = 0u32
+    for i in 0u64..rows.len() {
+        if !p.place(rows[i].who, rows[i].translation, rows[i].rotation) { gone += 1u32 }
+    }
+    gone
+}
+
+/// Whether an actor can be seen, and which clip it plays, `""` for none. The clip that already runs
+/// goes on, another one begins at its start.
+pub fn Poses.show(mut p: Poses, who: ActorId, visible: bool, clip: str) -> bool {
+    let .Some(place) = p.place_of(who) else { return false }
+    let same = match p.now[place].clip { .Some(name) => name == clip, .None => clip.is_empty() }
+    if same && p.now[place].visible == visible { return true }
+    p.keep(place)
+    p.now[place].visible = visible
+    if !same {
+        p.now[place].clip = if clip.is_empty() { .None } else { .Some(clip.clone()) }
+        p.now[place].seconds = 0.0f32
+    }
+    true
+}
+
+/// Everything else of a pose:
+/// `poses.edit(who, { mut pose: world.ActorPose => pose.opacity = 0.5f32 })`
+pub fn Poses.edit(mut p: Poses, who: ActorId, change: |mut ActorPose| -> ()) -> bool {
+    let .Some(place) = p.place_of(who) else { return false }
+    p.keep(place)
+    change(mut p.now[place])
+    true
+}
+
+/// Something of an actor is shown differently that no field says: the pieces of a broken model.
+pub fn Poses.touch(mut p: Poses, who: ActorId) -> bool {
+    let .Some(place) = p.place_of(who) else { return false }
+    p.mark(place, SURE)
+    true
+}
+
+/// The whole pose of an actor. One that is new gets the next number.
+pub fn Poses.set(mut p: Poses, id: str, move pose: ActorPose) {
+    if p.ref_of(id) is .Some(who) {
+        let place = p.places[who.index.to_u64()].to_u64()
+        p.keep(place)
+        p.now[place] = move pose
+        return
+    }
+    let index: u64 = match p.id_of(id) { .Some(known) => known.index.to_u64(), .None => p.places.len() }
+    p.keep_all()
+    if index == p.places.len() {
+        p.places.push(NOWHERE)
+        p.lives.push(1u32)
+        let _ = p.names.insert(id.clone(), index.to_u32())
+    }
+    p.rearrange(index, .Some(move pose))
+}
+
+/// The poses of a run that goes on here with other actors: one of them as it was there.
+fn Poses.carry(mut p: Poses, place: u64, move now: ActorPose, move before: ActorPose) {
+    p.now[place] = move now
+    p.set_before(place, move before)
+}
+
+/// Takes the pose of an actor out of both ticks. Its number stays its own.
+fn Poses.remove(mut p: Poses, id: str) {
+    let .Some(who) = p.ref_of(id) else { return }
+    p.keep_all()
+    p.rearrange(who.index.to_u64(), .None)
+}
+
+/// Lays all poses out anew with another one, or none, for one actor. A new one was the same a tick ago.
+priv fn Poses.rearrange(mut p: Poses, index: u64, move pose: Option<ActorPose>) {
+    let now = Vec.with_capacity<Option<ActorPose>>(p.places.len())
+    let before = Vec.with_capacity<Option<ActorPose>>(p.places.len())
+    let clocks = Vec.filled<f32>(p.places.len(), 0.0f32)
+    let off = Vec.filled<bool>(p.places.len(), false)
+    for _ in 0u64..p.places.len() {
+        now.push(Option<ActorPose>.None)
+        before.push(Option<ActorPose>.None)
+    }
+    for place in 0u64..p.now.len() {
+        let number = p.numbers[place].to_u64()
+        clocks[number] = p.clocks[place]
+        off[number] = p.off[place]
+        now[number] = .Some(p.now[place].clone_pose())
+        if p.old_rows[place] != NOWHERE { before[number] = .Some(p.old[p.old_rows[place].to_u64()].pose.clone_pose()) }
+    }
+    p.copies += p.now.len() + p.old.len()
+    if pose is .Some(fresh) { clocks[index] = fresh.seconds }
+    now[index] = move pose
+    before[index] = .None
+    p.lay_out(mut now)
+    for place in 0u64..p.now.len() {
+        let number = p.numbers[place].to_u64()
+        p.clocks[place] = clocks[number]
+        p.off[place] = off[number]
+        let .Some(was) = std.mem.replace(mut before[number], Option<ActorPose>.None) else { continue }
+        p.old_rows[place] = p.old.len().to_u32()
+        p.old.push(KeptPose { place: place.to_u32(), pose: move was })
+    }
+    p.shifted = true
+}
+
+// --- The ticks
+
+/// The poses of the last tick become the previous ones, and all clocks go on. Actors that somebody
+/// writes from here on differ from the tick before.
+pub fn Poses.begin_tick(mut p: Poses) {
+    for i in 0u64..p.old.len() { p.old_rows[p.old[i].place.to_u64()] = NOWHERE }
+    if p.undo.on {
+        std.mem.swap(mut p.undo.old, mut p.old)
+        std.mem.swap(mut p.undo.clocks, mut p.clocks)
+    }
+    p.old.clear()
+    p.clocks.clear()
+    p.moved_on = true
+    for place in 0u64..p.now.len() {
+        let was = p.now[place].seconds
+        p.clocks.push(was)
+        let next = advance_seconds(was, 1.0f32)
+        if next == was { continue }
+        p.now[place].seconds = next
+        if p.now[place].clip is .Some(_) { p.mark(place, WRITTEN) }
+    }
+}
+
+/// The tick is over and holds. Now it is known who changed.
+pub fn Poses.finish_tick(mut p: Poses) {
+    p.changed.clear()
+    for i in 0u64..p.written.len() {
+        let place = p.written[i].to_u64()
+        if p.marks[place] == SURE || p.differs(place) { p.changed.push(p.written[i]) }
+        p.marks[place] = 0u8
+    }
+    p.changed.sort()
+    p.written.clear()
+    p.reordered = p.shifted
+    p.shifted = false
+    p.moved_on = false
+    p.undo = PoseUndo.none()
+}
+
+/// The run went somewhere else than to the next tick, so nothing that is known of the last one says
+/// what a picture has to look at.
+fn Poses.jumped(mut p: Poses) {
+    p.changed.clear()
+    p.reordered = true
+}
+
+priv fn Poses.differs(p: Poses, place: u64) -> bool {
+    if (p.now[place].clip is .Some(_)) && p.now[place].seconds != p.clocks[place] { return true }
+    let row = p.old_rows[place]
+    row != NOWHERE && !p.now[place].looks_like(p.old[row.to_u64()].pose)
+}
+
+/// A tick begins that may fail. Until `finish_tick` or `roll_back` it can be taken back.
+fn Poses.stage(mut p: Poses) {
+    p.undo = PoseUndo.none()
+    p.undo.on = true
+    p.undo.written = p.written.clone()
+    p.undo.shifted = p.shifted
+}
+
+/// Everything is as it was at `stage`.
+fn Poses.roll_back(mut p: Poses) {
+    if !p.undo.on { return }
+    let undo = std.mem.replace(mut p.undo, PoseUndo.none())
+    if !undo.all.is_empty() {
+        let whole = undo.all[0u64].clone_poses()
+        p = move whole
+        return
+    }
+    if p.moved_on {
+        for place in 0u64..p.now.len() { p.now[place].seconds = p.clocks[place] }
+        for i in 0u64..p.old.len() {
+            let place = p.old[i].place.to_u64()
+            p.old_rows[place] = NOWHERE
+            p.now[place] = p.old[i].pose.clone_pose()
+        }
+        std.mem.swap(mut p.old, mut undo.old)
+        std.mem.swap(mut p.clocks, mut undo.clocks)
+        for i in 0u64..p.old.len() { p.old_rows[p.old[i].place.to_u64()] = i.to_u32() }
+        p.moved_on = false
+    }
+    // The first pose of a place counts, so it comes last
+    let i = undo.more.len()
+    while i > 0u64 {
+        i -= 1u64
+        p.now[undo.more[i].place.to_u64()] = undo.more[i].pose.clone_pose()
+    }
+    let k = undo.lives.len()
+    while k > 0u64 {
+        k -= 1u64
+        let (index, generation) = undo.lives[k]
+        p.lives[index.to_u64()] = generation
+    }
+    for j in 0u64..undo.flipped.len() {
+        let place = undo.flipped[j].to_u64()
+        p.off[place] = !p.off[place]
+    }
+    for j in 0u64..p.written.len() { p.marks[p.written[j].to_u64()] = 0u8 }
+    p.written.clear()
+    for j in 0u64..undo.written.len() { p.mark(undo.written[j].to_u64(), SURE) }
+    p.shifted = undo.shifted
+}
+
+/// Before actors come or go in a tick that may fail: puts everything aside as it was before the tick.
+priv fn Poses.keep_all(mut p: Poses) {
+    if !p.undo.on || !p.undo.all.is_empty() { return }
+    let whole = p.clone_poses()
+    whole.undo = PoseUndo {
+        on: true, more: KeptPose.clone_all(p.undo.more), old: KeptPose.clone_all(p.undo.old), clocks: p.undo.clocks.clone()
+        written: p.undo.written.clone(), shifted: p.undo.shifted, lives: p.undo.lives.clone()
+        flipped: p.undo.flipped.clone(), all: Vec.new<Poses>()
+    }
+    whole.roll_back()
+    p.undo.all.push(move whole)
+}
+
+/// What has a body, a static one too, is where its body is now. Bodies that rest cost a look and no
+/// copy.
+fn Poses.follow(mut p: Poses, physics: Physics) {
+    if !p.knows_bodies(physics) { p.find_bodies(physics) }
+    for i in 0u64..physics.entries.len() {
+        if p.body_places[i] == NOWHERE { continue }
+        let place = p.body_places[i].to_u64()
+        p.switch_off(place, !physics.entries[i].pose.enabled)
+        p.place_at(place, physics.entries[i].pose.translation, physics.entries[i].pose.rotation)
+    }
+}
+
+/// Remembers whether the body of an actor is switched off. A picture shows the actor or not by that.
+priv fn Poses.switch_off(mut p: Poses, place: u64, off: bool) {
+    if p.off[place] == off { return }
+    p.off[place] = off
+    p.mark(place, SURE)
+    if p.undo.on { p.undo.flipped.push(place.to_u32()) }
+}
+
+/// Whether the bodies are still the same, in the same order.
+priv fn Poses.knows_bodies(p: Poses, physics: Physics) -> bool {
+    if p.bodies.len() != physics.entries.len() { return false }
+    for i in 0u64..p.bodies.len() {
+        if physics.ref_at(physics.entries[i].index.to_u64()) != .Some(p.bodies[i]) { return false }
+    }
+    true
+}
+
+/// Finds the pose of every body. Both lists are sorted by name. Whoever has no body any more is not
+/// switched off.
+priv fn Poses.find_bodies(mut p: Poses, physics: Physics) {
+    p.bodies.clear()
+    p.body_places.clear()
+    let place = 0u64
+    let has_body = Vec.filled<bool>(p.now.len(), false)
+    for i in 0u64..physics.entries.len() {
+        let id = physics.entries[i].id
+        let found = NOWHERE
+        while p.key_at(place) is .Some(name) {
+            let order = pe_codec.cmp_str_bytes(name, id)
+            if order is .Greater { break }
+            if order is .Equal {
+                found = place.to_u32()
+                has_body[place] = true
+                break
+            }
+            place += 1u64
+        }
+        if physics.ref_at(physics.entries[i].index.to_u64()) is .Some(body) { p.bodies.push(body) }
+        p.body_places.push(found)
+    }
+    for at in 0u64..has_body.len() { if !has_body[at] { p.switch_off(at, false) } }
+}
+
+// --- The text of the state
+
+/// Every pose by the name of its actor, as `main` writes them into the state.
+fn push_poses_json(mut jb: JsonBuf, p: Poses) {
+    jb.push_byte(123u8)
+    for place in 0u64..p.len() {
+        if place > 0u64 { jb.push_byte(44u8) }
+        if p.key_at(place) is .Some(id) { jb.push_key(id) }
+        push_actor_pose_json(mut jb, p.now[place], p.now[place].seconds)
+    }
+    jb.push_byte(125u8)
+}
+
+/// The same for the tick before
+fn push_poses_before_json(mut jb: JsonBuf, p: Poses) {
+    jb.push_byte(123u8)
+    for place in 0u64..p.len() {
+        if place > 0u64 { jb.push_byte(44u8) }
+        if p.key_at(place) is .Some(id) { jb.push_key(id) }
+        if p.before_at(place) is .Some(pose) { push_actor_pose_json(mut jb, pose, p.clocks[place]) }
+    }
+    jb.push_byte(125u8)
+}

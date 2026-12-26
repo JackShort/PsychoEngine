@@ -114,14 +114,24 @@ pub fn SimState.step<M: GameplayModule, P: PluginSet>(
         return .Err("match_finished")
     }
     let next_tick = s.tick + 1u32
-    let staged_play = s.play.clone_arcade()
+    // The poses are not copied: the staged world takes them, and gives them back if the tick fails
+    let staged_play = s.play.clone_but_poses()
+    std.mem.swap(mut staged_play.poses, mut s.play.poses)
+    staged_play.poses.stage()
     let staged_mod = module.clone_module()
     let staged_set = PluginSet.duplicate(plugins)
     let events = Vec.new<SimEvent>()
     let receipts = Vec.new<Receipt>()
-    let finish = staged_play.step_tick(
+    let ended = staged_play.step_tick(
         mut staged_mod, mut staged_set, next_tick, s.player, s.seed, commands, max_steps, mut events, mut receipts,
-    )?
+    )
+    if ended is .Err(why) {
+        staged_play.poses.roll_back()
+        std.mem.swap(mut staged_play.poses, mut s.play.poses)
+        return .Err(why.clone())
+    }
+    let finish = ended?
+    staged_play.poses.finish_tick()
     let progress = staged_play.progress.take_returned()
     // Commit barrier: only after all pure-Venom hooks & physics succeeded without error.
     s.play = move staged_play

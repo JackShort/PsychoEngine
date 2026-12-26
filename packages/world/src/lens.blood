@@ -137,69 +137,96 @@ priv fn push_set(mut jb: JsonBuf, key: str, v: Option<f32>) {
     }
 }
 
-/// Every pose by the name of its actor, as `main` writes them into the state.
-fn push_poses_json(mut jb: JsonBuf, poses: pe_codec.SortedMap<ActorPose>) {
-    jb.push_byte(123u8)
-    for i in 0u64..poses.len() {
-        if poses.key_at(i) is .Some(id) && poses.val_at_view(i) is .Some(p) {
-            if i > 0u64 { jb.push_byte(44u8) }
-            jb.push_key(id)
-            jb.push_raw("{\"translation\":")
-            jb.push_f32_3(p.at.translation)
-            jb.push_raw(",\"rotation\":")
-            jb.push_f32_4(p.at.rotation)
-            jb.push_raw(",\"scale\":")
-            jb.push_f32_3(p.at.scale)
-            jb.push_raw(",\"visible\":")
-            jb.push_bool(p.visible)
-            if p.section_mask != ALL_SECTIONS {
-                jb.push_raw(",\"sectionMask\":")
-                jb.push_u32(p.section_mask)
-            }
-            jb.push_raw(",\"clip\":")
-            match p.clip { .Some(c) => jb.push_str(c), .None => jb.push_raw("null") }
-            jb.push_raw(",\"seconds\":")
-            jb.push_f32(p.seconds)
-            jb.push_raw(",\"tint\":")
-            jb.push_f32_3(p.tint)
-            jb.push_raw(",\"emission\":")
-            jb.push_f32(p.emission)
-            jb.push_raw(",\"opacity\":")
-            jb.push_f32(p.opacity)
-            if p.sort_offset != 0.0f32 {
-                jb.push_raw(",\"sortOffset\":")
-                jb.push_f32(p.sort_offset)
-            }
-            push_set(mut jb, ",\"roughness\":", p.roughness)
-            push_set(mut jb, ",\"metallic\":", p.metallic)
-            push_set(mut jb, ",\"wetness\":", p.wetness)
-            if p.wetness_direct is .Some(v) {
-                jb.push_raw(",\"wetnessDirect\":")
-                jb.push_bool(v)
-            }
-            push_set(mut jb, ",\"layerBlend\":", p.layer_blend)
-            push_set(mut jb, ",\"layerBlendOffset\":", p.layer_blend_offset)
-            jb.push_byte(125u8)
-        }
+/// `seconds` stands beside the pose, since that of the tick before has its clock elsewhere (`Poses`).
+fn push_actor_pose_json(mut jb: JsonBuf, p: ActorPose, seconds: f32) {
+    jb.push_raw("{\"translation\":")
+    jb.push_f32_3(p.at.translation)
+    jb.push_raw(",\"rotation\":")
+    jb.push_f32_4(p.at.rotation)
+    jb.push_raw(",\"scale\":")
+    jb.push_f32_3(p.at.scale)
+    jb.push_raw(",\"visible\":")
+    jb.push_bool(p.visible)
+    if p.section_mask != ALL_SECTIONS {
+        jb.push_raw(",\"sectionMask\":")
+        jb.push_u32(p.section_mask)
     }
+    jb.push_raw(",\"clip\":")
+    match p.clip { .Some(c) => jb.push_str(c), .None => jb.push_raw("null") }
+    jb.push_raw(",\"seconds\":")
+    jb.push_f32(seconds)
+    jb.push_raw(",\"tint\":")
+    jb.push_f32_3(p.tint)
+    jb.push_raw(",\"emission\":")
+    jb.push_f32(p.emission)
+    jb.push_raw(",\"opacity\":")
+    jb.push_f32(p.opacity)
+    if p.sort_offset != 0.0f32 {
+        jb.push_raw(",\"sortOffset\":")
+        jb.push_f32(p.sort_offset)
+    }
+    push_set(mut jb, ",\"roughness\":", p.roughness)
+    push_set(mut jb, ",\"metallic\":", p.metallic)
+    push_set(mut jb, ",\"wetness\":", p.wetness)
+    if p.wetness_direct is .Some(v) {
+        jb.push_raw(",\"wetnessDirect\":")
+        jb.push_bool(v)
+    }
+    push_set(mut jb, ",\"layerBlend\":", p.layer_blend)
+    push_set(mut jb, ",\"layerBlendOffset\":", p.layer_blend_offset)
     jb.push_byte(125u8)
+}
+
+/// Whether both look the same, whatever their clocks say
+fn ActorPose.looks_like(p: ActorPose, o: ActorPose) -> bool {
+    p.at == o.at && p.visible == o.visible && p.clip == o.clip && p.tint == o.tint && p.emission == o.emission
+        && p.opacity == o.opacity && p.section_mask == o.section_mask && p.sort_offset == o.sort_offset
+        && p.roughness == o.roughness && p.metallic == o.metallic && p.wetness == o.wetness
+        && p.wetness_direct == o.wetness_direct && p.layer_blend == o.layer_blend && p.layer_blend_offset == o.layer_blend_offset
+}
+
+priv fn mixed3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    // Blending two equal values may still change their last bit, another one for every `t`. What rests
+    // keeps its exact place.
+    if a == b { return b }
+    pe_math.Vec3.from_array(a).scale(1.0f32 - t).add(pe_math.Vec3.from_array(b).scale(t)).to_array()
+}
+
+priv fn mixed_set(a: Option<f32>, b: Option<f32>, t: f32) -> Option<f32> {
+    if a is .Some(x) && b is .Some(y) { return .Some(x + (y - x) * t) }
+    b
+}
+
+/// How an actor is shown `t` of the way from `old`, whose clock says `old_seconds`, to now
+/// (`Presentation::sample`).
+fn ActorPose.sample(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> ActorPose {
+    let out = p.clone_pose()
+    if t >= 1.0f32 || p.visible != old.visible { return out }
+    out.at.translation = mixed3(old.at.translation, p.at.translation, t)
+    out.at.scale = mixed3(old.at.scale, p.at.scale, t)
+    if old.at.rotation != p.at.rotation {
+        let (a, b) = (old.at.rotation, p.at.rotation)
+        let turned = pe_math.Quat.from_xyzw(a[0u64], a[1u64], a[2u64], a[3u64])
+            .slerp(pe_math.Quat.from_xyzw(b[0u64], b[1u64], b[2u64], b[3u64]), t)
+        out.at.rotation = [turned.x, turned.y, turned.z, turned.w]
+    }
+    if p.clip == old.clip && p.seconds >= old_seconds { out.seconds = old_seconds + (p.seconds - old_seconds) * t }
+    out.tint = mixed3(old.tint, p.tint, t)
+    out.emission = old.emission + (p.emission - old.emission) * t
+    out.opacity = old.opacity + (p.opacity - old.opacity) * t
+    out.sort_offset = old.sort_offset + (p.sort_offset - old.sort_offset) * t
+    out.roughness = mixed_set(old.roughness, p.roughness, t)
+    out.metallic = mixed_set(old.metallic, p.metallic, t)
+    out.wetness = mixed_set(old.wetness, p.wetness, t)
+    out.layer_blend = mixed_set(old.layer_blend, p.layer_blend, t)
+    out.layer_blend_offset = mixed_set(old.layer_blend_offset, p.layer_blend_offset, t)
+    out
 }
 
 /// Whether something in the world can move or change this entity while the game runs. Only these
 /// have a pose. The camera, lights and what just stands there have none.
 pub fn Entity.has_pose(e: Entity) -> bool {
     !(e.body is .None) || !(e.driver is .None) || !e.plugin_data.is_empty()
-}
-
-pub fn clone_pose_map(m: pe_codec.SortedMap<ActorPose>) -> pe_codec.SortedMap<ActorPose> {
-    let out = pe_codec.SortedMap.with_capacity<ActorPose>(m.len())
-    for i in 0u64..m.len() {
-        let k = match m.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
-        if m.val_at_view(i) is .Some(v) {
-            let _ = out.insert(move k, v.clone_pose())
-        }
-    }
-    out
 }
 
 /// A clock of an animation, `rate` ticks later. A clock that stands on a whole tick is counted in

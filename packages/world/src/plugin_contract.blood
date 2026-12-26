@@ -54,6 +54,10 @@ pub trait PluginServices {
 /// bytes of the state, since a world that is read from a saved state counts anew. The changes are made
 /// in the order of the list, and if one of them is wrong, none is made. For a few bodies the way by
 /// name (`Physics.apply`) stays.
+///
+/// **How actors are shown is written by number too** (`Poses.ref_of` in `refresh`, then `place`, `show`
+/// and `edit`). Writing says which actors a picture has to look at, so a plugin writes only those that
+/// change. If it shows one differently in a way that no pose says, it calls `Poses.touch`.
 pub trait WorldPlugin<S, O> {
     /// The name in `game.pluginConfigs` and in the calls of a script
     fn id(p: Self) -> str
@@ -74,17 +78,17 @@ pub trait WorldPlugin<S, O> {
 
     fn pre_physics(
         _p: Self, mut _state: S, _at: PluginTick, _terrain: Terrain, _others: O,
-        mut _physics: Physics, mut _poses: pe_codec.SortedMap<ActorPose>,
+        mut _physics: Physics, mut _poses: Poses,
     ) fails { pe_plugin.PluginError } {}
 
     fn animation(
         _p: Self, mut _state: S, _at: PluginTick, _terrain: Terrain, _others: O,
-        mut _physics: Physics, mut _poses: pe_codec.SortedMap<ActorPose>,
+        mut _physics: Physics, mut _poses: Poses,
     ) fails { pe_plugin.PluginError } {}
 
     fn post_physics(
         _p: Self, mut _state: S, _at: PluginTick, _terrain: Terrain, _others: O,
-        mut _physics: Physics, mut _poses: pe_codec.SortedMap<ActorPose>,
+        mut _physics: Physics, mut _poses: Poses,
     ) fails { pe_plugin.PluginError } {}
 
     /// Moves every place that the state keeps in the world, because the world's origin has moved.
@@ -94,12 +98,12 @@ pub trait WorldPlugin<S, O> {
     /// there, before the first tick, and again when they get new numbers: a live edit has made them
     /// anew, or the state was read from bytes. Going back within a run needs none, since that takes
     /// out a copy of the state together with its bodies.
-    fn refresh(_p: Self, mut _state: S, _terrain: Terrain, _physics: Physics) fails { pe_plugin.PluginError } {}
+    fn refresh(_p: Self, mut _state: S, _terrain: Terrain, _physics: Physics, _poses: Poses) fails { pe_plugin.PluginError } {}
 
     /// Answers a question of a script and changes nothing.
     fn query(
         p: Self, _state: S, method: str, _args_json: str, _at: PluginTick, _terrain: Terrain, _others: O,
-        _physics: Physics, _poses: pe_codec.SortedMap<ActorPose>,
+        _physics: Physics, _poses: Poses,
     ) -> str fails { pe_plugin.PluginError } {
         fail pe_plugin.PluginError.UnknownMethod { plugin: Self.id(p), method: method.clone() }
     }
@@ -107,7 +111,7 @@ pub trait WorldPlugin<S, O> {
     /// The same for a question whose answer is plain rows instead of JSON.
     fn query_rows(
         p: Self, _state: S, method: str, _args_json: str, _at: PluginTick, _terrain: Terrain, _others: O,
-        _physics: Physics, _poses: pe_codec.SortedMap<ActorPose>,
+        _physics: Physics, _poses: Poses,
     ) -> PluginRows fails { pe_plugin.PluginError } {
         fail pe_plugin.PluginError.UnknownMethod { plugin: Self.id(p), method: method.clone() }
     }
@@ -115,7 +119,7 @@ pub trait WorldPlugin<S, O> {
     /// Does what a script asks for.
     fn command(
         p: Self, mut _state: S, method: str, _args_json: str, _at: PluginTick, _terrain: Terrain, _others: O,
-        mut _physics: Physics, mut _poses: pe_codec.SortedMap<ActorPose>,
+        mut _physics: Physics, mut _poses: Poses,
     ) -> str fails { pe_plugin.PluginError } {
         fail pe_plugin.PluginError.UnknownMethod { plugin: Self.id(p), method: method.clone() }
     }
@@ -133,11 +137,11 @@ pub trait PluginSet {
     /// Runs one hook of every active plugin, in their order. Stops at the first that fails.
     fn run(
         mut s: Self, phase: pe_plugin.SimPhase, at: PluginTick, terrain: Terrain,
-        mut physics: Physics, mut poses: pe_codec.SortedMap<ActorPose>,
+        mut physics: Physics, mut poses: Poses,
     ) -> Result<(), str>
 
     /// `refresh` of every active plugin, in their order
-    fn refresh(mut s: Self, terrain: Terrain, physics: Physics) -> Result<(), str>
+    fn refresh(mut s: Self, terrain: Terrain, physics: Physics, poses: Poses) -> Result<(), str>
 
     /// One tick of the physics, in the water of the first plugin that has some. Without one the
     /// physics takes the ground's own, and that is another computation and not a flat field.
@@ -148,17 +152,17 @@ pub trait PluginSet {
 
     fn query(
         s: Self, id: str, method: str, args_json: str, at: PluginTick, terrain: Terrain,
-        physics: Physics, poses: pe_codec.SortedMap<ActorPose>,
+        physics: Physics, poses: Poses,
     ) -> Result<str, str>
 
     fn query_rows(
         s: Self, id: str, method: str, args_json: str, at: PluginTick, terrain: Terrain,
-        physics: Physics, poses: pe_codec.SortedMap<ActorPose>,
+        physics: Physics, poses: Poses,
     ) -> Result<PluginRows, str>
 
     fn command(
         mut s: Self, id: str, method: str, args_json: str, at: PluginTick, terrain: Terrain,
-        mut physics: Physics, mut poses: pe_codec.SortedMap<ActorPose>,
+        mut physics: Physics, mut poses: Poses,
     ) -> Result<str, str>
 }
 
@@ -245,7 +249,7 @@ pub fn start_plugin<S, O, W: WorldPlugin<S, O>>(
 /// hold it, as in `main`.
 pub fn run_plugin<S, O, W: WorldPlugin<S, O>>(
     plugin: W, mut state: S, phase: pe_plugin.SimPhase, at: PluginTick, terrain: Terrain, others: O,
-    mut physics: Physics, mut poses: pe_codec.SortedMap<ActorPose>,
+    mut physics: Physics, mut poses: Poses,
 ) -> Result<(), str> {
     let done = match phase {
         .PrePhysics => try WorldPlugin.pre_physics(plugin, mut state, at, terrain, others, mut physics, mut poses)
@@ -259,8 +263,10 @@ pub fn run_plugin<S, O, W: WorldPlugin<S, O>>(
 }
 
 /// `refresh` of one plugin
-pub fn refresh_plugin<S, O, W: WorldPlugin<S, O>>(plugin: W, mut state: S, terrain: Terrain, physics: Physics) -> Result<(), str> {
-    match try WorldPlugin.refresh(plugin, mut state, terrain, physics) {
+pub fn refresh_plugin<S, O, W: WorldPlugin<S, O>>(
+    plugin: W, mut state: S, terrain: Terrain, physics: Physics, poses: Poses,
+) -> Result<(), str> {
+    match try WorldPlugin.refresh(plugin, mut state, terrain, physics, poses) {
         .Ok(_) => .Ok(())
         .Err(e) => .Err("plugin ${WorldPlugin.id(plugin)}.refresh: ${e}")
     }
@@ -269,7 +275,7 @@ pub fn refresh_plugin<S, O, W: WorldPlugin<S, O>>(plugin: W, mut state: S, terra
 /// The answer of one plugin to a question of a script, with its name in front of what went wrong
 pub fn ask_plugin<S, O, W: WorldPlugin<S, O>>(
     plugin: W, state: S, method: str, args_json: str, at: PluginTick, terrain: Terrain, others: O,
-    physics: Physics, poses: pe_codec.SortedMap<ActorPose>,
+    physics: Physics, poses: Poses,
 ) -> Result<str, str> {
     match try WorldPlugin.query(plugin, state, method, args_json, at, terrain, others, physics, poses) {
         .Ok(answer) => .Ok(answer)
@@ -280,7 +286,7 @@ pub fn ask_plugin<S, O, W: WorldPlugin<S, O>>(
 /// The same for a question whose answer is plain rows
 pub fn ask_plugin_rows<S, O, W: WorldPlugin<S, O>>(
     plugin: W, state: S, method: str, args_json: str, at: PluginTick, terrain: Terrain, others: O,
-    physics: Physics, poses: pe_codec.SortedMap<ActorPose>,
+    physics: Physics, poses: Poses,
 ) -> Result<PluginRows, str> {
     match try WorldPlugin.query_rows(plugin, state, method, args_json, at, terrain, others, physics, poses) {
         .Ok(rows) => .Ok(move rows)
@@ -291,7 +297,7 @@ pub fn ask_plugin_rows<S, O, W: WorldPlugin<S, O>>(
 /// The same for what a script asks a plugin to do. Its state is out of the set, as in `run_plugin`.
 pub fn tell_plugin<S, O, W: WorldPlugin<S, O>>(
     plugin: W, mut state: S, method: str, args_json: str, at: PluginTick, terrain: Terrain, others: O,
-    mut physics: Physics, mut poses: pe_codec.SortedMap<ActorPose>,
+    mut physics: Physics, mut poses: Poses,
 ) -> Result<str, str> {
     match try WorldPlugin.command(plugin, mut state, method, args_json, at, terrain, others, mut physics, mut poses) {
         .Ok(answer) => .Ok(answer)
@@ -333,10 +339,10 @@ impl PluginSet for NoPlugins {
 
     fn run(
         mut _s: NoPlugins, _phase: pe_plugin.SimPhase, _at: PluginTick, _terrain: Terrain,
-        mut _physics: Physics, mut _poses: pe_codec.SortedMap<ActorPose>,
+        mut _physics: Physics, mut _poses: Poses,
     ) -> Result<(), str> { .Ok(()) }
 
-    fn refresh(mut _s: NoPlugins, _terrain: Terrain, _physics: Physics) -> Result<(), str> { .Ok(()) }
+    fn refresh(mut _s: NoPlugins, _terrain: Terrain, _physics: Physics, _poses: Poses) -> Result<(), str> { .Ok(()) }
 
     fn step_physics(_s: NoPlugins, mut physics: Physics, terrain: Terrain, water_y: f32, tick: u32) -> Result<(), str> {
         physics.step_at(terrain, water_y, tick)
@@ -346,16 +352,16 @@ impl PluginSet for NoPlugins {
 
     fn query(
         _s: NoPlugins, id: str, _method: str, _args_json: str, _at: PluginTick, _terrain: Terrain,
-        _physics: Physics, _poses: pe_codec.SortedMap<ActorPose>,
+        _physics: Physics, _poses: Poses,
     ) -> Result<str, str> { .Err("inactive plugin ${id}") }
 
     fn query_rows(
         _s: NoPlugins, id: str, _method: str, _args_json: str, _at: PluginTick, _terrain: Terrain,
-        _physics: Physics, _poses: pe_codec.SortedMap<ActorPose>,
+        _physics: Physics, _poses: Poses,
     ) -> Result<PluginRows, str> { .Err("inactive plugin ${id}") }
 
     fn command(
         mut _s: NoPlugins, id: str, _method: str, _args_json: str, _at: PluginTick, _terrain: Terrain,
-        mut _physics: Physics, mut _poses: pe_codec.SortedMap<ActorPose>,
+        mut _physics: Physics, mut _poses: Poses,
     ) -> Result<str, str> { .Err("inactive plugin ${id}") }
 }
