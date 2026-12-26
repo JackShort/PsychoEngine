@@ -1,0 +1,95 @@
+/// What the scripts of a tick tell plugins to do, and what the plugins answer
+/// (`crates/world/src/sdk/commit.rs`, the request `nativePlugin`).
+namespace world
+
+/// A command of a script to a plugin
+struct PluginCall {
+    owner: str
+    key: str
+    plugin: str
+    method: str
+    args_json: str
+}
+
+/// What a plugin answered. The script `owner` finds it in the next tick under the key that it gave.
+pub struct PluginAnswer {
+    pub owner: str
+    pub key: str
+    pub value_json: str
+}
+
+/// Asks a plugin to do something in this tick, before anything else that the scripts want is done.
+/// `owner` is the script, as in `world` or `crate/walk`, and `args_json` an object. A plugin that is
+/// not there or does not know the method stops the tick.
+pub fn Arcade.wish_plugin(mut a: Arcade, owner: str, key: str, plugin: str, method: str, args_json: str) -> Result<(), str> {
+    for i in 0u64..a.plugin_calls.len() {
+        if a.plugin_calls[i].owner == owner && a.plugin_calls[i].key == key { return .Err("duplicate query ${owner}/${key}") }
+    }
+    a.sdk_on = true
+    a.plugin_calls.push(PluginCall {
+        owner: owner.clone(), key: key.clone(), plugin: plugin.clone(), method: method.clone(), args_json: args_json.clone()
+    })
+    .Ok(())
+}
+
+/// What the plugins answered to this script in the tick before, or nothing if it asked nothing
+/// under that key.
+pub fn Arcade.plugin_answer(a: Arcade, owner: str, key: str) -> Option<str> {
+    for i in 0u64..a.plugin_answers.len() {
+        if a.plugin_answers[i].owner == owner && a.plugin_answers[i].key == key {
+            return .Some(a.plugin_answers[i].value_json.clone())
+        }
+    }
+    .None
+}
+
+/// Carries out the commands in the order in which the scripts gave them. The plugins see bodies and
+/// poses as the last tick left them.
+fn Arcade.carry_out_plugin_calls<P: PluginSet>(mut a: Arcade, mut plugins: P, at: PluginTick) -> Result<(), str> {
+    let calls = std.mem.replace(mut a.plugin_calls, Vec.new<PluginCall>())
+    a.plugin_answers.clear()
+    for i in 0u64..calls.len() {
+        let c = calls[i]
+        let value = PluginSet.command(mut plugins, c.plugin, c.method, c.args_json, at, a.terrain, mut a.physics, mut a.poses)?
+        a.plugin_answers.push(PluginAnswer { owner: c.owner.clone(), key: c.key.clone(), value_json: move value })
+    }
+    .Ok(())
+}
+
+fn clone_plugin_calls(calls: Vec<PluginCall>) -> Vec<PluginCall> {
+    let out = Vec.with_capacity<PluginCall>(calls.len())
+    for i in 0u64..calls.len() {
+        let c = calls[i]
+        out.push(PluginCall {
+            owner: c.owner.clone(), key: c.key.clone(), plugin: c.plugin.clone(), method: c.method.clone(), args_json: c.args_json.clone()
+        })
+    }
+    out
+}
+
+fn clone_plugin_answers(answers: Vec<PluginAnswer>) -> Vec<PluginAnswer> {
+    let out = Vec.with_capacity<PluginAnswer>(answers.len())
+    for i in 0u64..answers.len() {
+        let a = answers[i]
+        out.push(PluginAnswer { owner: a.owner.clone(), key: a.key.clone(), value_json: a.value_json.clone() })
+    }
+    out
+}
+
+/// The answers in the text of the state, since a script reads them in the next tick. `main` has them
+/// among the results of its SDK, and the text of the SDK is not that of `main` yet.
+fn push_plugin_answers(mut jb: JsonBuf, answers: Vec<PluginAnswer>) {
+    if answers.is_empty() { return }
+    jb.push_raw(",\"pluginAnswers\":[")
+    for i in 0u64..answers.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_byte(91u8)
+        jb.push_str(answers[i].owner)
+        jb.push_byte(44u8)
+        jb.push_str(answers[i].key)
+        jb.push_byte(44u8)
+        jb.push_raw(answers[i].value_json)
+        jb.push_byte(93u8)
+    }
+    jb.push_byte(93u8)
+}
