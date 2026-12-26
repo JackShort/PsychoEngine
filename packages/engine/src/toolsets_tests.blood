@@ -22,3 +22,28 @@ test "a session loads domains, sees their schemas and gives them back" {
     assert read_with(mut svc, sid, "toolset.unload", ",\"domains\":[\"workspace\"],\"requestKey\":\"c\"").contains("\"removed\":[\"workspace\"]")
     assert read_with(mut svc, sid, "toolset.load", ",\"domains\":[\"none\"],\"requestKey\":\"d\"").starts_with("unknown_domain\n")
 }
+
+test "a session keeps its domains when the service starts again" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(domains_over_a_restart())
+    }
+}
+
+fn domains_over_a_restart() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("domains")?
+    let root = db.root.clone()
+    let other = value_in(svc.run("session.open", "{}")?, "session")
+    let _ = svc.run("toolset.load", "{\"session\":\"$sid\",\"domains\":[\"workspace\",\"asset\"],\"requestKey\":\"a\"}")?
+    let _ = svc.run("toolset.unload", "{\"session\":\"$sid\",\"domains\":[\"asset\"],\"requestKey\":\"b\"}")?
+    let _ = svc.run("toolset.load", "{\"session\":\"$other\",\"domains\":[\"asset\"],\"requestKey\":\"c\"}")?
+    let _ = svc.run("session.close", "{\"session\":\"$other\",\"requestKey\":\"d\"}")?
+    end_service(mut svc, db)?
+
+    let again = open_checkout(root)?
+    let kept = ToolsetState.of_history(again.store)
+    std.test.assert_eq("domains", std.text.join(kept.domains_for(sid), ","), "workspace")
+    // A session that was closed needs none
+    assert kept.domains_for(other).is_empty()
+    again.close()
+    .Ok(())
+}
