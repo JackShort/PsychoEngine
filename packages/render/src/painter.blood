@@ -156,13 +156,18 @@ priv fn temporal(mut d: pe_gpu_abi.GpuDevice, screen: pe_gpu_abi.ShaderModule, f
 
 /// Everything for pictures of `p`, whose lens says at which size it is drawn.
 pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painter fails { TextureError, KeepError, ShaderError, TableError, pe_gpu_abi.AbiError } {
+    Painter.over(mut k, p, options, p.traced())?
+}
+
+/// The same with the triangles that rays meet, for a scene whose models come into lists.
+pub fn Painter.over(mut k: Keeper, p: Picture, options: PainterOptions, move traced: TracedScene) -> Painter fails { TextureError, KeepError, ShaderError, TableError, pe_gpu_abi.AbiError } {
     let (width, height) = (p.lens.width, p.lens.height)
     let shown = options.shown ?? [width, height]
     let compact = p.tier.is_compact()
     let signals = Signals {}.with_indirect(!compact).with_glossy(!compact)
     let samplers = Samplers.new(mut k.dev)?
     let blank = Blank.new(mut k)?
-    let light = Light.new(mut k, p)?
+    let light = Light.new(mut k, p, move traced)?
     let canvas = Canvas.new(mut k, signals, width, height, shown)?
     let scenery = Scenery.new(mut k, p.scenery)?
     let crowd = Crowd.new(mut k, p.models)?
@@ -342,7 +347,7 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
     t.light.bounced.grids.hurry = how.unseen
     f.word(OFF_FRAME_SHADING, frame_word_at(f, OFF_FRAME_SHADING) | t.smooth.shading_bit())
     let relit = t.lit == 0u32 || p.bounce != t.last.read_word(OFF_FRAME_SETTINGS + 12u64) || light_jumped(f, t.last)
-    look_around(mut k, mut t.light, mut f, p, relit)?
+    if moves && !t.scene[0u64].living.is_empty() { t.scene[0u64].look_around(mut k, mut t.light, mut f, p, relit)? } else { look_around(mut k, mut t.light, mut f, p, relit)? }
     // Lamps of a kind that was not there before need their code, and so do banks of fog.
     let absent = p.lacking()
     if t.surfaces.absent & ~absent != 0u32 {
@@ -529,8 +534,11 @@ priv fn Painter.read(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEnc
 }
 
 /// `Painter.new` with its failure in words.
-pub fn Painter.open(mut k: Keeper, p: Picture, options: PainterOptions) -> Result<Painter, str> {
-    let made = Painter.new(mut k, p, options) catch {
+pub fn Painter.open(mut k: Keeper, p: Picture, options: PainterOptions) -> Result<Painter, str> { Painter.opened(mut k, p, options, p.traced()) }
+
+/// `Painter.over` with its failure in words.
+pub fn Painter.opened(mut k: Keeper, p: Picture, options: PainterOptions, move traced: TracedScene) -> Result<Painter, str> {
+    let made = Painter.over(mut k, p, options, move traced) catch {
         KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
         KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
         TextureError.Unfit { slot } => return .Err("the texture in slot ${slot} is broken, or of another format than the arrays")

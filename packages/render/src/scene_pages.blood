@@ -1,0 +1,101 @@
+/// How the finer triangles of a running scene come and go: what a picture asked for is read, and lies in the
+/// buffers of the models before the next one.
+///
+/// Port of what `crates/render/src/visual.rs` does with `Pages`, `Cuts` and `Ahead` between two pictures.
+namespace pe_render
+
+pub struct ScenePages {
+    pub pages: ModelPages
+    pub catalogue: art.Catalogue
+    /// That of the level, for the names of its files
+    prefix: str
+    ahead: ModelAhead
+    /// Kept for its memory
+    handy: Vec<u32> = []
+}
+
+/// The buffers of the models and all that may come into them. `base` is the geometry that is always there,
+/// packed. The cuts are those of the same catalogue, before the painter has them.
+pub fn ScenePages.new(mut k: Keeper, move catalogue: art.Catalogue, prefix: str, base: art.VisualStream, mut cuts: Vec<SceneCuts>, setup: ModelPagesSetup) -> ScenePages fails { PagesRefused, ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    let breaks: Vec<u32> = []
+    if !cuts.is_empty() { breaks = cuts[0u64].breakable() }
+    let held: Option<Cuts> = .None
+    let rest = lend_cut(mut cuts, mut held)
+    let pages = {
+        defer { return_cut(mut cuts, move rest, mut held) }
+        ModelPages.new(mut k, catalogue, base, mut held, setup)?
+    }
+    let ahead = ModelAhead.new(catalogue.groups, breaks)
+    ScenePages { pages: move pages, catalogue: move catalogue, prefix: prefix.clone(), ahead: move ahead }
+}
+
+/// Has the painter load finer triangles from now on.
+pub fn Painter.load_models(mut t: Painter, move p: ScenePages) {
+    t.scene[0u64].pages.clear()
+    t.scene[0u64].pages.push(move p)
+}
+
+/// Between two pictures: puts what was read into the buffers, and asks for what the last pictures lacked.
+/// `eye` and `sight` are those of the next one. `most` are the bytes that pages may take, if that changed.
+pub fn Painter.stream_models(mut t: Painter, mut k: Keeper, mut files: art.PackFiles, p: Picture, most: Option<u64>) fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    if t.scene.is_empty() || t.scene[0u64].pages.is_empty() { return }
+    t.scene[0u64].stream(mut k, mut files, p, most)?
+}
+
+fn SceneModels.stream(mut m: SceneModels, mut k: Keeper, mut files: art.PackFiles, p: Picture, most: Option<u64>) fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    let own = m.pages.pop() catch { _ => return }
+    let s = move own
+    defer { m.pages.push(move s) }
+    s.pages.scene.clear()
+    s.pages.scene.append_copy(m.lists.requests)
+    m.look_ahead(mut s, p)
+    let held: Option<Cuts> = .None
+    let rest = lend_cut(mut m.cuts, mut held)
+    let anew = {
+        defer { return_cut(mut m.cuts, move rest, mut held) }
+        if most is .Some(bytes) { s.pages.retarget(mut held, bytes) }
+        let moved = s.pages.fit(mut k, mut held)?
+        s.pages.stream(mut k, mut files, s.catalogue, s.prefix, mut held)?
+        s.pages.before_cut(mut k, mut held)?
+        moved
+    }
+    // The keeper follows what was sent by itself.
+    let sent: Vec<gpu.Fence> = []
+    s.pages.take_fences(mut sent)
+    if anew {
+        m.geometry.vertices = s.pages.buffers.vertices
+        m.geometry.indices = s.pages.buffers.indices
+        m.unbind(mut k)
+    }
+    let news = std.mem.take(mut s.pages.news)
+    for i in 0u64..news.len() { m.refine(mut k, news[i])? }
+    s.pages.others.clear()
+}
+
+/// What models would be drawn from if they broke now.
+priv fn SceneModels.look_ahead(m: SceneModels, mut s: ScenePages, p: Picture) {
+    let handy = std.mem.take(mut s.handy)
+    handy.clear()
+    if !m.cuts.is_empty() {
+        let sight = p.lens.sight()
+        for at in m.cuts[0u64].whole_ones() {
+            let a: view SceneActor = m.lists.groups[at / ACTORS_PER_GROUP].actors[at % ACTORS_PER_GROUP]
+            for i in 0u64..a.parts.len() {
+                if a.parts[i].broken == .Some(true) { s.ahead.ask(a.parts[i].model, a.fallback.mul_mat4(a.parts[i].local), p.lens.eye, sight, p.tier.is_compact(), mut handy) }
+            }
+        }
+    }
+    s.pages.want_handy(handy)
+    s.handy = move handy
+}
+
+/// A finer mesh has come to stay.
+priv fn SceneModels.refine(mut m: SceneModels, mut k: Keeper, n: ModelNews) fails { pe_gpu_abi.AbiError } {
+    if n.part != .Detail || m.living.is_empty() { return }
+    let ranges: Vec<[u32; 2]> = []
+    if m.living[0u64].models[n.slot].model.detail is .Some(d) { ranges.append_copy(d.ranges) }
+    if ranges.is_empty() { return }
+    m.living[0u64].refine(mut k, n)?
+    m.lists.models[n.slot].refine(n.stream, ranges, n.first)
+    m.lists.forget()
+}

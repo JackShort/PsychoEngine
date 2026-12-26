@@ -106,6 +106,13 @@ pub fn TracedScene.new(scenery: art.Geometry, models: Models) -> TracedScene {
     TracedScene { rows: mesh.rows.len(), capacity: mesh.rows.len(), mesh: move mesh, parts: move parts, told: [models.placed[i] for i in 0u64..models.placed.len()] }
 }
 
+/// The triangles of the ground's scenery and of actors, whose parts `trace_parts` has placed in `models`.
+pub fn TracedScene.over(scenery: art.Geometry, models: TraceLibrary, cooked: art.RayCooked) -> TracedScene {
+    let fixed = scenery_library(scenery, cooked, art.RAY_SCENERY_ROWS)
+    let mesh = assemble_trace([fixed, models], BOX_ROWS.to_u32())
+    TracedScene { rows: mesh.rows.len(), capacity: mesh.rows.len(), mesh: move mesh, parts: [], told: [] }
+}
+
 /// The rows for the card, which this gives away.
 pub fn TracedScene.take_rows(mut t: TracedScene) -> Vec<art.RayRow> { std.mem.take(mut t.mesh.rows) }
 
@@ -126,7 +133,12 @@ pub fn TracedScene.follow(mut t: TracedScene, mut d: pe_gpu_abi.GpuDevice, rows:
             updates.push(TraceUpdate { slot: t.parts[i].trees[k].slot, world: placed[i].place, tint: part.tint(pe_math.Vec3.one()), emission: part.emission, active: stands })
         }
     }
-    if updates.is_empty() || !t.mesh.refit_instances(BOX_ROWS.to_u32(), updates.view_of()) { return }
+    t.refit(mut d, rows, updates)?
+}
+
+/// Takes over these changes, and sends the card the tree of all places again if they change it.
+fn TracedScene.refit(mut t: TracedScene, mut d: pe_gpu_abi.GpuDevice, rows: pe_gpu_abi.Buffer, updates: [TraceUpdate]) fails { pe_gpu_abi.AbiError } {
+    if t.rows == 0u64 || updates.is_empty() || !t.mesh.refit_instances(BOX_ROWS.to_u32(), updates) { return }
     let tree = t.mesh.tree_rows()
     d.queue_write_buffer(rows, (BOX_ROWS * art.BOX_PROXY_BYTES).to_u32(), std.pod.slice_to_bytes<art.RayRow>(tree))?
     t.refits += 1u64

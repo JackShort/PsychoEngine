@@ -33,7 +33,9 @@ priv struct LitPieces {
 
 pub struct SceneModels {
     pub lists: InstanceLists
-    /// Where the world says that the actors are in the next picture, and what else moves their pieces
+    /// What moves the actors of a scene that runs. At most one, and `Painter.live` takes it.
+    pub living: Vec<LivingModels>
+    /// Without it: where the actors are in the next picture, and what else moves their pieces
     pub states: Vec<ActorState>
     pub posed: Vec<PosedPiece>
     pub geometry: ModelGeometry
@@ -48,6 +50,8 @@ pub struct SceneModels {
     wind: [bool; 5] = [false; 5]
     /// What draws clustered pieces. At most one, and `Painter.cut_models` makes it.
     pub cuts: Vec<SceneCuts>
+    /// What loads finer triangles. At most one, and `Painter.load_models` takes it.
+    pub pages: Vec<ScenePages>
     /// What leaves out whole pieces that stand behind others
     behind: Behind
     /// The materials that the game writes itself. At most one, and `Painter.take_materials` makes it.
@@ -62,7 +66,13 @@ pub fn Painter.follow_models(mut t: Painter, mut k: Keeper, move lists: Instance
     let pierced = forward_pipeline(mut k.dev, t.signals, t.module, t.signals.lit_vertex(), "coverage", .Depth, 0u32, crowd_layout())?
     for i in 0u64..t.scene.len() { t.scene[i].give_back(mut k) }
     t.scene.clear()
-    t.scene.push(SceneModels { lists, states: [], posed: [], geometry, rows: PieceBuffers.new(mut k, rows)?, pierced, groups: [], lit: [], cuts: [], behind: Behind.new(mut k)?, wear: [] })
+    t.scene.push(SceneModels { lists, living: [], states: [], posed: [], geometry, rows: PieceBuffers.new(mut k, rows)?, pierced, groups: [], lit: [], cuts: [], pages: [], behind: Behind.new(mut k)?, wear: [] })
+}
+
+/// The actors in the lists live from now on.
+pub fn Painter.live(mut t: Painter, move l: LivingModels) {
+    t.scene[0u64].living.clear()
+    t.scene[0u64].living.push(move l)
 }
 
 /// Draws the pieces that have a group as clusters from now on. `slot` of a group is the place of its model
@@ -192,13 +202,17 @@ priv fn SceneModels.give_back(mut m: SceneModels, mut k: Keeper) {
 /// is the camera without its jitter. `alone` is for a picture that no other follows.
 fn SceneModels.turn(mut m: SceneModels, mut k: Keeper, p: Picture, look: pe_math.Mat4, alone: bool) -> LampDetail fails { KeepError, pe_gpu_abi.AbiError } {
     if m.cuts.is_empty() { return LampDetail { turn: 0u64, rests: true } }
-    m.cuts[0u64].follow(mut k, mut m.lists, m.states, p.lens.target, alone)?
+    if m.living.is_empty() {
+        m.cuts[0u64].follow(mut k, mut m.lists, m.states, p.lens.target, alone)?
+    } else {
+        m.cuts[0u64].follow(mut k, mut m.lists, m.living[0u64].states.rows, p.lens.target, alone)?
+    }
     let t = m.cuts[0u64].cut.turn(look)
     LampDetail { turn: t.turn, rests: t.rests }
 }
 
 /// Finds what the picture shows of the models and what may throw a shadow into it.
-fn SceneModels.look(mut m: SceneModels, mut k: Keeper, p: Picture, sight: Sight, maps: [OrthoFrustum; 5], lamps: LampPlan, count: u32, fresh: bool) fails { pe_gpu_abi.AbiError } {
+fn SceneModels.look(mut m: SceneModels, mut k: Keeper, p: Picture, sight: Sight, maps: [OrthoFrustum; 5], lamps: LampPlan, count: u32, fresh: bool) fails { KeepError, pe_gpu_abi.AbiError } {
     let compact = p.tier.is_compact()
     let plan = CascadePlan.new(compact, false, true, true)
     m.lists.frame.sight.look([ListView { eye: p.lens.eye, clip: sight.clip, px: sight.pixels, compact }])
@@ -215,8 +229,19 @@ fn SceneModels.look(mut m: SceneModels, mut k: Keeper, p: Picture, sight: Sight,
     m.lists.frame.seconds = p.lens.seconds
     m.lists.frame.reset = fresh
     m.lists.frame.turn = lamps.detail.turn
-    m.lists.prepare(m.states, m.posed)
+    if m.living.is_empty() { m.lists.prepare(m.states, m.posed) } else {
+        m.living[0u64].prepare(mut m.lists)
+        if m.living[0u64].send(mut k)? {
+            m.geometry.joints = m.living[0u64].joints.buffer
+            m.unbind(mut k)
+        }
+    }
     if !m.cuts.is_empty() { m.cuts[0u64].take(mut k, m.lists.placed, p.lens.width.to_f32() * p.lens.height.to_f32())? }
+}
+
+/// `look_around` for actors that live.
+fn SceneModels.look_around(mut m: SceneModels, mut k: Keeper, mut light: Light, mut f: FrameBlock, p: Picture, fresh: bool) fails { pe_gpu_abi.AbiError } {
+    m.living[0u64].look_around(m.lists, mut k, mut light, mut f, p, fresh)?
 }
 
 /// Adds the casters that the maps draw, and brings the rows of all pieces to the card. Only pictures that

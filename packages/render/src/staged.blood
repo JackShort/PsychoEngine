@@ -39,18 +39,25 @@ priv struct Heir {
     bounces: bool
 }
 
-/// `library` holds the models from files.
-pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32) -> Staged {
+/// Where a project is seen from at its start, and what its weather and its camera make of the light.
+pub struct OpeningView {
+    pub lens: Lens
+    pub now: Conditions
+    /// Whether an entity has a camera
+    pub seen: bool
+}
+
+pub fn OpeningView.of(p: world.Project, width: u32, height: u32) -> OpeningView {
     let t = p.game.terrain_or_default()
     let env = p.game.environment
     let w = env.weather()
     let lens = Lens { eye: pe_math.Vec3.new(0.0f32, 2.0f32, 8.0f32), target: pe_math.Vec3.zero(), near: NEAR_METERS, far: FAR_METERS, width, height }
-    let (seen, lamps) = (false, Vec.new<Lamp>())
+    let seen = false
     let chosen = env.grade
     let optics: Option<world.CameraOptics> = .None
     for i in 0u64..p.scene.entities.len() {
         let e = p.scene.entities[i]
-        if e.camera is .Some(camera) && !seen {
+        if e.camera is .Some(camera) {
             seen = true
             lens.eye = pe_math.Vec3.from_array(p.position(e))
             lens.target = pe_math.Vec3.from_array(camera.target)
@@ -59,11 +66,35 @@ pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32) ->
             if camera.far_meters is .Some(far) { lens.far = far }
             if camera.grade is .Some(own) { chosen = .Some(own) }
             optics = camera.optics
+            break
         }
     }
+    let graded = !(chosen is .None)
+    let grade = chosen ?? world.Grade.default()
+    let sharpness = pe_math.Vec4.zero()
+    if optics is .Some(o) && o.compile(pe_math.f32_clamp(lens.fov, 5.0f32, 155.0f32), 1.0f32) is .Ok(v) { sharpness = v }
+    OpeningView {
+        lens, seen
+        now: Conditions {
+            exposure: env.exposure, graded, display: grade.compile().params, adapts: grade.adapts(), streaks: grade.streaks(optics), optics: sharpness
+            weather: pe_math.Vec4.new(w.wind, w.clouds, w.rain, env.water_y)
+            fog: env.fog
+            land: art.linear(t.turf).extend(if t.form == .Valley { 1.0f32 } else { 0.0f32 })
+            trail: art.linear(t.trail).extend(if t.form == .Void { 1.0f32 } else { 0.0f32 })
+            lake: art.linear(t.water_color).extend(match t.water { .Dry => 0.0f32, .River => 1.0f32, .Sea => 2.0f32 })
+        }
+    }
+}
+
+/// `library` holds the models from files.
+pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32) -> Staged {
+    let t = p.game.terrain_or_default()
+    let env = p.game.environment
+    let OpeningView { lens, now, seen } = OpeningView.of(p, width, height)
+    let lamps = Vec.new<Lamp>()
     // How fine a model is depends on where it is seen from.
     let c = Casting { models: Models.none(), eye: lens.eye, sight: lens.sight(), known: pe_codec.SortedMap.new<u32>(), issues: Vec.new<world.Issue>() }
-    c.undrawn_places(t, env)
+    c.issues.append_move(undrawn_places(t, env))
     for i in 0u64..p.scene.entities.len() {
         let e = p.scene.entities[i]
         if e.light is .Some(light) {
@@ -77,20 +108,8 @@ pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32) ->
     }
     if !seen { c.lacks("entities", "none has a Camera, so the picture is taken from beside the origin") }
     let Casting { models, issues, .. } = move c
-    let graded = !(chosen is .None)
-    let grade = chosen ?? world.Grade.default()
-    let sharpness = pe_math.Vec4.zero()
-    if optics is .Some(o) && o.compile(pe_math.f32_clamp(lens.fov, 5.0f32, 155.0f32), 1.0f32) is .Ok(v) { sharpness = v }
     Staged {
-        lens
-        now: Conditions {
-            exposure: env.exposure, graded, display: grade.compile().params, adapts: grade.adapts(), streaks: grade.streaks(optics), optics: sharpness
-            weather: pe_math.Vec4.new(w.wind, w.clouds, w.rain, env.water_y)
-            fog: env.fog
-            land: art.linear(t.turf).extend(if t.form == .Valley { 1.0f32 } else { 0.0f32 })
-            trail: art.linear(t.trail).extend(if t.form == .Void { 1.0f32 } else { 0.0f32 })
-            lake: art.linear(t.water_color).extend(match t.water { .Dry => 0.0f32, .River => 1.0f32, .Sea => 2.0f32 })
-        }
+        lens, now
         scenery: art.landscape_ground(t, env.water_y, false)
         terrain: move t
         models: move models
@@ -103,13 +122,15 @@ fn Casting.lacks(mut c: Casting, path: str, message: str) {
     c.issues.push(world.Issue { path: path.clone(), message: message.clone() })
 }
 
-/// What ground and weather ask for beyond a dry ground on a clear day.
-fn Casting.undrawn_places(mut c: Casting, t: world.Terrain, env: world.Environment) {
+/// What ground and weather ask for beyond a dry ground on a clear day, which nothing draws yet.
+pub fn undrawn_places(t: world.Terrain, env: world.Environment) -> Vec<world.Issue> {
     let yet = "is not drawn yet"
-    if t.water != .Dry { c.lacks("game.terrain.water", yet) }
-    if t.form == .Valley { c.lacks("game.terrain", "the mountains and rocks of the valley are not drawn yet") }
-    if env.vegetation > 0.0f32 && t.form != .Void { c.lacks("game.environment.vegetation", yet) }
-    if env.rain > 0.0f32 { c.lacks("game.environment.rain", yet) }
+    let out: Vec<world.Issue> = []
+    if t.water != .Dry { out.push(world.Issue { path: "game.terrain.water", message: yet.clone() }) }
+    if t.form == .Valley { out.push(world.Issue { path: "game.terrain", message: "the mountains and rocks of the valley are not drawn yet" }) }
+    if env.vegetation > 0.0f32 && t.form != .Void { out.push(world.Issue { path: "game.environment.vegetation", message: yet.clone() }) }
+    if env.rain > 0.0f32 { out.push(world.Issue { path: "game.environment.rain", message: yet.clone() }) }
+    out
 }
 
 /// One part of a look and those that belong to it.

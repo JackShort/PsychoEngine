@@ -1,0 +1,109 @@
+/// What a running scene knows of its actors beyond what the lists of its models take: where the world has
+/// them, which clips they play, the light that they keep away, and the joints and shapes on the card.
+///
+/// Call `tick` once after each tick of the world and `step` before each picture. The painter asks for the
+/// rest while it draws, see `scene_models.blood`.
+namespace pe_render
+
+/// Bytes of a row of shapes, and of a displacement
+priv const TABLE_ROW: u64 = 16u64
+priv const STEP_BYTES: u64 = 12u64
+
+@pod
+@repr(C, nopad)
+@derive(Copy)
+priv struct TableRow { words: [u32; 4] }
+
+pub struct LivingModels {
+    pub shown: Vec<ShownActor>
+    /// One of each of these for each model of the lists
+    pub models: Vec<ShownModel>
+    pub poses: Vec<PoseModel>
+    pub shapes: Vec<BounceModel>
+    /// The curves of all their clips
+    pub tracks: world.RigTracks
+    pub states: ActorStates
+    pub posed: PiecePoses
+    /// The rows of layered shading. They lie in front of those of the shapes, and behind both the displacements.
+    pub slabs: SlabRows
+    pub light: ActorLight
+    joints: SentRows
+    table: SentRows
+    rows: Vec<TableRow>
+}
+
+/// `deltas` are the displacements of the meshes that are always there, and there is room for so many in all,
+/// with those of the meshes that come and go. The second one is for `InstanceLists.new`.
+pub fn LivingModels.of(
+    mut k: Keeper, move cast: SceneCast, move models: Vec<ShownModel>, move poses: Vec<PoseModel>, move shapes: Vec<BounceModel>, move tracks: world.RigTracks, deltas: [art.MorphDelta], most: u64,
+) -> (LivingModels, Vec<SceneActor>) fails { KeepError, pe_gpu_abi.AbiError } {
+    let states = ActorStates.new(cast.controllers)
+    let posed = PiecePoses.new(cast, models, poses)
+    let light = ActorLight.new(cast, models)
+    let front = posed.room * TABLE_ROW
+    let table = k.buffer(.Geometry, "shapes and layered shading", std.num.max(front + std.num.max(most, deltas.len()) * STEP_BYTES, TABLE_ROW), gpu.BUF_STORAGE)?
+    if !deltas.is_empty() { k.dev.queue_write_buffer(table, front.to_u32(), std.pod.slice_to_bytes<art.MorphDelta>(deltas))? }
+    let SceneCast { actors, shown, slabs, .. } = move cast
+    let l = LivingModels {
+        shown: move shown, models: move models, poses: move poses, shapes: move shapes, tracks: move tracks, states: move states, posed: move posed, slabs: move slabs, light: move light
+        joints: SentRows.new(mut k, .Geometry, "model joints", gpu.BUF_STORAGE, 64u64 * 128u64)?, table: SentRows.over(table, front, .Geometry, gpu.BUF_STORAGE), rows: []
+    }
+    (move l, move actors)
+}
+
+pub fn LivingModels.give_back(l: LivingModels, mut k: Keeper) {
+    k.release_buffer(.Geometry, l.joints.buffer)
+    k.release_buffer(.Geometry, l.table.buffer)
+}
+
+/// Where the shaders find joints and shapes, with corners and indices that somebody else keeps.
+pub fn LivingModels.geometry(l: LivingModels, vertices: pe_gpu_abi.Buffer, indices: pe_gpu_abi.Buffer) -> ModelGeometry {
+    ModelGeometry { vertices, indices, joints: l.joints.buffer, deltas: l.table.buffer }
+}
+
+/// The world has taken a step. Call this after each, also if no picture lies between two of them.
+pub fn LivingModels.tick(mut l: LivingModels, now: world.Poses) { l.states.tick(now) }
+
+/// The next picture is the part `t` of the way from one tick to the next. `cut` is for a jump, after which
+/// nothing is kept.
+pub fn LivingModels.step(mut l: LivingModels, now: world.Poses, t: f32, seconds: f32, cut: bool) {
+    let _ = l.states.blend(t)
+    l.posed.make(l.models, l.poses, l.tracks, l.states, now, seconds, cut)
+}
+
+/// The finer mesh of a model has come in, for all but the lists. `first` is its first displacement.
+pub fn LivingModels.refine(mut l: LivingModels, mut k: Keeper, n: ModelNews) fails { pe_gpu_abi.AbiError } {
+    let m: view art.Model = l.models[n.slot].model
+    let .Some(d) = m.detail else { return }
+    for i in 0u64..m.pieces.len() { l.poses[n.slot].shapes[i].install(m.pieces[i], m, n.stream, d.ranges[i], n.vertices, n.deltas) }
+    l.shapes[n.slot].refine(m, n.stream, d.ranges)
+    l.light.touch_model(n.slot)
+    if !n.stream.deltas.is_empty() {
+        k.dev.queue_write_buffer(l.table.buffer, (l.posed.room * TABLE_ROW + n.deltas.to_u64() * STEP_BYTES).to_u32(), std.pod.slice_to_bytes<art.MorphDelta>(n.stream.deltas))?
+    }
+}
+
+/// Finds what a picture shows of the actors.
+fn LivingModels.prepare(mut l: LivingModels, mut lists: InstanceLists) { lists.prepare_posed(l.states.rows, l.poses, mut l.posed) }
+
+/// Sends the joints and shapes that `prepare` found. Returns whether the joints have another buffer now.
+fn LivingModels.send(mut l: LivingModels, mut k: Keeper) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    l.rows.clear()
+    for words in l.slabs.rows { l.rows.push(TableRow { words }) }
+    while l.rows.len() < l.posed.slab_room { l.rows.push(TableRow { words: [0u32; 4] }) }
+    for words in l.posed.shapes { l.rows.push(TableRow { words }) }
+    if !l.rows.is_empty() { let _ = l.table.send(mut k, std.pod.vec_as_bytes<TableRow>(l.rows))? }
+    if l.posed.joints.is_empty() { return false }
+    l.joints.send(mut k, std.pod.vec_as_bytes<JointRow>(l.posed.joints))?
+}
+
+/// `look_around` for these actors. Everyone has then heard who has moved.
+fn LivingModels.look_around(mut l: LivingModels, lists: InstanceLists, mut k: Keeper, mut light: Light, mut f: FrameBlock, p: Picture, fresh: bool) fails { pe_gpu_abi.AbiError } {
+    l.light.follow(lists, l.shown, l.shapes, l.poses, l.states, l.posed)
+    l.states.heard()
+    light.traced.refit(mut k.dev, light.bounced.card.rows, l.light.updates)?
+    l.light.updates.clear()
+    let others = light.traced.enter(mut f, p.traces && !p.tier.is_compact())
+    let rows = [p.lamps[i].light for i in 0u64..p.lamps.len()]
+    light.bounced.follow(mut k, mut f, light.lamps.cells, BounceAsk { focus: p.lens.target, fresh, others }, p.terrain, p.ground(), l.light.boxes, [], rows.view_of())?
+}
