@@ -55,9 +55,9 @@ Centred on the origin. Round shapes take `axis="y"` and `segments`.
 
 ## outlines
 
-- `rect(width, height, { round })`, `circle(radius)`, `ellipse(x, y)`, `ngon(sides, radius, { round })`, `star(points, outer, inner)`, `slot(length, width)`, `gear(teeth, radius, depth, { bore })`, `polygon(points, { holes })` or a list of points
-- `outline([start, [x, y], arc(through, end), curve([control, ...], end)])` closes itself. `edge("fuller", step)` as a step names its face, for `paint` and `at`.
-- Methods: `offset(by, { round })` `round(radius)` `move([x, y])` `turn(angle)` `scale(by)` `add` `cut` `intersect`
+- `rect(width, height, { round })`, `circle(radius)`, `ellipse(x, y)`, `ngon(sides, radius, { round })`, `star(points, outer, inner)`, `slot(length, width)`, `gear(teeth, radius, depth, { bore })`, `polygon(points, { holes })` or just points
+- `outline([start, [x, y], arc(through, end), curve([control, ...], end)])` closes itself. `edge("fuller", step)` as a step names its face for `paint`, `at`.
+- Methods: `offset(by, { round })` `round(radius)` `move([x, y])` `turn(angle)` `scale(by or [x, y])` `add` `cut` `intersect`
 - With axis y an outline's x, y become x, z. With z: x, y. With x: z, y.
 - Paths: points, `line(points, { round, closed })`, `spline(points, { closed })`, `helix(radius, pitch, turns, { axis })`
 

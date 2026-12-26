@@ -376,9 +376,9 @@ fn surfaces_named(solid: &Solid, query: Option<&str>, verb: &str) -> Result<Vec<
     }
     let fault = Fault::new(
         "unknown_surface",
-        format!("Cannot {verb} `{query}`, because no surface has that name. Surfaces: {}.", place::names(solid)),
+        format!("Cannot {verb} `{query}`, because no surface has that name. Surfaces: {}.", place::names_facing(solid)),
     );
-    Err(fault.fix(place::suggest(solid, query, []).map_or("Use a name from the list.".into(), |s| format!("`{s}`"))))
+    Err(fault.fix(place::towards(solid, query).or_else(|| place::suggest(solid, query, [])).map_or("Use a name from the list.".into(), |s| format!("`{s}`"))))
 }
 /// Replace the part of the name that was asked for: with `side` to `wall`,
 /// `side.2` becomes `wall.2`. This keeps several matches apart.

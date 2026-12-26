@@ -326,6 +326,9 @@ fn parameters_change_the_document() {
 /// Source, code, line, words of the message, whole fix.
 const FAULTS: &[(&str, &str, Option<u32>, &str, &str)] = &[
     ("part(\"a\", cylinder({ radios: 0.2, height: 1 }))", "unknown_option", Some(1), "radius, height, top, axis, segments", "part(\"a\", cylinder({ radius: 0.2, height: 1 }))"),
+    // An option that is given already is not what a wrong one meant.
+    ("part(\"a\", box(1, 1, 1).ring(5, { axis: \"z\", radius: 0.1 }))", "unknown_option", Some(1), "ring() has no option \"radius\"", "shape.move([0.3, 0, 0]).ring(6)"),
+    ("part(\"a\", rect(1, 1).scale([1, 0]))", "out_of_range", Some(1), "scale() by[1]", "outline.scale([1, 0.5])"),
     ("part(\"a\", cylinder({ r: 0.2, h: 1 }))", "unknown_option", Some(1), "\"r\" or \"h\"", "part(\"a\", cylinder({ radius: 0.2, height: 1 }))"),
     ("part(\"a\",\n  cylinder({\n    radius: '0.2',\n    height: 1 }))", "wrong_type", Some(3), "a number above 0, not \"0.2\"", "radius: 0.2,"),
     ("part(\"a\", cylinder({ radius: 0.2 }))", "missing_argument", Some(1), "needs height (a number above 0)", "cylinder({ radius: 0.2, height: 0.5 })"),

@@ -268,6 +268,8 @@ pub enum Op {
 /// the modeler and are not shown.
 pub const HOME: &str = "#home";
 fn one() -> f64 { 1. }
+fn even() -> Point2 { [1.; 2] }
+fn is_even(by: &Point2) -> bool { *by == even() }
 fn ones() -> Point3 { [1.; 3] }
 fn turn() -> f64 { 360. }
 fn yes() -> bool { true }
@@ -379,7 +381,7 @@ pub enum Profile {
     Offset { of: Box<Profile>, by: f64, #[serde(default)] round: bool },
     /// Round every corner sharper than 5 degrees.
     Rounded { of: Box<Profile>, radius: f64 },
-    Moved { of: Box<Profile>, #[serde(default)] by: Point2, #[serde(default)] rotate: f64, #[serde(default = "one")] scale: f64 },
+    Moved { of: Box<Profile>, #[serde(default)] by: Point2, #[serde(default)] rotate: f64, #[serde(default = "one")] scale: f64, #[serde(default = "even", skip_serializing_if = "is_even")] stretch: Point2 },
     Union { items: Vec<Profile> },
     Cut { from: Box<Profile>, tools: Vec<Profile> },
     Intersect { items: Vec<Profile> },
@@ -733,6 +735,10 @@ impl Material {
         if let Some(k) = ["iris", "gaze", "pupil"].into_iter().find(|k| self.settings.contains_key(*k) && self.family() != Family::Eye) {
             return Err(Fault::new("unknown_option", format!("Material `{}`: {k} is for the family \"eye\" only.", self.name))
                 .fix("shading: { family: \"eye\" }"));
+        }
+        if self.settings.contains_key("mortar") && self.preset.as_deref() != Some("brick") {
+            return Err(Fault::new("unknown_option", format!("Material `{}`: mortar is the colour between bricks, for the preset \"brick\" only.", self.name))
+                .fix("material(\"wall\", \"brick\", { mortar: \"#6b6258\" })"));
         }
         if self.family() == Family::Eye {
             // Its picture is drawn whole, so nothing else is painted there.

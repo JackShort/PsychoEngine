@@ -294,15 +294,16 @@ fn detailed(profile: &Profile, detail: &Detail) -> Result<Region> {
             let r = detailed(of, detail)?;
             if radius > 0. { round::region(&r, radius, detail) } else { r }
         }
-        Profile::Moved { of, by, rotate, scale } => {
+        Profile::Moved { of, by, rotate, scale, stretch } => {
             positive("scale", *scale)?;
+            stretch.iter().try_for_each(|s| positive("scale", *s))?;
             finite("by", by)?;
             finite("rotate", &[*rotate])?;
             // A curve that will grow needs finer steps now.
-            let inner = Detail { tolerance: detail.tolerance / scale, step: detail.step, finest: detail.finest.clone() };
+            let inner = Detail { tolerance: detail.tolerance / (scale * stretch[0].max(stretch[1])), step: detail.step, finest: detail.finest.clone() };
             let mut r = detailed(of, &inner)?;
             detail.finest.set(inner.finest.get());
-            let m = DMat2::from_cols(degrees(*rotate), degrees(*rotate).perp()) * *scale;
+            let m = DMat2::from_cols(degrees(*rotate), degrees(*rotate).perp()) * DMat2::from_diagonal(DVec2::from_array(*stretch) * *scale);
             for ring in r.rings_mut() {
                 for p in &mut ring.points {
                     *p = m * *p + DVec2::from_array(*by);

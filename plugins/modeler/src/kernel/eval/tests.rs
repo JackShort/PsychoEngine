@@ -354,6 +354,21 @@ fn painting_and_renaming_pick_surfaces() {
 }
 
 #[test]
+fn a_surface_with_a_misleading_name_says_where_it_faces() {
+    let wrong = |shape: &str| {
+        let doc = crate::kernel::recipe::program(&format!("const red = material(\"red\")\npart(\"a\", {shape}.paint(red, \"front\"))"), &Default::default()).unwrap().doc;
+        fault(serde_json::to_value(&doc).unwrap())
+    };
+    // The outline lies in x and y, so its underside looks to the front.
+    let e = wrong("extrude(rect(1, 1), 0.2, { axis: \"z\" })");
+    assert!(e.message.contains("`bottom` (faces front)") && e.message.contains("`top` (faces back)"), "{e}");
+    assert_eq!(e.fix, "`bottom`");
+    // What is called after its own side needs no word more.
+    let e = wrong("extrude(rect(1, 1), 0.2)");
+    assert!(e.message.contains("`bottom`") && !e.message.contains("(faces bottom)"), "{e}");
+}
+
+#[test]
 fn a_transform_scales_turns_then_moves_about_its_pivot() {
     let m = model(one(json!({"op":"transform","of":1,"moveBy":[0.,0.,1.],"rotate":[0.,90.,0.],"scale":[2.,1.,1.],"pivot":[-0.5,0.,0.]})));
     let b = m.parts[0].solid.bounds().unwrap();

@@ -197,6 +197,16 @@ fn gears_have_teeth_that_taper() {
 }
 
 #[test]
+fn an_outline_stretches_each_way_by_its_own_factor() {
+    let round = make(json!({"kind":"moved","of":{"kind":"circle","radius":1.},"stretch":[2.,0.5],"by":[3.,0.]}));
+    near(round.area(), std::f64::consts::PI, 0.01);
+    let (x, y): (Vec<f64>, Vec<f64>) = round.points().map(|p| (p.x, p.y)).unzip();
+    let most = |v: &[f64]| v.iter().copied().fold(f64::MIN, f64::max);
+    near(most(&x), 5., 1e-3);
+    near(most(&y), 0.5, 1e-3);
+}
+
+#[test]
 fn bad_outlines_explain_themselves() {
     for (v, want) in [
         (json!({"kind":"polygon","points":[[0.,0.],[1.,1.],[1.,0.],[0.,1.]]}), "outline_crosses"),
@@ -217,6 +227,7 @@ fn bad_outlines_explain_themselves() {
         (json!({"kind":"outline","start":[0.,0.],"segments":[{"to":"arc","through":[2.,0.],"end":[1.,0.]}]}), "arc_is_straight"),
         (json!({"kind":"outline","start":[0.,0.],"segments":[{"to":"curve","controls":[],"end":[1.,0.]}]}), "curve_controls"),
         (json!({"kind":"moved","of":{"kind":"circle","radius":1.},"scale":0.}), "size_not_positive"),
+        (json!({"kind":"moved","of":{"kind":"circle","radius":1.},"stretch":[1.,0.]}), "size_not_positive"),
         (json!({"kind":"union","items":[]}), "no_items"),
     ] {
         assert_eq!(code(v.clone()), want, "{v}");
