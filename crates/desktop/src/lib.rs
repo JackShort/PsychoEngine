@@ -20,6 +20,7 @@ mod input;
 mod instance;
 mod journal;
 mod levels;
+mod live_stdin;
 mod notices;
 mod opening;
 mod pacing;
@@ -74,6 +75,8 @@ const USAGE: &str = "Usage: psychoengine-player [content] [options]
                        F11 or Alt+Enter toggles.
   --audio MODE         device (default) or null.
   --audio-dump FILE    No device. Write the mix as a WAV when the player exits.
+  --live-stdin         Read JSON commands on stdin during interactive play.
+                       See docs/native-player.md.
   --script FILE        Play scripted input, captures and inspections, then exit.
   --route FILE         No window. Play a recorded route and write --report.
   --report FILE        Where --route writes its JSON report.
@@ -92,6 +95,7 @@ struct Cli {
     size: Option<[f64; 2]>,
     audio: audio::Mode,
     script: Option<PathBuf>,
+    live_stdin: bool,
     route: Option<PathBuf>,
     report: Option<PathBuf>,
     crash_test: Option<crash::Trial>,
@@ -105,7 +109,7 @@ impl Cli {
     /// must know of work the system broke off. See `render::broken_off`.
     /// Every argument is named here: a new kind of run has to say which it is.
     fn keeps_results(&self) -> bool {
-        let Self { content: _, data: _, profile: _, graphics_memory: _, output: _, window_mode: _, size: _, audio: _, report: _, crash_test: _, script, route, preview_worker, #[cfg(feature = "path-tracer")] film_worker, tool } = self;
+        let Self { content: _, data: _, profile: _, graphics_memory: _, output: _, window_mode: _, size: _, audio: _, report: _, crash_test: _, live_stdin: _, script, route, preview_worker, #[cfg(feature = "path-tracer")] film_worker, tool } = self;
         #[cfg(feature = "path-tracer")]
         if film_worker.is_some() {
             return true;
@@ -114,7 +118,7 @@ impl Cli {
     }
 }
 fn arguments(mut args: impl Iterator<Item = String>) -> Res<Option<Cli>> {
-    let mut cli = Cli { content: None, data: None, profile: None, graphics_memory: None, output: None, window_mode: None, size: None, audio: audio::Mode::Device, script: None, route: None, report: None, crash_test: None, preview_worker: None, #[cfg(feature = "path-tracer")] film_worker: None, tool: None };
+    let mut cli = Cli { content: None, data: None, profile: None, graphics_memory: None, output: None, window_mode: None, size: None, audio: audio::Mode::Device, script: None, live_stdin: false, route: None, report: None, crash_test: None, preview_worker: None, #[cfg(feature = "path-tracer")] film_worker: None, tool: None };
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -150,6 +154,7 @@ fn arguments(mut args: impl Iterator<Item = String>) -> Res<Option<Cli>> {
                 }
             }
             "--audio-dump" => cli.audio = audio::Mode::Dump(value()?.into()),
+            "--live-stdin" => cli.live_stdin = true,
             "--script" => cli.script = Some(value()?.into()),
             "--route" => cli.route = Some(value()?.into()),
             "--report" => cli.report = Some(value()?.into()),
@@ -166,6 +171,9 @@ fn arguments(mut args: impl Iterator<Item = String>) -> Res<Option<Cli>> {
             _ if cli.content.is_none() => cli.content = Some(arg.into()),
             _ => return Err(format!("Unexpected argument {arg}\n\n{USAGE}")),
         }
+    }
+    if cli.live_stdin && cli.keeps_results() {
+        return Err("--live-stdin requires interactive play and cannot run with a script, route, worker or tool".into());
     }
     Ok(Some(cli))
 }
@@ -253,6 +261,7 @@ struct Host {
     cli: Cli,
     live: Option<Live>,
     script: Option<Script>,
+    editor: Option<live_stdin::Editor>,
     origin: Instant,
     /// The latest time for the next pass of the redraw loop. Controllers are
     /// read and sound is mixed there, more often than the menu draws.
@@ -836,6 +845,11 @@ impl ApplicationHandler for Host {
                 }
                 live.shell.slept();
             }
+            if let Some(editor) = &self.editor
+                && !live.shell.runtime.loading()
+            {
+                editor.poll(&mut live.shell);
+            }
             live.place.update(&live.window, &live.shell.display);
             system::watched(live.shell.watched());
             // Nobody watches a scripted run. It counts, for tests, and leaves the display alone.
@@ -911,7 +925,8 @@ fn run() -> Res<()> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut awake = awake::Awake::default();
     awake.set(true);
-    let mut host = Host { cli, live: None, script, origin: Instant::now(), pass: Instant::now(), failure: None, awake, sleep: system::Sleep::new(), only: None, closed: false };
+    let editor = cli.live_stdin.then(live_stdin::Editor::start).transpose()?;
+    let mut host = Host { cli, live: None, script, editor, origin: Instant::now(), pass: Instant::now(), failure: None, awake, sleep: system::Sleep::new(), only: None, closed: false };
     event_loop.run_app(&mut host).map_err(|e| e.to_string())?;
     let failure = host.failure.take();
     // Close the window before main shows the reason and waits for a click.
@@ -953,6 +968,22 @@ pub fn launch(register_plugins: fn()) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_input_is_opt_in_and_keeps_real_controllers() {
+        let parse = |line: &str| arguments(line.split_whitespace().map(str::to_owned));
+        assert!(!parse("game").unwrap().unwrap().live_stdin);
+        let cli = parse("game --live-stdin --profile standard --size 1440x900 --data test --audio null").unwrap().unwrap();
+        assert!(cli.live_stdin && cli.script.is_none() && !cli.keeps_results());
+        for mode in ["--script a", "--route b", "--preview-worker c"] {
+            assert!(parse(&format!("game --live-stdin {mode}")).is_err());
+            assert!(parse(&format!("game {mode} --live-stdin")).is_err());
+        }
+        #[cfg(feature = "path-tracer")]
+        assert!(parse("game --film-worker work --live-stdin").is_err());
+        #[cfg(feature = "fluid-studio")]
+        assert!(parse(&format!("--tool {} work --live-stdin", pe_fluid_studio::order::TOOL)).is_err());
+    }
 
     #[test]
     fn a_run_whose_results_are_kept_hears_of_lost_work_and_a_game_does_not() {
