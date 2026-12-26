@@ -178,26 +178,6 @@ pub fn generate_wrapper_source(
     b.into_str_lossy()
 }
 
-/// The folder in `~/.blood/toolchains` with the Venom that this engine needs, as in
-/// `scripts/venom.pin`. `scripts/get-venom.sh` installs it.
-pub const VENOM_TOOLCHAIN: str = "venom-v7"
-
-/// The compiler and its library: `VENOM_BIN` and `BLOOD_STD_STORE` if they are set, else those of
-/// [[VENOM_TOOLCHAIN]].
-pub fn venom_toolchain() -> (str, str) needs { std.sys.Env } {
-    let set = |name: str| -> Option<str> {
-        match std.sys.Env.var(name) { .Some(v) if v.len() > 0u64 => .Some(v), _ => .None }
-    }
-    let home = "${std.sys.Env.var("HOME") ?? ""}/.blood/toolchains/$VENOM_TOOLCHAIN"
-    (set("VENOM_BIN") ?? "$home/venom", set("BLOOD_STD_STORE") ?? "$home/std-store")
-}
-
-/// The paths that the caller chose, or those of [[venom_toolchain]] where it chose none.
-priv fn chosen_toolchain(bin: str, store: str) -> (str, str) needs { std.sys.Env } {
-    let (own_bin, own_store) = venom_toolchain()
-    (if bin.len() > 0u64 { bin.clone() } else { own_bin }, if store.len() > 0u64 { store.clone() } else { own_store })
-}
-
 /// What a compile makes, worked out before anything is written.
 priv struct CompilePlan {
     entry_kind: ScriptEntryKind
@@ -300,14 +280,7 @@ priv fn CompilePlan.build(
     let rt_prefix = "pe_scr_${short_hex(plan.key, 12u64)}"
     // Beside its place first, so that nobody finds half of it.
     let part = "${plan.artifact_path}.part"
-    let cmd = if std_store.len() > 0u64 {
-        let c = std.sys.command("/usr/bin/env")
-        std.sys.arg(mut c, "BLOOD_STD_STORE=${std_store}")
-        std.sys.arg(mut c, compiler_bin)
-        c
-    } else {
-        std.sys.command(compiler_bin)
-    }
+    let cmd = compiler_command(compiler_bin, std_store)
     std.sys.arg(mut cmd, "build")
     std.sys.arg(mut cmd, "pe-user-script")
     std.sys.arg(mut cmd, "--emit")
