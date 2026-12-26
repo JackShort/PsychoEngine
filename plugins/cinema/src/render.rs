@@ -86,6 +86,15 @@ impl<'a> Crew<'a> {
         }
         self.tracer.as_mut().context("no film worker")
     }
+    /// Tell the browser how much of the film is still to come.
+    fn expect(&mut self, frames: usize) {
+        let s = &self.plan.settings;
+        let traced = self.runners.tracer.is_some();
+        let bytes: u64 = s.planes().map(|p| if p == "interface" { 4 } else if traced { 0 } else { 16 }).sum();
+        if let Some(browser) = &mut self.browser {
+            browser.left = frames as u64 * bytes * u64::from(s.width) * u64::from(s.height);
+        }
+    }
     fn profile(&self) -> Value {
         let all = || self.browser.iter().chain(&self.tracer);
         let mut out = json!({"readbackBytes":all().map(|w| w.readback_bytes).sum::<u64>(),
@@ -302,7 +311,8 @@ pub(super) fn execute_detailed(
     let mut rendered = 0;
     let mut recovered_frames = 0;
     let mut writer = writer::Writer::new(&dir, id, seq.fps, picture(&dir, plan.clone()))?;
-    for &frame in &s.frames {
+    for (index, &frame) in s.frames.iter().enumerate() {
+        crew.expect(s.frames.len() - index);
         let frame_start = Instant::now();
         progress.enter(frame);
         let mut work = progress::Frame::open(&dir, id, frame);

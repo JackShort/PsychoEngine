@@ -84,6 +84,27 @@ impl std::fmt::Display for Lost {
 }
 impl std::error::Error for Lost {}
 
+/// Two browsers side by side may take this much memory of the graphics card,
+/// each half of it. A larger game waits for the next one instead.
+const BESIDE: u64 = 4 << 30;
+
+/// Whether to open the next browser now, so that it is ready when the one at
+/// work has passed on `budget` bytes. It has passed on `done` in the time
+/// `since`, and `left` more are to come. Opening one takes about `opening`.
+fn due(budget: u64, done: u64, left: u64, since: Duration, opening: Duration) -> bool {
+    if done == 0 || done >= budget || left <= budget - done {
+        return false;
+    }
+    let until = since.as_secs_f64() * (budget - done) as f64 / done as f64;
+    until < opening.as_secs_f64() * 1.25
+}
+
+/// A browser that opens the build and goes through the take beside the one at work.
+struct Spare {
+    process: Child,
+    results: mpsc::Receiver<String>,
+}
+
 /// The program that a worker runs.
 #[derive(Clone)]
 pub(super) enum Host {
@@ -108,6 +129,15 @@ pub(super) struct Worker {
     setup: Option<(Value, Value)>,
     budget: u64,
     batch: u64,
+    /// When the browser at work was ready.
+    ready: Instant,
+    /// How long opening one took.
+    opening: Duration,
+    /// What the film may still ask for, in bytes.
+    pub left: u64,
+    spare: Option<Spare>,
+    /// Ends the browser before this one.
+    closing: Option<thread::JoinHandle<()>>,
     pub readback_bytes: u64,
     pub batches: u32,
     /// How far the path-traced frame under way is, as samples of samples.
@@ -155,21 +185,19 @@ impl Worker {
                 Host::Player(_) => u64::MAX,
             },
             batch: 0,
+            ready: Instant::now(),
+            opening: Duration::ZERO,
+            left: 0,
+            spare: None,
+            closing: None,
             readback_bytes: 0,
             batches: 1,
             traced: Default::default(),
             simulates: false,
             told: lead::Told::default(),
         };
-        worker.send(&worker.open.clone())?;
+        send(&mut worker.process, &worker.open)?;
         Ok(worker)
-    }
-    fn send(&mut self, message: &Value) -> Result<()> {
-        let stdin = self.process.stdin.as_mut().context("film worker stopped")?;
-        let line = serde_json::to_string(message)? + "\n";
-        // When it does not listen any more, the reader in `rpc` says so.
-        let _ = stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush());
-        Ok(())
     }
     fn spawn(
         root: &Path,
@@ -199,7 +227,8 @@ impl Worker {
             .spawn()
             .context(needs)?;
         let reader = BufReader::new(process.stdout.take().unwrap());
-        let (send, results) = mpsc::sync_channel(2);
+        // A browser that opens beside another may tell of many ticks before anybody listens.
+        let (send, results) = mpsc::sync_channel(1024);
         thread::spawn(move || {
             for line in reader.lines().map_while(Result::ok) {
                 if line.len() > 128 * 1024 || send.send(line).is_err() {
@@ -261,6 +290,7 @@ impl Worker {
         // A traced frame can take minutes, and other programs share the card.
         // Losing it then costs that frame and not the film.
         let mut tries = 0;
+        let began = Instant::now();
         let report = loop {
             match self.attempt(message, check) {
                 Err(e) if matches!(self.host, Host::Player(_)) && e.is::<Lost>() => {
@@ -278,38 +308,92 @@ impl Worker {
         };
         if message["op"] == "start" {
             self.setup = Some((message.clone(), report.clone()));
+            // It may have waited for the take to be replayed, which the next one need not.
+            self.opening = self.ready.elapsed().min(began.elapsed() + Duration::from_secs(10));
+            self.ready = Instant::now();
         } else if report["lead"] != true {
             // A worker that asks for its way there has drawn nothing yet.
             let size = fs::metadata(project::local(&self.work, "readback.bin")?)?.len();
             self.readback_bytes += size;
             self.batch += size;
+            self.left = self.left.saturating_sub(size);
+            self.look_ahead();
         }
         Ok(report)
+    }
+    fn closed(&mut self) {
+        if let Some(closing) = self.closing.take() {
+            let _ = closing.join();
+        }
+    }
+    /// Open the next browser when the one at work will soon be full. It holds no
+    /// pixels yet, so there is never more than one browser's worth of them.
+    fn look_ahead(&mut self) {
+        let Some((setup, about)) = &self.setup else { return };
+        let small = about["gpuBytes"].as_u64().is_some_and(|n| n <= BESIDE / 2);
+        if self.spare.is_some() || !small || !due(self.budget, self.batch, self.left, self.ready.elapsed(), self.opening) {
+            return;
+        }
+        // Without it the next one opens when it is needed.
+        self.spare = Self::spawn(&self.root, &self.build, &self.host, &self.work).ok().map(|(mut process, results)| {
+            let _ = send(&mut process, &self.open).and_then(|()| send(&mut process, setup));
+            Spare { process, results }
+        });
     }
     /// Ask once, in a fresh process when the last one is gone or full.
     fn attempt(&mut self, message: &Value, check: &mut impl FnMut() -> Result<()>) -> Result<Value> {
         check()?;
         if self.gone || self.batch >= self.budget {
-            self.stop();
-            (self.process, self.results) =
-                Self::spawn(&self.root, &self.build, &self.host, &self.work)?;
-            self.send(&self.open.clone())?;
-            self.gone = false;
-            self.batch = 0;
-            self.batches += 1;
-            if let Some((setup, expected)) = self.setup.clone() {
-                let actual = self.rpc(&setup, check)?;
-                ensure!(
-                    actual == expected,
-                    "player, replay or GPU changed between film batches"
-                );
-            }
+            self.renew(check)?;
         }
         self.rpc(message, check)
     }
+    /// Go on in a fresh process, the one that is open already if there is one.
+    fn renew(&mut self, check: &mut impl FnMut() -> Result<()>) -> Result<()> {
+        self.gone = false;
+        self.batch = 0;
+        self.batches += 1;
+        let setup = self.setup.clone();
+        let mut actual = None;
+        if let (Some(spare), Some((setup, _))) = (self.spare.take(), &setup) {
+            let mut old = std::mem::replace(&mut self.process, spare.process);
+            self.results = spare.results;
+            // Closing it takes a moment that the film need not wait for.
+            self.closed();
+            self.closing = thread::Builder::new().spawn(move || end(&mut old)).ok();
+            match self.wait(setup, check) {
+                Ok(report) => actual = Some(report),
+                // It may have ended for want of memory beside the other one.
+                Err(_) => check()?,
+            }
+        }
+        if actual.is_none() {
+            end(&mut self.process);
+            let began = Instant::now();
+            (self.process, self.results) =
+                Self::spawn(&self.root, &self.build, &self.host, &self.work)?;
+            send(&mut self.process, &self.open)?;
+            if let Some((setup, _)) = &setup {
+                actual = Some(self.rpc(setup, check)?);
+                self.opening = began.elapsed();
+            }
+        }
+        if let Some((_, expected)) = setup {
+            ensure!(
+                actual == Some(expected),
+                "player, replay or GPU changed between film batches"
+            );
+        }
+        self.ready = Instant::now();
+        Ok(())
+    }
     fn rpc(&mut self, message: &Value, check: &mut impl FnMut() -> Result<()>) -> Result<Value> {
         check()?;
-        self.send(message)?;
+        send(&mut self.process, message)?;
+        self.wait(message, check)
+    }
+    /// Wait for the answer to a message that is sent already.
+    fn wait(&mut self, message: &Value, check: &mut impl FnMut() -> Result<()>) -> Result<Value> {
         let mut last_progress = Instant::now();
         let (mut verified, mut steps) = (0, 0);
         self.traced.set([0; 2]);
@@ -408,25 +492,38 @@ impl Worker {
         );
         Ok(values)
     }
-    fn stop(&mut self) {
-        // EOF closes the worker. If a device fault left it unresponsive,
-        // bound shutdown and keep every already committed frame.
-        drop(self.process.stdin.take());
-        for _ in 0..60 {
-            if let Ok(Some(_)) = self.process.try_wait() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(25));
+}
+fn send(process: &mut Child, message: &Value) -> Result<()> {
+    let stdin = process.stdin.as_mut().context("film worker stopped")?;
+    let line = serde_json::to_string(message)? + "\n";
+    // When it does not listen any more, the reader in `wait` says so.
+    let _ = stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush());
+    Ok(())
+}
+/// EOF closes a worker. If a device fault left it unresponsive, bound
+/// shutdown and keep every already committed frame.
+fn end(process: &mut Child) {
+    drop(process.stdin.take());
+    for _ in 0..60 {
+        if let Ok(Some(_)) = process.try_wait() {
+            return;
         }
-        if self.process.try_wait().ok().flatten().is_none() {
-            let _ = self.process.kill();
-            let _ = self.process.wait();
-        }
+        thread::sleep(Duration::from_millis(25));
     }
+    let _ = process.kill();
+    let _ = process.wait();
 }
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.stop();
+        if let Some(spare) = &mut self.spare {
+            // Both hear of it before either is waited for.
+            drop(spare.process.stdin.take());
+        }
+        end(&mut self.process);
+        if let Some(spare) = &mut self.spare {
+            end(&mut spare.process);
+        }
+        self.closed();
         let _ = fs::remove_dir_all(&self.work);
     }
 }
@@ -435,6 +532,16 @@ impl Drop for Worker {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_next_browser_opens_just_in_time() {
+        let mib = |n: u64| n << 20;
+        // It passes on 100 MiB a second, and another one takes 8 seconds to open.
+        let at = |done, left| due(mib(2048), mib(done), mib(left), Duration::from_millis(done * 10), Duration::from_secs(8));
+        assert!(!at(0, 9000) && !at(1000, 9000), "far from full");
+        assert!(at(1100, 9000) && at(2000, 9000));
+        assert!(!at(1100, 948) && at(1100, 949), "the film ends in this one");
+        assert!(!at(2048, 9000), "too late");
+    }
     #[test]
     fn path_tracing_progress_only_grows() {
         let request = json!({"op":"plane","pathTrace":{"moments":1}});
