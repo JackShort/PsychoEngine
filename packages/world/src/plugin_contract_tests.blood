@@ -11,6 +11,8 @@ struct UnitsState {
     depth: f32
     /// The numbers of its bodies, not in the bytes
     bodies: Vec<BodyRef>
+    /// A table that no tick changes
+    names: Vec<str>
 }
 
 /// What a script gets of each unit
@@ -38,8 +40,25 @@ impl pe_plugin.PluginState for UnitsState {
     }
 }
 
-/// Has nothing to tell
-impl PluginServices for UnitsState {}
+/// Its left unit breaks in the first tick, and its one piece rises by a metre in each.
+impl PluginServices for UnitsState {
+    fn pieces_version(s: UnitsState, entity: str, _alpha: f32) -> Option<u64> {
+        if entity == "left" && s.moved > 0u32 { .Some(s.moved.to_u64()) } else { .None }
+    }
+
+    fn pieces(s: UnitsState, entity: str, _alpha: f32) -> Option<Vec<pe_math.Mat4>> {
+        if entity != "left" || s.moved == 0u32 { return .None }
+        let out = Vec.new<pe_math.Mat4>()
+        out.push(pe_math.Mat4.from_translation(pe_math.Vec3.new(0.0f32, (s.moved / 2u32).to_f32(), 0.0f32)))
+        .Some(move out)
+    }
+
+    fn without_tables(s: UnitsState) -> Option<UnitsState> {
+        .Some(UnitsState { moved: s.moved, push: s.push, depth: s.depth, bodies: s.bodies.clone(), names: Vec.new<str>() })
+    }
+
+    fn take_tables(mut s: UnitsState, mut from: UnitsState) { std.mem.swap(mut s.names, mut from.names) }
+}
 
 impl<O: PluginServices> WorldPlugin<UnitsState, O> for UnitsSim<O> {
     fn id(_p: UnitsSim<O>) -> str { "units" }
@@ -53,7 +72,7 @@ impl<O: PluginServices> WorldPlugin<UnitsState, O> for UnitsSim<O> {
     fn start(_p: UnitsSim<O>, _project: Project, config_json: str, _seed: u32, _terrain: Terrain) -> UnitsState fails { pe_plugin.PluginError } {
         let push = match config_json { "{\"push\":2}" => 2.0f32, "{}" => 1.0f32, _ => -1.0f32 }
         if push < 0.0f32 { fail pe_plugin.PluginError.ValidationFailed { reason: "push needs a number" } }
-        UnitsState { moved: 0u32, push, depth: 0.0f32, bodies: Vec.new<BodyRef>() }
+        UnitsState { moved: 0u32, push, depth: 0.0f32, bodies: Vec.new<BodyRef>(), names: ["left", "right"] }
     }
 
     fn pre_physics(
@@ -61,6 +80,7 @@ impl<O: PluginServices> WorldPlugin<UnitsState, O> for UnitsSim<O> {
         mut physics: Physics, mut _poses: Poses,
     ) fails { pe_plugin.PluginError } {
         if PluginServices.water(others, pe_math.Vec3.zero(), at.tick.to_f32() * at.dt) is .Some(w) { state.depth = w.height }
+        if state.names.len() != 2u64 { fail pe_plugin.PluginError.ValidationFailed { reason: "the table is gone" } }
         let rows = Vec.with_capacity<BodyRow>(state.bodies.len())
         for i in 0u64..state.bodies.len() {
             rows.push(BodyRow.velocity(state.bodies[i], [state.push, 0.0f32, 0.0f32]))
@@ -71,9 +91,9 @@ impl<O: PluginServices> WorldPlugin<UnitsState, O> for UnitsSim<O> {
 
     fn refresh(_p: UnitsSim<O>, mut state: UnitsState, _terrain: Terrain, physics: Physics, _poses: Poses) fails { pe_plugin.PluginError } {
         state.bodies.clear()
-        for id in ["left", "right"] {
-            let .Some(body) = physics.body_ref(id) else {
-                fail pe_plugin.PluginError.ValidationFailed { reason: "there is no body ${id}" }
+        for i in 0u64..state.names.len() {
+            let .Some(body) = physics.body_ref(state.names[i]) else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "there is no body ${state.names[i]}" }
             }
             state.bodies.push(body)
         }
@@ -184,6 +204,28 @@ impl PluginServices for Linked {
         }
         .None
     }
+
+    fn pieces_version(s: Linked, entity: str, alpha: f32) -> Option<u64> {
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+                0u64 => { if s.units is .Some(state) && PluginServices.pieces_version(state, entity, alpha) is .Some(found) { return .Some(found) } }
+                1u64 => { if s.tide is .Some(state) && PluginServices.pieces_version(state, entity, alpha) is .Some(found) { return .Some(found) } }
+                _ => {}
+            }
+        }
+        .None
+    }
+
+    fn pieces(s: Linked, entity: str, alpha: f32) -> Option<Vec<pe_math.Mat4>> {
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+                0u64 => { if s.units is .Some(state) { let found = PluginServices.pieces(state, entity, alpha); if found is .Some(_) { return found } } }
+                1u64 => { if s.tide is .Some(state) { let found = PluginServices.pieces(state, entity, alpha); if found is .Some(_) { return found } } }
+                _ => {}
+            }
+        }
+        .None
+    }
 }
 
 /// The water that the physics asks
@@ -212,6 +254,15 @@ impl PluginSet for Linked {
     }
 
     fn duplicate(s: Linked) -> Linked { Linked { order: s.order.clone(), units: s.units.clone(), tide: s.tide.clone() } }
+
+    fn copy_without_tables(s: Linked) -> Linked {
+        Linked { order: s.order.clone(), units: state_without_tables(s.units), tide: state_without_tables(s.tide) }
+    }
+
+    fn move_tables(mut s: Linked, mut from: Linked) {
+        hand_tables(mut s.units, mut from.units)
+        hand_tables(mut s.tide, mut from.tide)
+    }
 
     fn run(
         mut s: Linked, phase: pe_plugin.SimPhase, at: PluginTick, terrain: Terrain,

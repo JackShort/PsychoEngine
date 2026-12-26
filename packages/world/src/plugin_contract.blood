@@ -40,6 +40,20 @@ pub trait PluginServices {
     fn walkable(_s: Self, _point: pe_math.Vec3) -> Option<bool> { .None }
     fn floor(_s: Self, _from: pe_math.Vec3, _to: pe_math.Vec3) -> Option<f32> { .None }
     fn collect_lights(_s: Self, mut _out: Vec<pe_plugin.PluginLight>) {}
+    /// `.None` while the model of this entity is whole. The same number again for it means that its
+    /// pieces lie where they lay, so nobody has to ask for them. Never 0. In a tick that changes it the
+    /// plugin calls `Poses.touch`, or no picture looks.
+    fn pieces_version(_s: Self, _entity: str, _alpha: f32) -> Option<u64> { .None }
+    /// Where the pieces of a broken model are: one matrix for each of its joints, in the space of the
+    /// model. One of zeros shows nothing.
+    fn pieces(_s: Self, _entity: str, _alpha: f32) -> Option<Vec<pe_math.Mat4>> { .None }
+
+    /// **Tables.** Some of a state never changes in a game, such as the pieces of its models, and is not
+    /// in its bytes. If that is much, the state keeps it in one field and answers here with a copy that
+    /// lacks it. Otherwise all of it is copied in every tick.
+    fn without_tables(_s: Self) -> Option<Self> { .None }
+    /// Swaps the tables with those of `from`, another copy of the same state. One of the two has none.
+    fn take_tables(mut _s: Self, mut _from: Self) {}
 }
 
 /// A plugin with the state `S`. `O` is all that it sees of the others, their services.
@@ -133,6 +147,13 @@ pub trait PluginSet {
 
     /// A copy that shares nothing with this one
     fn duplicate(s: Self) -> Self
+
+    /// A copy for one tick, or for going back, without the tables that its plugins name. None of its
+    /// hooks may run before it has got them from the set that it was made of.
+    fn copy_without_tables(s: Self) -> Self { Self.duplicate(s) }
+
+    /// `take_tables` of every plugin
+    fn move_tables(mut _s: Self, mut _from: Self) {}
 
     /// Runs one hook of every active plugin, in their order. Stops at the first that fails.
     fn run(
@@ -243,6 +264,25 @@ pub fn start_plugin<S, O, W: WorldPlugin<S, O>>(
             .None
         }
     }
+}
+
+/// The state of one plugin for `copy_without_tables`
+pub fn state_without_tables<S: PluginServices + std.Clone>(state: Option<S>) -> Option<S> {
+    let .Some(own) = state else { return .None }
+    let light = PluginServices.without_tables(own)
+    if light is .Some(_) { light } else { .Some(own.clone()) }
+}
+
+/// The tables of one plugin for `move_tables`
+pub fn hand_tables<S: PluginServices>(mut to: Option<S>, mut from: Option<S>) {
+    let .Some(taken) = std.mem.replace(mut to, Option<S>.None) else { return }
+    let own = move taken
+    if std.mem.replace(mut from, Option<S>.None) is .Some(given) {
+        let other = move given
+        PluginServices.take_tables(mut own, mut other)
+        from = .Some(move other)
+    }
+    to = .Some(move own)
 }
 
 /// One hook of one plugin. Its state is taken out of the set while it runs, so `others` does not

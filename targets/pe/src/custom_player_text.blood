@@ -94,6 +94,8 @@ fn linked_set(linked: [str]) -> str {
     let fields = ""
     let nothing = ""
     let copies = ""
+    let light_copies = ""
+    let tables = ""
     let enter = ""
     let start = ""
     let run = ""
@@ -109,11 +111,15 @@ fn linked_set(linked: [str]) -> str {
     let walkable = ""
     let floor = ""
     let lights = ""
+    let pieces_version = ""
+    let pieces = ""
     for i in 0u64..linked.len() {
         let of = |text: str| -> str { text.replace("@I", "${i}").replace("@N", namespace_of(linked[i])) }
         fields.push(of("    p@I: Option<@N.SimState>\n"))
         nothing.push(of(", p@I: .None"))
         copies.push(of(", p@I: s.p@I.clone()"))
+        light_copies.push(of(", p@I: world.state_without_tables(s.p@I)"))
+        tables.push(of("        world.hand_tables(mut s.p@I, mut from.p@I)\n"))
         enter.push(of("        roll.enter<@N.SimState, Linked, @N.Sim<Linked>>(@N.Sim {}, project, mut issues)\n"))
         start.push(of("                @Iu64 => { s.p@I = world.start_plugin<@N.SimState, Linked, @N.Sim<Linked>>(@N.Sim {}, project, seed, terrain, mut issues) }\n"))
         run.push(of(RUN_ARM))
@@ -129,6 +135,8 @@ fn linked_set(linked: [str]) -> str {
         walkable.push(of(first_of("walkable(state, point)")))
         floor.push(of(first_of("floor(state, from, to)")))
         lights.push(of("                @Iu64 => { if s.p@I is .Some(state) { world.PluginServices.collect_lights(state, mut out) } }\n"))
+        pieces_version.push(of(first_of("pieces_version(state, entity, alpha)")))
+        pieces.push(of(PIECES_ARM))
     }
     let sims = ""
     for i in 0u64..linked.len() {
@@ -137,16 +145,27 @@ fn linked_set(linked: [str]) -> str {
     }
     SET_TEXT.replace("@NAMESPACE", namespace_of(PLAYER_PACKAGE))
         .replace("@FIELDS", fields).replace("@NOTHING", nothing).replace("@COPIES", copies)
+        .replace("@LIGHT_COPIES", light_copies).replace("@TABLES", tables)
         .replace("@ENTER", enter).replace("@START", start).replace("@RUN", run).replace("@REFRESH", refresh).replace("@STATES", states)
         .replace("@ASK", ask).replace("@ROWS", rows).replace("@TELL", tell).replace("@SIMS", sims)
         .replace("@HAS_WATER", water_there).replace("@WATER", water).replace("@AIR", air)
         .replace("@JOINT", joint).replace("@WALKABLE", walkable).replace("@FLOOR", floor).replace("@LIGHTS", lights)
+        .replace("@PIECES_VERSION", pieces_version).replace("@PIECES", pieces)
 }
 
 /// The arm of a service for which the first plugin that knows something answers
 priv fn first_of(call: str) -> str {
     "                @Iu64 => { if s.p@I is .Some(state) && world.PluginServices.${call} is .Some(found) { return .Some(found) } }\n"
 }
+
+/// The same for the pieces, which are handed on and not copied
+priv const PIECES_ARM: str = r#"                @Iu64 => {
+                    if s.p@I is .Some(state) {
+                        let found = world.PluginServices.pieces(state, entity, alpha)
+                        if found is .Some(_) { return found }
+                    }
+                }
+"#
 
 priv const RUN_ARM: str = r#"                @Iu64 => {
                     if std.mem.replace(mut s.p@I, Option<@N.SimState>.None) is .Some(taken) {
@@ -239,6 +258,24 @@ impl world.PluginServices for Linked {
             }
         }
     }
+
+    fn pieces_version(s: Linked, entity: str, alpha: f32) -> Option<u64> {
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+@PIECES_VERSION                _ => {}
+            }
+        }
+        .None
+    }
+
+    fn pieces(s: Linked, entity: str, alpha: f32) -> Option<Vec<pe_math.Mat4>> {
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+@PIECES                _ => {}
+            }
+        }
+        .None
+    }
 }
 
 /// The water that the physics asks
@@ -263,6 +300,11 @@ impl world.PluginSet for Linked {
     }
 
     fn duplicate(s: Linked) -> Linked { Linked { order: s.order.clone()@COPIES } }
+
+    fn copy_without_tables(s: Linked) -> Linked { Linked { order: s.order.clone()@LIGHT_COPIES } }
+
+    fn move_tables(mut s: Linked, mut from: Linked) {
+@TABLES    }
 
     fn run(
         mut s: Linked, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
