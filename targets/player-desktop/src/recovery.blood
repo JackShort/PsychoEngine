@@ -1,0 +1,114 @@
+/// What an error left behind, and which run Continue means at the next start. It lies in a slot of its
+/// own, `recovery`, and is offered until a game was played and closed in order.
+namespace pe_player_desktop
+
+/// An error so soon after going on from a recovery would come again.
+const RECOVERY_TICKS: u64 = 3600u64
+
+pub struct Recovery {
+    pub item: SavedGame
+    /// It goes on from the player's last save, or there is none. Then Continue means this one.
+    pub continues: bool
+}
+
+/// What was noted of the recovery before the player took it up.
+pub struct RecoveryNotes {
+    taken: Option<str>
+    seen: Option<str>
+}
+
+/// Keeps what an error left behind. `resumed` is the tick at which the run took up a recovery.
+pub fn Saves.keep_recovery(mut s: Saves, move played: PlayedSave, resumed: Option<u64>) -> Result<KeptSave, str> needs { std.sys.Fs } {
+    let tick = played.tick
+    let kept = s.commit("recovery", move played)?
+    if resumed is .Some(from) && tick < from + RECOVERY_TICKS { s.recovery_seen() }
+    .Ok(move kept)
+}
+
+/// What an error left behind, unless a game was played and closed in order since.
+pub fn Saves.recovery(mut s: Saves) -> Option<Recovery> needs { std.sys.Fs } {
+    let .Some(item) = s.open("recovery") else { return .None }
+    if s.marks().contains(mark_of(s.simulation, "recovery", item)) { return .None }
+    if s.folder.get(s.recovery_key("seen")) == .Some(number_of(item)) { return .None }
+    let continues = match s.open("local") {
+        .Some(local) => goes_on(local.played.record, item.played.record)
+        .None => true
+    }
+    .Some(Recovery { item: move item, continues })
+}
+
+/// The player goes on from it. If the game ends twice without a word on the way there, it is offered
+/// no longer.
+pub fn Saves.recovery_taken(mut s: Saves) -> Option<RecoveryNotes> needs { std.sys.Fs } {
+    let .Some(item) = s.open("recovery") else { return .None }
+    let number = number_of(item)
+    let before = RecoveryNotes { taken: s.folder.get(s.recovery_key("taken")), seen: s.folder.get(s.recovery_key("seen")) }
+    if before.taken == .Some(number.clone()) { s.recovery_seen() }
+    else { let _ = s.folder.set(s.recovery_key("taken"), number) }
+    .Some(move before)
+}
+
+/// The player turned back on the way there. That was no try.
+pub fn Saves.recovery_left(s: Saves, before: RecoveryNotes) needs { std.sys.Fs } {
+    s.put_note("taken", before.taken)
+    s.put_note("seen", before.seen)
+}
+
+/// The game ends in order. `returned` says that it did so on the way to what an error left behind,
+/// which the player has not seen then.
+pub fn Saves.closed(mut s: Saves, played: bool, returned: bool) needs { std.sys.Fs } {
+    if played && !returned { s.recovery_seen() }
+}
+
+/// Offers it no longer. It stays in its slot.
+pub fn Saves.recovery_seen(mut s: Saves) needs { std.sys.Fs } {
+    if s.open("recovery") is .Some(item) { let _ = s.folder.set(s.recovery_key("seen"), number_of(item)) }
+}
+
+/// Whether the player's own save has all of this run.
+pub fn Saves.covers(mut s: Saves, record: str) -> bool needs { std.sys.Fs } {
+    match s.open("local") { .Some(local) => goes_on(record, local.played.record), .None => false }
+}
+
+priv fn Saves.put_note(s: Saves, note: str, was: Option<str>) needs { std.sys.Fs } {
+    match was {
+        .Some(text) => { let _ = s.folder.set(s.recovery_key(note), text) }
+        .None => s.folder.remove(s.recovery_key(note))
+    }
+}
+
+priv fn Saves.recovery_key(s: Saves, note: str) -> str { "${s.prefix(s.simulation)}recovery-${note}" }
+
+priv fn number_of(item: SavedGame) -> str {
+    match item.place { .Some(p) => "${p.generation}", .None => "null" }
+}
+
+/// Whether the later recording is the earlier one, or that one played further.
+fn goes_on(earlier: str, later: str) -> bool { runs_on(earlier, later) catch { _ => false } }
+
+/// Compares the members as they are written. Every player writes them in one way.
+priv fn runs_on(earlier: str, later: str) -> bool fails { std.json.Bad } {
+    let first: [u8] = earlier
+    let second: [u8] = later
+    let a = std.json.Cursor.new(first)
+    let b = std.json.Cursor.new(second)
+    let same = ["epochs", "version", "simulation", "seed", "seat"]
+    for i in 0u64..same.len() {
+        if raw_member(a, same[i])? != raw_member(b, same[i])? { return false }
+    }
+    let at = a.field("ticks")?.as_u64()?
+    if b.field("ticks")?.as_u64()? < at { return false }
+    let played = a.field("inputs")?
+    let more = b.field("inputs")?
+    while played.next_elem()? is .Some(before) {
+        let .Some(input) = more.next_elem()? else { return false }
+        if !std.bytes.eq(before.raw()?, input.raw()?) { return false }
+    }
+    // What came after belongs after the end of the earlier one.
+    while more.next_elem()? is .Some(input) { if input.field("tick")?.as_u64()? < at { return false } }
+    true
+}
+
+priv fn raw_member(object: std.json.Cursor, name: str) -> str fails { std.json.Bad } {
+    match object.opt_field(name)? { .Some(value) => std.text.from_utf8_lossy(value.raw()?), .None => "" }
+}
