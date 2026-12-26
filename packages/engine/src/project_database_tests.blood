@@ -36,7 +36,7 @@ fn add_entity(mut db: SqliteProjectStore, name: str) -> Result<Revision, EngineF
     let (sess, _) = db.store.open_session("alice", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all())?
     let head = db.store.branch_head("main")?
     let next = db.store.read_revision(head)?
-    next.scene.entities.push(EntityDoc.new(name, name))
+    patched(mut next, "[{\"op\":\"create\",\"id\":\"${name}\"}]")?
     db.commit_tree(sess, head, .None, next, "add ${name}")
 }
 
@@ -138,11 +138,11 @@ fn takes_changed_files() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.s
     .Ok(())
 }
 
-test "a changed file that this version does not read is named too" {
-    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { passed(names_an_unread_file()) }
+test "a changed file that this version cannot run is kept too" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { passed(keeps_an_old_script()) }
 }
 
-fn names_an_unread_file() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+fn keeps_an_old_script() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let root = new_project("unread")
     let db = opened(root)?
     let first = db.store.branch_head("main")?
@@ -151,7 +151,9 @@ fn names_an_unread_file() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.
     let next = opened(root)?
     assert next.notices.len() == 1u64
     assert next.notices[0u64].paths[0u64] == "scripts/old.psy"
-    assert next.store.branch_head("main") == .Ok(first)
+    let head = next.store.branch_head("main")?
+    assert head != first
+    assert next.store.read_revision(head)?.record("scripts/old.psy") == .Some("return 1")
     next.close()
     .Ok(())
 }

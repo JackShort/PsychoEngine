@@ -1,60 +1,6 @@
-/// Reusable Kits (`kit.rs`), multi-game WebGPU `CollectionManifest` (`collection.rs`),
+/// Multi-game WebGPU `CollectionManifest` (`collection.rs`),
 /// sealed `CookShelf` cache (`shelf.rs`), and private content-addressed `AssetLibrary` (`library.rs`).
 namespace engine
-
-// ---------------------------------------------------------------------------
-// Kits (`kit.rs`)
-// ---------------------------------------------------------------------------
-
-pub fn apply_kit(mut p: Project, kit_id: str, kit_json: str) -> Result<str, EngineFault> {
-    let _ = check_id(kit_id)?
-    let kv = parse_json_obj(kit_json)?
-    let canon = pe_codec.canonicalize_json(kit_json) catch { std.json.Bad { .. } => kit_json.clone() }
-    let _ = p.kits.insert(kit_id.clone(), canon.clone())
-
-    // Register requirement if not present
-    let has_req = false
-    for i in 0u64..p.game.requirements.len() {
-        if p.game.requirements[i] == kit_id { has_req = true; break }
-    }
-    if !has_req { p.game.requirements.push(kit_id.clone()) }
-
-    // Install any pure-Venom scripts contributed by the kit (`sdk.scripts`)
-    let scripts_added: u64 = 0u64
-    if kv.get_view("scripts") is .Some(.Object { keys, values }) {
-        for i in 0u64..keys.len() {
-            if values[i] is .Str { value } {
-                if pe_script.validate_confinement(value) is .Err(ce) {
-                    return .Err(EngineFault.new("confinement_denied", "kit script '${keys[i]}': ${ce.reason}"))
-                }
-                let _ = p.scripts.insert(keys[i].clone(), value.clone())
-                scripts_added += 1u64
-            }
-        }
-    }
-    // Install prefabs contributed by the kit
-    let prefabs_added: u64 = 0u64
-    if kv.get_view("prefabs") is .Some(.Object { keys, values }) {
-        for i in 0u64..keys.len() {
-            let enc = std.json.encode<std.json.Value>(values[i])
-            let _ = p.scene.prefabs.insert(keys[i].clone(), pe_codec.canonicalize_json(enc) catch { std.json.Bad { .. } => enc })
-            prefabs_added += 1u64
-        }
-    }
-    .Ok("{\"kit\":\"${kit_id}\",\"digest\":\"${pe_codec.digest_str(canon)}\",\"scriptsAdded\":${scripts_added},\"prefabsAdded\":${prefabs_added}}")
-}
-
-pub fn remove_kit(mut p: Project, kit_id: str) -> Result<str, EngineFault> {
-    if p.kits.remove(kit_id) is .None {
-        return .Err(EngineFault.new("not_found", "unknown kit '${kit_id}'"))
-    }
-    let kept = Vec.with_capacity<str>(p.game.requirements.len())
-    for i in 0u64..p.game.requirements.len() {
-        if p.game.requirements[i] != kit_id { kept.push(p.game.requirements[i].clone()) }
-    }
-    p.game.requirements = move kept
-    .Ok("{\"removed\":\"${kit_id}\"}")
-}
 
 // ---------------------------------------------------------------------------
 // Sealed Cook Shelf (`shelf.rs`)
@@ -297,6 +243,6 @@ pub fn AssetLibrary.use_item(
     }
     let cloned = item.asset.clone_asset()
     cloned.id = new_asset_id.clone()
-    let _ = target_project.assets.insert(new_asset_id.clone(), cloned.clone_asset())
+    target_project.put_record("assets/${new_asset_id}.asset.json", .Some(cloned.to_json()))?
     .Ok(move cloned)
 }
