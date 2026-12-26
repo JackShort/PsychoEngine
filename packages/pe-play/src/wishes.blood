@@ -1,0 +1,551 @@
+/// What a script can ask for. Every call adds a row to a list, and the engine checks the whole list
+/// after all scripts of the tick have run. If one row is wrong, nothing of the tick counts.
+namespace pe
+
+pub const FIELD_TRANSLATION: u32 = 0u32
+pub const FIELD_ROTATION: u32 = 1u32
+pub const FIELD_SCALE: u32 = 2u32
+pub const FIELD_SNAP: u32 = 3u32
+pub const FIELD_FLIGHT: u32 = 4u32
+pub const FIELD_CLIP: u32 = 5u32
+pub const FIELD_SECONDS: u32 = 6u32
+pub const FIELD_ANIMATION: u32 = 7u32
+pub const FIELD_VISIBLE: u32 = 8u32
+pub const FIELD_OPACITY: u32 = 9u32
+pub const FIELD_SORT_OFFSET: u32 = 10u32
+pub const FIELD_TINT: u32 = 11u32
+pub const FIELD_EMISSION: u32 = 12u32
+pub const FIELD_ROUGHNESS: u32 = 13u32
+pub const FIELD_METALLIC: u32 = 14u32
+pub const FIELD_WETNESS: u32 = 15u32
+pub const FIELD_WETNESS_DIRECT: u32 = 16u32
+pub const FIELD_LAYER_BLEND: u32 = 17u32
+pub const FIELD_LAYER_BLEND_OFFSET: u32 = 18u32
+pub const FIELD_MATERIALS: u32 = 19u32
+pub const FIELD_LIGHT: u32 = 20u32
+pub const FIELD_EMITTER: u32 = 21u32
+pub const FIELD_ENABLED: u32 = 22u32
+pub const FIELD_VELOCITY: u32 = 23u32
+pub const FIELD_ANGULAR_VELOCITY: u32 = 24u32
+pub const FIELD_IMPULSE: u32 = 25u32
+pub const FIELD_FORCE: u32 = 26u32
+pub const FIELD_TORQUE: u32 = 27u32
+pub const FIELD_ACTIONS: u32 = 28u32
+pub const FIELD_NAVIGATE: u32 = 29u32
+pub const FIELD_MASS: u32 = 30u32
+pub const FIELD_INERTIA: u32 = 31u32
+pub const FIELD_INERTIA_ORIENTATION: u32 = 32u32
+pub const FIELD_CENTER_OF_MASS: u32 = 33u32
+pub const FIELD_MASS_PROPERTIES: u32 = 34u32
+pub const FIELD_SECTION_MASK: u32 = 35u32
+pub const FIELD_FRAME: u32 = 36u32
+pub const FIELD_COUNT: u32 = 37u32
+
+/// The name of a field, as the project's files write it.
+pub fn field_name(field: u32) -> str {
+    let names: [str; 37] = ["translation", "rotation", "scale", "snap", "flight", "clip", "seconds", "animation", "visible", "opacity"
+        , "sortOffset", "tint", "emission", "roughness", "metallic", "wetness", "wetnessDirect", "layerBlend", "layerBlendOffset"
+        , "materials", "light", "emitter", "enabled", "velocity", "angularVelocity", "impulse", "force", "torque", "actions", "navigate"
+        , "mass", "inertia", "inertiaOrientation", "centerOfMass", "massProperties", "sectionMask", "frame"]
+    if field < FIELD_COUNT { names[field.to_u64()].clone() } else { "" }
+}
+pub fn field_of(name: str) -> Option<u32> {
+    for i in 0u32..FIELD_COUNT { if field_name(i) == name { break .Some(i) } } else { .None }
+}
+
+/// A value that stands for nothing, for a message or a timer that carries none.
+pub fn nothing() -> Option<bool> { .None }
+/// No options.
+@derive(std.Json)
+pub struct Plain {}
+
+// --- The list
+
+fn Frame.keep(mut f: Frame, b: [u8]) -> Span {
+    let from = f.data.len().to_u32()
+    f.data.push_bytes(b)
+    Span { from, to: f.data.len().to_u32() }
+}
+
+priv fn row_of(op: u32, owner: u32, call: u32) -> CommandRow {
+    CommandRow {
+        op, field: NONE, owner, call, target: Id.none(), number: 0u32, flags: 0u32
+        at: [0.0f32, 0.0f32, 0.0f32, 0.0f32], key: Span.empty(), data: Span.empty()
+    }
+}
+
+/// A new command of the speaker, or nothing if it has given too many.
+fn Frame.wish(mut f: Frame, site: std.Site, op: u32) -> Option<CommandRow> {
+    let own = f.at.to_u64()
+    if f.counts[own] >= MAX_COMMANDS {
+        f.note(site, "intent budget")
+        return .None
+    }
+    f.counts[own] += 1u32
+    f.calls += 1u32
+    .Some(row_of(op, f.at, f.calls))
+}
+
+/// A command with a name and a value as JSON.
+fn Frame.wish_with(mut f: Frame, site: std.Site, op: u32, key: str, data: str) {
+    let .Some(row) = f.wish(site, op) else { return }
+    row.key = f.keep(key)
+    row.data = f.keep(data)
+    f.rows.push(row)
+}
+
+priv fn Frame.wish_for(mut f: Frame, site: std.Site, op: u32, id: Id, key: str, data: str) {
+    if id.index == NONE { return }
+    let .Some(row) = f.wish(site, op) else { return }
+    row.target = id
+    row.key = f.keep(key)
+    row.data = f.keep(data)
+    f.rows.push(row)
+}
+
+/// The fields of an object with more behind them. What stands last counts.
+priv fn joined(first: str, last: str) -> str {
+    let a: [u8] = first
+    let b: [u8] = last
+    if a.len() < 3u64 { return last.clone() }
+    if b.len() < 3u64 { return first.clone() }
+    "${std.text.from_utf8_lossy(a[0u64..a.len() - 1u64])},${std.text.from_utf8_lossy(b[1u64..b.len()])}"
+}
+
+// --- One actor
+
+/// Set a field of an actor. In the step of the world script this is part of its answer, where the last
+/// value counts. Elsewhere it is a command, and commands to the same actor that follow each other are one.
+@inline
+priv fn Frame.set(mut f: Frame, site: std.Site, id: Id, field: u32, at: [f32; 4], number: u32, flags: u32) {
+    if id.index == NONE { return }
+    if f.answering && f.stands(id) {
+        f.rows.push(CommandRow {
+            op: OP_SET, field, owner: f.at, call: 0u32, target: id, number, flags: flags | ROW_DIRECT, at, key: Span.empty(), data: Span.empty()
+        })
+        return
+    }
+    f.set_later(site, id, field, at, number, flags)
+}
+
+priv fn Frame.set_later(mut f: Frame, site: std.Site, id: Id, field: u32, at: [f32; 4], number: u32, flags: u32) {
+    let .Some(row) = f.same_command(site, id, field) else { return }
+    row.at = at
+    row.number = number
+    row.flags = flags
+    f.rows.push(row)
+}
+
+/// A row that goes on with the command before it, or one of a new command.
+priv fn Frame.same_command(mut f: Frame, site: std.Site, id: Id, field: u32) -> Option<CommandRow> {
+    let n = f.rows.len()
+    let same = if n == 0u64 { false } else {
+        let last = f.rows[n - 1u64]
+        last.owner == f.at && last.target == id && (last.op == OP_CHANGE || last.op == OP_SPAWN) && !f.has_field(last.call, field)
+    }
+    if same {
+        let row = row_of(OP_CHANGE, f.at, f.rows[n - 1u64].call)
+        row.target = id
+        row.field = field
+        return .Some(row)
+    }
+    let .Some(row) = f.wish(site, OP_CHANGE) else { return .None }
+    row.target = id
+    row.field = field
+    .Some(row)
+}
+
+/// Whether the last command sets that field, or fields that nobody can tell from here.
+priv fn Frame.has_field(f: Frame, call: u32, field: u32) -> bool {
+    let i = f.rows.len()
+    while i > 0u64 {
+        i -= 1u64
+        let r = f.rows[i]
+        if r.call != call { return false }
+        if r.field == field || (r.flags & ROW_JSON != 0u32 && r.field == NONE) { return true }
+    }
+    false
+}
+
+@inline
+priv fn three(v: [f32; 3]) -> [f32; 4] { [v[0], v[1], v[2], 0.0f32] }
+@inline
+priv fn one(v: f32) -> [f32; 4] { [v, 0.0f32, 0.0f32, 0.0f32] }
+@inline
+priv fn yes(v: bool) -> [f32; 4] { [if v { 1.0f32 } else { 0.0f32 }, 0.0f32, 0.0f32, 0.0f32] }
+priv const ZERO: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+@inline
+pub fn Frame.set_translation<W: Who>(mut f: Frame, who: W, v: [f32; 3], @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_TRANSLATION, three(v), 0u32, 0u32) }
+@inline
+pub fn Frame.set_rotation<W: Who>(mut f: Frame, who: W, v: [f32; 4], @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_ROTATION, v, 0u32, 0u32) }
+pub fn Frame.set_scale<W: Who>(mut f: Frame, who: W, v: [f32; 3], @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_SCALE, three(v), 0u32, 0u32) }
+/// Where it is, how it is turned and how large it is.
+pub fn Frame.set_pose<W: Who>(mut f: Frame, who: W, v: Pose, @caller site: std.Site) {
+    let id = f.need(site, who)
+    f.set(site, id, FIELD_TRANSLATION, three(v.translation), 0u32, 0u32)
+    f.set(site, id, FIELD_ROTATION, v.rotation, 0u32, 0u32)
+    f.set(site, id, FIELD_SCALE, three(v.scale), 0u32, 0u32)
+}
+/// It jumps to its new place, so no picture shows it on the way.
+pub fn Frame.set_snap<W: Who>(mut f: Frame, who: W, v: bool, @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_SNAP, yes(v), 0u32, 0u32) }
+pub fn Frame.set_visible<W: Who>(mut f: Frame, who: W, v: bool, @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_VISIBLE, yes(v), 0u32, 0u32) }
+pub fn Frame.set_opacity<W: Who>(mut f: Frame, who: W, v: f32, @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_OPACITY, one(v), 0u32, 0u32) }
+pub fn Frame.set_sort_offset<W: Who>(mut f: Frame, who: W, v: f32, @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_SORT_OFFSET, one(v), 0u32, 0u32) }
+pub fn Frame.set_tint<W: Who>(mut f: Frame, who: W, v: [f32; 3], @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_TINT, three(v), 0u32, 0u32) }
+pub fn Frame.set_emission<W: Who>(mut f: Frame, who: W, v: f32, @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_EMISSION, one(v), 0u32, 0u32) }
+/// Nothing means what the material says. This holds for the next five as well.
+pub fn Frame.set_roughness<W: Who>(mut f: Frame, who: W, v: Option<f32>, @caller site: std.Site) { let id = f.need(site, who); f.set_maybe(site, id, FIELD_ROUGHNESS, v) }
+pub fn Frame.set_metallic<W: Who>(mut f: Frame, who: W, v: Option<f32>, @caller site: std.Site) { let id = f.need(site, who); f.set_maybe(site, id, FIELD_METALLIC, v) }
+pub fn Frame.set_wetness<W: Who>(mut f: Frame, who: W, v: Option<f32>, @caller site: std.Site) { let id = f.need(site, who); f.set_maybe(site, id, FIELD_WETNESS, v) }
+pub fn Frame.set_layer_blend<W: Who>(mut f: Frame, who: W, v: Option<f32>, @caller site: std.Site) { let id = f.need(site, who); f.set_maybe(site, id, FIELD_LAYER_BLEND, v) }
+pub fn Frame.set_layer_blend_offset<W: Who>(mut f: Frame, who: W, v: Option<f32>, @caller site: std.Site) { let id = f.need(site, who); f.set_maybe(site, id, FIELD_LAYER_BLEND_OFFSET, v) }
+pub fn Frame.set_wetness_direct<W: Who>(mut f: Frame, who: W, v: Option<bool>, @caller site: std.Site) {
+    let id = f.need(site, who)
+    f.set_maybe(site, id, FIELD_WETNESS_DIRECT, if v is .Some(b) { .Some(if b { 1.0f32 } else { 0.0f32 }) } else { .None })
+}
+priv fn Frame.set_maybe(mut f: Frame, site: std.Site, id: Id, field: u32, v: Option<f32>) {
+    if v is .Some(x) { f.set(site, id, field, one(x), 0u32, 0u32) } else { f.set(site, id, field, ZERO, 0u32, ROW_NULL) }
+}
+/// Which sections of its model can be seen, one bit for each.
+pub fn Frame.set_section_mask<W: Who>(mut f: Frame, who: W, v: u32, @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_SECTION_MASK, ZERO, v, 0u32) }
+pub fn Frame.set_clip<W: Who>(mut f: Frame, who: W, clip: str, @caller site: std.Site) { let id = f.need(site, who); f.set_text(site, id, FIELD_CLIP, "\"${clip}\"") }
+pub fn Frame.set_seconds<W: Who>(mut f: Frame, who: W, v: f32, @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_SECONDS, one(v), 0u32, 0u32) }
+/// Whether its body takes part in the physics.
+pub fn Frame.set_enabled<W: Who>(mut f: Frame, who: W, v: bool, @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_ENABLED, yes(v), 0u32, 0u32) }
+pub fn Frame.set_velocity<W: Who>(mut f: Frame, who: W, v: [f32; 3], @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_VELOCITY, three(v), 0u32, 0u32) }
+pub fn Frame.set_angular_velocity<W: Who>(mut f: Frame, who: W, v: [f32; 3], @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_ANGULAR_VELOCITY, three(v), 0u32, 0u32) }
+pub fn Frame.impulse<W: Who>(mut f: Frame, who: W, v: [f32; 3], @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_IMPULSE, three(v), 0u32, 0u32) }
+pub fn Frame.force<W: Who>(mut f: Frame, who: W, v: [f32; 3], @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_FORCE, three(v), 0u32, 0u32) }
+pub fn Frame.torque<W: Who>(mut f: Frame, who: W, v: [f32; 3], @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_TORQUE, three(v), 0u32, 0u32) }
+pub fn Frame.set_mass<W: Who>(mut f: Frame, who: W, v: f32, @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_MASS, one(v), 0u32, 0u32) }
+
+/// Set one field from JSON, for those with a shape of their own: `animation`, `materials`, `light`,
+/// `emitter`, `navigate`, `flight`, `actions`, `frame`, `inertia` and `massProperties`.
+pub fn Frame.set_field<W: Who, T: std.Json>(mut f: Frame, who: W, field: str, value: T, @caller site: std.Site) {
+    let id = f.need(site, who)
+    if field_of(field) is .Some(k) { f.set_text(site, id, k, std.json.encode(value)) } else { f.note(site, "unknown property ${field}") }
+}
+priv fn Frame.set_text(mut f: Frame, site: std.Site, id: Id, field: u32, json: str) {
+    if id.index == NONE { return }
+    let data = f.keep(json)
+    if f.answering && f.stands(id) {
+        let row = row_of(OP_SET, f.at, 0u32)
+        row.target = id
+        row.field = field
+        row.flags = ROW_DIRECT | ROW_JSON
+        row.data = data
+        f.rows.push(row)
+        return
+    }
+    let .Some(row) = f.same_command(site, id, field) else { return }
+    row.flags = ROW_JSON
+    row.data = data
+    f.rows.push(row)
+}
+
+/// Set several fields with one command. In the world script too, nobody else may set them in this tick.
+pub fn Frame.change<W: Who, T: std.Json>(mut f: Frame, who: W, fields: T, @caller site: std.Site) {
+    let id = f.need(site, who)
+    if id.index == NONE { return }
+    let .Some(row) = f.wish(site, OP_CHANGE) else { return }
+    row.target = id
+    row.flags = ROW_JSON
+    row.data = f.keep(std.json.encode(fields))
+    f.rows.push(row)
+}
+
+/// Change fields of a component. Fields that a declared component has and the value leaves out stay.
+pub fn Frame.write<W: Who, T: std.Json>(mut f: Frame, who: W, component: str, value: T, @caller site: std.Site) {
+    let id = f.need(site, who)
+    f.wish_for(site, OP_WRITE, id, component, std.json.encode(value))
+}
+/// Give an actor a declared component that it does not have.
+pub fn Frame.add<W: Who, T: std.Json>(mut f: Frame, who: W, component: str, value: T, @caller site: std.Site) {
+    let id = f.need(site, who)
+    f.wish_for(site, OP_ADD, id, component, std.json.encode(value))
+}
+pub fn Frame.remove<W: Who>(mut f: Frame, who: W, component: str, @caller site: std.Site) {
+    let id = f.need(site, who)
+    f.wish_for(site, OP_REMOVE, id, component, "")
+}
+
+// --- Coming and going
+
+/// Bring a free actor of a pool into the world. What the script sets on it right after belongs to its birth.
+pub fn Frame.spawn(mut f: Frame, pool: str, @caller site: std.Site) -> Id { f.birth(site, pool, "", "") }
+pub fn Frame.spawn_at(mut f: Frame, pool: str, at: [f32; 3], @caller site: std.Site) -> Id {
+    let id = f.birth(site, pool, "", "")
+    if id.index != NONE { f.set_later(site, id, FIELD_TRANSLATION, three(at), 0u32, 0u32) }
+    id
+}
+/// The same with fields of the actor, and new values for the components of its prefab or for the
+/// actors below it.
+pub fn Frame.spawn_with<T: std.Json, C: std.Json>(mut f: Frame, pool: str, fields: T, components: C, @caller site: std.Site) -> Id {
+    f.birth(site, pool, std.json.encode(fields), std.json.encode(components))
+}
+priv fn Frame.birth(mut f: Frame, site: std.Site, pool: str, fields: str, components: str) -> Id {
+    let w = f.l.word(pool)
+    let p = for i in 0u64..f.l.pools.len() { if w != NONE && f.l.pools[i].name == w { break i } } else { f.l.pools.len() }
+    let free = if p < f.l.pools.len() { f.l.pools[p].free } else { Span.empty() }
+    if p >= f.l.pools.len() || f.taken[p].to_u64() >= free.len() {
+        let why = "pool_exhausted ${pool}"
+        f.note(site, why)
+        return Id.none()
+    }
+    let .Some(row) = f.wish(site, OP_SPAWN) else { return Id.none() }
+    let index = f.l.links[(free.from + f.taken[p]).to_u64()]
+    f.taken[p] += 1u32
+    let id = Id { index, generation: f.l.actors[index.to_u64()].generation + 1u32 }
+    f.made.push(Made { owner: f.at, id })
+    row.target = id
+    row.key = f.keep(pool)
+    row.data = f.keep(components)
+    f.rows.push(row)
+    if fields.len() > 0u64 {
+        let more = row_of(OP_CHANGE, f.at, row.call)
+        more.target = id
+        more.flags = ROW_JSON
+        more.data = f.keep(fields)
+        f.rows.push(more)
+    }
+    id
+}
+/// How many actors of a pool can still be spawned.
+pub fn Frame.free(f: Frame, pool: str) -> u64 {
+    let w = f.l.word(pool)
+    for i in 0u64..f.l.pools.len() {
+        if w != NONE && f.l.pools[i].name == w { break f.l.pools[i].free.len() - f.taken[i].to_u64() }
+    } else { 0u64 }
+}
+
+/// Take an actor out of the world. Its behaviors still hear of it in this tick.
+pub fn Frame.destroy<W: Who>(mut f: Frame, who: W, @caller site: std.Site) {
+    let id = f.need(site, who)
+    f.wish_for(site, OP_DESTROY, id, "", "")
+}
+/// The same for the actor of the behavior itself.
+pub fn Frame.destroy_me(mut f: Frame, @caller site: std.Site) {
+    let id = f.me()
+    if id.index == NONE { f.note(site, "missing_target") }
+    f.wish_for(site, OP_DESTROY, id, "", "")
+}
+/// Switch a behavior of an actor on or off.
+pub fn Frame.enable<W: Who>(mut f: Frame, who: W, binding: str, on: bool, @caller site: std.Site) {
+    let id = f.need(site, who)
+    f.wish_for(site, OP_ENABLE, id, binding, if on { "true" } else { "false" })
+}
+
+// --- Timers and messages
+
+/// Hear of it again after so many ticks. A timer with the same key takes the place of the old one.
+pub fn Frame.schedule<T: std.Json>(mut f: Frame, key: str, delay: u32, data: T, @caller site: std.Site) {
+    f.timer(site, key, delay, 0u32, std.json.encode(data))
+}
+/// The same, and then again after every interval.
+pub fn Frame.schedule_every<T: std.Json>(mut f: Frame, key: str, delay: u32, interval: u32, data: T, @caller site: std.Site) {
+    f.timer(site, key, delay, interval, std.json.encode(data))
+}
+priv fn Frame.timer(mut f: Frame, site: std.Site, key: str, delay: u32, interval: u32, data: str) {
+    let .Some(row) = f.wish(site, OP_SCHEDULE) else { return }
+    row.number = delay
+    row.field = interval
+    row.key = f.keep(key)
+    row.data = f.keep(data)
+    f.rows.push(row)
+}
+pub fn Frame.cancel(mut f: Frame, key: str, @caller site: std.Site) { f.wish_with(site, OP_CANCEL, key, "") }
+
+/// Tell all who listen, and the world script.
+pub fn Frame.emit<T: std.Json>(mut f: Frame, name: str, data: T, @caller site: std.Site) { f.wish_with(site, OP_EMIT, name, std.json.encode(data)) }
+/// Tell the behaviors of one actor. At least one of them has to listen.
+pub fn Frame.send<W: Who, T: std.Json>(mut f: Frame, who: W, name: str, data: T, @caller site: std.Site) {
+    let id = f.need(site, who)
+    f.wish_for(site, OP_SEND, id, name, std.json.encode(data))
+}
+/// Tell one binding of an actor.
+pub fn Frame.send_to<W: Who, T: std.Json>(mut f: Frame, who: W, binding: str, name: str, data: T, @caller site: std.Site) {
+    let id = f.need(site, who)
+    if id.index == NONE { return }
+    let .Some(row) = f.wish(site, OP_SEND) else { return }
+    row.target = id
+    row.key = f.keep(name)
+    row.data = f.keep(std.json.encode(data))
+    f.rows.push(row)
+    let more = row_of(OP_SEND, f.at, row.call)
+    more.key = f.keep(binding)
+    f.rows.push(more)
+}
+pub fn Frame.send_world<T: std.Json>(mut f: Frame, name: str, data: T, @caller site: std.Site) { f.wish_with(site, OP_SEND, name, std.json.encode(data)) }
+
+/// How far a message goes in the scene.
+@derive(std.Json)
+pub struct Reach {
+    /// From 1 to 32 steps.
+    pub max_depth: Option<u32> = .None
+    /// Only to actors with one of these tags.
+    pub tags: Vec<str> = []
+    /// Where it starts. Without it, at the actor of the behavior.
+    pub from: Option<Id> = .None
+}
+/// Tell the actors above.
+pub fn Frame.send_up<T: std.Json>(mut f: Frame, name: str, data: T, reach: Reach, @caller site: std.Site) { f.send_tree(site, OP_SEND_UP, name, std.json.encode(data), reach) }
+/// Tell the actors below.
+pub fn Frame.send_down<T: std.Json>(mut f: Frame, name: str, data: T, reach: Reach, @caller site: std.Site) { f.send_tree(site, OP_SEND_DOWN, name, std.json.encode(data), reach) }
+priv fn Frame.send_tree(mut f: Frame, site: std.Site, op: u32, name: str, data: str, reach: Reach) {
+    if f.l.call.flags & CALL_GRAPH == 0u32 {
+        f.note(site, NO_GRAPH)
+        return
+    }
+    let from = reach.from ?? f.me()
+    if from.index == NONE { f.note(site, "missing_target") }
+    let id = f.need(site, from)
+    if id.index == NONE { return }
+    let .Some(row) = f.wish(site, op) else { return }
+    row.target = id
+    row.number = reach.max_depth ?? 0u32
+    row.flags = if reach.max_depth is .None { ROW_NULL } else { 0u32 }
+    row.key = f.keep(name)
+    row.data = f.keep(data)
+    f.rows.push(row)
+    for t in reach.tags {
+        let more = row_of(op, f.at, row.call)
+        more.key = f.keep(t)
+        f.rows.push(more)
+    }
+}
+pub const NO_GRAPH: str = "scene_graph_disabled: enable play.sdk.sceneGraph or sdk.version >= 2"
+
+/// Ask for something that needs its turn, such as a route or a transition to another level. The value has a
+/// `type`. The answer is there in the next tick, see [[Frame.result]].
+pub fn Frame.request<T: std.Json>(mut f: Frame, key: str, value: T, @caller site: std.Site) { f.wish_with(site, OP_REQUEST, key, std.json.encode(value)) }
+
+// --- People
+
+priv fn Frame.person(mut f: Frame, site: std.Site, field: str, value: str) { f.wish_with(site, OP_NPC, field, value) }
+/// The person remembers a fact.
+pub fn Frame.remember<V: std.Json, T: std.Json>(mut f: Frame, key: str, value: V, options: T, @caller site: std.Site) {
+    f.person(site, "write", joined(std.json.encode(options), "{\"key\":${std.json.encode(key)},\"value\":${std.json.encode(value)}}"))
+}
+pub fn Frame.forget(mut f: Frame, key: str, @caller site: std.Site) {
+    let value = "{\"key\":${std.json.encode(key)}}"
+    f.person(site, "forget", value)
+}
+/// Tell a fact to somebody else.
+pub fn Frame.share_fact<T: std.Json>(mut f: Frame, key: str, to: T, @caller site: std.Site) {
+    f.person(site, "share", "{\"key\":${std.json.encode(key)},\"to\":${std.json.encode(to)}}")
+}
+pub fn Frame.decide<S: std.Json, T: std.Json>(mut f: Frame, selected: S, options: T, @caller site: std.Site) {
+    f.person(site, "decisions", joined(std.json.encode(options), "{\"selected\":${std.json.encode(selected)}}"))
+}
+/// A noise that others can hear.
+pub fn Frame.emit_sound<T: std.Json>(mut f: Frame, category: str, intensity: f64, options: T, @caller site: std.Site) {
+    f.person(site, "sounds", joined(std.json.encode(options), "{\"category\":${std.json.encode(category)},\"intensity\":${std.json.encode(intensity)}}"))
+}
+pub fn Frame.claim_spot<T: std.Json>(mut f: Frame, spot: str, options: T, @caller site: std.Site) {
+    f.person(site, "claims", joined(std.json.encode(options), "{\"spot\":${std.json.encode(spot)}}"))
+}
+/// Give one place back, or all of them.
+pub fn Frame.release_spot(mut f: Frame, spot: Option<str>, @caller site: std.Site) {
+    f.person(site, "releases", if spot is .Some(s) { "{\"spot\":${std.json.encode(s)}}" } else { "{}" })
+}
+
+// --- Joints, sounds and sequences
+
+pub fn Frame.tune_joint<T: std.Json>(mut f: Frame, id: str, value: T, @caller site: std.Site) { f.wish_with(site, OP_JOINT, id, std.json.encode(value)) }
+pub fn Frame.add_joint<T: std.Json>(mut f: Frame, id: str, spec: T, @caller site: std.Site) { f.wish_with(site, OP_JOINT, id, std.json.encode(spec)) }
+pub fn Frame.remove_joint(mut f: Frame, id: str, @caller site: std.Site) { f.wish_with(site, OP_JOINT, id, "null") }
+
+priv fn Frame.noise_of(mut f: Frame, site: std.Site, value: str) { f.wish_with(site, OP_SOUND, "", value) }
+/// Play a cue. The options are a type of the script with fields such as `instance`, `at`, `gain` and
+/// `priority`, or [[Plain]].
+pub fn Frame.sound<T: std.Json>(mut f: Frame, cue: str, options: T, @caller site: std.Site) {
+    f.noise_of(site, joined("{\"cue\":${std.json.encode(cue)}}", std.json.encode(options)))
+}
+pub fn Frame.sound_event<T: std.Json>(mut f: Frame, event: str, options: T, @caller site: std.Site) {
+    f.noise_of(site, joined(std.json.encode(options), "{\"event\":${std.json.encode(event)}}"))
+}
+pub fn Frame.sound_parameter(mut f: Frame, parameter: str, to: f64, offset_samples: u32, @caller site: std.Site) {
+    let value = "{\"parameter\":${std.json.encode(parameter)},\"value\":${std.json.encode(to)},\"offsetSamples\":${offset_samples}}"
+    f.noise_of(site, value)
+}
+pub fn Frame.stop_sound(mut f: Frame, instance: str, offset_samples: u32, @caller site: std.Site) {
+    let value = "{\"stop\":${std.json.encode(instance)},\"offsetSamples\":${offset_samples}}"
+    f.noise_of(site, value)
+}
+pub fn Frame.move_sound<T: std.Json>(mut f: Frame, instance: str, at: [f32; 3], options: T, @caller site: std.Site) {
+    f.noise_of(site, joined(std.json.encode(options), "{\"move\":${std.json.encode(instance)},\"at\":${std.json.encode(at)}}"))
+}
+pub fn Frame.sound_control<T: std.Json>(mut f: Frame, instance: str, action: str, options: T, @caller site: std.Site) {
+    f.noise_of(site, joined(std.json.encode(options), "{\"instance\":${std.json.encode(instance)},\"action\":${std.json.encode(action)}}"))
+}
+pub fn Frame.play_sequence<T: std.Json>(mut f: Frame, id: str, options: T, @caller site: std.Site) {
+    f.wish_with(site, OP_SEQUENCE, "", joined(std.json.encode(options), "{\"play\":${std.json.encode(id)}}"))
+}
+pub fn Frame.skip_sequence(mut f: Frame, @caller site: std.Site) { f.wish_with(site, OP_SEQUENCE, "", "{\"skip\":true}") }
+pub fn Frame.stop_sequence(mut f: Frame, @caller site: std.Site) { f.wish_with(site, OP_SEQUENCE, "", "{\"stop\":true}") }
+
+// --- The game
+
+/// Write to the log of the game.
+pub fn Frame.event<T: std.Json>(mut f: Frame, kind: str, detail: T, @caller site: std.Site) { f.wish_with(site, OP_EVENT, kind, std.json.encode(detail)) }
+/// End the game.
+pub fn Frame.finish(mut f: Frame, win: bool, reason: str, @caller site: std.Site) {
+    let value = "{\"win\":${win},\"reason\":${std.json.encode(reason)}}"
+    f.wish_with(site, OP_FINISH, "", value)
+}
+
+/// A part of the world script's own answer. Only its step gives one, and the last value counts.
+priv fn Frame.put(mut f: Frame, site: std.Site, area: u32, json: str) {
+    if !f.answering {
+        f.note(site, if f.l.owners[f.at.to_u64()].actor == NONE { "only the step of the world script sets ${put_name(area)}" } else { "behavior cannot replace global step output" })
+        return
+    }
+    let row = row_of(OP_PUT, f.at, 0u32)
+    row.field = area
+    row.flags = ROW_JSON | ROW_DIRECT
+    row.data = f.keep(json)
+    f.rows.push(row)
+}
+pub fn Frame.level_to<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_LEVEL, std.json.encode(v)) }
+pub fn Frame.distant<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_DISTANT, std.json.encode(v)) }
+pub fn Frame.set_npc<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_NPC, std.json.encode(v)) }
+pub fn Frame.set_weather<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_WEATHER, std.json.encode(v)) }
+pub fn Frame.camera<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_CAMERA, std.json.encode(v)) }
+/// What the interface shows.
+pub fn Frame.ui<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_UI, std.json.encode(v)) }
+pub fn Frame.set_params<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_PARAMS, std.json.encode(v)) }
+pub fn Frame.fire_triggers<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_TRIGGERS, std.json.encode(v)) }
+pub fn Frame.rumble<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_RUMBLE, std.json.encode(v)) }
+pub fn Frame.views<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_VIEWS, std.json.encode(v)) }
+pub fn Frame.render_targets<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_RENDER_TARGETS, std.json.encode(v)) }
+pub fn Frame.queries<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_QUERIES, std.json.encode(v)) }
+pub fn Frame.materials<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_MATERIALS, std.json.encode(v)) }
+pub fn Frame.material_params<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_MATERIAL_PARAMS, std.json.encode(v)) }
+pub fn Frame.passes<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_PASSES, std.json.encode(v)) }
+pub fn Frame.decals<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_DECALS, std.json.encode(v)) }
+pub fn Frame.bends<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_BENDS, std.json.encode(v)) }
+pub fn Frame.debug<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_DEBUG, std.json.encode(v)) }
+pub fn Frame.set_progress<T: std.Json>(mut f: Frame, v: T, @caller site: std.Site) { f.put(site, PUT_PROGRESS, std.json.encode(v)) }
+
+// --- For the tools
+
+pub const TELL_BEGIN: u32 = 0u32
+pub const TELL_END: u32 = 1u32
+pub const TELL_COUNTER: u32 = 2u32
+pub const TELL_GAUGE: u32 = 3u32
+pub const TELL_TRACK: u32 = 4u32
+
+priv fn Frame.tell(mut f: Frame, kind: u32, name: str, value: f64, unit: str) {
+    let row = row_of(OP_TELL, f.at, 0u32)
+    row.field = kind
+    row.key = f.keep(name)
+    row.data = f.keep("{\"value\":${std.json.encode(value)},\"unit\":${std.json.encode(unit)}}")
+    f.rows.push(row)
+}
+/// Measure the steps from here to [[Frame.span_end]].
+pub fn Frame.span_begin(mut f: Frame, name: str) { f.tell(TELL_BEGIN, name, std.fuel.consumed().to_f64(), "steps") }
+pub fn Frame.span_end(mut f: Frame, name: str) { f.tell(TELL_END, name, std.fuel.consumed().to_f64(), "steps") }
+pub fn Frame.counter(mut f: Frame, name: str, delta: f64, unit: str) { f.tell(TELL_COUNTER, name, delta, unit) }
+pub fn Frame.gauge(mut f: Frame, name: str, value: f64, unit: str) { f.tell(TELL_GAUGE, name, value, unit) }
+pub fn Frame.track(mut f: Frame, name: str, value: f64, unit: str) { f.tell(TELL_TRACK, name, value, unit) }
