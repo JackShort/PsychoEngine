@@ -1,0 +1,79 @@
+/// Which pages of clustered models to fetch, and in which order.
+///
+/// Port of `pending_pages` in `crates/render/src/refinement.rs`.
+namespace pe_render
+
+/// Pages that somebody wants, sooner ones first in each list.
+pub struct PageWishes {
+    /// What `Cuts.demand` of every cut gave
+    pub cuts: Vec<(u32, u32)> = []
+    /// Pages without which a model shows nothing
+    pub models: Vec<u32> = []
+    /// Pages that the scene itself asks for
+    pub scene: Vec<u32> = []
+    /// Pages of models that nothing shows yet
+    pub later: Vec<u32> = []
+    /// Pages that would only be handy
+    pub handy: Vec<u32> = []
+}
+
+/// Kept from frame to frame for its memory.
+pub struct PageOrder {
+    /// By page, the last turn that looked at it
+    marks: Vec<u32> = []
+    turn: u32 = 0u32
+    out: Vec<u32> = []
+    vacancy: PageRoom
+    free: PageRoom
+}
+
+pub fn PageOrder.new() -> PageOrder {
+    let none = PageRoom { bytes: 0u64, vertices: 0u64, indices: 0u64, stride: 0u64 }
+    PageOrder { vacancy: none, free: none }
+}
+
+priv fn PageOrder.add(mut o: PageOrder, page: u32, spare: bool, pool: PagePool, resident: |u32| -> bool) {
+    let k = page.to_u64()
+    if resident(page) { return }
+    while o.marks.len() <= k { o.marks.push(0u32) }
+    if o.marks[k] == o.turn { return }
+    o.marks[k] = o.turn
+    // Pages outside the pool always have room.
+    if k < pool.sizes.len() && pool.sizes[k] != [0u32, 0u32] {
+        let size = pool.sizes[k]
+        let fits = if spare { o.free.holds(size) && pool.open(size) } else { o.vacancy.holds(size) }
+        if !fits { return }
+        o.vacancy.take(size)
+        o.free.take(size)
+    }
+    o.out.push(page)
+}
+
+/// The pages to fetch, the most urgent first.
+///
+/// Those wanted most share the room there is. The others wait until the cut lets a resident page
+/// go, instead of being fetched and refused. Those that would only be handy take what is free
+/// without that. The pool has to know the sizes of its pages, from `PagePool.tell_size`.
+pub fn PageOrder.sort_out(mut o: PageOrder, mut wishes: PageWishes, pool: PagePool, demand: PageDemand, resident: |u32| -> bool) -> [u32] {
+    o.out.clear()
+    if wishes.cuts.is_empty() && wishes.models.is_empty() && wishes.later.is_empty() && wishes.handy.is_empty() {
+        o.out.append_copy(wishes.scene)
+        return o.out.view_of()
+    }
+    if o.turn == 0xffffffffu32 {
+        o.marks.clear()
+        o.turn = 0u32
+    }
+    o.turn += 1u32
+    wishes.cuts.sort_by({ a: (u32, u32), b: (u32, u32) => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } })
+    o.vacancy = pool.vacancy(demand)
+    o.free = pool.free()
+    for w in wishes.cuts { if w.0 >= 0x8000_0000u32 { o.add(w.1, false, pool, resident) } }
+    for page in wishes.models { o.add(page, false, pool, resident) }
+    for page in wishes.scene { o.add(page, false, pool, resident) }
+    for w in wishes.cuts { if w.0 > CUT_SPARE { o.add(w.1, false, pool, resident) } }
+    for page in wishes.later { o.add(page, false, pool, resident) }
+    for page in wishes.handy { o.add(page, true, pool, resident) }
+    for w in wishes.cuts { if w.0 == CUT_SPARE { o.add(w.1, true, pool, resident) } }
+    o.out.view_of()
+}
