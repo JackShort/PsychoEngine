@@ -1,0 +1,232 @@
+/// Numbers from Rust are those of `crates/render/src/refinement.rs` at `01d63e8e`.
+namespace pe_render
+
+priv fn cut_node(min: [f32; 3], max: [f32; 3], error: f32, geometry: [u32; 3], children: [u32; 2]) -> art.ClusterNode {
+    art.ClusterNode { min, max, error, geometry, children }
+}
+
+priv fn level_of(page: u32, first: u32, count: u32, error: f32) -> art.ClusterApex { art.ClusterApex { page, first, count, error } }
+
+/// A root over two leaves.
+priv fn three_nodes(second: u32) -> art.ClusterGroup {
+    let lo = [-1.0f32; 3]
+    let hi = [1.0f32; 3]
+    art.ClusterGroup {
+        slot: 5u32, piece: 1u32, materials: [], roots: 1u32, pixels: 1.25f32
+        nodes: [
+            cut_node(lo, hi, 0.12f32, [0u32, 9u32, 3u32], [1u32, 2u32]),
+            cut_node(lo, hi, 0.0f32, [32u32, 0u32, 6u32], [0u32, 0u32]),
+            cut_node(lo, hi, 0.0f32, [32u32, 6u32, second], [0u32, 0u32]),
+        ]
+    }
+}
+
+priv fn jobs_of(tags: [u32]) -> CutJobs {
+    let jobs = CutJobs {}
+    for t in tags { let _ = jobs.add(0u64, t) }
+    jobs
+}
+
+priv fn takes_all(group: art.ClusterGroup, jobs: CutJobs, limits: art.ClusterLimits) -> bool {
+    let one: Vec<art.ClusterGroup> = [group.copied()]
+    (try flat_cut(one, jobs, limits)).is_ok()
+}
+
+test "copies of a group have cuts of their own and share the addresses of its pages" {
+    let group = three_nodes(9u32)
+    let jobs = jobs_of([2000u32, 2100u32])
+    let one: Vec<art.ClusterGroup> = [group.copied()]
+    let flat = flat_cut(one, jobs, art.CLUSTER_PORTABLE)?
+    // Each copy starts a block. Its nodes lead, and nothing else is there.
+    let real = 0u64
+    for r in flat.records { if r.mesh[2u64] != 0u32 { real += 1u64 } }
+    assert flat.records.len() == 128u64 && real == 6u64
+    assert flat.sizing == CutSizing { whole: 30u64, floors: 6u64, largest: 15u64 }
+    assert flat.floors[0u64].range == [9u32, 3u32, 0u32, 0u32]
+    assert flat.records[0u64].mesh == [0u32, 9u32, 3u32, 32u32] && flat.records[1u64].mesh == flat.records[65u64].mesh
+    assert flat.records[64u64].tree == [CUT_NOTHING, 1u32, 0u32, 0u32] && flat.records[65u64].tree == [64u32, 1u32, 0u32, 1u32]
+    assert flat.elements[1u64].floor == [9u32, 3u32] && flat.elements[1u64].tag == 2100u32 && flat.elements[1u64].nodes == [64u32, 64u32]
+
+    let extra = group.copied()
+    extra.support = [[12u32, 6u32]]
+    one = [extra.copied()]
+    let again = flat_cut(one, jobs, art.CLUSTER_PORTABLE)?
+    assert again.sizing == flat.sizing
+    assert again.records[64u64].tree == [CUT_NOTHING, 1u32, 12u32, 6u32 << 8u32] && again.records[65u64].tree == [64u32, 1u32, 0u32, 1u32]
+
+    // The coarsest level takes the place of the roots as the floor, and the cut may choose any.
+    extra.apex = [level_of(0u32, 18u32, 6u32, 0.2f32), level_of(0u32, 24u32, 3u32, 0.5f32)]
+    one = [extra.copied()]
+    let levels = flat_cut(one, jobs, art.CLUSTER_PORTABLE)?
+    assert levels.elements[0u64].floor == [24u32, 3u32] && levels.elements[0u64].apex == [[0u32, 18u32, 6u32], [0u32, 24u32, 3u32]]
+    let f = levels.floors[0u64]
+    assert f.range == [24u32, 3u32, 2u32, 0u32] && f.first == [18u32, 24u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    assert f.count == [6u32, 3u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    assert f.error == [0.2f32, 0.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+test "a scene that is too large for the browser fits outside of it" {
+    let jobs = jobs_of([2000u32, 2100u32])
+    let huge = three_nodes(art.CLUSTER_CUT_INDICES.to_u32())
+    assert !takes_all(huge, jobs, art.CLUSTER_PORTABLE) && takes_all(huge, jobs, art.CLUSTER_NATIVE)
+    // Thousands of copies fit while their floors do, however large all their cuts are together.
+    let group = three_nodes(6000u32)
+    let one: Vec<art.ClusterGroup> = [group.copied()]
+    let crowd = CutJobs {}
+    for tag in 0u32..art.CLUSTER_PLACED_GROUPS.to_u32() { let _ = crowd.add(0u64, tag) }
+    let flat = flat_cut(one, crowd, art.CLUSTER_PORTABLE)?
+    assert flat.sizing.whole > art.CLUSTER_CUT_INDICES && flat.sizing.floors + flat.sizing.largest <= art.CLUSTER_CUT_INDICES
+    let _ = crowd.add(0u64, 0u32)
+    assert !takes_all(group, crowd, art.CLUSTER_PORTABLE) && takes_all(group, crowd, art.CLUSTER_NATIVE)
+}
+
+test "a placement holds what it was last drawn with until the next picture" {
+    let jobs = jobs_of([2000u32, 2100u32])
+    let style = CutStyle { program: 3u32, deferred: true }
+    assert style.noted() && !CutStyle { deferred: true, masked: true }.noted()
+    let turn: Vec<pe_math.Mat4> = [pe_math.Mat4.identity()]
+    jobs.submit_skinned(1u64, 5u32, pe_math.Mat4.identity(), CutLooks { style }, turn)
+    assert jobs.rows[1u64].instance == .Some(5u32) && jobs.rows[1u64].joints.len() == 1u64 && jobs.rows[1u64].style == style
+    // The card has the joints of this one.
+    jobs.submit_skinned(1u64, 6u32, pe_math.Mat4.identity(), CutLooks { joint_base: 9u32 }, turn)
+    assert jobs.rows[1u64].joints.is_empty() && jobs.rows[1u64].joint_base == 9u32
+    jobs.set_wind(0u64, true)
+    jobs.reset()
+    assert jobs.rows.all({ j => j.instance.is_none() && !j.wind && j.joint_base == 0u32 })
+}
+
+priv fn near_all(a: [f32; 4], b: [f32; 4]) -> bool {
+    for k in 0u64..4u64 { if std.f32.abs(a[k] - b[k]) >= 0.00001f32 { return false } }
+    true
+}
+
+test "the box of a skinned node follows each joint and holds every child" {
+    // Joint 0 moves the left leaf and joint 1 the right one. The root holds both.
+    let left = art.ClusterBone { joint: 0u16, min: [-1.0f32, 0.0f32, 0.0f32], max: [0.0f32, 1.0f32, 0.0f32] }
+    let right = art.ClusterBone { joint: 1u16, min: [0.0f32, 0.0f32, 0.0f32], max: [1.0f32, 1.0f32, 0.0f32] }
+    let group = art.ClusterGroup {
+        slot: 0u32, piece: 0u32, materials: [], roots: 1u32, pixels: 1.0f32
+        nodes: [
+            cut_node([-1.0f32, 0.0f32, 0.0f32], [1.0f32, 1.0f32, 0.0f32], 0.1f32, [0u32, 0u32, 3u32], [1u32, 2u32]),
+            cut_node(left.min, left.max, 0.0f32, [32u32, 0u32, 3u32], [0u32, 0u32]),
+            cut_node(right.min, right.max, 0.0f32, [32u32, 3u32, 3u32], [0u32, 0u32]),
+        ]
+        bones: [[left, right], [left], [right]]
+    }
+    let one: Vec<art.ClusterGroup> = [group.copied()]
+    let flat = flat_cut(one, jobs_of([7u32]), art.CLUSTER_PORTABLE)?
+    flat.records.truncate(3u64)
+    let bones = cut_joints(group)
+    assert flat.elements[0u64].skinned && flat.elements[0u64].posed() == 1u32 && bones.len() == 4u64
+    // Joint 1 turns the right leaf up by a quarter and doubles it: the moved root reaches above
+    // its box at rest.
+    let lift = pe_math.Mat4.from_cols(
+        pe_math.Vec4.new(0.0f32, 2.0f32, 0.0f32, 0.0f32), pe_math.Vec4.new(-2.0f32, 0.0f32, 0.0f32, 0.0f32),
+        pe_math.Vec4.new(0.0f32, 0.0f32, 2.0f32, 0.0f32), pe_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+    )
+    let out: Vec<CutRecord> = []
+    let .Some(floor) = pose_cut(flat.records, bones, 1u32, [pe_math.Mat4.identity(), lift], mut out) else { assert false; return }
+    assert out[1u64].lower == [-1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert near_all(out[2u64].lower, [-2.0f32, 0.0f32, 0.0f32, 0.0f32]) && near_all(out[2u64].upper, [0.0f32, 2.0f32, 0.0f32, 1.0f32])
+    assert near_all(out[0u64].lower, [-2.0f32, 0.0f32, 0.0f32, 0.2f32]) && near_all(out[0u64].upper, [0.0f32, 2.0f32, 0.0f32, 1.0f32])
+    assert floor.min.distance(pe_math.vec3(-2.0f32, 0.0f32, 0.0f32)) < 0.00001f32 && floor.max.distance(pe_math.vec3(0.0f32, 2.0f32, 0.0f32)) < 0.00001f32
+    for c in 1u64..3u64 {
+        for k in 0u64..3u64 { assert out[0u64].lower[k] <= out[c].lower[k] && out[c].upper[k] <= out[0u64].upper[k] }
+    }
+    // A joint that the pose lacks leaves the box at rest alone.
+    assert pose_cut(flat.records, bones, 1u32, [pe_math.Mat4.identity()], mut out).is_none()
+}
+
+test "the shared output holds every floor and never more than every cut" {
+    let s = CutSizing { whole: 900u64, floors: 120u64, largest: 300u64 }
+    assert [s.output(500u64), s.output(100u64), s.output(5000u64)] == [500u64, 420u64, 900u64]
+}
+
+test "the stretch is never less than what a sheared matrix does" {
+    let a = pe_math.Mat4.from_scale(pe_math.vec3(1.0f32, 4.0f32, 0.5f32))
+    assert cut_stretch(a) == 4.0f32
+    let (s, c) = std.f32.sin_cos(0.83f32)
+    let turn = pe_math.Mat4.from_cols(
+        pe_math.Vec4.new(c, s, 0.0f32, 0.0f32), pe_math.Vec4.new(-s, c, 0.0f32, 0.0f32),
+        pe_math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32), pe_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+    )
+    let matrix = a.mul_mat4(turn).mul_mat4(pe_math.Mat4.from_scale(pe_math.vec3(2.0f32, 0.2f32, 3.0f32)))
+    for i in 0u64..128u64 {
+        let t = i.to_f32() * pe_math.TAU_F32 / 128.0f32
+        let v = pe_math.vec3(std.f32.cos(t), std.f32.sin(t), std.f32.cos(7.0f32 * t)).normalize()
+        assert cut_stretch(matrix) >= matrix.transform_vector3(v).length()
+    }
+    assert std.mem.size_of<CutRecord>() == 64u64 && std.mem.size_of<CutPlacement>() == 80u64 && std.mem.size_of<CutFloor>() == 176u64
+}
+
+test "a picture full of triangles draws coarser, but only so far" {
+    let valve = CutValve {}
+    // The city from afar: twice the error takes a fifth of the triangles.
+    for frame in 1u64..200u64 {
+        let density = 5.0f32 * std.f32.pow(valve.scale, -0.3f32)
+        valve.follow(crowded_picture(density, valve.scale), 0.0f32, frame, frame)
+    }
+    assert valve.scale > 1.5f32 && valve.scale <= PICTURE_DENSE_MOST
+    let held = valve.scale
+    // As little as this could be drawn finer, and is once there is less to see.
+    for frame in 200u64..220u64 { valve.follow(crowded_picture(1.6f32, valve.scale), 0.0f32, frame, frame) }
+    assert valve.scale == held
+    for frame in 220u64..300u64 { valve.follow(crowded_picture(0.5f32, valve.scale), 0.0f32, frame, frame) }
+    assert valve.scale == 1.0f32
+    // A full pool may go further, and this does not hold it there.
+    assert crowded_picture(5.0f32, 2.4f32) == 0.0f32
+}
+
+priv fn scale_for(output: f32, pool: f32, settled: bool, refused: f32, at: f32) -> f32 {
+    needed_scale(CutNeed { output, pool, settled, refused }, at)
+}
+
+test "the error scale widens for a full pool and does not swing" {
+    // A full output acts on every reading, a full pool once old marks end.
+    assert scale_for(1.2f32, 0.0f32, false, 0.0f32, 1.0f32) == 1.25f32
+    assert scale_for(0.1f32, 1.2f32, false, 0.0f32, 1.0f32) == 1.0f32
+    assert scale_for(0.1f32, 1.2f32, true, 0.0f32, 1.0f32) == 1.25f32
+    assert scale_for(0.1f32, 3.0f32, true, 0.0f32, 15.0f32) == 16.0f32
+    // Back to the full picture, with room in both.
+    assert scale_for(0.1f32, 0.1f32, false, 0.0f32, 1.05f32) == 1.0f32
+    assert scale_for(0.8f32, 0.1f32, true, 0.0f32, 1.5f32) == 1.5f32
+    assert scale_for(0.7f32, 0.1f32, true, 0.0f32, 1.5f32) < 1.5f32
+    assert scale_for(0.1f32, 0.8f32, true, 0.0f32, 1.5f32) == 1.5f32
+    assert scale_for(0.1f32, 0.5f32, false, 0.0f32, 1.5f32) == 1.5f32
+    assert scale_for(0.1f32, 0.5f32, true, 0.0f32, 1.5f32) < 1.5f32
+    // Not back to a scale that crowded the pool.
+    assert scale_for(0.1f32, 0.5f32, true, 1.2f32, 1.25f32) == 1.25f32
+    assert scale_for(0.1f32, 0.5f32, true, 1.0f32, 1.25f32) < 1.25f32
+}
+
+/// Frames until the scale widens when the pool is too small for the first `full` out of every
+/// `period` frames, or 0, and the scale at the end.
+priv fn crowded_at_times(full: u64, period: u64, enough: f32) -> (u64, f32) {
+    let v = CutValve {}
+    let first = 0u64
+    for f in 1u64..4000u64 {
+        let pool = if f > 40u64 && (f - 41u64) % period < full && v.scale < enough { 1.08f32 } else { 0.94f32 }
+        v.follow(0.0f32, pool, f, f + 2u64)
+        if v.scale > 1.0f32 && first == 0u64 { first = f - 40u64 }
+    }
+    (first, v.scale)
+}
+
+test "a pool that is too small again and again widens the error scale" {
+    // In a row it takes two spans of `PAGE_HOLD`, and one more for each step.
+    assert crowded_at_times(4000u64, 4000u64, 1.2f32) == (16u64, 1.25f32)
+    let v = CutValve {}
+    let steps: Vec<u64> = []
+    for f in 1u64..60u64 {
+        let was = v.scale
+        v.follow(0.0f32, if f > 20u64 { 1.5f32 } else { 0.5f32 }, f, f)
+        if v.scale > was { steps.push(f) }
+    }
+    assert [steps[0u64], steps[1u64], steps[2u64]] == [36u64, 44u64, 52u64]
+    // A far cascade is drawn for 8 frames out of 32. The third time does it.
+    assert crowded_at_times(8u64, 32u64, 1.2f32) == (70u64, 1.25f32)
+    assert crowded_at_times(8u64, 32u64, 1.5f32) == (70u64, 1.25f32 * 1.25f32)
+    // A short crowding that hardly ever comes back changes nothing.
+    assert crowded_at_times(15u64, 4000u64, 9.0f32) == (0u64, 1.0f32)
+    assert crowded_at_times(8u64, 128u64, 9.0f32) == (0u64, 1.0f32)
+}

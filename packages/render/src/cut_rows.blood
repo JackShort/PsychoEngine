@@ -1,0 +1,411 @@
+/// Which copy of a clustered model holds which rows of the cut's tables. A row stands for one group
+/// of one copy, and its span for the nodes of that copy.
+///
+/// The scene's own copies keep theirs. Copies in the live cells of a streamed world borrow the
+/// others and hand them back, so the tables only need room for what stands at the moment, whatever
+/// the world could place.
+///
+/// Port of `crates/render/src/cut_rows.rs`.
+namespace pe_render
+
+/// Nodes that may be written in one frame of live play, 2 MiB. Copies past them draw their
+/// coarsest mesh for a frame longer.
+priv const LEDGER_RATION: u64 = 32_768u64
+/// Frames over which the room must have been too large before it shrinks.
+priv const LEDGER_CALM: u32 = 600u32
+/// The smallest room of nodes and rows.
+priv const LEDGER_NODES: u64 = 4_096u64
+priv const LEDGER_ROWS: u64 = 64u64
+
+/// What the tables have room for.
+@derive(Copy, Eq, Show)
+pub struct CutRoom {
+    pub rows: u64 = 0u64
+    pub nodes: u64 = 0u64
+    /// Indices of the shared output
+    pub output: u64 = 0u64
+}
+
+/// How far the tables may grow: the limits of the build, the bytes that one binding holds, and
+/// what the quality grants the shared output, in indices.
+@derive(Copy, Eq, Show)
+pub struct CutBounds {
+    pub limits: art.ClusterLimits
+    pub binding: u64
+    pub budget: u64
+}
+
+/// What some copies take together.
+@derive(Copy, Eq, Show)
+pub struct CutLoad {
+    pub rows: u64 = 0u64
+    pub nodes: u64 = 0u64
+    /// Indices of every largest cut, and of every floor
+    pub whole: u64 = 0u64
+    pub floors: u64 = 0u64
+}
+
+pub fn CutLoad.of(g: art.ClusterGroup) -> CutLoad {
+    let whole = g.capacity()
+    CutLoad { rows: 1u64, nodes: g.places(), whole, floors: std.num.min(g.floor(), whole) }
+}
+
+@inline
+pub fn CutLoad.add(a: CutLoad, b: CutLoad) -> CutLoad {
+    CutLoad { rows: a.rows + b.rows, nodes: a.nodes + b.nodes, whole: a.whole + b.whole, floors: a.floors + b.floors }
+}
+
+@inline
+priv fn CutLoad.less(a: CutLoad, b: CutLoad) -> CutLoad {
+    CutLoad { rows: a.rows - b.rows, nodes: a.nodes - b.nodes, whole: a.whole - b.whole, floors: a.floors - b.floors }
+}
+
+/// One row. While it is handed back it stands in two lists, both with the oldest first: that of
+/// all such rows, and that of its group.
+@derive(Copy, Eq, Show)
+priv struct LedgerRow {
+    group: u32
+    /// First place and count, whole blocks. No nodes when the row stands empty.
+    span: [u32; 2]
+    idle: bool = false
+    older: u32 = 0xffffffffu32
+    newer: u32 = 0xffffffffu32
+    older_of_group: u32 = 0xffffffffu32
+    newer_of_group: u32 = 0xffffffffu32
+}
+
+/// What the tables on the card have to follow, in this order.
+@derive(Copy, Eq, Show)
+pub enum CutChange {
+    /// Nobody holds these nodes any more, nor the row.
+    Clear { row: u64, span: [u32; 2] }
+    Write { row: u64 }
+}
+
+/// Where the nodes of a row go: first node before and after, and how many.
+@derive(Copy, Eq, Show)
+pub struct CutShift { pub row: u64, pub from: u32, pub to: u32, pub count: u32 }
+
+/// The next room. `packed` moves every copy to the front of it, and has all rows that stay.
+@derive(Eq, Show)
+pub struct CutPlan {
+    pub room: CutRoom
+    pub packed: Option<Vec<CutShift>> = .None
+}
+
+pub struct CutLedger {
+    /// The group of each slot and piece
+    groups: std.Map<u64, u64>
+    loads: Vec<CutLoad>
+    /// Groups that cells place
+    pub reserved: Vec<u64>
+    /// The largest cut of any copy
+    largest: u64
+    /// Indices the quality grants the shared output
+    budget: u64 = 0u64
+    /// The scene's own copies, and all that hold rows
+    own: CutLoad
+    taken: CutLoad
+    /// All that should hold rows
+    wanted: CutLoad
+    pub room: CutRoom = CutRoom {}
+    most: CutRoom = CutRoom {}
+    /// The most again, after a try to get more that the card refused
+    limit: CutRoom = CutRoom {}
+    rows: Vec<LedgerRow>
+    /// Rows without nodes
+    empty: std.BTreeSet<u32>
+    /// Nodes that nobody has
+    gaps: RunList
+    /// Rows handed back whose nodes are still there, for the next copy of the same group. The
+    /// oldest leave first when others need the nodes.
+    oldest: u32 = 0xffffffffu32
+    newest: u32 = 0xffffffffu32
+    newest_of_group: Vec<u32>
+    /// Nodes that this frame may still write
+    ration: u64 = LEDGER_RATION
+    /// The nodes are moving. Nobody gets new ones until they have.
+    pub frozen: bool = false
+    /// A copy found no gap although there are nodes enough.
+    cramped: bool = false
+    /// The most that was wanted since the last look, and its frames
+    peak_nodes: u64 = 0u64
+    peak_output: u64 = 0u64
+    calm: u32 = 0u32
+    pub changes: Vec<CutChange> = []
+}
+
+/// Room for `need` with a quarter on top, in steps of a quarter of a power of two.
+priv fn roomy(need: u64, least: u64, most: u64) -> u64 {
+    let n = std.num.max(std.num.max(need + need / 4u64, least), 4u64)
+    let step = 1u64 << (61u64 - std.u64.leading_zeros(n))
+    std.num.min((n + step - 1u64) / step * step, most)
+}
+
+@inline
+priv fn group_key(slot: u64, piece: u64) -> u64 { slot << 32u64 | piece }
+
+/// `reserved` are the groups that cells place, `jobs` the rows of the scene itself.
+pub fn CutLedger.new(groups: [art.ClusterGroup], move reserved: Vec<u64>, jobs: CutJobs) -> CutLedger {
+    let loads = [CutLoad.of(groups[i]) for i in 0u64..groups.len()]
+    let rows: Vec<LedgerRow> = []
+    let own = CutLoad {}
+    let largest = 0u64
+    for i in 0u64..jobs.rows.len() {
+        let index = jobs.rows[i].index
+        let load = if index < loads.len() { loads[index] } else { CutLoad {} }
+        rows.push(LedgerRow { group: index.to_u32(), span: [own.nodes.to_u32(), load.nodes.to_u32()] })
+        own = own.add(load)
+        largest = std.num.max(largest, load.whole)
+    }
+    let by_key: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    for i in reserved {
+        by_key.insert(group_key(groups[i].slot.to_u64(), groups[i].piece.to_u64()), i)
+        largest = std.num.max(largest, loads[i].whole)
+    }
+    CutLedger {
+        groups: move by_key, newest_of_group: Vec.filled<u32>(loads.len(), CUT_NOTHING), loads: move loads, reserved: move reserved
+        largest, own, taken: own, wanted: own, rows: move rows, empty: std.BTreeSet.new<u32>(), gaps: RunList.new(0u32)
+    }
+}
+
+/// Starts with the tables as they stand. True the first time.
+pub fn CutLedger.open(mut l: CutLedger, room: CutRoom, bounds: CutBounds) -> bool {
+    if l.limit.nodes + l.limit.rows + l.limit.output != 0u64 { return false }
+    // A node also has 16 bytes of the queue behind a header.
+    let nodes = std.num.min(bounds.limits.placed_nodes, bounds.binding / 64u64 - 1u64) / art.CLUSTER_BLOCK * art.CLUSTER_BLOCK
+    l.most = CutRoom {
+        rows: std.num.max(bounds.limits.placed_groups, l.own.rows)
+        nodes: std.num.max(nodes, l.own.nodes)
+        output: std.num.max(std.num.min(bounds.limits.cut_indices, bounds.binding / 4u64), room.output)
+    }
+    l.limit = l.most
+    l.budget = std.num.min(bounds.budget, l.most.output)
+    l.spread(room)
+    true
+}
+
+pub fn CutLedger.group(l: CutLedger, slot: u64, piece: u64) -> Option<u64> { l.groups.get_cloned(group_key(slot, piece)) }
+
+@inline
+pub fn CutLedger.load(l: CutLedger, group: u64) -> CutLoad { l.loads[group] }
+
+/// What the copies of the scene itself take.
+pub fn CutLedger.shared(l: CutLedger) -> CutLoad { l.own }
+
+pub fn CutLedger.len(l: CutLedger) -> u64 { l.rows.len() }
+
+/// Nodes in front of which every row lies.
+pub fn CutLedger.end(l: CutLedger) -> u64 {
+    let end = 0u32
+    for r in l.rows { end = std.num.max(end, r.span[0u64] + r.span[1u64]) }
+    end.to_u64()
+}
+
+/// The nodes of a row and its group, where it has any.
+pub fn CutLedger.row(l: CutLedger, row: u64) -> Option<(u64, [u32; 2])> {
+    if row >= l.rows.len() || l.rows[row].span[1u64] == 0u32 { return .None }
+    .Some((l.rows[row].group.to_u64(), l.rows[row].span))
+}
+
+@inline
+priv fn CutLedger.sizing(l: CutLedger, load: CutLoad) -> CutSizing { CutSizing { whole: load.whole, floors: load.floors, largest: l.largest } }
+
+/// What the copies with rows need from the shared output.
+pub fn CutLedger.held(l: CutLedger) -> CutSizing { l.sizing(l.taken) }
+
+priv fn CutLedger.within(l: CutLedger, load: CutLoad, room: CutRoom) -> bool {
+    load.rows <= room.rows && load.nodes <= room.nodes && l.sizing(load).output(l.budget) <= room.output
+}
+
+/// Whether the largest tables would hold this much.
+pub fn CutLedger.possible(l: CutLedger, load: CutLoad) -> bool { l.within(load, l.most) }
+
+/// Says what should hold rows, and starts a frame. `at_once` writes all of it before the picture
+/// is drawn.
+pub fn CutLedger.expect(mut l: CutLedger, wanted: CutLoad, at_once: bool) {
+    l.wanted = wanted
+    l.ration = if at_once { std.u64.MAX } else { LEDGER_RATION }
+}
+
+/// Puts a row behind all others that were handed back.
+priv fn CutLedger.lay_aside(mut l: CutLedger, row: u32) {
+    let k = row.to_u64()
+    let g = l.rows[k].group.to_u64()
+    let before = l.newest
+    let before_of_group = l.newest_of_group[g]
+    l.rows[k].idle = true
+    l.rows[k].older = before
+    l.rows[k].newer = CUT_NOTHING
+    l.rows[k].older_of_group = before_of_group
+    l.rows[k].newer_of_group = CUT_NOTHING
+    if before == CUT_NOTHING { l.oldest = row } else { l.rows[before.to_u64()].newer = row }
+    if before_of_group != CUT_NOTHING { l.rows[before_of_group.to_u64()].newer_of_group = row }
+    l.newest = row
+    l.newest_of_group[g] = row
+}
+
+/// Takes a row out of the lists of those that were handed back.
+priv fn CutLedger.take_up(mut l: CutLedger, row: u32) {
+    let r = l.rows[row.to_u64()]
+    if r.older == CUT_NOTHING { l.oldest = r.newer } else { l.rows[r.older.to_u64()].newer = r.newer }
+    if r.newer == CUT_NOTHING { l.newest = r.older } else { l.rows[r.newer.to_u64()].older = r.older }
+    if r.older_of_group != CUT_NOTHING { l.rows[r.older_of_group.to_u64()].newer_of_group = r.newer_of_group }
+    if r.newer_of_group == CUT_NOTHING {
+        l.newest_of_group[r.group.to_u64()] = r.older_of_group
+    } else {
+        l.rows[r.newer_of_group.to_u64()].older_of_group = r.older_of_group
+    }
+    l.rows[row.to_u64()].idle = false
+}
+
+/// A row and first node for so many nodes, or nothing while no gap is that long.
+priv fn CutLedger.vacant(mut l: CutLedger, count: u32) -> Option<(u32, u32)> {
+    let row = if l.empty.first_cloned() is .Some(r) { r } else if l.rows.len() < l.room.rows { l.rows.len().to_u32() } else { return .None }
+    let .Some(first) = l.gaps.alloc(count) else { return .None }
+    .Some((row, first))
+}
+
+/// Rows for one copy of a group. None while there is no room, and the copy then draws its coarsest
+/// mesh.
+pub fn CutLedger.claim(mut l: CutLedger, group: u64) -> Option<u64> {
+    let load = l.loads[group]
+    if l.frozen || load.nodes == 0u64 || !l.within(l.taken.add(load), l.room) { return .None }
+    let row = l.newest_of_group[group]
+    if row != CUT_NOTHING {
+        l.take_up(row)
+    } else {
+        if l.ration == 0u64 { return .None }
+        l.ration = std.u64.saturating_sub(l.ration, load.nodes)
+        let count = load.nodes.to_u32()
+        let found = l.vacant(count)
+        while found.is_none() {
+            if !l.evict() {
+                l.cramped = true
+                return .None
+            }
+            found = l.vacant(count)
+        }
+        let .Some((at, first)) = found else { return .None }
+        row = at
+        let _ = l.empty.remove(row)
+        let next = LedgerRow { group: group.to_u32(), span: [first, count] }
+        if row.to_u64() == l.rows.len() { l.rows.push(next) } else { l.rows[row.to_u64()] = next }
+        l.changes.push(.Write { row: row.to_u64() })
+    }
+    l.taken = l.taken.add(load)
+    .Some(row.to_u64())
+}
+
+/// Hands a row back.
+pub fn CutLedger.release(mut l: CutLedger, row: u64) {
+    l.taken = l.taken.less(l.loads[l.rows[row].group.to_u64()])
+    l.lay_aside(row.to_u32())
+}
+
+/// Takes the nodes of the row that was handed back longest ago.
+priv fn CutLedger.evict(mut l: CutLedger) -> bool {
+    let row = l.oldest
+    if row == CUT_NOTHING { return false }
+    l.take_up(row)
+    let span = l.rows[row.to_u64()].span
+    l.rows[row.to_u64()].span = [0u32, 0u32]
+    let _ = l.empty.insert(row)
+    l.gaps.release(span[0u64], span[1u64])
+    l.changes.push(.Clear { row: row.to_u64(), span })
+    true
+}
+
+/// Every node that no row has is free again.
+priv fn CutLedger.spread(mut l: CutLedger, room: CutRoom) {
+    l.room = room
+    let spans: Vec<[u32; 2]> = Vec.with_capacity<[u32; 2]>(l.rows.len())
+    for r in l.rows { if r.span[1u64] > 0u32 { spans.push(r.span) } }
+    spans.sort_unstable_by({ a: [u32; 2], b: [u32; 2] => a[0u64].cmp(b[0u64]) })
+    l.gaps = RunList.holding(room.nodes.to_u32(), spans)
+}
+
+/// Whether a table that holds `at` is too small for `need`, or soon will be.
+@inline
+priv fn runs_short(need: u64, at: u64, most: u64) -> bool { need > at || (at < most && need > at - at / 8u64) }
+
+/// The room that the tables should have, where it is not the one they have. Called once a frame.
+/// They grow before they are full, and shrink only after they stayed far too large for a while, so
+/// a walk along the edge of a cell changes nothing.
+pub fn CutLedger.plan(mut l: CutLedger) -> Option<CutPlan> {
+    let nodes = std.num.min(l.wanted.nodes, l.most.nodes)
+    let rows = std.num.min(l.wanted.rows, l.most.rows)
+    let sizing = l.sizing(l.wanted)
+    // Where the floors want more than the budget, the output grows ahead of them. While a city
+    // breaks to pieces they rise in every frame, and to replace it takes the card a while.
+    let ceiling = if sizing.floors + sizing.largest > l.budget { l.most.output } else { l.budget }
+    let output = std.num.min(sizing.output(l.budget), ceiling)
+    l.peak_nodes = std.num.max(l.peak_nodes, nodes)
+    l.peak_output = std.num.max(l.peak_output, output)
+    l.calm += 1u32
+    let room = l.room
+    if runs_short(rows, room.rows, l.most.rows) { room.rows = std.num.max(roomy(rows, LEDGER_ROWS, l.most.rows), room.rows) }
+    if runs_short(nodes, room.nodes, l.most.nodes) {
+        room.nodes = std.num.max(roomy(nodes, LEDGER_NODES, l.most.nodes), room.nodes)
+    } else if l.cramped && l.most == l.limit && room.nodes < l.most.nodes {
+        room.nodes = roomy(room.nodes, LEDGER_NODES, l.most.nodes)
+    }
+    if runs_short(output, room.output, ceiling) { room.output = std.num.max(roomy(output, 0u64, ceiling), room.output) }
+    let cramped = l.cramped && l.most == l.limit
+    l.cramped = false
+    if room != l.room { return .Some(CutPlan { room }) }
+    if cramped { return .Some(CutPlan { room, packed: .Some(l.pack()) }) }
+    if l.calm < LEDGER_CALM { return .None }
+    if l.peak_nodes < room.nodes / 2u64 { room.nodes = roomy(l.peak_nodes, LEDGER_NODES, l.limit.nodes) }
+    if l.peak_output < room.output / 2u64 { room.output = roomy(l.peak_output, 0u64, ceiling) }
+    l.peak_nodes = 0u64
+    l.peak_output = 0u64
+    l.calm = 0u32
+    l.most = l.limit
+    if room == l.room { return .None }
+    .Some(CutPlan { room, packed: if room.nodes < l.room.nodes { .Some(l.pack()) } else { .None } })
+}
+
+/// Where every held row goes when they all move to the front.
+priv fn CutLedger.pack(l: CutLedger) -> Vec<CutShift> {
+    let at = 0u32
+    let out: Vec<CutShift> = []
+    for row in 0u64..l.rows.len() {
+        let r = l.rows[row]
+        if r.span[1u64] == 0u32 || r.idle { continue }
+        out.push(CutShift { row, from: r.span[0u64], to: at, count: r.span[1u64] })
+        at += r.span[1u64]
+    }
+    out
+}
+
+/// The tables have this room.
+pub fn CutLedger.moved(mut l: CutLedger, plan: CutPlan) {
+    if plan.packed is .Some(packed) {
+        let stay: Vec<bool> = Vec.filled<bool>(l.rows.len(), false)
+        for p in packed { stay[p.row] = true }
+        // Those handed back before the move lost their nodes to it.
+        let row = l.oldest
+        while row != CUT_NOTHING {
+            let next = l.rows[row.to_u64()].newer
+            if !stay[row.to_u64()] {
+                l.take_up(row)
+                l.rows[row.to_u64()].span = [0u32, 0u32]
+                let _ = l.empty.insert(row)
+            }
+            row = next
+        }
+        for p in packed { l.rows[p.row].span[0u64] = p.to }
+    }
+    l.frozen = false
+    l.spread(plan.room)
+}
+
+/// The card has no room for larger tables. The copies make do with these for a while.
+pub fn CutLedger.refused(mut l: CutLedger) {
+    l.frozen = false
+    l.calm = 0u32
+    l.peak_nodes = 0u64
+    l.peak_output = 0u64
+    l.most = l.room
+}

@@ -1,0 +1,511 @@
+/// What the cut of the clustered models works on: the copies that a scene places, the records of
+/// their nodes, and the scale of the error that follows what the cut asks for.
+///
+/// Port of the data in `crates/render/src/refinement.rs` and of `records` in `cut_tables.rs`.
+namespace pe_render
+
+/// Counters in front of the keys of the pages, as `FIELDS` in refinement.wgsl. 16 draws of a level,
+/// 17 floors drawn for lack of room, 18 indices that all placements want together before the
+/// hidden ones go, 19 buckets of distance served whole, 20 to 23 clusters and indices drawn by
+/// programs or by the card's own way, 24 indices that clumps in sight want, 25 those they drew.
+pub const CUT_FIELDS: u64 = 26u64
+/// The first of the two counters that tell what a frame asked of the output.
+priv const CUT_ASKED: u64 = 18u64
+/// What clumps in sight want of their part of it.
+priv const CUT_CLUMPED: u64 = 24u64
+/// Bytes of what one placement is granted: wanted, least, first, mode, source of the floor, first
+/// node, instance and the indices drawn by programs.
+pub const CUT_GRANT: u64 = 32u64
+/// Bits of the mode of a grant
+pub const CUT_APEX: u32 = 1u32
+pub const CUT_SHED: u32 = 2u32
+pub const CUT_KEPT: u32 = 128u32
+/// The priority of a page that comes only while there is free room for it.
+pub const CUT_SPARE: u32 = 1u32
+/// Bits that `assess` in refinement.wgsl writes for each node
+pub const CUT_ACTIVE: u32 = 32u32
+pub const CUT_SW_RASTER: u32 = 64u32
+pub const CUT_FOLIAGE_DENSE: u32 = 128u32
+/// Bytes of one draw
+pub const CUT_COMMAND: u64 = 20u64
+priv const CUT_QUEUE_HEADER: u64 = 16u64
+priv const CUT_QUEUE_CLUSTER: u64 = 16u64
+/// How often a picture may still be waiting for its counters.
+priv const CUT_RING: u64 = 3u64
+
+/// Stands for no node, no row and no block.
+priv const CUT_NOTHING: u32 = 0xffffffffu32
+/// Beyond every place
+priv const CUT_FAR: f32 = std.f32.from_bits(0x7f800000u32)
+
+/// A scene that the cut cannot take, and why.
+@derive(Eq, Show)
+pub struct CutRefused { pub why: str }
+
+// ---------------------------------------------------------------------------
+// Placements
+// ---------------------------------------------------------------------------
+
+/// The pipelines that draw the clusters of a placement.
+@derive(Copy, Eq, Show)
+pub struct CutStyle {
+    /// The program that shades it as it is drawn
+    pub program: u32 = 0u32
+    /// Its own material program, or 0 for the built-in ones
+    pub master: u32 = 0u32
+    /// Whether a material program may discard some of it
+    pub masked: bool = false
+    /// Whether a material program shades it from what the picture noted
+    pub deferred: bool = false
+}
+
+/// Whether a picture that notes triangles does so for these.
+@inline
+pub fn CutStyle.noted(s: CutStyle) -> bool { s.deferred && !s.masked }
+
+/// One copy of a group that may be drawn.
+pub struct CutJob {
+    /// The group
+    pub index: u64
+    pub tag: u32
+    /// The row of its instance while it is drawn
+    pub instance: Option<u32> = .None
+    pub style: CutStyle = CutStyle {}
+    pub matrix: pe_math.Mat4
+    /// One more than where its joints start on the card, or 0 for a rigid one
+    pub joint_base: u32 = 0u32
+    /// Whether programs may draw its small triangles
+    pub vis_eligible: bool = false
+    /// Whether it is counted among the dense leaves
+    pub foliage: bool = false
+    /// The matrices of its joints where the card has none
+    pub joints: Vec<pe_math.Mat4> = []
+    /// Whether it sways and needs wider bounds
+    pub wind: bool = false
+}
+
+pub struct CutJobs { pub rows: Vec<CutJob> = [] }
+
+pub fn CutJobs.add(mut j: CutJobs, index: u64, tag: u32) -> u64 {
+    j.rows.push(CutJob { index, tag, matrix: pe_math.Mat4.identity() })
+    j.rows.len() - 1u64
+}
+
+pub fn CutJobs.reset(mut j: CutJobs) {
+    for i in 0u64..j.rows.len() {
+        j.rows[i].instance = .None
+        j.rows[i].wind = false
+        j.rows[i].joint_base = 0u32
+    }
+}
+
+pub fn CutJobs.set_wind(mut j: CutJobs, row: u64, wind: bool) { j.rows[row].wind = wind }
+
+/// Moves the bounds of a skinned placement that only casts a shadow in this frame.
+pub fn CutJobs.pose(mut j: CutJobs, row: u64, joint_base: u32) { j.rows[row].joint_base = joint_base }
+
+/// What a placement is drawn with.
+@derive(Copy, Eq, Show)
+pub struct CutLooks {
+    pub style: CutStyle = CutStyle {}
+    pub joint_base: u32 = 0u32
+    pub vis_eligible: bool = false
+    pub foliage: bool = false
+}
+
+pub fn CutJobs.submit(mut j: CutJobs, row: u64, instance: u32, matrix: pe_math.Mat4, looks: CutLooks) {
+    j.rows[row].instance = .Some(instance)
+    j.rows[row].style = looks.style
+    j.rows[row].matrix = matrix
+    j.rows[row].joint_base = looks.joint_base
+    j.rows[row].vis_eligible = looks.vis_eligible
+    j.rows[row].foliage = looks.foliage
+    j.rows[row].joints.clear()
+}
+
+/// A skinned placement also hands over the matrices of its joints. They are kept only where the
+/// card does not have them.
+pub fn CutJobs.submit_skinned(mut j: CutJobs, row: u64, instance: u32, matrix: pe_math.Mat4, looks: CutLooks, joints: [pe_math.Mat4]) {
+    j.submit(row, instance, matrix, looks)
+    if looks.joint_base == 0u32 { for m in joints { j.rows[row].joints.push(m) } }
+}
+
+// ---------------------------------------------------------------------------
+// What the card reads
+// ---------------------------------------------------------------------------
+
+/// A node as `Node` in refinement.wgsl: its box, with the error and the pixels behind the corners.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct CutRecord {
+    pub lower: [f32; 4] = [0.0f32; 4]
+    pub upper: [f32; 4] = [0.0f32; 4]
+    /// Page, first index, count, and the page of its children
+    pub mesh: [u32; 4] = [0u32; 4]
+    /// Parent, row, first index of its support, and its depth below how many those are
+    pub tree: [u32; 4] = [0u32; 4]
+}
+
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+priv struct CutPlacement {
+    row: [[f32; 4]; 3] = [[0.0f32; 4]; 3]
+    control: [u32; 4]
+    span: [u32; 4]
+}
+
+/// The coarsest level of a placement and the levels to choose from, as `Floor` in refinement.wgsl.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct CutFloor {
+    pub lower: [f32; 4] = [0.0f32; 4]
+    pub upper: [f32; 4] = [0.0f32; 4]
+    /// First index and count of the coarsest, how many levels, and the entry of the first
+    pub range: [u32; 4] = [0u32; 4]
+    pub first: [u32; 8] = [0u32; 8]
+    pub count: [u32; 8] = [0u32; 8]
+    pub error: [f32; 8] = [0.0f32; 8]
+    pub page: [u32; 8] = [0u32; 8]
+}
+
+/// What stands in a row.
+@derive(Eq, Show)
+pub struct CutElement {
+    pub tag: u32 = 0u32
+    pub slot: u32 = 0u32
+    pub piece: u32 = 0u32
+    /// Indices of the largest cut, that of the leaves
+    pub capacity: u32 = 0u32
+    /// The part of the foundation drawn in place of the cut: the coarsest level where there is
+    /// one, else every root
+    pub floor: [u32; 2] = [0u32; 2]
+    /// Page, first index and count of each level, finest first
+    pub apex: Vec<[u32; 3]> = []
+    /// First node and how many places
+    pub nodes: [u32; 2] = [0u32; 2]
+    pub instance: Option<u32> = .None
+    pub style: CutStyle = CutStyle {}
+    pub skinned: bool = false
+    pub roots: u32 = 0u32
+}
+
+pub fn CutElement.of(g: art.ClusterGroup, tag: u32, nodes: [u32; 2]) -> CutElement {
+    let levels = std.num.min(g.apex.len(), art.CLUSTER_MAX_APEX)
+    CutElement {
+        slot: g.slot, piece: g.piece, tag, capacity: g.capacity().to_u32(), floor: cut_lowest(g)
+        apex: [[g.apex[k].page, g.apex[k].first, g.apex[k].count] for k in 0u64..levels]
+        nodes, skinned: g.bones.len() > 0u64, roots: g.roots
+    }
+}
+
+/// How many roots it has that joints move.
+@inline
+pub fn CutElement.posed(e: CutElement) -> u32 { if e.skinned { e.roots } else { 0u32 } }
+
+/// What it costs when it draws its floor, or its whole cut where that is smaller.
+pub fn CutElement.least(e: CutElement) -> u32 { std.num.min(e.floor[1u64], e.capacity) }
+
+/// What the placements need from the shared output, in indices.
+@derive(Copy, Eq, Show)
+pub struct CutSizing {
+    /// The largest cut of each, together
+    pub whole: u64 = 0u64
+    /// The floor of each, together
+    pub floors: u64 = 0u64
+    pub largest: u64 = 0u64
+}
+
+/// Indices of the shared output: what the quality grants, but at least every floor with the
+/// largest cut, and at most every cut together.
+pub fn CutSizing.output(s: CutSizing, budget: u64) -> u64 {
+    std.num.min(std.num.max(budget, s.floors + s.largest), s.whole)
+}
+
+/// How much longer a matrix makes anything at most. Exact for a scale with a turn, and safe where
+/// parents shear.
+@inline
+pub fn cut_stretch(m: pe_math.Mat4) -> f32 {
+    let a = pe_math.vec3(m.x_axis.x, m.x_axis.y, m.x_axis.z)
+    let b = pe_math.vec3(m.y_axis.x, m.y_axis.y, m.y_axis.z)
+    let c = pe_math.vec3(m.z_axis.x, m.z_axis.y, m.z_axis.z)
+    let ab = std.f32.abs(a.dot(b))
+    let ac = std.f32.abs(a.dot(c))
+    let bc = std.f32.abs(b.dot(c))
+    let x = std.f32.abs(a.dot(a)) + ab + ac
+    let y = ab + std.f32.abs(b.dot(b)) + bc
+    let z = ac + bc + std.f32.abs(c.dot(c))
+    std.f32.sqrt(pe_math.f32_max(pe_math.f32_max(x, y), z))
+}
+
+@inline
+priv fn low_corner(a: pe_math.Vec3, b: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.vec3(pe_math.f32_min(a.x, b.x), pe_math.f32_min(a.y, b.y), pe_math.f32_min(a.z, b.z))
+}
+
+@inline
+priv fn high_corner(a: pe_math.Vec3, b: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.vec3(pe_math.f32_max(a.x, b.x), pe_math.f32_max(a.y, b.y), pe_math.f32_max(a.z, b.z))
+}
+
+@inline
+priv fn with_fourth(v: pe_math.Vec3, w: f32) -> [f32; 4] { [v.x, v.y, v.z, w] }
+
+@inline
+priv fn first_three(v: [f32; 4]) -> pe_math.Vec3 { pe_math.vec3(v[0u64], v[1u64], v[2u64]) }
+
+/// First index and count of the coarsest level, or of all roots.
+priv fn cut_lowest(g: art.ClusterGroup) -> [u32; 2] {
+    if g.apex.len() > 0u64 {
+        let a = g.apex[g.apex.len() - 1u64]
+        return [a.first, a.count]
+    }
+    let sum = 0u32
+    for k in 0u64..g.roots.to_u64() { sum += g.nodes[k].geometry[2u64] }
+    [g.nodes[0u64].geometry[1u64], sum]
+}
+
+/// The floor of a group. `entry` is that of its first level.
+pub fn cut_floor(g: art.ClusterGroup, entry: u32) -> CutFloor {
+    let lo = pe_math.Vec3.splat(CUT_FAR)
+    let hi = pe_math.Vec3.splat(-CUT_FAR)
+    for k in 0u64..g.roots.to_u64() {
+        lo = low_corner(lo, pe_math.Vec3.from_array(g.nodes[k].min))
+        hi = high_corner(hi, pe_math.Vec3.from_array(g.nodes[k].max))
+    }
+    let levels = std.num.min(g.apex.len(), art.CLUSTER_MAX_APEX)
+    let low = cut_lowest(g)
+    let floor = CutFloor { lower: with_fourth(lo, 0.0f32), upper: with_fourth(hi, g.pixels), range: [low[0u64], low[1u64], levels.to_u32(), entry] }
+    for k in 0u64..levels {
+        let a = g.apex[k]
+        floor.first[k] = a.first
+        floor.count[k] = a.count
+        floor.error[k] = a.error
+        floor.page[k] = a.page
+    }
+    floor
+}
+
+/// Adds the records of one copy of a group whose first lies at `start`. Places without a node fill
+/// its last block.
+pub fn cut_records(g: art.ClusterGroup, start: u32, row: u32, mut out: Vec<CutRecord>) {
+    let base = out.len()
+    let places = g.places()
+    out.reserve(places)
+    for _ in 0u64..places { out.push(CutRecord {}) }
+    let n = g.nodes.len()
+    for k in 0u64..n { out[base + k].tree[0u64] = CUT_NOTHING }
+    for k in 0u64..n {
+        let node = g.nodes[k]
+        let depth = out[base + k].tree[3u64]
+        let parent = out[base + k].tree[0u64]
+        // Children follow their parent.
+        let (from, to) = node.child_range()
+        for j in from..to {
+            out[base + j].tree[0u64] = start + k.to_u32()
+            out[base + j].tree[3u64] = depth + 1u32
+        }
+        let page = if to == from { 0u32 } else { g.nodes[from].geometry[0u64] }
+        let extra = if k < g.support.len() { g.support[k] } else { [0u32, 0u32] }
+        out[base + k] = CutRecord {
+            lower: [node.min[0u64], node.min[1u64], node.min[2u64], node.error]
+            upper: [node.max[0u64], node.max[1u64], node.max[2u64], g.pixels]
+            mesh: [node.geometry[0u64], node.geometry[1u64], node.geometry[2u64], page]
+            tree: [parent, row, extra[0u64], depth | extra[1u64] << 8u32]
+        }
+    }
+}
+
+/// The copies of the scene itself, which hold the first rows.
+priv struct CutFlat {
+    records: Vec<CutRecord> = []
+    elements: Vec<CutElement> = []
+    floors: Vec<CutFloor> = []
+    sizing: CutSizing = CutSizing {}
+}
+
+priv fn flat_cut(groups: [art.ClusterGroup], jobs: CutJobs, limits: art.ClusterLimits) -> CutFlat fails { CutRefused } {
+    let flat = CutFlat {}
+    for i in 0u64..jobs.rows.len() {
+        let index = jobs.rows[i].index
+        if index >= groups.len() { fail CutRefused { why: "cluster group binding missing" } }
+        let start = flat.records.len()
+        let places = groups[index].places()
+        let e = CutElement.of(groups[index], jobs.rows[i].tag, [start.to_u32(), places.to_u32()])
+        let capacity = e.capacity.to_u64()
+        flat.sizing.whole += capacity
+        flat.sizing.floors += e.least().to_u64()
+        flat.sizing.largest = std.num.max(flat.sizing.largest, capacity)
+        let least = flat.sizing.floors + flat.sizing.largest
+        if start + places > limits.placed_nodes || i >= limits.placed_groups || least > limits.cut_indices {
+            fail CutRefused { why: "placed clusters exceed indirect budget (nodes ${start + places}, groups ${i + 1u64}, floor+largest $least; limits ${limits.placed_nodes}, ${limits.placed_groups}, ${limits.cut_indices})" }
+        }
+        flat.elements.push(move e)
+        flat.floors.push(cut_floor(groups[index], 0u32))
+        cut_records(groups[index], start.to_u32(), i.to_u32(), mut flat.records)
+    }
+    flat
+}
+
+// ---------------------------------------------------------------------------
+// Joints
+// ---------------------------------------------------------------------------
+
+/// The box, in the pose that a model was bound in, of what one joint moves of a node.
+@derive(Copy, Eq, Show)
+pub struct CutPosed {
+    pub record: u32
+    pub joint: u16
+    pub min: pe_math.Vec3
+    pub max: pe_math.Vec3
+}
+
+/// The box of every joint over the nodes of a skinned group, counted from its first.
+priv fn cut_joints(g: art.ClusterGroup) -> Vec<CutPosed> {
+    let out: Vec<CutPosed> = []
+    for k in 0u64..g.bones.len() {
+        for b in g.bones[k] {
+            out.push(CutPosed { record: k.to_u32(), joint: b.joint, min: pe_math.Vec3.from_array(b.min), max: pe_math.Vec3.from_array(b.max) })
+        }
+    }
+    out
+}
+
+/// The corners of a box.
+@derive(Copy, Eq, Show)
+pub struct CutBox { pub min: pe_math.Vec3, pub max: pe_math.Vec3 }
+
+/// The box around what a matrix makes of a box.
+priv fn moved_box(m: pe_math.Mat4, b: CutBox) -> CutBox {
+    let center = m.transform_point3(b.min.add(b.max).scale(0.5f32))
+    let half = b.max.sub(b.min).scale(0.5f32)
+    let extent = pe_math.vec3(
+        std.f32.abs(m.x_axis.x) * half.x + std.f32.abs(m.y_axis.x) * half.y + std.f32.abs(m.z_axis.x) * half.z,
+        std.f32.abs(m.x_axis.y) * half.x + std.f32.abs(m.y_axis.y) * half.y + std.f32.abs(m.z_axis.y) * half.z,
+        std.f32.abs(m.x_axis.z) * half.x + std.f32.abs(m.y_axis.z) * half.y + std.f32.abs(m.z_axis.z) * half.z,
+    )
+    CutBox { min: center.sub(extent), max: center.add(extent) }
+}
+
+/// Moves the records of one skinned copy: the box of a node becomes the one around what each joint
+/// makes of the box of what it moves, and its error grows with the largest stretch of any. Gives
+/// the box of the moved roots, or nothing where the pose lacks a joint.
+priv fn pose_cut(records: [CutRecord], bones: [CutPosed], roots: u32, joints: [pe_math.Mat4], mut out: Vec<CutRecord>) -> Option<CutBox> {
+    out.clear()
+    out.reserve(records.len())
+    for r in records {
+        out.push(CutRecord { lower: [CUT_FAR, CUT_FAR, CUT_FAR, 0.0f32], upper: [-CUT_FAR, -CUT_FAR, -CUT_FAR, r.upper[3u64]], mesh: r.mesh, tree: r.tree })
+    }
+    for b in bones {
+        let j = b.joint.to_u64()
+        let k = b.record.to_u64()
+        if j >= joints.len() || k >= out.len() { return .None }
+        let own = moved_box(joints[j], CutBox { min: b.min, max: b.max })
+        let r = out[k]
+        out[k].lower = with_fourth(low_corner(first_three(r.lower), own.min), pe_math.f32_max(r.lower[3u64], cut_stretch(joints[j])))
+        out[k].upper = with_fourth(high_corner(first_three(r.upper), own.max), r.upper[3u64])
+    }
+    let floor = CutBox { min: pe_math.Vec3.splat(CUT_FAR), max: pe_math.Vec3.splat(-CUT_FAR) }
+    for k in 0u64..out.len() {
+        if !(out[k].lower[0u64] <= out[k].upper[0u64]) { return .None }
+        out[k].lower[3u64] *= records[k].lower[3u64]
+        if k < roots.to_u64() {
+            floor = CutBox { min: low_corner(floor.min, first_three(out[k].lower)), max: high_corner(floor.max, first_three(out[k].upper)) }
+        }
+    }
+    .Some(floor)
+}
+
+// ---------------------------------------------------------------------------
+// The scale of the error
+// ---------------------------------------------------------------------------
+
+/// Frames before a scale that crowded the pool is tried again. A step of the scale can bring in one
+/// large page, and without this wait the picture would step back and forth.
+priv const CUT_REFUSED: u64 = 600u64
+/// Frames with room that make up for one without. Casters ask for their pages only when a cascade
+/// is drawn, which can be 8 frames out of 32. A pool that is too small each time would otherwise
+/// pass for large enough, and pages would go and come back for as long as the camera rests.
+priv const CUT_CALM: u64 = 8u64
+/// The strain that counts as lasting: two spans of `PAGE_HOLD` in a row, or shorter ones that keep
+/// coming back.
+priv const CUT_LASTING: u64 = 2u64 * PAGE_HOLD * CUT_CALM
+/// Triangles in sight per pixel of the picture past which more of them only cost time.
+priv const PICTURE_DENSE: f32 = 2.0f32
+/// How far a crowded picture widens the pixel limit. Beyond it the shapes begin to show.
+priv const PICTURE_DENSE_MOST: f32 = 2.0f32
+
+/// What the last cut asked for, as shares of what there is.
+@derive(Copy)
+priv struct CutNeed {
+    output: f32
+    pool: f32
+    /// Marks of pages from before the last change have run out. For a full pool, also those of the
+    /// view before a jump of the camera, which count beside the new view until then.
+    settled: bool
+    refused: f32
+}
+
+/// The next scale after `at`.
+priv fn needed_scale(n: CutNeed, at: f32) -> f32 {
+    let wider = pe_math.f32_min(at * 1.25f32, 16.0f32)
+    let narrower = pe_math.f32_max(at / 1.1f32, 1.0f32)
+    if n.output > 1.0f32 { return wider }
+    // A page counts as needed for some frames after the cut let it go.
+    if n.pool > 1.0f32 { return if n.settled { wider } else { at } }
+    // A step brings in a fifth more at most, so a quarter is room enough.
+    if n.output >= 0.75f32 || n.pool >= 0.75f32 || narrower <= n.refused || (n.pool > 0.4f32 && !n.settled) { return at }
+    narrower
+}
+
+/// What `CutValve.follow` takes for its output when so many triangles stand in each pixel.
+priv fn crowded_picture(density: f32, scale: f32) -> f32 {
+    let share = density / PICTURE_DENSE
+    // One more step would go too far, and a scale that something else set is not held.
+    if scale > PICTURE_DENSE_MOST { 0.0f32 } else if scale * 1.25f32 > PICTURE_DENSE_MOST { pe_math.f32_min(share, 1.0f32) } else { share }
+}
+
+/// A factor on the pixel limit that follows what a cut asks for.
+@derive(Copy, Eq, Show)
+pub struct CutValve {
+    pub scale: f32 = 1.0f32
+    /// The frame of the last change
+    adjusted: u64 = 0u64
+    /// The frame of the last reading
+    read: u64 = 0u64
+    /// How long the pool has been too small, in `CUT_CALM`ths of a frame
+    strain: u64 = 0u64
+    /// The last scale that crowded the pool, and until which frame it is not tried again
+    refused: f32 = 0.0f32
+    refused_until: u64 = 0u64
+    /// Whether the output was full when the scale last grew, and not the pool
+    full_output: bool = false
+}
+
+/// Widens the limit while the cut wants more than the output or the pool of pages holds, and
+/// narrows it back while it uses well under both. Only a reading taken after the last change
+/// counts, so the lag cannot compound. `seen` is the frame of the reading.
+pub fn CutValve.follow(mut v: CutValve, output: f32, pool: f32, seen: u64, frame: u64) {
+    if seen < v.adjusted { return }
+    let passed = std.u64.saturating_sub(seen, v.read)
+    v.read = seen
+    v.strain = if pool > 1.0f32 { std.num.min(v.strain + passed * CUT_CALM, CUT_LASTING) } else { std.u64.saturating_sub(v.strain, passed) }
+    let lasting = pool <= 1.0f32 || v.strain >= CUT_LASTING
+    let need = CutNeed { output, pool, settled: lasting && seen >= v.adjusted + PAGE_HOLD, refused: if frame < v.refused_until { v.refused } else { 0.0f32 } }
+    let next = needed_scale(need, v.scale)
+    if next > v.scale && pool > 1.0f32 {
+        v.refused = v.scale
+        v.refused_until = frame + CUT_REFUSED
+    }
+    if next > v.scale {
+        v.full_output = output > 1.0f32
+        // One more span of `PAGE_HOLD` tells whether that was enough.
+        v.strain = std.num.min(v.strain, CUT_LASTING / 2u64)
+    }
+    if next != v.scale {
+        v.scale = next
+        v.adjusted = frame
+    }
+}

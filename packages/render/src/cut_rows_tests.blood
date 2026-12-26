@@ -1,0 +1,371 @@
+/// Numbers from Rust are those of `crates/render/src/cut_rows.rs` at `01d63e8e`.
+namespace pe_render
+
+/// A root over so many leaves of 384 indices each.
+priv fn wide_group(slot: u32, leaves: u32) -> art.ClusterGroup {
+    let lo = [-1.0f32; 3]
+    let hi = [1.0f32; 3]
+    let nodes: Vec<art.ClusterNode> = [cut_node(lo, hi, 0.1f32, [0u32, 0u32, 96u32], [1u32, leaves])]
+    for i in 0u32..leaves { nodes.push(cut_node(lo, hi, 0.0f32, [32u32, i * 384u32, 384u32], [0u32, 0u32])) }
+    art.ClusterGroup { slot, piece: 0u32, materials: [], roots: 1u32, pixels: 1.25f32, nodes: move nodes }
+}
+
+/// The tables of a world whose cells place all groups, with nothing standing.
+priv fn open_ledger(groups: [art.ClusterGroup], limits: art.ClusterLimits, budget: u64) -> CutLedger needs { std.test.Asserts } {
+    let l = CutLedger.new(groups, [i for i in 0u64..groups.len()], CutJobs {})
+    assert l.open(CutRoom {}, CutBounds { limits, binding: 1u64 << 30u64, budget })
+    l
+}
+
+/// Every node belongs to one row or one gap, no two gaps touch, and the lists hold what was
+/// handed back.
+priv fn check_ledger(l: CutLedger) needs { std.test.Asserts } {
+    let spans: Vec<[u32; 2]> = []
+    let idle = 0u64
+    for r in l.rows {
+        if r.span[1u64] > 0u32 { spans.push(r.span) }
+        if r.idle { idle += 1u64 }
+    }
+    let taken = spans.len()
+    for g in l.gaps.runs { spans.push(g) }
+    spans.sort_by({ a: [u32; 2], b: [u32; 2] => a[0u64].cmp(b[0u64]) })
+    let at = 0u32
+    for s in spans {
+        assert s[0u64] == at
+        at += s[1u64]
+    }
+    assert at.to_u64() == l.room.nodes
+    for k in 1u64..l.gaps.runs.len() { assert l.gaps.runs[k - 1u64][0u64] + l.gaps.runs[k - 1u64][1u64] < l.gaps.runs[k][0u64] }
+    assert taken + l.empty.len() == l.rows.len() && l.taken.rows == taken - idle
+    let listed = 0u64
+    let row = l.oldest
+    while row != CUT_NOTHING { listed += 1u64; row = l.rows[row.to_u64()].newer }
+    let by_group = 0u64
+    for last in l.newest_of_group {
+        row = last
+        while row != CUT_NOTHING { by_group += 1u64; row = l.rows[row.to_u64()].older_of_group }
+    }
+    assert listed == idle && by_group == idle
+}
+
+/// Some copies by their key, with the group and the row that each holds.
+priv struct Standing { keys: Vec<u32> = [], groups: Vec<u64> = [], rows: Vec<Option<u64>> = [] }
+
+priv fn Standing.at(s: Standing, key: u32) -> Option<u64> {
+    for k in 0u64..s.keys.len() { if s.keys[k] == key { return .Some(k) } }
+    .None
+}
+
+priv fn Standing.full(s: Standing) -> bool { s.rows.all({ r => r.is_some() }) }
+
+priv fn Standing.row(s: Standing, key: u32) -> u64 { if s.at(key) is .Some(k) { s.rows[k] ?? 9999u64 } else { 9999u64 } }
+
+/// What the copies want, with those of the scene itself.
+priv fn Standing.load(s: Standing, l: CutLedger, from: CutLoad) -> CutLoad {
+    let sum = from
+    for g in s.groups { sum = sum.add(l.load(g)) }
+    sum
+}
+
+/// Stands these copies and finishes every change of room. Tells how often the room changed.
+priv fn stand(mut l: CutLedger, mut s: Standing, copies: [(u32, u64)]) -> u64 needs { std.test.Asserts } {
+    let next = Standing {}
+    // By key, as they are asked for in that order.
+    let sorted: Vec<(u32, u64)> = []
+    for c in copies { sorted.push(c) }
+    sorted.sort_by({ a: (u32, u64), b: (u32, u64) => a.0.cmp(b.0) })
+    for c in sorted {
+        let old = s.at(c.0)
+        next.keys.push(c.0)
+        next.groups.push(if old is .Some(k) { s.groups[k] } else { c.1 })
+        next.rows.push(if old is .Some(k) { s.rows[k] } else { .None })
+    }
+    for k in 0u64..s.keys.len() {
+        if next.at(s.keys[k]).is_some() { continue }
+        if s.rows[k] is .Some(row) { l.release(row) }
+    }
+    s = move next
+    let wanted = s.load(l, l.shared())
+    let moves = 0u64
+    while true {
+        l.expect(wanted, true)
+        for k in 0u64..s.rows.len() { if s.rows[k].is_none() { s.rows[k] = l.claim(s.groups[k]) } }
+        check_ledger(l)
+        let .Some(plan) = l.plan() else { return moves }
+        l.moved(plan)
+        check_ledger(l)
+        moves += 1u64
+        assert moves < 8u64
+    }
+    moves
+}
+
+/// A cell with a copy of each of these models.
+priv fn add_cell(mut out: Vec<(u32, u64)>, key: u32, models: [u64]) {
+    for i in 0u64..models.len() { out.push((key * 100u32 + i.to_u32(), models[i])) }
+}
+
+priv fn some_models(first: u64) -> Vec<u64> { [first + i for i in 0u64..10u64] }
+
+test "the room follows the live cells and not the world" {
+    let world: Vec<art.ClusterGroup> = [wide_group(i, 684u32) for i in 0u32..60u32]
+    let cells: Vec<(u32, u64)> = []
+    for c in 0u32..25u32 { add_cell(mut cells, c, some_models(0u64)) }
+    let rooms: Vec<CutRoom> = []
+    for n in [10u64, 60u64] {
+        let l = open_ledger(world.view_of()[..n], art.CLUSTER_PORTABLE, 8u64 << 20u64)
+        let s = Standing {}
+        assert stand(mut l, mut s, cells) > 0u64 && s.full()
+        let need = 250u64 * 685u64
+        assert l.room.nodes >= need && l.room.nodes <= need * 3u64 / 2u64
+        assert l.room.rows >= 250u64 && l.room.output == 8u64 << 20u64
+        rooms.push(l.room)
+    }
+    // Fifty more models in other regions cost no room.
+    assert rooms[0u64] == rooms[1u64]
+    // Two cells need far less.
+    let l = open_ledger(world, art.CLUSTER_PORTABLE, 8u64 << 20u64)
+    let s = Standing {}
+    let _ = stand(mut l, mut s, cells.view_of()[..20u64])
+    assert l.room.nodes < rooms[0u64].nodes / 3u64 && l.room.output < 8u64 << 20u64
+}
+
+test "a walk along a border changes nothing, and a long calm shrinks once" {
+    let groups: Vec<art.ClusterGroup> = [wide_group(i, 300u32 + i * 90u32) for i in 0u32..4u32]
+    let l = open_ledger(groups, art.CLUSTER_PORTABLE, 2u64 << 20u64)
+    let s = Standing {}
+    let left: Vec<(u32, u64)> = []
+    let right: Vec<(u32, u64)> = []
+    let both: Vec<(u32, u64)> = []
+    for x in 0u32..6u32 {
+        for z in 0u32..5u32 {
+            let models = [(x % 4u32).to_u64(), (z % 4u32).to_u64(), 1u64]
+            if x < 5u32 { add_cell(mut left, x * 16u32 + z, models) }
+            if x > 0u32 { add_cell(mut right, x * 16u32 + z, models) }
+            add_cell(mut both, x * 16u32 + z, models)
+        }
+    }
+    let _ = stand(mut l, mut s, left)
+    // Both columns stand while one leaves, as during a handover.
+    let _ = stand(mut l, mut s, both)
+    let room = l.room
+    l.changes.clear()
+    for i in 0u32..4u32 * LEDGER_CALM {
+        let turn = i / 7u32 % 4u32
+        let moves = if turn == 0u32 { stand(mut l, mut s, left) } else if turn == 2u32 { stand(mut l, mut s, right) } else { stand(mut l, mut s, both) }
+        assert moves == 0u64
+    }
+    // The rows that a cell left are still there when it returns.
+    assert l.room == room && l.changes.is_empty()
+    // An almost empty place gives the room back, late and only once.
+    let few: Vec<(u32, u64)> = []
+    add_cell(mut few, 9999u32, [0u64])
+    let moves = 0u64
+    let first = 0u32
+    for i in 0u32..5u32 * LEDGER_CALM {
+        let n = stand(mut l, mut s, few)
+        if n > 0u64 && moves == 0u64 { first = i }
+        moves += n
+    }
+    assert moves == 1u64 && first >= LEDGER_CALM - 1u32
+    assert l.room.nodes < room.nodes / 4u64 && l.room.output < room.output && s.full()
+}
+
+test "a jump elsewhere swaps every row, a few at a time" {
+    let groups: Vec<art.ClusterGroup> = [wide_group(i, 684u32) for i in 0u32..20u32]
+    let l = open_ledger(groups, art.CLUSTER_PORTABLE, 8u64 << 20u64)
+    let s = Standing {}
+    let here: Vec<(u32, u64)> = []
+    for c in 0u32..25u32 { add_cell(mut here, c, some_models(0u64)) }
+    let _ = stand(mut l, mut s, here)
+    let room = l.room
+    l.changes.clear()
+    for r in s.rows { if r is .Some(row) { l.release(row) } }
+    let there: Vec<Option<u64>> = Vec.filled<Option<u64>>(250u64, .None)
+    let wanted = CutLoad {}
+    for k in 0u64..250u64 { wanted = wanted.add(l.load(10u64 + k % 10u64)) }
+    let frames = 0u64
+    while !there.all({ r => r.is_some() }) {
+        l.expect(wanted, false)
+        for k in 0u64..250u64 { if there[k].is_none() { there[k] = l.claim(10u64 + k % 10u64) } }
+        let written = 0u64
+        for c in l.changes { if c is .Write { .. } { written += 685u64 } }
+        l.changes.clear()
+        assert written > 0u64 && written <= LEDGER_RATION + 685u64
+        assert l.plan().is_none()
+        check_ledger(l)
+        frames += 1u64
+    }
+    assert frames >= 4u64 && frames <= 8u64 && l.room == room
+}
+
+test "cells that share a model hold rows of their own and pass them on" {
+    let groups: Vec<art.ClusterGroup> = [wide_group(3u32, 20u32), wide_group(5u32, 20u32)]
+    let l = open_ledger(groups, art.CLUSTER_PORTABLE, 1u64 << 20u64)
+    assert l.group(3u64, 0u64) == .Some(0u64) && l.group(5u64, 0u64) == .Some(1u64) && l.group(4u64, 0u64).is_none()
+    let s = Standing {}
+    let _ = stand(mut l, mut s, [(1u32, 0u64), (2u32, 0u64)])
+    let a = s.row(1u32)
+    let b = s.row(2u32)
+    let .Some((g, first)) = l.row(a) else { assert false; return }
+    let .Some((h, second)) = l.row(b) else { assert false; return }
+    assert a != b && g == h && first[0u64] + first[1u64] <= second[0u64]
+    l.changes.clear()
+    // The next cell with that model takes the rows of the one that left.
+    let _ = stand(mut l, mut s, [(2u32, 0u64), (3u32, 0u64)])
+    assert s.row(3u32) == a && l.changes.is_empty()
+    // Another model gets new ones.
+    let _ = stand(mut l, mut s, [(2u32, 0u64), (4u32, 1u64)])
+    let c = s.row(4u32)
+    assert c != a && l.changes == [CutChange.Write { row: c }]
+}
+
+test "a full room leaves copies without rows and takes them back" {
+    let groups: Vec<art.ClusterGroup> = [wide_group(i, 99u32 + i) for i in 0u32..3u32]
+    // Each takes two blocks.
+    let limits = art.CLUSTER_PORTABLE
+    limits.placed_nodes = 5_800u64
+    let l = open_ledger(groups, limits, 1u64 << 20u64)
+    let all: Vec<(u32, u64)> = [(k, k.to_u64() % 3u64) for k in 0u32..60u32]
+    let s = Standing {}
+    let _ = stand(mut l, mut s, all)
+    assert l.room.nodes == 5_760u64
+    let held = s.rows.count({ r => r.is_some() })
+    assert held >= 43u64 && held <= 45u64 && !l.possible(s.load(l, CutLoad {}))
+    // As others leave, the rest find room, also between the gaps.
+    let half: Vec<(u32, u64)> = [(k * 2u32, k.to_u64() * 2u64 % 3u64) for k in 0u32..30u32]
+    let _ = stand(mut l, mut s, half)
+    assert s.full()
+    // The card refuses more. What stands keeps its rows, and it asks again.
+    let m = open_ledger(groups, art.CLUSTER_PORTABLE, 1u64 << 20u64)
+    let t = Standing {}
+    let _ = stand(mut m, mut t, all.view_of()[..20u64])
+    let room = m.room
+    let wanted = CutLoad {}
+    for k in 0u64..200u64 { wanted = wanted.add(m.load(k % 3u64)) }
+    m.expect(wanted, true)
+    assert m.plan().is_some()
+    m.refused()
+    for _ in 0u32..LEDGER_CALM - 1u32 { assert m.plan().is_none() }
+    assert m.room == room
+    let asks = false
+    for _ in 0u64..3u64 { if m.plan() is .Some(p) { if p.room.nodes > room.nodes { asks = true; break } } }
+    assert asks
+}
+
+test "nodes move together when only gaps are left" {
+    let groups: Vec<art.ClusterGroup> = [wide_group(0u32, 99u32), wide_group(1u32, 399u32)]
+    let limits = art.CLUSTER_PORTABLE
+    limits.placed_nodes = 5_120u64
+    let l = open_ledger(groups, limits, 1u64 << 20u64)
+    let s = Standing {}
+    let _ = stand(mut l, mut s, [(k, 0u64) for k in 0u32..40u32])
+    // Every second copy leaves. No gap holds the larger model.
+    let left: Vec<(u32, u64)> = [(k * 2u32, 0u64) for k in 0u32..20u32]
+    for k in 100u32..105u32 { left.push((k, 1u64)) }
+    assert stand(mut l, mut s, left) == 1u64 && s.full()
+}
+
+@overflow(wrap)
+priv fn next_dice(mut seed: u32, n: u32) -> u32 {
+    seed = seed * 1664525u32 + 1013904223u32
+    (seed >> 8u32) % n
+}
+
+/// Folds words into a sum that tells two runs apart.
+priv fn fold_words(mut h: u64, words: [u32]) {
+    for w in words {
+        stir(mut h, w)
+    }
+}
+
+/// Copies come and go for so many frames, in waves, while the tables follow a few frames late and
+/// the card refuses now and then. Gives the time that the ledger took, and what happened.
+priv fn wander(frames: u32, tell: bool, mut h: u64) -> (u64, [u64; 6]) {
+    let seed = 11u32
+    let groups: Vec<art.ClusterGroup> = [wide_group(i, 20u32 + next_dice(mut seed, 700u32)) for i in 0u32..40u32]
+    let jobs = CutJobs {}
+    for i in 0u64..5u64 { let _ = jobs.add(i * 3u64, 0u32) }
+    let l = CutLedger.new(groups, [i for i in 0u64..40u64], jobs)
+    let room = CutRoom { rows: 5u64, nodes: l.shared().nodes, output: l.held().output(4u64 << 20u64) }
+    let _ = l.open(room, CutBounds { limits: art.CLUSTER_PORTABLE, binding: 1u64 << 30u64, budget: 4u64 << 20u64 })
+    let live: Vec<(u64, Option<u64>)> = []
+    let moving: Option<CutPlan> = .None
+    let wait = 0u32
+    let time = 0u64
+    let n = [0u64; 6]
+    for frame in 0u32..frames {
+        let wave = frame % 2000u32
+        let target = 20u64 + (if wave < 700u32 { wave } else if wave < 1000u32 { 1400u32 - wave } else { 30u32 }).to_u64() / 3u64
+        let turns = next_dice(mut seed, 6u32)
+        let start = std.perf.now_ns()
+        for _ in 0u32..turns {
+            if live.is_empty() { break }
+            let k = next_dice(mut seed, live.len().to_u32()).to_u64()
+            if live[k].1 is .Some(row) { l.release(row) }
+            live[k] = live[live.len() - 1u64]
+            live.truncate(live.len() - 1u64)
+        }
+        while live.len() > target {
+            if live[live.len() - 1u64].1 is .Some(row) { l.release(row) }
+            live.truncate(live.len() - 1u64)
+        }
+        while live.len() < target { live.push((next_dice(mut seed, 40u32).to_u64(), .None)) }
+        let wanted = l.shared()
+        for c in live { wanted = wanted.add(l.load(c.0)) }
+        l.expect(wanted, frame == 0u32)
+        for k in 0u64..live.len() {
+            if live[k].1.is_some() { continue }
+            let row = l.claim(live[k].0)
+            live[k] = (live[k].0, row)
+            if tell { fold_words(mut h, [if row is .Some(r) { r.to_u32() + 1u32 } else { 0u32 }]) }
+            n[if row.is_some() { 0u64 } else { 1u64 }] += 1u64
+        }
+        if moving is .Some(plan) {
+            wait -= 1u32
+            if wait == 0u32 {
+                l.moved(plan)
+                moving = .None
+            }
+        } else if l.plan() is .Some(plan) {
+            n[2u64] += 1u64
+            if plan.packed.is_some() { n[3u64] += 1u64 }
+            if tell {
+                fold_words(mut h, [plan.room.rows.to_u32(), plan.room.nodes.to_u32(), plan.room.output.to_u32()])
+                if plan.packed is .Some(list) { for p in list { fold_words(mut h, [p.row.to_u32(), p.from, p.to, p.count]) } }
+            }
+            if n[2u64] % 7u64 == 6u64 {
+                l.refused()
+            } else {
+                l.frozen = plan.packed.is_some()
+                moving = .Some(move plan)
+                wait = 3u32
+            }
+        }
+        time += std.perf.now_ns() - start
+        for c in l.changes {
+            n[4u64] += 1u64
+            if !tell { continue }
+            match c {
+                .Clear { row, span } => fold_words(mut h, [1u32, row.to_u32(), span[0u64], span[1u64]])
+                .Write { row } => fold_words(mut h, [2u32, row.to_u32()])
+            }
+        }
+        l.changes.clear()
+        if tell {
+            let s = l.held()
+            fold_words(mut h, [l.room.rows.to_u32(), l.room.nodes.to_u32(), l.room.output.to_u32(), l.end().to_u32(), s.whole.to_u32(), s.floors.to_u32()])
+        }
+    }
+    for k in 0u64..l.len() { if l.row(k) is .Some((g, s)) { fold_words(mut h, [g.to_u32(), s[0u64], s[1u64]]) } }
+    n[5u64] = l.len()
+    (time, n)
+}
+
+test "copies come and go for six thousand frames as in Rust" {
+    let h = 0xcbf29ce484222325u64
+    let (_, n) = wander(6000u32, true, mut h)
+    // Rows given, refused, rooms, packed ones, rows written or cleared, and rows.
+    assert n == [14153u64, 87672u64, 21u64, 3u64, 9740u64, 344u64]
+    assert h == 0x4f52df9e9f70fd85u64
+}
