@@ -1,0 +1,164 @@
+/// Moves pages inside the vertex and the index buffer of the models, on the card itself.
+///
+/// No copy may overlap itself within one buffer, so each run of words goes by way of a buffer of
+/// its own.
+///
+/// Port of `Relocation` in `crates/render/src/visual.rs` and of `crates/render/src/visual_pool.rs`.
+namespace pe_render
+
+/// Bytes of a block of packed vertices
+pub const MODEL_BLOCK: u64 = 256u64
+
+/// The two buffers that all models lie in.
+@derive(Copy)
+pub struct ModelBuffers {
+    pub vertices: pe_gpu_abi.Buffer
+    pub indices: pe_gpu_abi.Buffer
+    /// Blocks and words in front of the pool, which never move
+    pub fixed: [u64; 2]
+}
+
+pub const MODEL_VERTEX_USE: u32 = gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC
+pub const MODEL_INDEX_USE: u32 = gpu.BUF_INDEX | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC | gpu.BUF_STORAGE
+
+/// Room for so many blocks and words, those in front included.
+pub fn ModelBuffers.new(mut k: Keeper, fixed: [u64; 2], size: [u64; 2]) -> ModelBuffers fails { KeepError, pe_gpu_abi.AbiError } {
+    let vertices = k.buffer(.Geometry, "model vertices", std.num.max(size[0u64], 1u64) * MODEL_BLOCK, MODEL_VERTEX_USE)?
+    let indices = k.buffer(.Geometry, "model indices", std.num.max(size[1u64], 1u64) * 4u64, MODEL_INDEX_USE) catch {
+        e => { k.release_buffer(.Geometry, vertices); fail e }
+    }
+    ModelBuffers { vertices, indices, fixed }
+}
+
+/// Puts words that the thread that draws holds to a block and to a word of the buffers.
+pub fn ModelBuffers.write(b: ModelBuffers, mut k: Keeper, at: [u64; 2], blocks: Vec<art.CardWord>, words: Vec<art.CardWord>) fails { pe_gpu_abi.AbiError } {
+    if blocks.len() > 0u64 { k.dev.queue_write_buffer(b.vertices, (at[0u64] * MODEL_BLOCK).to_u32(), std.pod.vec_as_bytes<art.CardWord>(blocks))? }
+    if words.len() > 0u64 { k.dev.queue_write_buffer(b.indices, (at[1u64] * 4u64).to_u32(), std.pod.vec_as_bytes<art.CardWord>(words))? }
+}
+
+/// What the moves need on the card.
+pub struct PageMover {
+    vertices: pe_gpu_abi.Buffer
+    indices: pe_gpu_abi.Buffer
+    /// For models of cells, whose indices name the blocks themselves
+    shift: Option<pe_gpu_abi.ComputePipeline>
+}
+
+/// `largest` are the blocks and words of the largest page. `plain` if the pool has pages with plain
+/// indices, which need a program.
+pub fn PageMover.new(mut k: Keeper, largest: [u32; 2], plain: bool) -> PageMover fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    let shift: Option<pe_gpu_abi.ComputePipeline> = if plain {
+        let module = k.dev.create_shader_module("shift indices", linked_text(WGSL_RELOCATE, TextOptions {})?)?
+        .Some(k.dev.create_compute_pipeline(0u32, module, "rebase", false)?)
+    } else { .None }
+    PageMover {
+        vertices: k.buffer(.Geometry, "relocated cluster vertices", largest[0u64].to_u64() * MODEL_BLOCK, gpu.BUF_COPY_SRC)?
+        indices: k.buffer(.Geometry, "relocated cluster triangles", largest[1u64].to_u64() * 4u64, gpu.BUF_COPY_SRC)?
+        shift
+    }
+}
+
+/// Submits the moves before any later write to the buffers. Whoever calls publishes the new
+/// addresses afterwards. Earlier frames are done with the old places by then, and the next cut reads
+/// only the new ones. No encoder may be open.
+///
+/// `starts` holds for each page of clusters the first block of its runs, and nothing for a page with
+/// plain indices.
+pub fn PageMover.apply(m: PageMover, mut k: Keeper, b: ModelBuffers, moves: [PageMove], starts: [Vec<u32>]) fails { KeepError, pe_gpu_abi.AbiError } {
+    let e = pe_gpu_abi.CommandEncoder.new()
+    // Where each goes, where it comes from, and how long it is
+    let runs: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(moves.len())
+    for of_words in [false, true] {
+        runs.clear()
+        for v in moves {
+            let (at, n) = if of_words { (v.index, v.indices) } else { (v.vertex, v.vertices) }
+            if at[0u64] != at[1u64] && n > 0u32 { runs.push([at[1u64], at[0u64], n]) }
+        }
+        runs.sort_unstable_by({ a: [u32; 3], b: [u32; 3] => a[0u64].cmp(b[0u64]) })
+        let (buffer, by, fixed, unit) = if of_words { (b.indices, m.indices, b.fixed[1u64], 4u64) } else { (b.vertices, m.vertices, b.fixed[0u64], MODEL_BLOCK) }
+        for r in runs {
+            let to = ((fixed + r[0u64].to_u64()) * unit).to_u32()
+            let from = ((fixed + r[1u64].to_u64()) * unit).to_u32()
+            let bytes = (r[2u64].to_u64() * unit).to_u32()
+            e.copy_buffer_to_buffer(buffer, from, by, 0u32, bytes)
+            e.copy_buffer_to_buffer(by, 0u32, buffer, to, bytes)
+        }
+    }
+    for v in moves {
+        if v.vertex[0u64] == v.vertex[1u64] || v.indices == 0u32 || has_runs(starts, v.page) { continue }
+        let .Some(shift) = m.shift else { continue }
+        let step = std.u32.wrapping_sub(v.vertex[1u64], v.vertex[0u64]) << art.VISUAL_PACK_LOCAL_BITS
+        let words = [art.CardWord { of: w } for w in [b.fixed[1u64].to_u32() + v.index[1u64], v.indices, step, 0u32]]
+        let job = k.filled(.Geometry, "shifted indices", gpu.BUF_UNIFORM, std.pod.vec_as_bytes<art.CardWord>(words))?
+        let entries: [pe_gpu_abi.BindGroupEntry; 2] = [
+            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: b.indices.id, offset: 0u32, size: 0u32 }
+            pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: job.id, offset: 0u32, size: 0u32 }
+        ]
+        let group = k.dev.create_bind_group(shift.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries)?
+        e.begin_compute_pass("shift indices")
+        e.set_compute_pipeline(shift)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, [])
+        e.dispatch_workgroups((v.indices + 255u32) / 256u32, 1u32, 1u32)
+        e.end_compute_pass()
+        k.release_buffer(.Geometry, job)
+        k.let_go([group.lease])
+    }
+    let _ = k.submit(e)?
+    // A page names the blocks of its vertices in the words before its triangles.
+    for v in moves {
+        if v.vertex[0u64] == v.vertex[1u64] || !has_runs(starts, v.page) { continue }
+        let heads = [art.CardWord { of: w } for w in art.pack_run_heads(starts[v.page.to_u64()], b.fixed[0u64].to_u32() + v.vertex[1u64])]
+        k.dev.queue_write_buffer(b.indices, ((b.fixed[1u64] + v.index[1u64].to_u64()) * 4u64).to_u32(), std.pod.vec_as_bytes<art.CardWord>(heads))?
+    }
+}
+
+@inline
+priv fn has_runs(starts: [Vec<u32>], page: u32) -> bool { page.to_u64() < starts.len() && starts[page.to_u64()].len() > 0u64 }
+
+pub fn PageMover.give_back(m: PageMover, mut k: Keeper) {
+    k.release_buffer(.Geometry, m.vertices)
+    k.release_buffer(.Geometry, m.indices)
+}
+
+/// What `ModelBuffers.step` did.
+@derive(Eq, Show)
+pub enum PageStep {
+    Still
+    /// These pages have new addresses.
+    Moved(Vec<PageMove>)
+    /// The buffers are new, and every page kept its place. Whatever reads them has to be bound again.
+    Replaced
+}
+
+/// One frame's step of the pool toward its budget. `most` are the blocks and words that the pool may
+/// have on this card.
+pub fn ModelBuffers.step(mut b: ModelBuffers, mut k: Keeper, mut pool: PagePool, mover: PageMover, starts: [Vec<u32>], most: [u32; 2]) -> PageStep fails { KeepError, pe_gpu_abi.AbiError } {
+    match pool.fit(most) {
+        .Settled => .Still
+        .Crowded => .Still
+        .Slide(moves) => {
+            mover.apply(mut k, b, moves, starts)?
+            .Moved(moves)
+        }
+        .Swap(size) => {
+            let whole = [b.fixed[0u64] + size[0u64].to_u64(), b.fixed[1u64] + size[1u64].to_u64()]
+            let made = ModelBuffers.new(mut k, b.fixed, whole) catch {
+                KeepError.Full => { pool.stay(); return .Still }
+                KeepError.Format => { pool.stay(); return .Still }
+                e => fail e
+            }
+            let end = pool.ends()
+            let e = pe_gpu_abi.CommandEncoder.new()
+            let blocks = b.fixed[0u64] + end[0u64].to_u64()
+            let words = b.fixed[1u64] + end[1u64].to_u64()
+            if blocks > 0u64 { e.copy_buffer_to_buffer(b.vertices, 0u32, made.vertices, 0u32, (blocks * MODEL_BLOCK).to_u32()) }
+            if words > 0u64 { e.copy_buffer_to_buffer(b.indices, 0u32, made.indices, 0u32, (words * 4u64).to_u32()) }
+            k.release_buffer(.Geometry, b.vertices)
+            k.release_buffer(.Geometry, b.indices)
+            let _ = k.submit(e)?
+            b = made
+            pool.swapped(size)
+            .Replaced
+        }
+    }
+}

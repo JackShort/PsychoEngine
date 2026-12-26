@@ -39,16 +39,24 @@ pub struct PageWish {
     pub level: bool = false
 }
 
+/// A word that goes to the card as it is.
+@derive(Copy, Eq, Show)
+@repr(C, nopad)
+@pod
+pub struct CardWord { pub of: u32 }
+
 /// A page whose words can go to the card. They are written as if its vertices began at block 0,
 /// and `CardPage.settle` moves them to where the page lies.
 pub struct CardPage {
-    /// `groups` are the packed vertices for the card. For `PageKind.Clusters` its `triangles` are
-    /// already in `words`, and its vertices and indices are left only for a whole level.
+    /// What the page says beside `blocks` and `words`, which hold its `groups` and `triangles`. For
+    /// `PageKind.Clusters` its vertices and indices are left only for a whole level.
     pub stream: VisualStream
+    /// The packed vertices, `VISUAL_PACK_BLOCK` words each
+    pub blocks: Vec<CardWord>
     /// The first block of each group of vertices
     pub starts: Vec<u32>
     /// For the index buffer. A page of clusters begins with the blocks of its runs.
-    pub words: Vec<u32>
+    pub words: Vec<CardWord>
     /// The block that `words` counts from
     base: u32
     clusters: bool
@@ -129,19 +137,29 @@ pub fn CardPage.of(move stream: VisualStream, clusters: bool) -> CardPage {
     let s = move stream
     if clusters { s.pack_page() } else { s.pack() }
     let starts = pack_starts(s.groups.view_of())
-    let words: Vec<u32> = []
+    let words = Vec.with_capacity<CardWord>(if clusters { starts.len() + s.triangles.len() } else { s.indices.len() })
     if clusters {
-        words = pack_run_heads(starts.view_of(), 0u32)
-        words.append_copy(s.triangles)
-        s.triangles = []
+        for w in pack_run_heads(starts.view_of(), 0u32) { words.push(CardWord { of: w }) }
+        for w in s.triangles { words.push(CardWord { of: w }) }
     } else {
-        words = pack_card_indices(starts.view_of(), s.indices.view_of(), 0u32)
+        for i in s.indices { words.push(CardWord { of: card_index(starts.view_of(), i, 0u32) }) }
     }
-    CardPage { stream: s, starts, words, base: 0u32, clusters }
+    let blocks = Vec.with_capacity<CardWord>(s.groups.len())
+    for w in s.groups { blocks.push(CardWord { of: w }) }
+    s.groups = []
+    s.triangles = []
+    CardPage { stream: s, blocks, starts, words, base: 0u32, clusters }
+}
+
+/// An index of a page as the card reads it: the block of its group, and its place in there. See
+/// `pack_card_indices`.
+@inline
+pub fn card_index(starts: [u32], index: u32, base: u32) -> u32 {
+    (base + starts[(index >> VISUAL_PACK_LOCAL_BITS).to_u64()]) << VISUAL_PACK_LOCAL_BITS | index & ((1u32 << VISUAL_PACK_LOCAL_BITS) - 1u32)
 }
 
 /// Blocks of vertices and words of indices that it takes on the card.
-pub fn CardPage.size(p: CardPage) -> [u64; 2] { [p.stream.blocks(), p.words.len()] }
+pub fn CardPage.size(p: CardPage) -> [u64; 2] { [p.blocks.len() / VISUAL_PACK_BLOCK, p.words.len()] }
 
 /// Triangles of a page of clusters.
 pub fn CardPage.triangles(p: CardPage) -> u32 { (p.words.len() - p.starts.len()).to_u32() }
@@ -153,7 +171,7 @@ pub fn CardPage.settle(mut p: CardPage, block: u32) {
     let n = p.words.len()
     if p.clusters { n = p.starts.len() } else { step = step << VISUAL_PACK_LOCAL_BITS }
     let words = p.words.items.slice_mut(0u64, n)
-    for i in 0u64..n { words[i] += step }
+    for i in 0u64..n { words[i].of += step }
     p.base = block
 }
 

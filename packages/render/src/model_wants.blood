@@ -1,0 +1,164 @@
+/// Models with pages of their own, which come and go with the cells of a streamed world.
+///
+/// A model that only cells place shares the pool with the pages of clustered models. Its page loads
+/// when a cell wants the model and may leave once none does. Only drawing waits for a page: until it
+/// is there, the cell keeps the form that it has from afar.
+///
+/// Port of `Pages` in `crates/render/src/visual_pages.rs`.
+namespace pe_render
+
+/// The part of a model that a page holds.
+@derive(Copy, Eq, Show)
+pub enum ModelPart {
+    /// All of it
+    Own
+    /// The finer mesh
+    Detail
+}
+
+pub struct ModelWants {
+    /// By page: the model that it belongs to and one, or zero
+    owners: Vec<u32> = []
+    /// By page, for those with an owner
+    finer_mesh: Vec<bool> = []
+    loaded: Vec<bool> = []
+    /// Frame of the pool in which a page was last wanted
+    last: Vec<u64> = []
+    count: u64 = 0u64
+    resident: u64 = 0u64
+    /// What the placed cells draw, in rising order. It stays, whatever else has to leave.
+    now: Vec<u32> = []
+    /// Finer meshes that a view is close enough for, in rising order
+    finer: Vec<u32> = []
+    /// What pictures of distant models and the next cells want, in this order. It gives way while
+    /// something of `now` is missing.
+    aside: Vec<u32> = []
+    /// Frames of a pool without clusters, whose cut counts them otherwise
+    clock: u64 = 0u64
+    /// Times that a page came or left
+    pub changes: u64 = 0u64
+}
+
+pub fn ModelWants.new(models: [art.Model]) -> ModelWants {
+    let out = ModelWants {}
+    for slot in 0u64..models.len() {
+        let .Some(page) = models[slot].page else { continue }
+        out.own(page, slot, false)
+        if models[slot].detail is .Some(d) { out.own(d.page, slot, true) }
+    }
+    out.loaded = Vec.filled<bool>(out.owners.len(), false)
+    out.last = Vec.filled<u64>(out.owners.len(), 0u64)
+    out
+}
+
+priv fn ModelWants.own(mut w: ModelWants, page: u32, slot: u64, finer: bool) {
+    let k = page.to_u64()
+    if w.owners.len() <= k { w.owners.reserve(k + 1u64 - w.owners.len()) }
+    while w.owners.len() <= k { w.owners.push(0u32); w.finer_mesh.push(false) }
+    if w.owners[k] == 0u32 { w.count += 1u64 }
+    w.owners[k] = slot.to_u32() + 1u32
+    w.finer_mesh[k] = finer
+}
+
+pub fn ModelWants.is_empty(w: ModelWants) -> bool { w.count == 0u64 }
+
+/// The model that a page belongs to, and the part of it.
+pub fn ModelWants.owner(w: ModelWants, page: u32) -> Option<(u64, ModelPart)> {
+    let k = page.to_u64()
+    if k >= w.owners.len() || w.owners[k] == 0u32 { return .None }
+    .Some(((w.owners[k] - 1u32).to_u64(), if w.finer_mesh[k] { ModelPart.Detail } else { ModelPart.Own }))
+}
+
+pub fn ModelWants.has(w: ModelWants, page: u32) -> bool { page.to_u64() < w.loaded.len() && w.loaded[page.to_u64()] }
+
+/// Says that a page came or left.
+fn ModelWants.tell(mut w: ModelWants, page: u32, there: bool) {
+    let k = page.to_u64()
+    if k >= w.loaded.len() || w.loaded[k] == there { return }
+    w.loaded[k] = there
+    if there { w.resident += 1u64 } else { w.resident -= 1u64 }
+    w.changes += 1u64
+}
+
+/// Without what belongs to no model, in rising order and each once.
+priv fn ModelWants.sorted(w: ModelWants, pages: [u32], mut into: Vec<u32>) {
+    into.clear()
+    for page in pages { if w.owner(page) is .Some(_) { into.push(page) } }
+    into.sort_unstable_by({ a: u32, b: u32 => a.cmp(b) })
+    into.dedup()
+}
+
+/// What the placed cells draw now.
+pub fn ModelWants.want_now(mut w: ModelWants, pages: [u32]) {
+    let list = std.mem.take(mut w.now)
+    w.sorted(pages, mut list)
+    w.now = move list
+}
+
+/// The finer meshes that a view is close enough for.
+pub fn ModelWants.want_finer(mut w: ModelWants, pages: [u32]) {
+    let list = std.mem.take(mut w.finer)
+    w.sorted(pages, mut list)
+    w.finer = move list
+}
+
+/// What may be drawn next, sooner ones first.
+pub fn ModelWants.want_aside(mut w: ModelWants, pages: [u32]) {
+    w.aside.clear()
+    for page in pages { if w.owner(page) is .Some(_) { w.aside.push(page) } }
+}
+
+/// Whether all that the cells draw now is there.
+pub fn ModelWants.complete(w: ModelWants) -> bool {
+    for page in w.now { if !w.has(page) { return false } }
+    true
+}
+
+/// Adds what the pool must keep to what the clusters need.
+pub fn ModelWants.demand(w: ModelWants, mut d: PageDemand) {
+    let n = w.owners.len()
+    if n == 0u64 { return }
+    d.needed.reserve(std.u64.saturating_sub(n, d.needed.len()))
+    while d.needed.len() < n { d.needed.push(0u64) }
+    for k in 0u64..n { if w.last[k] != 0u64 { d.needed[k] = w.last[k] } }
+    for page in w.now { d.needed[page.to_u64()] = d.seen }
+    for page in w.finer { d.needed[page.to_u64()] = d.seen }
+    if w.complete() { for page in w.aside { d.needed[page.to_u64()] = d.seen } }
+}
+
+/// Once per frame, after the cells and the views said what they want. `seen` is the frame that the
+/// cut of the clusters was last heard of.
+pub fn ModelWants.count_frame(mut w: ModelWants, seen: Option<u64>) {
+    if w.count == 0u64 { return }
+    w.clock += 1u64
+    let at = seen ?? w.clock
+    for page in w.now { w.last[page.to_u64()] = at }
+    for page in w.finer { w.last[page.to_u64()] = at }
+    for page in w.aside { w.last[page.to_u64()] = at }
+}
+
+/// Missing pages of what the cells draw now go to `now`, and to `later` those of the rest once the
+/// former are there.
+pub fn ModelWants.missing(w: ModelWants, mut now: Vec<u32>, mut later: Vec<u32>) {
+    now.clear()
+    later.clear()
+    for page in w.now { if !w.has(page) { now.push(page) } }
+    if now.is_empty() { for page in w.aside { if !w.has(page) { later.push(page) } } }
+}
+
+/// How the models of cells stand, for the tools.
+@derive(Copy, Eq, Show)
+pub struct ModelWantsReport {
+    pub pages: u64
+    pub resident: u64
+    pub wanted: u64
+    pub missing: u64
+    pub ahead: u64
+    pub changes: u64
+}
+
+pub fn ModelWants.report(w: ModelWants) -> ModelWantsReport {
+    let missing = 0u64
+    for page in w.now { if !w.has(page) { missing += 1u64 } }
+    ModelWantsReport { pages: w.count, resident: w.resident, wanted: w.now.len(), missing, ahead: w.aside.len(), changes: w.changes }
+}

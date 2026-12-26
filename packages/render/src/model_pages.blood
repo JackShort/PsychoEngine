@@ -1,0 +1,653 @@
+/// The geometry of all models on the card. What every picture may need lies there for good. The
+/// pages of clustered models, and models that only cells place, come and go in a pool behind it.
+///
+/// No page appears before all of it is written, and none leaves while a picture needs it. Whoever
+/// draws calls once per frame, with no encoder open:
+///
+/// 1. `fit`, and binds again what reads the buffers where it says so
+/// 2. `stream`, which puts pages in place that were read, and asks for the next ones
+/// 3. `before_cut`, right before `Cuts.prepare`
+///
+/// Port of `Visuals::new`, `install`, `prepare_cut` and `vacancy` in `crates/render/src/visual.rs`,
+/// of `visual_pages.rs` and `visual_pool.rs` beside it, and of `stream` in
+/// `crates/desktop/src/runtime.rs`.
+namespace pe_render
+
+/// Pages that are read or wait for their place at the same time
+pub const PLAY_PAGES: u64 = 16u64
+/// Nanoseconds in a frame after which no further page is put in place
+pub const PLAY_UPLOADS: u64 = 2000000u64
+
+pub struct ModelPagesSetup {
+    /// Whether this is a player of its own and not one in a browser
+    pub native: bool
+    /// Bytes that pages may take which come and go
+    pub budget: u64
+    /// Vertices and indices that the project allows itself
+    pub vertices: u64
+    pub indices: u64
+    /// Bytes that a shader reads in one binding on this card, no more than one buffer may have
+    pub binding: u64
+}
+
+pub struct PagesRefused { pub why: str }
+
+/// A model whose triangles have come. Only the vertices tell how some of its pieces look.
+pub struct ModelNews {
+    pub page: u32
+    pub slot: u64
+    pub part: ModelPart
+    /// Its first word in the index buffer
+    pub first: u32
+    /// Vertices and changes of shapes of the whole scene that lie before its own. The words of its
+    /// changes are for whoever keeps the shapes.
+    pub vertices: u32
+    pub deltas: u32
+    pub stream: art.VisualStream
+}
+
+pub struct ModelPages {
+    pub buffers: ModelBuffers
+    pub pool: PagePool
+    /// What the cells want
+    pub wants: ModelWants
+    /// Pages that the scene itself asks for, such as finer meshes that come to stay
+    pub scene: Vec<u32> = []
+    /// What the cuts of other things ask for, as `Cuts.demand` gives it
+    pub elsewhere: Vec<(u32, u32)> = []
+    /// Models that came since whoever draws last took this
+    pub news: Vec<ModelNews> = []
+    /// Pages for others: baked light, and scenery of prototypes
+    pub others: Vec<art.PageArrival> = []
+    /// Why pages did not come. Each is tried once.
+    pub notices: Vec<str> = []
+    native: bool
+    /// Whether any page comes and goes
+    pooled: bool
+    /// Blocks and words that the pool may have on this card
+    most: [u32; 2]
+    /// Those of the largest page
+    largest: [u32; 2]
+    mover: Option<PageMover>
+    contents: art.ClusterContents
+    /// By page of a clustered model that is there: the first block of its runs
+    starts: Vec<Vec<u32>>
+    /// By page of a finer mesh that stays: its model and one
+    finer_of: Vec<u32>
+    /// By model: the first word of all of it, and of its finer mesh
+    first: Vec<Option<u32>>
+    finer: Vec<Option<u32>>
+    /// Blocks, words, vertices and changes that stay and are there
+    placed: [u64; 4]
+    /// Changes that may ever stay
+    deltas: u64
+    /// By page: whether it is there, whether it was asked for, and whether it failed
+    resident: Vec<bool>
+    held: Vec<bool>
+    failed: Vec<bool>
+    /// Pages that were read, the first of them at `front`
+    ready: Vec<Option<art.PageArrival>> = []
+    front: u64 = 0u64
+    ahead: Vec<u32> = []
+    is_ahead: Vec<bool>
+    need: PageDemand = PageDemand {}
+    order: PageOrder
+    wishes: PageWishes = PageWishes {}
+    /// Pages that were wanted, not there and not refused by the disk when they were last counted
+    missing: u64 = 0u64
+}
+
+/// The largest budget for pages up to `requested` whose pool the shaders can read, behind so many
+/// `fixed` blocks and words. `limit` are the bytes that they read of each buffer.
+pub fn page_budget_for(requested: u64, fixed: [u64; 2], total: [u64; 2], largest: [u64; 2], limit: [u64; 2]) -> u64 {
+    // Vertices are addressed by block, which reaches less far than some cards.
+    let most = [
+        std.u64.saturating_sub(std.num.min(limit[0u64] / MODEL_BLOCK, art.VISUAL_PACK_MOST_BLOCKS), fixed[0u64])
+        std.u64.saturating_sub(limit[1u64] / 4u64, fixed[1u64])
+    ]
+    std.num.min(requested, page_budget_within(MODEL_BLOCK, total, largest, most))
+}
+
+/// Whether what stays and the largest page of the others lie within what the project allows.
+pub fn check_model_budget(fixed: [u64; 2], largest: [u64; 2], limit: [u64; 2]) fails { PagesRefused } {
+    let floor = [fixed[0u64] + largest[0u64], fixed[1u64] + largest[1u64]]
+    if floor[0u64] > limit[0u64] || floor[1u64] > limit[1u64] {
+        fail PagesRefused { why: "scene exceeds model capacity: resident floor ${floor[0u64]} vertices (limit ${limit[0u64]}) and ${floor[1u64]} indices (limit ${limit[1u64]})" }
+    }
+}
+
+/// `base` is the geometry that is always there, packed. It goes to the card here. `cuts` was made
+/// from the trees of the same catalogue.
+pub fn ModelPages.new(mut k: Keeper, c: art.Catalogue, base: art.VisualStream, mut cuts: Option<Cuts>, setup: ModelPagesSetup) -> ModelPages fails { PagesRefused, ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    let wants = ModelWants.new(c.models)
+    let count = if c.scene.pages.is_empty() { 1u64 } else { c.scene.pages[c.scene.pages.len() - 1u64].id.to_u64() + 1u64 }
+    let sizes: Vec<[u32; 2]> = Vec.with_capacity<[u32; 2]>(c.scene.pages.len())
+    let numbers: Vec<u32> = Vec.with_capacity<u32>(c.scene.pages.len())
+    let (total, largest) = ([0u64; 2], [0u64; 2])
+    // Vertices and indices, as the project counts them
+    let (stay, most_page) = ([0u64; 2], [0u64; 2])
+    let fixed = [base.blocks(), base.indices.len()]
+    for page in c.scene.pages {
+        let clusters = holds_page(cuts, page.id)
+        let own = [page.visual_vertices.to_u64(), page.visual_indices.to_u64()]
+        if clusters || wants.owner(page.id) is .Some(_) {
+            // A model of a cell has plain indices, even in a page that a tree names too.
+            let size = page.room(wants.owner(page.id) is .None)
+            sizes.push(size)
+            numbers.push(page.id)
+            for i in 0u64..2u64 {
+                most_page[i] = std.num.max(most_page[i], own[i])
+                total[i] += size[i].to_u64()
+                largest[i] = std.num.max(largest[i], size[i].to_u64())
+            }
+        } else {
+            let size = page.room(false)
+            for i in 0u64..2u64 {
+                stay[i] += own[i]
+                // The foundation is here, so its own size counts.
+                if page.id != 0u32 { fixed[i] += size[i].to_u64() }
+            }
+        }
+    }
+    check_model_budget(stay, most_page, [setup.vertices, setup.indices])?
+    // What cells place has no limit of its own, so that of the project covers the pool.
+    let reach = if wants.is_empty() { [setup.binding, setup.binding] } else {
+        [
+            std.num.min(std.u64.saturating_mul(setup.vertices, art.MODEL_VERTEX_BYTES), setup.binding)
+            std.num.min(std.u64.saturating_mul(setup.indices, 4u64), setup.binding)
+        ]
+    }
+    let pool = PagePool.new(page_budget_for(setup.budget, fixed, total, largest, reach), MODEL_BLOCK, sizes)
+    for i in 0u64..sizes.len() { pool.tell_size(numbers[i], sizes[i]) }
+    let coarse: Vec<u32> = []
+    for g in c.groups { g.coarse_pages(mut coarse) }
+    for page in coarse { pool.tell_coarse(page) }
+    let room = pool.size()
+    let whole = [fixed[0u64] + room[0u64].to_u64(), fixed[1u64] + room[1u64].to_u64()]
+    for (what, bytes) in [("vertices", std.u64.saturating_mul(whole[0u64], MODEL_BLOCK)), ("indices", std.u64.saturating_mul(whole[1u64], 4u64))] {
+        if bytes > setup.binding || whole[0u64] > art.VISUAL_PACK_MOST_BLOCKS {
+            let reads = std.num.min(setup.binding, art.VISUAL_PACK_MOST_BLOCKS * MODEL_BLOCK)
+            fail PagesRefused { why: "the model ${what} that stay in graphics memory take ${tenths_of_mib(bytes)} MiB and this graphics card reads at most ${tenths_of_mib(reads)} MiB in one binding. Turn on clusters for dense models, which then stream" }
+        }
+    }
+    let largest_page = [largest[0u64].to_u32(), largest[1u64].to_u32()]
+    let mover: Option<PageMover> = if wants.is_empty() { .None } else { .Some(PageMover.new(mut k, largest_page, true)?) }
+    let buffers = ModelBuffers.new(mut k, fixed, whole)?
+    let (blocks, words) = foundation_words(base)
+    buffers.write(mut k, [0u64, 0u64], blocks, words)?
+    if std.mem.take(mut cuts) is .Some(own) {
+        let cut = move own
+        defer { cuts = .Some(move cut) }
+        cut.found_clumps(mut k, base.vertices, base.indices)?
+    }
+    let finer_of = Vec.filled<u32>(count, 0u32)
+    let deltas = base.deltas.len()
+    let first: Vec<Option<u32>> = Vec.with_capacity<Option<u32>>(c.models.len())
+    for slot in 0u64..c.models.len() {
+        let m = c.models[slot]
+        first.push(if m.page is .Some(_) { .None } else { .Some(0u32) })
+        for i in 0u64..m.pieces.len() { if m.pieces[i].detail_morph is .Some(s) { deltas += s.count() } }
+        if m.detail is .Some(d) {
+            // The first model that names a page has it.
+            if m.page is .None && d.page.to_u64() < count && finer_of[d.page.to_u64()] == 0u32 { finer_of[d.page.to_u64()] = slot.to_u32() + 1u32 }
+        }
+    }
+    let resident = Vec.filled<bool>(count, false)
+    resident[0u64] = true
+    let empty: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(if sizes.is_empty() { 0u64 } else { count })
+    if !sizes.is_empty() { for _ in 0u64..count { empty.push([]) } }
+    let blocks_most = std.num.min(setup.binding / MODEL_BLOCK, art.VISUAL_PACK_MOST_BLOCKS)
+    ModelPages {
+        buffers, wants, pooled: !sizes.is_empty(), pool, native: setup.native, largest: largest_page, mover
+        most: [
+            std.num.min(blocks_most - fixed[0u64], std.u32.MAX.to_u64()).to_u32()
+            std.num.min(setup.binding / 4u64 - fixed[1u64], std.u32.MAX.to_u64()).to_u32()
+        ]
+        contents: art.ClusterContents.new(c.groups), starts: empty, finer_of, finer: Vec.filled<Option<u32>>(c.models.len(), .None), first
+        placed: [base.blocks(), base.indices.len(), base.vertices.len(), base.deltas.len()], deltas
+        resident, held: Vec.filled<bool>(count, false), failed: Vec.filled<bool>(count, false), is_ahead: Vec.filled<bool>(count, false)
+        order: PageOrder.new()
+    }
+}
+
+@inline
+priv fn holds_page(cuts: Option<Cuts>, page: u32) -> bool { if cuts is .Some(c) { c.has_page(page) } else { false } }
+
+/// The words of the geometry that is always there, made on all threads.
+priv fn foundation_words(base: art.VisualStream) -> (Vec<art.CardWord>, Vec<art.CardWord>) {
+    let starts = art.pack_starts(base.groups)
+    let blocks = Vec.filled<art.CardWord>(base.groups.len(), art.CardWord { of: 0u32 })
+    let words = Vec.filled<art.CardWord>(base.indices.len(), art.CardWord { of: 0u32 })
+    let step = 1u64 << 18u64
+    if blocks.len() > 0u64 {
+        std.sync.SimPool.par_chunks_mut<art.CardWord>(mut blocks.items.slice_mut(0u64, base.groups.len()), step, |i: u64, mut slot: [art.CardWord]| {
+            let from = base.groups.view_of()[i * step..i * step + slot.len()]
+            for j in 0u64..slot.len() { slot[j].of = from[j] }
+        })
+    }
+    if words.len() > 0u64 {
+        std.sync.SimPool.par_chunks_mut<art.CardWord>(mut words.items.slice_mut(0u64, base.indices.len()), step, |i: u64, mut slot: [art.CardWord]| {
+            let from = base.indices.view_of()[i * step..i * step + slot.len()]
+            for j in 0u64..slot.len() { slot[j].of = art.card_index(starts, from[j], 0u32) }
+        })
+    }
+    (blocks, words)
+}
+
+pub fn ModelPages.give_back(p: ModelPages, mut k: Keeper) {
+    k.release_buffer(.Geometry, p.buffers.vertices)
+    k.release_buffer(.Geometry, p.buffers.indices)
+    if p.mover is .Some(m) { m.give_back(mut k) }
+}
+
+// ---------------------------------------------------------------------------
+// Where things lie
+// ---------------------------------------------------------------------------
+
+pub fn ModelPages.has(p: ModelPages, page: u32) -> bool { page.to_u64() < p.resident.len() && p.resident[page.to_u64()] }
+
+/// The first word of a model in the index buffer, or nothing until its page is there.
+pub fn ModelPages.first_word(p: ModelPages, slot: u64, part: ModelPart) -> Option<u32> {
+    match part { .Own => p.first[slot], .Detail => p.finer[slot] }
+}
+
+/// The words of indices `from..to` of a model, or nothing until its page is there.
+pub fn ModelPages.indices_of(p: ModelPages, slot: u64, from: u32, to: u32) -> Option<[u32; 2]> {
+    let first = p.first[slot]?
+    .Some([first + from, first + to])
+}
+
+/// The page that a model of a cell still waits for.
+pub fn ModelPages.awaited(p: ModelPages, model: art.Model) -> Option<u32> {
+    let page = model.page?
+    if p.wants.has(page) { .None } else { .Some(page) }
+}
+
+// ---------------------------------------------------------------------------
+// The budget
+// ---------------------------------------------------------------------------
+
+/// Takes a new budget for the pages that come and go. The pool follows it frame by frame.
+pub fn ModelPages.retarget(mut p: ModelPages, mut cuts: Option<Cuts>, budget: u64) {
+    if !p.pooled { return }
+    if budget > p.pool.budget {
+        if std.mem.take(mut cuts) is .Some(own) {
+            let c = move own
+            c.forgive()
+            cuts = .Some(move c)
+        }
+    }
+    p.pool.retarget(budget)
+}
+
+/// One frame's step toward the budget. Pages that no view needs left first; the others slide to the
+/// front a few per frame, and then smaller or larger buffers take a copy of them. Nothing loads
+/// again. True when the buffers were replaced, so that whatever reads them has to be bound again.
+pub fn ModelPages.fit(mut p: ModelPages, mut k: Keeper, mut cuts: Option<Cuts>) -> bool fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    if !p.pooled || !p.pool.resizing { return false }
+    p.ready_mover(mut k)?
+    let .Some(mover) = std.mem.take(mut p.mover) else { return false }
+    let step = p.buffers.step(mut k, mut p.pool, mover, p.starts, p.most)?
+    p.mover = .Some(move mover)
+    match step {
+        .Still => false
+        .Moved(moves) => { p.moved(mut k, mut cuts, moves)?; false }
+        .Replaced => {
+            if std.mem.take(mut cuts) is .Some(own) {
+                let c = move own
+                c.unbind(mut k)
+                cuts = .Some(move c)
+            }
+            true
+        }
+    }
+}
+
+priv fn ModelPages.ready_mover(mut p: ModelPages, mut k: Keeper) fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    if p.mover is .None { p.mover = .Some(PageMover.new(mut k, p.largest, false)?) }
+}
+
+/// These pages have new addresses.
+priv fn ModelPages.moved(mut p: ModelPages, mut k: Keeper, mut cuts: Option<Cuts>, moves: [PageMove]) fails { pe_gpu_abi.AbiError } {
+    let .Some(c) = std.mem.take(mut cuts) else {
+        for m in moves { p.follow(m) }
+        return
+    }
+    defer { cuts = .Some(move c) }
+    for m in moves {
+        if p.wants.owner(m.page) is .Some(_) { p.follow(m); continue }
+        let runs = p.starts[m.page.to_u64()].len().to_u32()
+        c.install(mut k, m.page, p.buffers.fixed[1u64].to_u32() + m.index[1u64] + runs, m.indices - runs)?
+    }
+}
+
+priv fn ModelPages.follow(mut p: ModelPages, m: PageMove) {
+    let .Some(at) = p.wants.owner(m.page) else { return }
+    let first = p.buffers.fixed[1u64].to_u32() + m.index[1u64]
+    match at.1 { .Own => p.first[at.0] = .Some(first), .Detail => p.finer[at.0] = .Some(first) }
+}
+
+/// These pages left the pool.
+priv fn ModelPages.let_go(mut p: ModelPages, mut k: Keeper, mut cuts: Option<Cuts>, pages: [u32]) fails { pe_gpu_abi.AbiError } {
+    if pages.is_empty() { return }
+    let clusters: Vec<u32> = []
+    for page in pages {
+        let i = page.to_u64()
+        match p.wants.owner(page) {
+            .Some(at) => {
+                match at.1 { .Own => p.first[at.0] = .None, .Detail => p.finer[at.0] = .None }
+                p.wants.tell(page, false)
+            }
+            .None => { p.starts[i] = []; clusters.push(page) }
+        }
+        p.resident[i] = false
+        p.held[i] = false
+    }
+    if std.mem.take(mut cuts) is .Some(own) {
+        let c = move own
+        defer { cuts = .Some(move c) }
+        for page in clusters { c.evict(mut k, page)? }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pages that come
+// ---------------------------------------------------------------------------
+
+/// Takes what is known now of what the views need.
+priv fn ModelPages.learn(mut p: ModelPages, cuts: Option<Cuts>) {
+    p.need.needed.clear()
+    p.need.seen = p.wants.clock
+    if cuts is .Some(c) {
+        p.need.seen = c.reading.frame
+        let n = std.num.min(c.reading.needed.len(), c.offsets.len())
+        p.need.needed.append_copy(c.reading.needed)
+        p.need.needed.truncate(n)
+    }
+    p.wants.demand(mut p.need)
+}
+
+/// The pages that would only be handy to have. They come while there is free room, after all that
+/// is drawn.
+pub fn ModelPages.want_handy(mut p: ModelPages, pages: [u32]) {
+    for page in p.ahead { p.is_ahead[page.to_u64()] = false }
+    p.ahead.clear()
+    for page in pages {
+        let i = page.to_u64()
+        if i >= p.is_ahead.len() || p.is_ahead[i] { continue }
+        p.is_ahead[i] = true
+        p.ahead.push(page)
+    }
+    p.ahead.sort_unstable_by({ a: u32, b: u32 => a.cmp(b) })
+}
+
+/// `Cuts.demand` without a list of its own.
+priv fn Cuts.demand_into(c: Cuts, mut out: Vec<(u32, u32)>) {
+    for p in c.pages {
+        let at = CUT_FIELDS + p.to_u64()
+        if at >= c.reading.latest.len() { continue }
+        let key = c.reading.latest[at]
+        if key > 0u32 && c.offsets[p.to_u64()][1u64] == 0u32 { out.push((key, p)) }
+    }
+}
+
+/// What a frame does about pages: takes those that were read, puts one in place, and more while
+/// there is time, and asks for the ones that are wanted most.
+pub fn ModelPages.stream(mut p: ModelPages, mut k: Keeper, mut files: art.PackFiles, c: art.Catalogue, prefix: str, mut cuts: Option<Cuts>) fails { ShaderError, pe_gpu_abi.AbiError } {
+    p.collect(mut files)
+    let begun = std.perf.now_ns()
+    while p.install_next(mut k, c, mut cuts)? && std.perf.now_ns() - begun < PLAY_UPLOADS {}
+    p.ask(mut files, c, prefix, cuts)
+}
+
+/// Takes the pages that were read since the last time. Never waits.
+pub fn ModelPages.collect(mut p: ModelPages, mut files: art.PackFiles) {
+    let came: Vec<art.PageArrival> = []
+    let _ = files.take_pages(std.u64.MAX, mut came)
+    for a in move came { p.take(move a) }
+}
+
+/// Takes one page that was read.
+pub fn ModelPages.take(mut p: ModelPages, move a: art.PageArrival) {
+    if a.page.to_u64() >= p.held.len() { return }
+    if a.body is .Err(why) { p.give_up(a.page, why); return }
+    p.held[a.page.to_u64()] = true
+    p.ready.push(.Some(move a))
+}
+
+priv fn ModelPages.give_up(mut p: ModelPages, page: u32, why: str) {
+    p.failed[page.to_u64()] = true
+    p.notices.push("Page ${page}: ${why}")
+}
+
+/// Pages that were read and wait for their place.
+pub fn ModelPages.waiting(p: ModelPages) -> u64 { p.ready.len() - p.front }
+
+/// Puts the page in place that was read first. False if there is none.
+pub fn ModelPages.install_next(mut p: ModelPages, mut k: Keeper, c: art.Catalogue, mut cuts: Option<Cuts>) -> bool fails { ShaderError, pe_gpu_abi.AbiError } {
+    if p.waiting() == 0u64 { return false }
+    let first = std.mem.take(mut p.ready[p.front])
+    p.front += 1u64
+    if p.front == p.ready.len() { p.ready.clear(); p.front = 0u64 }
+    let .Some(a) = move first else { return true }
+    let page = a.page
+    if p.resident[page.to_u64()] { return true }
+    let why: Option<str> = try {
+        p.install(mut k, c, mut cuts, move a)?
+        .None
+    } catch {
+        PagesRefused { why } => .Some(why)
+        KeepError.Full { label, wanted, left } => .Some("${label} wants ${wanted} bytes of the graphics card, which has ${left}")
+        KeepError.Format { label, .. } => .Some(label)
+        e => fail e
+    }
+    if why is .Some(said) { p.give_up(page, said) }
+    true
+}
+
+priv fn ModelPages.install(mut p: ModelPages, mut k: Keeper, c: art.Catalogue, mut cuts: Option<Cuts>, move a: art.PageArrival) fails { PagesRefused, ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    let art.PageArrival { ticket, page, body } = move a
+    match move body {
+        .Err(why) => fail PagesRefused { why }
+        .Ok(body) => match move body {
+            .Clusters(card) => p.install_pooled(mut k, c, mut cuts, page, move card)?
+            .Model(card) => if p.wants.owner(page) is .Some(_) { p.install_pooled(mut k, c, mut cuts, page, move card)? } else { p.install_for_good(mut k, c, page, move card)? }
+            .Light(bytes) => p.hand_over(art.PageArrival { ticket, page, body: .Ok(.Light(bytes)) })
+            .Scenery(g) => p.hand_over(art.PageArrival { ticket, page, body: .Ok(.Scenery(g)) })
+        }
+    }
+}
+
+priv fn ModelPages.hand_over(mut p: ModelPages, move a: art.PageArrival) {
+    p.resident[a.page.to_u64()] = true
+    p.others.push(move a)
+}
+
+priv fn said_of(e: art.ArtError) -> str {
+    match e {
+        .InvalidData(s) => s.clone()
+        .InvalidFormat(s) => s.clone()
+        .InvalidDimensions(s) => s.clone()
+        .Truncated(s) => s.clone()
+        .Unsupported(s) => s.clone()
+        .LimitExceeded(s) => s.clone()
+    }
+}
+
+/// A page that comes and goes. Where every page that is there is still in use it is let go again,
+/// and asked for once more when the cut lets one go. Until then its parent stands in for it.
+priv fn ModelPages.install_pooled(mut p: ModelPages, mut k: Keeper, c: art.Catalogue, mut cuts: Option<Cuts>, page: u32, move card: art.CardPage) fails { PagesRefused, ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    let owner = p.wants.owner(page)
+    let i = page.to_u64()
+    if owner is .Some(at) {
+        if p.wants.has(page) { fail PagesRefused { why: "duplicate model page" } }
+        let model = c.models[at.0]
+        try {
+            match at.1 { .Own => model.check_page(card.stream, p.native)?, .Detail => model.check_detail(card.stream, p.native)? }
+        } catch { e => fail PagesRefused { why: said_of(e) } }
+    } else if p.starts[i].len() > 0u64 {
+        fail PagesRefused { why: "duplicate cluster page" }
+    }
+    p.learn(cuts)
+    // The clock that `learn` reads, where the page is as good as wanted.
+    let frame = if cuts is .Some(own) { own.frame } else { p.need.seen }
+    let spare = if cuts is .Some(own) { own.handy(page, p.is_ahead[i]) } else { false }
+    let size = card.size()
+    let room = p.pool.size()
+    if !card.stream.deltas.is_empty() || !card.stream.keys.is_empty() || !card.stream.packed.is_empty() || size[0u64] > room[0u64].to_u64() || size[1u64] > room[1u64].to_u64() {
+        fail PagesRefused { why: "invalid cluster page payload or capacity" }
+    }
+    let (v, w) = (size[0u64].to_u32(), size[1u64].to_u32())
+    let found = if spare { p.pool.admit_spare(page, v, w, frame) } else { p.pool.admit(page, v, w, frame, p.need) }
+    let .Some(place) = found else {
+        p.held[i] = false
+        return
+    }
+    p.let_go(mut k, mut cuts, place.evicted)?
+    if !place.moves.is_empty() {
+        p.ready_mover(mut k)?
+        if p.mover is .Some(m) { m.apply(mut k, p.buffers, place.moves, p.starts)? }
+        p.moved(mut k, mut cuts, place.moves)?
+    }
+    let block = p.buffers.fixed[0u64] + place.vertex.to_u64()
+    let first = p.buffers.fixed[1u64] + place.index.to_u64()
+    card.settle(block.to_u32())
+    p.buffers.write(mut k, [block, first], card.blocks, card.words)?
+    p.resident[i] = true
+    if owner is .Some(at) {
+        match at.1 { .Own => p.first[at.0] = .Some(first.to_u32()), .Detail => p.finer[at.0] = .Some(first.to_u32()) }
+        p.wants.tell(page, true)
+        p.news.push(ModelNews { page, slot: at.0, part: at.1, first: first.to_u32(), vertices: 0u32, deltas: 0u32, stream: card.stream })
+        return
+    }
+    // The page can be chosen only after both its parts were written.
+    let triangles = card.triangles()
+    if std.mem.take(mut cuts) is .Some(own) {
+        let cut = move own
+        defer { cuts = .Some(move cut) }
+        cut.tell_clumps(mut k, page, card.stream.vertices, card.stream.indices)?
+        cut.install(mut k, page, first.to_u32() + card.starts.len().to_u32(), triangles)?
+    }
+    p.starts[i] = card.starts
+}
+
+/// The finer mesh of a model, which stays once it is there.
+priv fn ModelPages.install_for_good(mut p: ModelPages, mut k: Keeper, c: art.Catalogue, page: u32, move card: art.CardPage) fails { PagesRefused, pe_gpu_abi.AbiError } {
+    let slot = p.finer_of[page.to_u64()]
+    if slot == 0u32 { fail PagesRefused { why: "unbound model detail page" } }
+    let at = (slot - 1u32).to_u64()
+    try { c.models[at].check_detail(card.stream, p.native)? } catch { e => fail PagesRefused { why: said_of(e) } }
+    if p.finer[at] is .Some(_) { fail PagesRefused { why: "duplicate visual detail page" } }
+    let size = card.size()
+    let (blocks, words, vertices, deltas) = (p.placed[0u64], p.placed[1u64], p.placed[2u64], p.placed[3u64])
+    if blocks + size[0u64] > p.buffers.fixed[0u64] || words + size[1u64] > p.buffers.fixed[1u64] || deltas + card.stream.deltas.len() > p.deltas {
+        fail PagesRefused { why: "model page exceeds allocation" }
+    }
+    card.settle(blocks.to_u32())
+    // Shapes count vertices through the whole scene.
+    for s in card.starts { card.blocks[s.to_u64() * art.VISUAL_PACK_BLOCK].of += vertices.to_u32() }
+    p.buffers.write(mut k, [blocks, words], card.blocks, card.words)?
+    p.finer[at] = .Some(words.to_u32())
+    p.placed = [blocks + size[0u64], words + size[1u64], vertices + card.stream.vertices.len(), deltas + card.stream.deltas.len()]
+    p.resident[page.to_u64()] = true
+    p.news.push(ModelNews { page, slot: at, part: .Detail, first: words.to_u32(), vertices: vertices.to_u32(), deltas: deltas.to_u32(), stream: card.stream })
+}
+
+// ---------------------------------------------------------------------------
+// Pages to ask for
+// ---------------------------------------------------------------------------
+
+/// The pages that are missing, the most urgent first, as far as there is room for them.
+pub fn ModelPages.wanted(mut p: ModelPages, cuts: Option<Cuts>, mut out: Vec<u32>) {
+    out.clear()
+    p.learn(cuts)
+    let wishes = std.mem.replace(mut p.wishes, PageWishes {})
+    wishes.cuts.clear()
+    wishes.cuts.append_copy(p.elsewhere)
+    if cuts is .Some(c) { c.demand_into(mut wishes.cuts) }
+    p.wants.missing(mut wishes.models, mut wishes.later)
+    wishes.scene.clear()
+    for page in p.scene { if !p.has(page) { wishes.scene.push(page) } }
+    wishes.handy.clear()
+    wishes.handy.append_copy(p.ahead)
+    let order = std.mem.replace(mut p.order, PageOrder.new())
+    let resident = p.resident.view_of()
+    for page in order.sort_out(mut wishes, p.pool, p.need, |page: u32| page.to_u64() < resident.len() && resident[page.to_u64()]) { out.push(page) }
+    p.order = move order
+    p.wishes = move wishes
+}
+
+/// Asks for the pages that are wanted most, up to `PLAY_PAGES` that are read or wait at a time.
+pub fn ModelPages.ask(mut p: ModelPages, mut files: art.PackFiles, c: art.Catalogue, prefix: str, cuts: Option<Cuts>) {
+    let busy = files.pages_waiting() + p.waiting()
+    if busy >= PLAY_PAGES { return }
+    let list: Vec<u32> = []
+    p.wanted(cuts, mut list)
+    p.missing = 0u64
+    for page in list {
+        let i = page.to_u64()
+        if i >= p.held.len() || p.failed[i] { continue }
+        p.missing += 1u64
+        if busy >= PLAY_PAGES || p.held[i] { continue }
+        let .Some(at) = c.scene.page_at(page) else { continue }
+        p.held[i] = true
+        let _ = files.ask_page(c.scene.pages[at], prefix, p.wish(c, cuts, page))
+        busy += 1u64
+    }
+}
+
+/// What the reader of a page has to know.
+pub fn ModelPages.wish(p: ModelPages, c: art.Catalogue, cuts: Option<Cuts>, page: u32) -> art.PageWish {
+    if c.light is .Some(l) { if l.page == page { return art.PageWish { kind: .Light, native: p.native } } }
+    if page < art.CLUSTER_FIRST_PAGE { return art.PageWish { kind: .Scenery, native: p.native } }
+    if p.wants.owner(page) is .Some(_) || !holds_page(cuts, page) { return art.PageWish { kind: .Model, native: p.native } }
+    let spans: Vec<art.PageSpan> = []
+    p.contents.spans(c.groups, page, mut spans)
+    art.PageWish { kind: .Clusters, native: p.native, spans, level: p.contents.holds_level(c.groups, page) }
+}
+
+/// Whether the views still wait for pages. The card tells what a view needs a few frames after it
+/// was drawn, so this has to hold for several frames.
+pub fn ModelPages.streaming(p: ModelPages) -> bool { p.missing > 0u64 || p.waiting() > 0u64 }
+
+// ---------------------------------------------------------------------------
+// The cut
+// ---------------------------------------------------------------------------
+
+/// Right before `Cuts.prepare`: lets pages go where the ceiling was lowered, and tells the cut how
+/// full the pool is, so that it asks for less where it has to.
+pub fn ModelPages.before_cut(mut p: ModelPages, mut k: Keeper, mut cuts: Option<Cuts>) fails { pe_gpu_abi.AbiError } {
+    let seen: Option<u64> = if cuts is .Some(c) { .Some(c.reading.frame) } else { .None }
+    p.wants.count_frame(seen)
+    p.learn(cuts)
+    // A lowered ceiling takes effect before `Cuts.prepare` copies the addresses.
+    let gone = p.pool.trim(p.need)
+    p.let_go(mut k, mut cuts, gone)?
+    if !p.pooled { return }
+    if std.mem.take(mut cuts) is .Some(own) {
+        let c = move own
+        let asked: Vec<(u32, u32)> = []
+        c.demand_into(mut asked)
+        let (now, later) = (Vec.new<u32>(), Vec.new<u32>())
+        p.wants.missing(mut now, mut later)
+        let missing = now.clone()
+        for a in asked { if a.0 > CUT_SPARE { missing.push(a.1) } }
+        let all = p.pool.crowd(p.need, missing)
+        let camera = all
+        if c.has_casters() {
+            missing = now
+            for a in asked { if a.0 > CUT_SPARE && cut_for_camera(a.0) { missing.push(a.1) } }
+            let sight = c.seen()
+            p.wants.demand(mut sight)
+            camera = p.pool.crowd(sight, missing)
+        }
+        c.crowd = [camera, all]
+        cuts = .Some(move c)
+    }
+}
+
+/// How the pool stands, for the tools.
+pub fn ModelPages.report(mut p: ModelPages, cuts: Option<Cuts>) -> PageReport {
+    p.learn(cuts)
+    p.pool.report(p.need)
+}

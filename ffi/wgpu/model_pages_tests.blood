@@ -1,0 +1,269 @@
+/// Pages of models that come and go on the real card, from the files to the cut that draws them.
+namespace pe.ffi.wgpu
+
+/// A model of clusters: one root over four leaves, and a last level that is always there
+const TOWN_ROOT: u32 = 40u32
+const TOWN_LEAVES: u32 = 41u32
+/// Two models that only cells place, the first with a finer mesh
+const TOWN_CART: u32 = 43u32
+const TOWN_CART_FINE: u32 = 44u32
+const TOWN_CRATE: u32 = 46u32
+/// The finer mesh of a model that is always there
+const TOWN_GATE_FINE: u32 = 45u32
+
+/// Some vertices within a metre of each other, and triangles between them.
+fn town_mesh(seed: u32, vertices: u32, indices: u32) -> art.VisualStream {
+    let s = art.VisualStream.new()
+    for i in 0u32..vertices {
+        let n = i * 7u32 + seed
+        let pos = pe_math.vec3((n % 5u32).to_f32() * 0.25f32, (n * 3u32 % 9u32).to_f32() * 0.125f32, (n * 5u32 % 17u32).to_f32() * 0.0625f32)
+        s.vertices.push(art.ModelVertex.new(pos, pe_math.Vec3.unit_y(), pe_math.vec2((i % 4u32).to_f32() * 0.25f32, 0.5f32)))
+    }
+    for k in 0u32..indices { s.indices.push((k * 11u32 + seed) % vertices) }
+    s
+}
+
+fn town_stream(page: u32) -> art.VisualStream {
+    match page {
+        TOWN_ROOT => town_mesh(1u32, 90u32, 300u32)
+        TOWN_LEAVES => town_mesh(2u32, 400u32, 1200u32)
+        TOWN_CART => town_mesh(3u32, 200u32, 900u32)
+        TOWN_CART_FINE => town_mesh(4u32, 500u32, 1500u32)
+        TOWN_CRATE => town_mesh(6u32, 300u32, 1200u32)
+        TOWN_GATE_FINE => town_mesh(5u32, 260u32, 600u32)
+        _ => town_mesh(9u32, 40u32, 60u32)
+    }
+}
+
+/// The page as the card reads it, with its vertices from `block` on.
+fn town_card(page: u32, block: u64) -> art.CardPage {
+    let c = art.CardPage.of(town_stream(page), page == TOWN_ROOT || page == TOWN_LEAVES)
+    c.settle(block.to_u32())
+    c
+}
+
+fn town_model(name: str, first: u32, count: u32) -> art.Model {
+    let m = art.Model.none()
+    m.source = name.clone()
+    m.pieces.push(art.Piece { first, count, min: [0.0f32; 3], max: [1.0f32; 3] })
+    m
+}
+fn town_detail(page: u32) -> Option<art.ModelDetail> { .Some(art.ModelDetail { page, threshold: 50.0f32, ranges: [[0u32, town_stream(page).indices.len().to_u32()]] }) }
+
+/// The catalogue, and the files with their names.
+fn town() -> (art.Catalogue, Vec<(str, Vec<u8>)>) {
+    let c = art.Catalogue.new()
+    let files: Vec<(str, Vec<u8>)> = []
+    for id in [0u32, TOWN_ROOT, TOWN_LEAVES, TOWN_CART, TOWN_CART_FINE, TOWN_GATE_FINE, TOWN_CRATE] {
+        let g = art.Geometry.new()
+        g.visuals = town_stream(id)
+        let (page, file) = g.encode(id, "page${id}", 0u32)
+        page.name = "page${id}"
+        c.scene.pages.push(move page)
+        files.push(("scenery/page${id}.mesh", move file))
+    }
+    let (lo, hi) = ([0.0f32; 3], [1.0f32; 3])
+    let nodes: Vec<art.ClusterNode> = [plain_node(lo, hi, 0.01f32, [TOWN_ROOT, 0u32, 300u32], [1u32, 4u32])]
+    for i in 0u32..4u32 { nodes.push(plain_node(lo, hi, 0.0f32, [TOWN_LEAVES, i * 300u32, 300u32], [0u32, 0u32])) }
+    c.groups.push(art.ClusterGroup { slot: 0u32, piece: 0u32, materials: [], roots: 1u32, pixels: 1.0f32, nodes: move nodes, apex: [plain_level(0u32, 6u32, 30u32, 0.4f32)] })
+    c.models.push(town_model("bridge", 0u32, 60u32))
+    let cart = town_model("cart", 0u32, 900u32)
+    cart.page = .Some(TOWN_CART)
+    cart.detail = town_detail(TOWN_CART_FINE)
+    c.models.push(move cart)
+    let gate = town_model("gate", 0u32, 60u32)
+    gate.detail = town_detail(TOWN_GATE_FINE)
+    c.models.push(move gate)
+    let crate_ = town_model("crate", 0u32, 1200u32)
+    crate_.page = .Some(TOWN_CRATE)
+    c.models.push(move crate_)
+    for i in 1u64..c.models.len() {
+        if c.models[i].page is .Some(page) {
+            c.models[i].mesh_id = pe_codec.digest_str("mesh ${i}")
+            c.models[i].vertex_count = town_stream(page).vertices.len().to_u32()
+        }
+    }
+    if c.models[1u64].detail is .Some(_) { c.models[1u64].detail_vertex_count = 500u32 }
+    (move c, move files)
+}
+
+struct TownRig {
+    r: CutRig
+    c: art.Catalogue
+    cuts: Option<pe_render.Cuts>
+    jobs: pe_render.CutJobs
+    pages: pe_render.ModelPages
+    uniform: pe_gpu_abi.Buffer
+    z: pe_render.CutDepth
+    frame: u32 = 1u32
+}
+
+/// `room` are the bytes for pages that come and go.
+fn TownRig.open(move c: art.Catalogue, room: u64) -> Option<TownRig> needs { WgpuRaw, std.test.Asserts } fails { pe_render.PagesRefused, pe_render.CutRefused, pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let .Some(r) = CutRig.open() else { return .None }
+    let jobs = pe_render.CutJobs {}
+    let row = jobs.add(0u64, 0u32)
+    jobs.submit(row, 0u32, pe_math.Mat4.identity(), pe_render.CutLooks {})
+    let none: [u64; 0] = []
+    let cuts = pe_render.Cuts.new(mut r.k, c.groups, jobs, none, pe_render.CutSetup { budget: 6000u64, native: true, binding: 1u64 << 30u64 })?
+    let base = town_stream(0u32)
+    base.pack()
+    let pages = pe_render.ModelPages.new(mut r.k, c, base, mut cuts, pe_render.ModelPagesSetup { native: true, budget: room, vertices: 1u64 << 24u64, indices: 1u64 << 25u64, binding: 1u64 << 30u64 })?
+    let open = { _: f32, _: f32 => 0.0f32 }
+    let z = pe_render.CutDepth { depth: r.tiles(250u32, open)?, wide: r.tiles(32u32, open)? }
+    let uniform = r.k.buffer(.Rest, "frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+    .Some(TownRig { r: move r, c: move c, cuts: move cuts, jobs: move jobs, pages: move pages, uniform, z })
+}
+
+/// A picture of the bridge from so far away. Gives the words of the triangles that it draws.
+fn TownRig.look(mut t: TownRig, away: f32) -> Vec<u32> needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    t.jobs.reset()
+    t.jobs.submit(0u64, 0u32, pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.0f32, -away)), pe_render.CutLooks {})
+    t.pages.before_cut(mut t.r.k, mut t.cuts)?
+    let .Some(cuts) = std.mem.take(mut t.cuts) else { return [] }
+    cuts.prepare(mut t.r.k, t.jobs, -1.0f32, false, 1.0f32)?
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(1.5707964f32, 1.0f32, 0.07f32)
+    t.r.k.dev.queue_write_buffer(t.uniform, 0u32, frame_bytes(clip, pe_math.Vec3.zero(), 2000.0f32, 1000.0f32).bytes.view_of())?
+    let e = pe_gpu_abi.CommandEncoder.new()
+    cuts.unpack(mut t.r.k, mut e, t.pages.buffers.indices)?
+    cuts.clear(mut e, false)
+    e.begin_compute_pass("cut")
+    cuts.encode(mut t.r.k, mut e, pe_render.CutSources { uniform: t.uniform, indices: t.pages.buffers.indices }, t.z, false, 0u64)?
+    e.end_compute_pass()
+    let asked = cuts.schedule(mut e, t.frame * 10000u32)
+    t.r.run(e)?
+    if asked is .Some(request) { cuts.hear((request - t.frame * 10000u32).to_u64(), t.r.answer_bytes(request, cuts.answer_bytes())) }
+    t.frame += 1u32
+    let (indices, draws) = cuts.latest()
+    let all = t.r.read([draws, indices])?
+    let first = all[0u64][2u64].to_u64()
+    t.cuts = .Some(move cuts)
+    all[1u64].view_of()[first..first + all[0u64][0u64].to_u64()].to_vec()
+}
+
+/// What a frame does about pages, with all readers done at once.
+fn TownRig.stream(mut t: TownRig, mut files: art.PackFiles, r: art.PageReader) needs { std.sys.Fs } fails { pe_render.ShaderError, pe_gpu_abi.AbiError } {
+    t.pages.ask(mut files, t.c, "", t.cuts)
+    while r.step() {}
+    t.pages.stream(mut t.r.k, mut files, t.c, "", mut t.cuts)?
+}
+
+/// What the triangles of a page draw, wherever its vertices lie: the words of its index buffer as
+/// plain corners.
+fn town_corners(page: u32, block: u64, from: u64, to: u64) -> Vec<u32> {
+    let c = town_card(page, block)
+    let n = c.starts.len()
+    let out: Vec<u32> = []
+    for t in from / 3u64..to / 3u64 {
+        let w = c.words[n + t].of
+        let head = c.words[n - 1u64 - t / 256u64].of
+        for k in 0u32..3u32 { out.push(head << art.VISUAL_PACK_LOCAL_BITS | w >> (10u32 * k) & 1023u32) }
+    }
+    out
+}
+
+/// Whether a page of a model lies where it should, in all its words.
+fn TownRig.lies(mut t: TownRig, page: u32, slot: u64, part: pe_render.ModelPart) -> bool needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let .Some(first) = t.pages.first_word(slot, part) else { return false }
+    let all = t.r.read([t.pages.buffers.vertices, t.pages.buffers.indices])?
+    let block = (all[1u64][first.to_u64()] >> art.VISUAL_PACK_LOCAL_BITS).to_u64()
+    // The first index names a block of the page, not always its first.
+    let plain = town_card(page, 0u64)
+    let from = block - (plain.words[0u64].of >> art.VISUAL_PACK_LOCAL_BITS).to_u64()
+    let want = town_card(page, from)
+    for i in 0u64..want.words.len() { if all[1u64][first.to_u64() + i] != want.words[i].of { return false } }
+    for i in 0u64..want.blocks.len() {
+        // The first word of a group counts its vertices through the whole scene, for shapes.
+        if all[0u64][from * art.VISUAL_PACK_BLOCK + i] != want.blocks[i].of && i % art.VISUAL_PACK_BLOCK != 0u64 { return false }
+    }
+    true
+}
+
+fn town_walk(mut t: TownRig, mut store: art.PackFiles, reader: art.PageReader) needs { WgpuRaw, std.sys.Fs, std.test.Asserts } fails { pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let room = t.pages.pool.size()
+
+    // Near by, only the last level is there.
+    assert t.look(4.0f32)?.len() == 30u64
+    let drawn: Vec<u32> = []
+    for _ in 0u32..12u32 {
+        t.stream(mut store, reader)?
+        drawn = t.look(4.0f32)?
+    }
+    assert t.pages.has(TOWN_LEAVES)
+    std.test.assert_eq("notices", t.pages.notices, [])
+    let .Some(place) = t.pages.pool.entry(TOWN_LEAVES) else { assert false; return }
+    let block = t.pages.buffers.fixed[0u64] + place.vertex[0u64].to_u64()
+    assert drawn == town_corners(TOWN_LEAVES, block, 0u64, 1200u64)
+
+    // Cells place the cart: all of it, and then the finer mesh as well.
+    t.pages.wants.want_now([TOWN_CART, 9u32])
+    assert t.pages.awaited(t.c.models[1u64]) == .Some(TOWN_CART) && t.pages.indices_of(1u64, 0u32, 9u32) is .None
+    for _ in 0u32..3u32 { t.stream(mut store, reader)?; let _ = t.look(4.0f32)? }
+    assert t.pages.awaited(t.c.models[1u64]) is .None && t.lies(TOWN_CART, 1u64, .Own)?
+    assert t.pages.news.len() == 1u64 && t.pages.news[0u64].page == TOWN_CART && t.pages.news[0u64].stream.vertices.len() == 200u64
+
+    // The finer mesh of the gate comes to stay, in front of the pool.
+    t.pages.scene.push(TOWN_GATE_FINE)
+    t.stream(mut store, reader)?
+    assert t.lies(TOWN_GATE_FINE, 2u64, .Detail)?
+    let news = t.pages.news[t.pages.news.len() - 1u64]
+    assert news.page == TOWN_GATE_FINE && news.vertices == 40u32 && news.first == 60u32
+    assert t.pages.first_word(2u64, .Detail) == .Some(60u32) && t.pages.pool.size() == room
+
+    // The bridge is far away and the cells want the crate. While there is room, all of it stays.
+    t.pages.wants.want_now([TOWN_CRATE])
+    for _ in 0u32..12u32 { let _ = t.look(4000.0f32)?; t.stream(mut store, reader)? }
+    assert t.lies(TOWN_CRATE, 3u64, .Own)? && t.pages.has(TOWN_CART) && t.pages.has(TOWN_LEAVES)
+
+    // With less memory only what is needed keeps its place, in smaller buffers.
+    t.pages.retarget(mut t.cuts, 7000u64)
+    let replaced = 0u32
+    for _ in 0u32..24u32 {
+        if t.pages.fit(mut t.r.k, mut t.cuts)? { replaced += 1u32 }
+        let _ = t.look(4000.0f32)?
+    }
+    assert replaced == 1u32 && t.pages.pool.used() <= 7000u64 && t.pages.pool.size()[1u64] < room[1u64]
+    assert !t.pages.has(TOWN_CART) && t.pages.first_word(1u64, .Own) is .None && !t.pages.has(TOWN_LEAVES)
+    assert t.lies(TOWN_CRATE, 3u64, .Own)? && t.lies(TOWN_GATE_FINE, 2u64, .Detail)?
+    // The root is the last to go.
+    let .Some(root) = t.pages.pool.entry(TOWN_ROOT) else { assert false; return }
+    assert t.look(4.0f32)? == town_corners(TOWN_ROOT, t.pages.buffers.fixed[0u64] + root.vertex[0u64].to_u64(), 0u64, 300u64)
+
+    // With more of it again, the bridge sharpens once more.
+    t.pages.wants.want_now([])
+    t.pages.retarget(mut t.cuts, 200000u64)
+    for _ in 0u32..24u32 {
+        if t.pages.fit(mut t.r.k, mut t.cuts)? { replaced += 1u32 }
+        t.stream(mut store, reader)?
+        drawn = t.look(4.0f32)?
+    }
+    assert replaced == 2u32 && t.pages.pool.size() == room
+    let .Some(again) = t.pages.pool.entry(TOWN_LEAVES) else { assert false; return }
+    assert drawn == town_corners(TOWN_LEAVES, t.pages.buffers.fixed[0u64] + again.vertex[0u64].to_u64(), 0u64, 1200u64)
+    std.test.assert_eq("notices at the end", t.pages.notices, [])
+    assert !t.pages.streaming()
+}
+
+test "a view sharpens while its pages come, and models of cells take their place" {
+    provide { WgpuRaw } {
+        provide { std.sys.MemFs } {
+            let (c, files) = town()
+            std.sys.Fs.make_dir_all("/g/scenery")?
+            let list = "{\"schema\":1,\"build\":\"b\",\"files\":{"
+            for i in 0u64..files.len() {
+                std.sys.Fs.write("/g/${files[i].0}", files[i].1.clone())?
+                if i > 0u64 { list.push(",") }
+                list.push("\"${files[i].0}\":{\"bytes\":${files[i].1.len()},\"sha256\":\"${pe_codec.sha256(files[i].1)}\",\"type\":\"x\"}")
+            }
+            list.push("}}")
+            let .Some(t) = TownRig.open(move c, 200000u64)? else { return }
+            defer { WgpuRaw.context_destroy(t.r.ctx) }
+            let store = art.PackFiles.new(art.PackManifest.read("/g", list)?)
+            let reader = store.page_reader()
+            let walked: Option<()> = try town_walk(mut t, mut store, reader)
+            art.PageReader.close(move reader)
+            art.PackFiles.close(move store)
+            assert walked is .Some(_)
+        }
+    }
+}

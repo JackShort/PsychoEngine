@@ -1,0 +1,200 @@
+/// The pool of pages on the real card: it shrinks and grows in place, and every page stays whole.
+///
+/// Port of `crates/render/src/visual_pool_tests.rs`.
+namespace pe.ffi.wgpu
+
+const POOL_FRONT: [u64; 2] = [7u64, 11u64]
+const POOL_PAGES: u32 = 90u32
+const POOL_FIRST: u32 = 32u32
+
+/// Pages of many sizes, some of them much richer in triangles than others, so the two halves of the
+/// pool never fill alike.
+fn pool_size(page: u32) -> [u32; 2] {
+    let k = page - POOL_FIRST
+    [4u32 + k * 37u32 % 20u32, 150u32 + 3u32 * (k * 53u32 % 300u32)]
+}
+fn pool_sizes() -> Vec<[u32; 2]> { [pool_size(POOL_FIRST + k) for k in 0u32..POOL_PAGES] }
+fn pool_bytes() -> u64 {
+    let n = 0u64
+    for s in pool_sizes() { n += s[0u64].to_u64() * pe_render.MODEL_BLOCK + s[1u64].to_u64() * 4u64 }
+    n
+}
+
+/// The blocks that the triangles of a page start from, from its first.
+fn pool_starts(size: [u32; 2]) -> Vec<u32> { [k * 7u32 % size[0u64] for k in 0u32..(size[1u64] + 256u32) / 257u32] }
+
+/// A model of a cell among the pages. Its indices name their blocks themselves.
+fn pool_plain(page: u32) -> bool { page % 5u32 == 2u32 }
+
+/// All words of a page that lies at `first`. Every triangle names its page and its place, behind the
+/// blocks that the triangles start from.
+fn pool_words(page: u32, first: u32) -> Vec<art.CardWord> {
+    let size = pool_size(page)
+    if pool_plain(page) { return [art.CardWord { of: (first + k % size[0u64]) << art.VISUAL_PACK_LOCAL_BITS | k & 1023u32 } for k in 0u32..size[1u64]] }
+    let out = [art.CardWord { of: w } for w in art.pack_run_heads(pool_starts(size), first)]
+    for k in out.len().to_u32()..size[1u64] { out.push(art.CardWord { of: page << 16u32 | k }) }
+    out
+}
+fn pool_blocks(page: u32) -> Vec<art.CardWord> {
+    let out: Vec<art.CardWord> = []
+    for k in 0u32..pool_size(page)[0u64] { for _ in 0u64..art.VISUAL_PACK_BLOCK { out.push(art.CardWord { of: page << 16u32 | k }) } }
+    out
+}
+
+struct PoolRig {
+    r: CutRig
+    buffers: pe_render.ModelBuffers
+    mover: pe_render.PageMover
+    pool: pe_render.PagePool
+    starts: Vec<Vec<u32>>
+}
+
+fn PoolRig.open(budget: u64) -> Option<PoolRig> needs { WgpuRaw } fails { pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let .Some(r) = CutRig.open() else { return .None }
+    let pool = pe_render.PagePool.new(budget, pe_render.MODEL_BLOCK, pool_sizes())
+    let largest = [0u32; 2]
+    for s in pool_sizes() { largest = [std.num.max(largest[0u64], s[0u64]), std.num.max(largest[1u64], s[1u64])] }
+    let room = pool.size()
+    let buffers = pe_render.ModelBuffers.new(mut r.k, POOL_FRONT, [POOL_FRONT[0u64] + room[0u64].to_u64(), POOL_FRONT[1u64] + room[1u64].to_u64()])?
+    buffers.write(mut r.k, [0u64, 0u64], Vec.filled(POOL_FRONT[0u64] * art.VISUAL_PACK_BLOCK, art.CardWord { of: 9u32 }), Vec.filled(POOL_FRONT[1u64], art.CardWord { of: 5u32 }))?
+    let mover = pe_render.PageMover.new(mut r.k, largest, true)?
+    let starts: Vec<Vec<u32>> = []
+    for _ in 0u32..POOL_FIRST + POOL_PAGES { starts.push([]) }
+    .Some(PoolRig { r: move r, buffers, mover: move mover, pool: move pool, starts: move starts })
+}
+
+fn PoolRig.load(mut p: PoolRig, page: u32, frame: u64, need: pe_render.PageDemand) -> bool needs { std.test.Asserts } fails { pe_gpu_abi.AbiError } {
+    let size = pool_size(page)
+    let .Some(at) = p.pool.admit(page, size[0u64], size[1u64], frame, need) else { return false }
+    assert at.moves.is_empty()
+    let block = POOL_FRONT[0u64] + at.vertex.to_u64()
+    if !pool_plain(page) { p.starts[page.to_u64()] = pool_starts(size) }
+    p.buffers.write(mut p.r.k, [block, POOL_FRONT[1u64] + at.index.to_u64()], pool_blocks(page), pool_words(page, block.to_u32()))?
+    true
+}
+
+fn PoolRig.step(mut p: PoolRig) -> pe_render.PageStep fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    p.buffers.step(mut p.r.k, mut p.pool, p.mover, p.starts, [u32.MAX, u32.MAX])?
+}
+
+/// Every page that is there reads back whole through its own addresses.
+fn PoolRig.check(mut p: PoolRig) needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let all = p.r.read([p.buffers.vertices, p.buffers.indices])?
+    let size = p.pool.size()
+    let (vertices, indices) = (all[0u64].view_of(), all[1u64].view_of())
+    assert vertices.len() == (POOL_FRONT[0u64] + size[0u64].to_u64()) * art.VISUAL_PACK_BLOCK
+    assert indices.len() == POOL_FRONT[1u64] + size[1u64].to_u64()
+    let wrong = 0u64
+    for i in 0u64..POOL_FRONT[0u64] * art.VISUAL_PACK_BLOCK { if vertices[i] != 9u32 { wrong += 1u64 } }
+    for i in 0u64..POOL_FRONT[1u64] { if indices[i] != 5u32 { wrong += 1u64 } }
+    for i in 0u64..p.pool.count() {
+        let e = p.pool.at(i)
+        let first = POOL_FRONT[0u64] + e.vertex[0u64].to_u64()
+        let blocks = pool_blocks(e.page)
+        for j in 0u64..blocks.len() { if vertices[first * art.VISUAL_PACK_BLOCK + j] != blocks[j].of { wrong += 1u64 } }
+        let words = pool_words(e.page, first.to_u32())
+        for j in 0u64..words.len() { if indices[POOL_FRONT[1u64] + e.index[0u64].to_u64() + j] != words[j].of { wrong += 1u64 } }
+    }
+    assert wrong == 0u64
+}
+
+fn PoolRig.held(p: PoolRig) -> Vec<u32> {
+    let out = [p.pool.at(i).page for i in 0u64..p.pool.count()]
+    out.sort_unstable_by({ a: u32, b: u32 => a.cmp(b) })
+    out
+}
+
+fn pool_need(seen: u64, used: |u32| -> bool) -> pe_render.PageDemand { pe_render.PageDemand { seen, needed: [if used(p) { seen } else { 0u64 } for p in 0u32..200u32] } }
+
+test "the pool shrinks and grows in place, and every page stays whole" {
+    provide { WgpuRaw } {
+        let all = pool_bytes()
+        let .Some(p) = PoolRig.open(all)? else { return }
+        defer { WgpuRaw.context_destroy(p.r.ctx) }
+        let idle = pool_need(0u64, { _: u32 => false })
+        for page in POOL_FIRST..POOL_FIRST + POOL_PAGES { assert p.load(page, 1u64, idle)? }
+        p.check()?
+        assert p.pool.bytes() == all
+
+        // Every third page is in use. They need a third of the pool.
+        let seen = 100u64
+        let need = pool_need(seen, { page: u32 => page % 3u32 == 0u32 })
+        p.pool.retarget(all / 2u64)
+        let _ = p.pool.trim(need)
+        let kept = p.held()
+        for page in POOL_FIRST..POOL_FIRST + POOL_PAGES { if page % 3u32 == 0u32 { assert kept.contains(page) } }
+        let slides = 0u64
+        while true {
+            match p.step()? {
+                .Still => { assert false; return }
+                .Moved(moves) => { slides += 1u64; assert moves.len() <= 8u64 && slides < 20u64 }
+                .Replaced => break
+            }
+            p.check()?
+        }
+        p.check()?
+        assert slides > 1u64
+        assert p.pool.bytes() < all * 6u64 / 10u64
+        assert p.held() == kept
+        assert p.step()? == .Still
+
+        // Back to all of it in one step, with room for the pages that left.
+        p.pool.retarget(all)
+        assert p.step()? == .Replaced
+        assert p.pool.bytes() == all
+        p.check()?
+        for page in POOL_FIRST..POOL_FIRST + POOL_PAGES { if !kept.contains(page) { assert p.load(page, seen, need)? } }
+        p.check()?
+        assert p.pool.report(need).resizes == 2u64
+    }
+}
+
+test "pages in use are never dropped to reach a smaller pool" {
+    provide { WgpuRaw } {
+        let all = pool_bytes()
+        let .Some(p) = PoolRig.open(all)? else { return }
+        defer { WgpuRaw.context_destroy(p.r.ctx) }
+        let idle = pool_need(0u64, { _: u32 => false })
+        for page in POOL_FIRST..POOL_FIRST + POOL_PAGES { assert p.load(page, 1u64, idle)? }
+        let need = pool_need(50u64, { _: u32 => true })
+        p.pool.retarget(all / 4u64)
+        assert p.pool.trim(need).is_empty()
+        assert std.f32.abs(p.pool.crowd(need, []) - 4.0f32) < 0.01f32
+        assert p.step()? == .Still
+        assert p.pool.bytes() == all
+        // The view asks for less, as it does with a wider error limit.
+        need.seen += pe_render.PAGE_HOLD
+        for page in 32u64..50u64 { need.needed[page] = need.seen }
+        let _ = p.pool.trim(need)
+        while p.step()? != .Replaced {}
+        p.check()?
+        assert p.pool.bytes() < all * 3u64 / 10u64
+        for page in 32u32..50u32 { assert p.pool.has(page) }
+    }
+}
+
+test "one step can move every page" {
+    provide { WgpuRaw } {
+        let all = pool_bytes()
+        let .Some(p) = PoolRig.open(all)? else { return }
+        defer { WgpuRaw.context_destroy(p.r.ctx) }
+        let idle = pool_need(0u64, { _: u32 => false })
+        for page in POOL_FIRST..POOL_FIRST + POOL_PAGES { assert p.load(page, 1u64, idle)? }
+        // Every page is in use but two at the front and two near the end, so the free space lies at
+        // both ends.
+        let need = pool_need(100u64, { page: u32 => page != 32u32 && page != 33u32 && page != 119u32 && page != 120u32 })
+        p.pool.retarget(all * 97u64 / 100u64)
+        assert !p.pool.trim(need).is_empty()
+        // One run of all the free space takes every page between those.
+        let size = p.pool.size()
+        let held = [0u32; 2]
+        for i in 0u64..p.pool.count() {
+            let e = p.pool.at(i)
+            held = [held[0u64] + e.vertex[1u64], held[1u64] + e.index[1u64]]
+        }
+        let moves = p.pool.gather(size[0u64] - held[0u64], size[1u64] - held[1u64])
+        assert moves.len() > 80u64
+        p.mover.apply(mut p.r.k, p.buffers, moves, p.starts)?
+        p.check()?
+    }
+}

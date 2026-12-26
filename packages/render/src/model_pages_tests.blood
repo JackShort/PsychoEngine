@@ -1,0 +1,107 @@
+namespace pe_render
+
+priv fn wants_of(pages: [(u32, u32)]) -> ModelWants {
+    let models: Vec<art.Model> = []
+    for p in pages {
+        let m = art.Model.none()
+        if p.0 != 0u32 { m.page = .Some(p.0) }
+        if p.1 != 0u32 { m.detail = .Some(art.ModelDetail { page: p.1, threshold: 50.0f32, ranges: [] }) }
+        models.push(move m)
+    }
+    ModelWants.new(models)
+}
+
+priv fn missing_of(w: ModelWants) -> [Vec<u32>; 2] {
+    let (now, later) = (Vec.new<u32>(), Vec.new<u32>())
+    w.missing(mut now, mut later)
+    [move now, move later]
+}
+
+test "a page belongs to the model that names it as its own" {
+    let w = wants_of([(0u32, 50u32), (42u32, 44u32), (41u32, 0u32)])
+    assert !w.is_empty() && w.owner(42u32) == .Some((1u64, ModelPart.Own)) && w.owner(44u32) == .Some((1u64, ModelPart.Detail)) && w.owner(41u32) == .Some((2u64, ModelPart.Own))
+    // The finer mesh of a model that is always there comes to stay, outside of the pool.
+    assert w.owner(50u32) is .None && w.owner(43u32) is .None && w.owner(9000u32) is .None
+    assert wants_of([(0u32, 50u32)]).is_empty()
+}
+
+test "what may come later waits until the cells have what they draw" {
+    let w = wants_of([(40u32, 43u32), (41u32, 0u32), (42u32, 0u32)])
+    w.want_now([41u32, 40u32, 41u32, 7u32])
+    w.want_aside([42u32, 40u32])
+    w.want_finer([43u32])
+    assert missing_of(w) == [[40u32, 41u32], []]
+    w.count_frame(.None)
+    let d = PageDemand { seen: 5u64, needed: [5u64, 0u64] }
+    w.demand(mut d)
+    // Page 42 was asked for in the first frame, and has no claim of its own while 41 is missing.
+    assert d.needed.len() == 44u64 && d.needed[0u64] == 5u64 && [d.needed[p] for p in 40u64..44u64] == [5u64, 5u64, 1u64, 5u64]
+    w.tell(40u32, true)
+    assert !w.complete() && missing_of(w) == [[41u32], []]
+    w.tell(41u32, true)
+    w.tell(41u32, true)
+    assert w.complete() && missing_of(w) == [[], [42u32]]
+    d = PageDemand { seen: 9u64 }
+    w.demand(mut d)
+    assert [d.needed[p] for p in 40u64..44u64] == [9u64; 4]
+    // With clusters their cut counts the frames.
+    w.want_aside([])
+    w.count_frame(.Some(12u64))
+    d = PageDemand { seen: 13u64 }
+    w.demand(mut d)
+    assert [d.needed[p] for p in 40u64..44u64] == [13u64, 13u64, 1u64, 13u64]
+    assert w.report() == (ModelWantsReport { pages: 4u64, resident: 2u64, wanted: 2u64, missing: 0u64, ahead: 0u64, changes: 2u64 })
+    w.tell(40u32, false)
+    assert w.report().missing == 1u64 && w.report().changes == 3u64 && missing_of(w) == [[40u32], []]
+}
+
+test "what stays and the largest page have to fit the limits of the project" {
+    let refused = |fixed: [u64; 2], largest: [u64; 2]| -> bool { (try check_model_budget(fixed, largest, [100000u64, 300000u64])) is .Err(_) }
+    // Many pages of 50,000 vertices fit, because only the largest has to.
+    assert !refused([20000u64, 60000u64], [50000u64, 150000u64])
+    assert refused([60000u64, 60000u64], [50000u64, 150000u64]) && refused([20000u64, 200000u64], [50000u64, 150000u64])
+}
+
+test "the pool fills what the shaders may read" {
+    // About 1.8 GiB of pages, two thirds of it vertices.
+    let ultra = 1024u64 << 20u64
+    let fixed = [10000u64, 150000u64]
+    let sizes = Vec.filled<[u32; 2]>(1700u64, [3000u32, 100000u32])
+    let (total, largest) = ([1700u64 * 3000u64, 1700u64 * 100000u64], [3000u64, 100000u64])
+    let fits = |budget: u64, limit: u64| -> bool {
+        let room = PagePool.new(budget, MODEL_BLOCK, sizes).size()
+        (fixed[0u64] + room[0u64].to_u64()) * MODEL_BLOCK <= limit && (fixed[1u64] + room[1u64].to_u64()) * 4u64 <= limit
+    }
+    assert page_budget_for(ultra, fixed, total, largest, [ultra, ultra]) == ultra && fits(ultra, ultra)
+    // Smaller cards keep as much as one binding takes of the vertices.
+    let tight = 256u64 << 20u64
+    let fitted = page_budget_for(ultra, fixed, total, largest, [tight, tight])
+    assert fits(fitted, tight) && fitted > 330u64 << 20u64
+    // A card that reads more in one binding still has no more vertices than their addresses reach.
+    let large = art.VISUAL_PACK_MOST_BLOCKS / 2u64
+    let all = Vec.filled<[u32; 2]>(3000u64, [3000u32, 100000u32])
+    let huge = page_budget_for(4u64 * ultra, [large, 0u64], [3000u64 * 3000u64, 3000u64 * 100000u64], largest, [16u64 * ultra, 16u64 * ultra])
+    let blocks = PagePool.new(huge, MODEL_BLOCK, all).size()[0u64].to_u64()
+    assert large + blocks <= art.VISUAL_PACK_MOST_BLOCKS && blocks > art.VISUAL_PACK_MOST_BLOCKS / 2u64 - 6000u64
+}
+
+test "a model that can break asks for the level that its pieces would need" {
+    let root = |page: u32| -> art.ClusterNode { art.ClusterNode { min: [-5.0f32; 3], max: [5.0f32; 3], geometry: [page, 0u32, 300u32], error: 0.02f32, children: [0u32, 0u32] } }
+    let level = |page: u32, error: f32| -> art.ClusterApex { art.ClusterApex { page, first: 0u32, count: 30u32, error, closed: 0u32 } }
+    let group = |slot: u32| -> art.ClusterGroup { art.ClusterGroup { slot, piece: 0u32, materials: [], roots: 2u32, pixels: 1.25f32, nodes: [root(40u32), root(41u32)], apex: [level(42u32, 0.05f32), level(43u32, 0.2f32), level(0u32, 1.0f32)] } }
+    let a = ModelAhead.new([group(3u32), group(4u32)], [3u32])
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(1.0f32, 1.5f32, 0.1f32)
+    let sight = Sight { clip, inverse: clip, direction: pe_math.vec3(0.0f32, 0.0f32, -1.0f32), pixels: 1000.0f32 }
+    let at = |slot: u32, z: f32| -> Vec<u32> {
+        let pages: Vec<u32> = []
+        a.ask(slot, pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.0f32, z)), pe_math.Vec3.zero(), sight, false, mut pages)
+        pages
+    }
+    assert at(3u32, -30.0f32) == [40u32, 41u32]
+    assert at(3u32, -100.0f32) == [42u32]
+    assert at(3u32, -400.0f32) == [43u32]
+    // The last level is always there, and nothing is behind the camera.
+    assert at(3u32, -2000.0f32).is_empty() && at(3u32, 100.0f32).is_empty()
+    // These do not break.
+    assert at(4u32, -100.0f32).is_empty() && at(2u32, -100.0f32).is_empty() && at(9u32, -100.0f32).is_empty()
+}

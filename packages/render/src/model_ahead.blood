@@ -1,0 +1,94 @@
+/// What a model that can break needs once it does.
+///
+/// Until then the graphics card knows nothing of its pieces, and to start asking for their detail at
+/// the first hit would show their coarsest shape for a moment.
+///
+/// Port of `crates/render/src/visual_ahead.rs`.
+namespace pe_render
+
+priv struct AheadMesh {
+    slot: u32
+    whole: BoxSpan
+    /// See `ClusterGroup.pixels`.
+    pixels: f32
+    /// Error and page of each whole level, finest first
+    levels: Vec<(f32, u32)>
+    /// Pages of the roots, in rising order
+    roots: Vec<u32>
+}
+
+pub struct ModelAhead {
+    /// In the order of their models
+    meshes: Vec<AheadMesh>
+    /// By model: the first of its meshes, and the first of the next model
+    from: Vec<u32>
+}
+
+/// `breaks` are the models of pieces, those that something can break.
+pub fn ModelAhead.new(groups: [art.ClusterGroup], breaks: [u32]) -> ModelAhead {
+    let most = 0u64
+    for slot in breaks { most = std.num.max(most, slot.to_u64() + 1u64) }
+    let can = Vec.filled<bool>(most, false)
+    for slot in breaks { can[slot.to_u64()] = true }
+    let meshes: Vec<AheadMesh> = []
+    for i in 0u64..groups.len() {
+        let g = groups[i]
+        if g.slot.to_u64() >= most || !can[g.slot.to_u64()] || !g.streams_roots() { continue }
+        let whole = BoxSpan.nothing()
+        let roots: Vec<u32> = []
+        for k in 0u64..g.roots.to_u64() {
+            let n = g.nodes[k]
+            whole = whole.with(pe_math.Vec3.from_array(n.min)).with(pe_math.Vec3.from_array(n.max))
+            roots.push(n.geometry[0u64])
+        }
+        roots.sort_unstable_by({ a: u32, b: u32 => a.cmp(b) })
+        roots.dedup()
+        meshes.push(AheadMesh { slot: g.slot, whole, pixels: g.pixels, levels: [(a.error, a.page) for a in g.apex], roots: move roots })
+    }
+    meshes.sort_by({ a: AheadMesh, b: AheadMesh => a.slot.cmp(b.slot) })
+    let from = Vec.filled<u32>(most + 1u64, 0u32)
+    for m in meshes { from[m.slot.to_u64() + 1u64] += 1u32 }
+    for i in 0u64..most { from[i + 1u64] += from[i] }
+    ModelAhead { meshes: move meshes, from: move from }
+}
+
+/// The largest factor by which `m` stretches a length, or a little more.
+fn stretch_of(m: pe_math.Mat4) -> f32 {
+    let (a, b, c) = (m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate())
+    let row = { v: pe_math.Vec3 => std.f32.abs(v.dot(a)) + std.f32.abs(v.dot(b)) + std.f32.abs(v.dot(c)) }
+    std.f32.sqrt(pe_math.f32_max(pe_math.f32_max(row(a), row(b)), row(c)))
+}
+
+/// Whether a picture shows some of a box with `pad` metres around it, up to its far plane.
+fn Sight.holds(s: Sight, e: BoxSpan, pad: f32) -> bool {
+    let c = s.clip
+    let half = e.hi.sub(e.lo).scale(0.5f32).add(pe_math.Vec3.splat(pad))
+    let p = c.mul_vec4(e.middle().extend(1.0f32))
+    let (x, y) = (pe_math.vec3(c.x_axis.x, c.y_axis.x, c.z_axis.x), pe_math.vec3(c.x_axis.y, c.y_axis.y, c.z_axis.y))
+    let (z, w) = (pe_math.vec3(c.x_axis.z, c.y_axis.z, c.z_axis.z), pe_math.vec3(c.x_axis.w, c.y_axis.w, c.z_axis.w))
+    let far = if w != pe_math.Vec3.zero() { p.z >= -z.abs().dot(half) } else { p.w + p.z >= -w.add(z).abs().dot(half) }
+    p.w + p.x >= -w.add(x).abs().dot(half) && p.w - p.x >= -w.sub(x).abs().dot(half)
+        && p.w + p.y >= -w.add(y).abs().dot(half) && p.w - p.y >= -w.sub(y).abs().dot(half)
+        && far && p.w - p.z >= -w.sub(z).abs().dot(half)
+}
+
+/// The model in `slot` stands whole at `world`. Adds the pages that would be drawn from if it broke
+/// now. Errors are projected as in `beyond` of `refinement.wgsl`, which is near enough here.
+/// `compact` is the profile of small devices.
+pub fn ModelAhead.ask(a: ModelAhead, slot: u32, world: pe_math.Mat4, eye: pe_math.Vec3, sight: Sight, compact: bool, mut pages: Vec<u32>) {
+    if slot.to_u64() + 1u64 >= a.from.len() { return }
+    for k in a.from[slot.to_u64()].to_u64()..a.from[slot.to_u64() + 1u64].to_u64() {
+        let m = a.meshes[k]
+        let b = m.whole.moved(world)
+        if !sight.holds(b, 0.05f32) { continue }
+        let scale = stretch_of(world) * sight.pixels / pe_math.f32_max(b.middle().distance(eye) - b.radius(), 0.05f32)
+        let limit = 0.8f32 * m.pixels * (if compact { 1.65f32 } else { 1.0f32 })
+        for back in 0u64..m.levels.len() {
+            let l = m.levels[m.levels.len() - 1u64 - back]
+            if l.0 * scale < limit {
+                if l.1 != 0u32 { pages.push(l.1) }
+                break
+            }
+        } else { pages.append_copy(m.roots) }
+    }
+}
