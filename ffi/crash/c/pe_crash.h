@@ -20,6 +20,8 @@ enum {
     PE_CRASH_TRIAL_STACK   = 2,
     PE_CRASH_TRIAL_ABORT   = 3,
     PE_CRASH_TRIAL_ILLEGAL = 4,
+    PE_CRASH_TRIAL_HEAP    = 5, /* these two only on Windows */
+    PE_CRASH_TRIAL_OLD_HEAP = 6,
 };
 
 enum {
