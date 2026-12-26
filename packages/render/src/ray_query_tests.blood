@@ -1,0 +1,201 @@
+/// The way of the rays, and what the structures on the card are built from. The digests are what
+/// Rust prints at commit 01d63e8e for the same objects, read back from the card there.
+namespace pe_render
+
+test "the switch reads off and failures on purpose" {
+    assert RaySwitch.read(.None) == .Auto
+    assert RaySwitch.read(.Some("OFF")) == .Off
+    assert RaySwitch.read(.Some("0")) == .Off
+    assert RaySwitch.read(.Some("fail-device")) == .FailDevice
+    assert RaySwitch.read(.Some("fail-pipeline")) == .FailPipeline
+    assert RaySwitch.read(.Some("fail-build")) == .FailBuild
+    assert RaySwitch.read(.Some("on")) == .On
+    assert RaySwitch.read(.Some("forward")) == .Forward
+    assert RaySwitch.read(.Some("whatever")) == .Auto
+}
+
+test "Metal traces in hardware only when asked" {
+    assert rays_pay(false, .Auto) && !rays_pay(false, .Off)
+    assert !rays_pay(true, .Auto)
+    assert rays_pay(true, .On) && rays_pay(true, .Forward)
+    // A step can only fail where it runs.
+    assert rays_pay(true, .FailDevice)
+    assert !forward_rays_pay(true, .On)
+    assert forward_rays_pay(true, .Forward)
+    assert forward_rays_pay(false, .Auto)
+}
+
+test "the report says which way and why" {
+    let c = RayChoice.new(true, false, .Auto)
+    assert c.report() == "{\"path\":\"ray queries\",\"offered\":true,\"state\":\"in use\",\"reason\":null,\"stages\":[\"probes\",\"reflections\",\"lampShadows\"]}"
+    c.forward_failed()
+    assert c.report() == "{\"path\":\"ray queries\",\"offered\":true,\"state\":\"in use\",\"reason\":null,\"stages\":[\"probes\"]}"
+    c.device_failed("limits")
+    assert c.report() == "{\"path\":\"walk\",\"offered\":true,\"state\":\"device creation failed\",\"reason\":\"limits\",\"stages\":[]}"
+    c.pipeline_failed("")
+    assert c.report() == "{\"path\":\"walk\",\"offered\":true,\"state\":\"pipeline failed\",\"reason\":\"\",\"stages\":[]}"
+    c.build_failed("")
+    assert c.report() == "{\"path\":\"walk\",\"offered\":true,\"state\":\"build failed\",\"reason\":\"\",\"stages\":[]}"
+    assert RayChoice.new(false, false, .On).report() == "{\"path\":\"walk\",\"offered\":false,\"state\":\"not offered\",\"reason\":null,\"stages\":[]}"
+    assert RayChoice.new(true, false, .Off).report() == "{\"path\":\"walk\",\"offered\":true,\"state\":\"switched off\",\"reason\":\"PSYCHOENGINE_RAY_QUERY=off\",\"stages\":[]}"
+    assert RayChoice.new(true, true, .Auto).report() == "{\"path\":\"walk\",\"offered\":true,\"state\":\"passed over\",\"reason\":\"On Metal the walk is about as fast and takes much less memory. PSYCHOENGINE_RAY_QUERY=on uses ray queries.\",\"stages\":[]}"
+}
+
+test "the forward pass has them where it pays and nothing failed" {
+    assert RayChoice.new(true, false, .Auto).forward()
+    let on = RayChoice.new(true, true, .On)
+    assert on.probes() && !on.forward()
+    let both = RayChoice.new(true, true, .Forward)
+    assert both.forward() && both.tries_forward()
+    both.build_failed("no room")
+    assert !both.probes() && !both.forward()
+    let failing = RayChoice.new(true, false, .FailPipeline)
+    assert failing.forward() && !failing.tries_forward()
+}
+
+priv fn bytes_digest(text: str) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    for b in std.bytes.of_str(text) { h = (h ^ b.to_u64()).wrapping_mul(0x100_0000_01b3u64) }
+    h
+}
+
+/// Against a release build of Rust, which leaves the comments of shaders out as well.
+test "shaders with ray queries are those of Rust" {
+    let probes = ray_query_text(WGSL_PROBES, TextOptions {})?
+    assert probes.len == 101_848u64 && bytes_digest(probes) == 0x5708_40e2_e0e0_a808u64
+    let main = ray_query_text(WGSL_MAIN, TextOptions {})?
+    assert main.len == 212_334u64 && bytes_digest(main) == 0xd77d_5a4f_38d6_d05cu64
+    assert RayChoice.new(true, true, .On).probe_text(WGSL_PROBES)? == probes
+    assert place(RayChoice.new(true, true, .FailPipeline).probe_text(WGSL_PROBES)?, "return 1.5;") is .Some(_)
+}
+
+test "structures find every triangle in the order of the leaves" {
+    let (_, m) = test_traced_level(700u64)
+    let slots = ray_slots(m.rows.len(), 1u32 << 24u32)
+    assert slots == 207u32
+    let of = lay_out_rays(m, slots)
+    let start = slots.to_u64()
+    assert of.corners.len() == 418u64 && of.rows.len() == start + 418u64
+    assert of.firsts.len() == m.shapes.len() + 1u64 && of.firsts[0u64] == slots
+    // Every triangle of a model lies in the model's box.
+    for s in 0u64..m.shapes.len() {
+        let b = m.shapes[s].bounds
+        for k in of.firsts[s].to_u64()..of.firsts[s + 1u64].to_u64() {
+            let p = of.corners[k - start].points
+            for c in 0u64..3u64 {
+                let at = pe_math.vec3(p[c * 3u64], p[c * 3u64 + 1u64], p[c * 3u64 + 2u64])
+                assert at.x >= b.lo.x - 0.001f32 && at.y >= b.lo.y - 0.001f32 && at.z >= b.lo.z - 0.001f32
+                assert at.x <= b.hi.x + 0.001f32 && at.y <= b.hi.y + 0.001f32 && at.z <= b.hi.z + 0.001f32
+            }
+        }
+    }
+    assert ray_slots(0u64, 100u32) == 1u32 && ray_slots(4001u64, 100u32) == 100u32 && ray_slots(4001u64, 5000u32) == 1001u32
+}
+
+/// Builds what waits, as the frame of a game does, and lets the card finish it.
+priv fn built(mut s: RayScene, mut k: Keeper) -> bool {
+    let e = pe_gpu_abi.CommandEncoder.new()
+    let ready = s.build(mut k, mut e)
+    let fence = k.submit(e) catch { _ => { assert false; return false } }
+    let _ = k.dev.complete_fence(fence)
+    k.dev.begin_frame()
+    ready
+}
+
+test "models are built once and placements whenever they move" {
+    for (budget, most, instances, models, triangles, bytes) in [
+        (40_000u64, 1u32 << 24u32, [23u64, 23u64, 24u64, 24u64, 26u64, 26u64], 22u64, 1651u64, 187_104u64),
+        (700u64, 16_777_216u32, [11u64, 11u64, 13u64, 13u64, 11u64, 11u64], 13u64, 418u64, 49_680u64),
+    ] {
+        let (l, m) = test_traced_level(budget)
+        let k = Keeper.new(4u32, 4u32, 1u64 << 30u64)
+        let s = RayScene.new(mut k, m.rows.len(), most, m)?
+        let d = pe_math.Dice.new(1234u32)
+        for round in 0u64..6u64 {
+            let moves = test_moves(mut d, l, m, round)
+            assert m.refit_instances(8192u32, moves)
+            s.update_instances(mut k, m)?
+            // The first round comes before the first build.
+            assert built(mut s, mut k)
+            assert s.summary() == "{\"models\":${models},\"instances\":${instances[round]},\"triangles\":${triangles},\"bytes\":${bytes},\"blasBuilds\":1,\"tlasRefits\":${round},\"reason\":null,\"failed\":null}"
+        }
+        // With nothing new there is nothing to do.
+        let e = pe_gpu_abi.CommandEncoder.new()
+        assert s.build(mut k, mut e) && e.stream.cmds.is_empty()
+        assert k.total() == bytes
+    }
+}
+
+test "what a build replaced goes when the card is done with it" {
+    let (_, m) = test_traced_level(700u64)
+    let k = Keeper.new(4u32, 4u32, 1u64 << 30u64)
+    let s = RayScene.new(mut k, m.rows.len(), 1000u32, m)?
+    assert built(mut s, mut k)
+    let resting = k.dev.leases.live_count()
+    s.install(mut k, m)
+    let e = pe_gpu_abi.CommandEncoder.new()
+    assert s.build(mut k, mut e)
+    let fence = k.submit(e)?
+    // 13 models, and the points and rows of the build itself.
+    assert k.dev.leases.live_count() == resting && k.dev.leases.retired_count() == 15u64
+    assert k.dev.complete_fence(fence)
+    assert k.dev.leases.live_count() == resting && k.dev.leases.retired_count() == 0u64
+    // The end gives everything back.
+    let e = pe_gpu_abi.CommandEncoder.new()
+    s.release(mut k, mut e)
+    let fence = k.submit(e)?
+    assert k.dev.complete_fence(fence)
+    assert k.dev.leases.live_count() == 0u64 && k.dev.leases.retired_count() == 0u64 && k.total() == 0u64
+}
+
+test "a mesh without room keeps the bindings and shows nothing" {
+    let (_, m) = test_traced_level(700u64)
+    let k = Keeper.new(4u32, 4u32, 1u64 << 30u64)
+    let s = RayScene.new(mut k, 40u64, 1000u32, m)?
+    assert built(mut s, mut k)
+    assert s.reason == .Some("${m.placed.len()} placements and 418 triangles exceed the level's room for ray queries")
+    assert s.models == 0u64 && s.instances == 0u64 && s.triangles == 0u64 && s.model_builds == 1u64 && s.bytes == 2400u64
+    assert s.failed is .None
+}
+
+test "structures that find no memory fail in words and leave nothing behind" {
+    let (_, m) = test_traced_level(700u64)
+    // Room for the rows and the staged rows, not for the points.
+    let k = Keeper.new(4u32, 4u32, 49_680u64 + 30_000u64 + 1000u64)
+    let s = RayScene.new(mut k, m.rows.len(), 1000u32, m)?
+    let .Some(why) = s.failed else { assert false; return }
+    assert why.starts_with("traced vertices needs 15048 bytes")
+    assert !built(mut s, mut k)
+    s.update_instances(mut k, m)?
+    s.update_triangle_rows(mut k, m, [0u32])?
+    let e = pe_gpu_abi.CommandEncoder.new()
+    s.release(mut k, mut e)
+    let fence = k.submit(e)?
+    assert k.dev.complete_fence(fence)
+    assert k.dev.leases.live_count() == 0u64 && k.dev.leases.retired_count() == 0u64 && k.total() == 0u64
+}
+
+test "2000 placements go to the card without new memory" {
+    let l = TraceLibrary.new(20_000u64)
+    let model = kept_model(mut l, traced_cube(at3(0.8f32, 0.2f32, 0.2f32)))
+    for i in 0u32..2000u32 {
+        let p = TraceInstance.still(model, moved_to((i % 50u32).to_f32() * 2.0f32, 0.5f32, (i / 50u32).to_f32() * -2.0f32), pe_math.Vec3.one(), 0.0f32, 2001u32 + i)
+        p.dynamic = true
+        assert l.place(p) == .Some(i)
+    }
+    let m = assemble_trace([l], 0u32)
+    let k = Keeper.new(4u32, 4u32, 1u64 << 30u64)
+    let s = RayScene.new(mut k, 20_000u64, 1u32 << 24u32, m)?
+    assert built(mut s, mut k)
+    let e = pe_gpu_abi.CommandEncoder.new()
+    for n in 0u64..20u64 {
+        let allocs = std.perf.heap_allocs()
+        s.update_instances(mut k, m)?
+        e.stream.clear()
+        e.used_leases.clear()
+        assert s.build(mut k, mut e)
+        k.dev.begin_frame()
+        assert n < 2u64 || std.perf.heap_allocs() == allocs
+    }
+    assert s.instances == 2000u64 && s.model_builds == 1u64 && s.tree_builds == 20u64
+}

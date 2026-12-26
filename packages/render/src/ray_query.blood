@@ -1,0 +1,488 @@
+/// Traced rays through the ray queries of the graphics card. Port of `crates/render/src/ray_query.rs`.
+///
+/// The models of a `TraceMesh` also become one structure each on the card, and the placements that
+/// show one more. That one alone changes when something moves. `probes.wgsl` and `main.wgsl` then
+/// trace through `trace_native.wgsl`. The player in the browser always takes the walk of
+/// `trace_walk.wgsl`.
+///
+/// A card that cannot trace takes the walk too, for the session. `RayChoice` holds which way rays
+/// go and why. Whoever opens the device, tries the pipelines and sends the lists off tells it what
+/// failed: the card's errors show only there.
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Which way rays go
+// ---------------------------------------------------------------------------
+
+/// What `PSYCHOENGINE_RAY_QUERY` asks for.
+@derive(Copy, Eq, Show)
+pub enum RaySwitch {
+    /// Nothing: ray queries where they pay
+    Auto
+    /// The probes trace in hardware wherever the card can
+    On
+    Off
+    /// The forward pass does so too, even where that does not pay
+    Forward
+    /// One step fails on purpose, for tests
+    FailDevice
+    FailPipeline
+    FailBuild
+}
+
+pub fn RaySwitch.read(value: Option<str>) -> RaySwitch {
+    let .Some(text) = value else { return .Auto }
+    let low = std.text.lower(text)
+    match low {
+        "0" | "off" | "false" | "no" => .Off
+        "1" | "on" | "true" | "yes" => .On
+        "forward" => .Forward
+        "fail-device" => .FailDevice
+        "fail-pipeline" => .FailPipeline
+        "fail-build" => .FailBuild
+        _ => .Auto
+    }
+}
+
+/// Why the rays of the probes go the way they do.
+@derive(Eq, Show)
+pub enum RayPath {
+    /// The card offers ray queries, and the probes use them
+    Hardware
+    /// The card does not offer them
+    NotOffered
+    /// The card offers them, but the walk is the better choice there
+    PassedOver
+    /// `PSYCHOENGINE_RAY_QUERY=off`
+    SwitchedOff
+    /// The device did not open with them, and did without
+    DeviceFailed(str)
+    /// The device has them, but the pipeline of the probes failed
+    PipelineFailed(str)
+    /// The structures could not be made or built
+    BuildFailed(str)
+}
+
+pub fn RayPath.hardware(p: RayPath) -> bool { p is .Hardware }
+
+/// Whether ray queries are worth having at all.
+///
+/// On Metal they are not. They take 0.7 GB more memory (M3 Max, macOS 27), and the probes, which
+/// rest most of the time, are a little slower with them in small scenes and at most 0.25 ms a frame
+/// faster in a large game. With Vulkan and Direct3D 12 the probes are faster in every scene
+/// measured, by up to 0.25 ms a frame, for at most 45 MiB more of the card's memory (RTX 4090
+/// Laptop, Windows 11).
+pub fn rays_pay(metal: bool, s: RaySwitch) -> bool {
+    match s {
+        .Off => false
+        .Auto => !metal
+        _ => true
+    }
+}
+
+/// Whether the forward pass uses them as well where the probes do.
+///
+/// On Metal the driver sets aside 1.4 to 1.5 GB for one fragment pipeline with a ray query (M3 Max,
+/// macOS 27), and the pass is slower than with the walk in every scene measured. With Vulkan and
+/// Direct3D 12 a frame with many reflections is 1.6 to 3.6 ms shorter, and one with hardly any at
+/// most 0.25 ms longer.
+pub fn forward_rays_pay(metal: bool, s: RaySwitch) -> bool { !metal || s == .Forward }
+
+/// The way of the rays on one device.
+pub struct RayChoice {
+    pub path: RayPath
+    metal: bool
+    asked: RaySwitch
+    /// Set when the forward pass could not have them
+    forward_failed: bool
+}
+
+/// Before the device opens. `offered` says whether the card has ray queries. If the choice then is
+/// `Hardware`, ask for them.
+pub fn RayChoice.new(offered: bool, metal: bool, asked: RaySwitch) -> RayChoice {
+    let path: RayPath = if !offered { .NotOffered }
+        else if rays_pay(metal, asked) { .Hardware }
+        else if asked == .Off { .SwitchedOff }
+        else { .PassedOver }
+    RayChoice { path, metal, asked, forward_failed: false }
+}
+
+/// Whether the probes trace in hardware.
+pub fn RayChoice.probes(c: RayChoice) -> bool { c.path.hardware() }
+
+/// Whether reflections and the shadows of lamps in the forward pass do so as well.
+pub fn RayChoice.forward(c: RayChoice) -> bool {
+    c.path.hardware() && !c.forward_failed && forward_rays_pay(c.metal, c.asked)
+}
+
+/// Whether to try the pipelines of the forward pass with ray queries.
+pub fn RayChoice.tries_forward(c: RayChoice) -> bool { c.forward() && c.asked != .FailPipeline }
+
+/// The device did not open with ray queries, and did without.
+pub fn RayChoice.device_failed(mut c: RayChoice, why: str) { c.path = .DeviceFailed(why.clone()) }
+
+/// The pipeline of the probes failed: all rays walk.
+pub fn RayChoice.pipeline_failed(mut c: RayChoice, why: str) { c.path = .PipelineFailed(why.clone()) }
+
+/// The structures failed: all rays walk.
+pub fn RayChoice.build_failed(mut c: RayChoice, why: str) { c.path = .BuildFailed(why.clone()) }
+
+/// Only the forward pass could not have them. The probes keep them.
+pub fn RayChoice.forward_failed(mut c: RayChoice) { c.forward_failed = true }
+
+/// For the report of the renderer, as JSON: the way, why the walk is in use, and which stages trace
+/// in hardware.
+pub fn RayChoice.report(c: RayChoice) -> str {
+    let (state, reason): (str, Option<str>) = match c.path {
+        .Hardware => ("in use", .None)
+        .NotOffered => ("not offered", .None)
+        .PassedOver => ("passed over", .Some("On Metal the walk is about as fast and takes much less memory. PSYCHOENGINE_RAY_QUERY=on uses ray queries."))
+        .SwitchedOff => ("switched off", .Some("PSYCHOENGINE_RAY_QUERY=off"))
+        .DeviceFailed(why) => ("device creation failed", .Some(why.clone()))
+        .PipelineFailed(why) => ("pipeline failed", .Some(why.clone()))
+        .BuildFailed(why) => ("build failed", .Some(why.clone()))
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("path", if c.probes() { "ray queries" } else { "walk" })
+    w.field_bool("offered", !(c.path is .NotOffered))
+    w.field_str("state", state)
+    if reason is .Some(why) { w.field_str("reason", why) } else { w.field_null("reason") }
+    w.key("stages")
+    w.begin_array()
+    if c.probes() { w.str("probes") }
+    if c.forward() {
+        w.str("reflections")
+        w.str("lampShadows")
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// A shader as `linked_text` joins it, with ray queries in place of the walk.
+pub fn ray_query_text(source: str, options: TextOptions) -> str fails { ShaderError } {
+    let lit = options
+    lit.lighting = true
+    let walks = put_code(linked_text(source, lit)?, "fn mesh_trace(o:vec3f", "fn mesh_trace_walk(o:vec3f", 1u64)?
+    join_text(["enable wgpu_ray_query;", walks, WGSL_TRACE_NATIVE])
+}
+
+/// The same for the probes. It does not compile if the switch asks for that.
+pub fn RayChoice.probe_text(c: RayChoice, source: str) -> str fails { ShaderError } {
+    let text = ray_query_text(source, TextOptions {})?
+    if c.asked == .FailPipeline { join_text([text, "fn forced_failure()->u32{return 1.5;}\n"]) } else { text }
+}
+
+// ---------------------------------------------------------------------------
+// The structures on the card
+// ---------------------------------------------------------------------------
+
+/// Bindings of the structure over the placements and of the rows, in `trace_native.wgsl`.
+pub const BIND_TRACED_SCENE: u32 = 58u32
+pub const BIND_TRACED_ROWS: u32 = 59u32
+
+priv const CORNER_BYTES: u32 = 12u32
+
+/// The three points of a triangle, three numbers each.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct RayCorners { pub points: [f32; 9] }
+
+/// How many placements fit beside `rows` rows, on a card that takes `most`.
+pub fn ray_slots(rows: u64, most: u32) -> u32 {
+    let room = std.num.min((rows + 3u64) / 4u64, most.to_u64())
+    std.num.max(room, 1u64).to_u32()
+}
+
+/// What the structures of a mesh are built from.
+pub struct RayLayout {
+    /// The placements that show, then free rows up to `slots`, then the triangles of all models
+    pub rows: Vec<art.RayRow>
+    pub corners: Vec<RayCorners>
+    /// The first row of each model, and the one behind the last
+    pub firsts: Vec<u32>
+}
+
+/// The row of a placement that shows: its tint and emission.
+@inline priv fn TraceInstance.look(p: TraceInstance) -> art.RayRow {
+    let row = art.RayRow.zero()
+    row.lo = [p.tint.x, p.tint.y, p.tint.z, p.emission]
+    row
+}
+
+/// The rows of the triangles of the models from `first` up to `end`, without those of the nodes.
+priv fn gather_rows(mesh: TraceMesh, first: u64, end: u64, mut out: Vec<art.RayRow>) {
+    let base = mesh.tree_capacity
+    for s in first..end {
+        let at = (mesh.shapes[s].first - base).to_u64()
+        let stop = (mesh.shapes[s].end - base).to_u64()
+        while at < stop {
+            let count = mesh.model_rows[at].hi[3u64].to_u64()
+            for k in at + 1u64..at + 1u64 + count { out.push(mesh.model_rows[k]) }
+            at += 1u64 + count
+        }
+    }
+}
+
+pub fn lay_out_rays(mesh: TraceMesh, slots: u32) -> RayLayout {
+    let rows = Vec.with_capacity<art.RayRow>(slots.to_u64() + mesh.triangles)
+    for p in mesh.placed { if p.active { rows.push(p.look()) } }
+    while rows.len() < slots.to_u64() { rows.push(art.RayRow.zero()) }
+    let firsts = Vec.with_capacity<u32>(mesh.shapes.len() + 1u64)
+    let start = rows.len()
+    for s in 0u64..mesh.shapes.len() {
+        firsts.push(rows.len().to_u32())
+        gather_rows(mesh, s, s + 1u64, mut rows)
+    }
+    firsts.push(rows.len().to_u32())
+    let corners = Vec.with_capacity<RayCorners>(rows.len() - start)
+    for k in start..rows.len() {
+        let (p, a, b) = (rows[k].lo, rows[k].hi, rows[k].last)
+        corners.push(RayCorners { points: [
+            p[0u64], p[1u64], p[2u64],
+            p[0u64] + a[0u64], p[1u64] + a[1u64], p[2u64] + a[2u64],
+            p[0u64] + b[0u64], p[1u64] + b[1u64], p[2u64] + b[2u64],
+        ] })
+    }
+    RayLayout { rows, corners, firsts }
+}
+
+/// What a build reads and the structures do not keep.
+priv struct StagedRays { corners: Option<pe_gpu_abi.Buffer>, rows: pe_gpu_abi.Buffer }
+
+/// The structures over the models and placements of a mesh.
+pub struct RayScene {
+    pub tlas: pe_gpu_abi.Tlas
+    /// Placements that there is room for
+    pub slots: u32
+    /// A row for each placement that shows, close together, with its tint and emission. The rows of
+    /// the triangles of all models follow behind `slots` of them.
+    pub rows: pe_gpu_abi.Buffer
+    priv blas: Vec<pe_gpu_abi.Blas>
+    priv firsts: Vec<u32>
+    /// Models that others have replaced. An earlier frame may still trace them.
+    priv replaced: Vec<gpu.ResourceId>
+    priv fits: bool
+    priv staged: Option<StagedRays>
+    /// Whether everything, or only the placements, waits to be built
+    priv waits: bool
+    priv moved: bool
+    priv places: Vec<pe_gpu_abi.TreeInstance>
+    /// Rows on their way to the card
+    priv passing: Vec<art.RayRow>
+    pub model_builds: u64
+    pub tree_builds: u64
+    pub models: u64
+    pub instances: u64
+    pub triangles: u64
+    /// What the rows take. The card does not tell what the structures take.
+    pub bytes: u64
+    /// Why the mesh found no room
+    pub reason: Option<str>
+    /// Why the structures could not be made or built. All rays then walk.
+    pub failed: Option<str>
+    /// Lets the next build fail as a real one would, for tests
+    pub fail_on_purpose: bool
+}
+
+/// Room for every triangle and placement that a mesh of `rows` rows can hold, so that a later
+/// `install` keeps the same bindings. The card takes `most` placements.
+pub fn RayScene.new(mut k: Keeper, rows: u64, most: u32, mesh: TraceMesh) -> RayScene fails { KeepError, pe_gpu_abi.AbiError } {
+    let slots = ray_slots(rows, most)
+    let size = (slots.to_u64() + std.num.max(rows, 1u64)) * art.RAY_ROW_BYTES
+    let buffer = k.buffer(.Geometry, "traced triangles", size, gpu.BUF_STORAGE)?
+    let tlas = k.dev.create_tlas(pe_gpu_abi.TREE_FAST_TRACE, slots)?
+    let s = RayScene {
+        tlas, slots, rows: buffer, blas: [], firsts: [], replaced: [], fits: false, staged: .None, waits: false, moved: false
+        places: [], passing: [], model_builds: 0u64, tree_builds: 0u64, models: 0u64, instances: 0u64, triangles: 0u64
+        bytes: buffer.size, reason: .None, failed: .None, fail_on_purpose: false
+    }
+    s.install(mut k, mesh)
+    s
+}
+
+/// Gives up on the structures. Whoever sends the list of a build off calls this if the card refuses it.
+pub fn RayScene.fail(mut s: RayScene, why: str) {
+    if s.failed is .None { s.failed = .Some(why.clone()) }
+}
+
+/// Packs the placements that show, so that the number of an instance is that of its row.
+priv fn RayScene.pack(mut s: RayScene, mesh: TraceMesh) {
+    s.places.clear()
+    s.passing.clear()
+    if s.fits {
+        for p in mesh.placed {
+            if !p.active { continue }
+            if s.places.len() >= s.slots.to_u64() || p.model.to_u64() >= s.blas.len() { break }
+            let m = p.world
+            s.places.push(pe_gpu_abi.TreeInstance {
+                blas: s.blas[p.model.to_u64()], custom: s.firsts[p.model.to_u64()], mask: 0xffu32
+                rows: [
+                    m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x,
+                    m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y,
+                    m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z,
+                ]
+            })
+            s.passing.push(p.look())
+        }
+    }
+    s.instances = s.places.len()
+}
+
+/// Stages the models and placements of `mesh` for `build`.
+pub fn RayScene.install(mut s: RayScene, mut k: Keeper, mesh: TraceMesh) {
+    s.stage(mut k, mesh) catch {
+        KeepError.Full { label, wanted, left } => s.fail("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        KeepError.Format { label, format } => s.fail("${label} has the format ${format}, whose size nobody entered")
+        e => s.fail("the list of commands for the graphics card is full or wrong: ${e}")
+    }
+}
+
+priv fn RayScene.stage(mut s: RayScene, mut k: Keeper, mesh: TraceMesh) fails { KeepError, pe_gpu_abi.AbiError } {
+    s.drop_staged(mut k)
+    for b in s.blas { s.replaced.push(b.lease) }
+    s.blas.clear()
+    let of = lay_out_rays(mesh, s.slots)
+    let triangles = of.corners.len()
+    let n = of.rows.len()
+    s.fits = mesh.placed.len() <= s.slots.to_u64() && n * art.RAY_ROW_BYTES <= s.rows.size && n < 1u64 << 24u64
+    s.reason = if s.fits { .None } else {
+        .Some("${mesh.placed.len()} placements and ${triangles} triangles exceed the level's room for ray queries")
+    }
+    if s.fits {
+        for i in 0u64..mesh.shapes.len() {
+            let vertices = (of.firsts[i + 1u64] - of.firsts[i]) * 3u32
+            let part: [pe_gpu_abi.TreePart; 1] = [pe_gpu_abi.TreePart { vertex_format: pe_gpu_abi.ATTR_FLOAT32X3, vertices, indices: 0u32, opaque: true }]
+            s.blas.push(k.dev.create_blas(pe_gpu_abi.TREE_FAST_TRACE, part)?)
+        }
+        let rows = k.filled(.Geometry, "traced triangles staged", gpu.BUF_COPY_SRC, std.pod.vec_as_bytes<art.RayRow>(of.rows))?
+        // Known at once, so that a corner buffer that finds no room does not leave this one behind.
+        s.staged = .Some(StagedRays { corners: .None, rows })
+        if triangles > 0u64 {
+            let corners = k.filled(.Geometry, "traced vertices", gpu.BUF_BLAS_INPUT, std.pod.vec_as_bytes<RayCorners>(of.corners))?
+            s.staged = .Some(StagedRays { corners: .Some(corners), rows })
+        }
+    }
+    s.firsts = of.firsts
+    s.pack(mesh)
+    s.models = s.blas.len()
+    s.triangles = if s.fits { triangles } else { 0u64 }
+    s.waits = true
+    s.moved = false
+}
+
+priv fn RayScene.drop_staged(mut s: RayScene, mut k: Keeper) {
+    if s.staged is .Some(old) {
+        k.release_buffer(.Geometry, old.rows)
+        if old.corners is .Some(c) { k.release_buffer(.Geometry, c) }
+    }
+    s.staged = .None
+}
+
+/// The buffer that rows go to. While a build waits, that is the staged one, which it copies.
+priv fn RayScene.target(s: RayScene) -> pe_gpu_abi.Buffer {
+    if s.waits && s.staged is .Some(staged) { staged.rows } else { s.rows }
+}
+
+/// Takes over placements that moved, hid, showed or changed their colour. No model is built again.
+pub fn RayScene.update_instances(mut s: RayScene, mut k: Keeper, mesh: TraceMesh) fails { pe_gpu_abi.AbiError } {
+    if !(s.failed is .None) || !s.fits || s.blas.is_empty() { return }
+    s.pack(mesh)
+    if !s.passing.is_empty() { k.dev.queue_write_buffer(s.target(), 0u32, std.pod.vec_as_bytes<art.RayRow>(s.passing))? }
+    if !s.waits { s.moved = true }
+}
+
+/// Writes the rows of triangles that a map coloured. Nothing is built again. `shapes` are all models
+/// with a changed row, in order.
+pub fn RayScene.update_triangle_rows(mut s: RayScene, mut k: Keeper, mesh: TraceMesh, shapes: [u32]) fails { pe_gpu_abi.AbiError } {
+    if !(s.failed is .None) || !s.fits || s.blas.is_empty() { return }
+    let to = s.target()
+    for run in trace_runs(shapes) {
+        let first = run[0u64].to_u64()
+        s.passing.clear()
+        gather_rows(mesh, first, run[1u64].to_u64(), mut s.passing)
+        k.dev.queue_write_buffer(to, s.firsts[first] * art.RAY_ROW_BYTES.to_u32(), std.pod.vec_as_bytes<art.RayRow>(s.passing))?
+    }
+}
+
+/// Records what waits to be built: everything after `install`, only the placements after
+/// `update_instances`. Returns whether the structures can be traced after it.
+///
+/// `e` has to be the next list that is sent off, ahead of the pass that traces. As a list of its own
+/// a build that the card refuses costs neither that pass nor its frame.
+pub fn RayScene.build(mut s: RayScene, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder) -> bool {
+    if !(s.failed is .None) { return false }
+    if !s.waits && !s.moved { return true }
+    e.place_in_tree(s.tlas, 0u32, s.places.view_of())
+    let used = s.places.len().to_u32()
+    if s.waits {
+        let models = Vec.with_capacity<pe_gpu_abi.TreeBuild>(s.blas.len())
+        if s.staged is .Some(staged) {
+            e.copy_buffer_to_buffer(staged.rows, 0u32, s.rows, 0u32, staged.rows.size.to_u32())
+            if staged.corners is .Some(corners) {
+                // Past the end of the corners, the build fails as a real one would.
+                let past = if s.fail_on_purpose { 1u32 << 24u32 } else { 0u32 }
+                for i in 0u64..s.blas.len() {
+                    models.push(pe_gpu_abi.TreeBuild {
+                        blas: s.blas[i]
+                        parts: [pe_gpu_abi.TreeTriangles {
+                            vertices: corners, first_vertex: past + (s.firsts[i] - s.firsts[0u64]) * 3u32, stride: CORNER_BYTES
+                            indices: .None, first_index: 0u32
+                        }]
+                    })
+                }
+            }
+        }
+        e.build_models_and_instances(models.view_of(), s.tlas, used)
+        s.model_builds += 1u64
+    } else {
+        e.build_instances(s.tlas, used)
+        s.tree_builds += 1u64
+    }
+    s.drop_staged(mut k)
+    s.waits = false
+    s.moved = false
+    // The frames before this list may trace the old models, so this list holds them.
+    for lease in s.replaced { e.used_leases.push(lease) }
+    k.let_go(s.replaced.view_of())
+    s.replaced.clear()
+    true
+}
+
+/// Gives everything back. `e` has to be the next list that is sent off.
+pub fn RayScene.release(move s: RayScene, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder) {
+    s.drop_staged(mut k)
+    for b in s.blas { s.replaced.push(b.lease) }
+    s.replaced.push(s.tlas.lease)
+    for lease in s.replaced { e.used_leases.push(lease) }
+    e.used_leases.push(s.rows.lease)
+    k.let_go(s.replaced.view_of())
+    k.release_buffer(.Geometry, s.rows)
+}
+
+/// The bindings of a pass that traces.
+pub fn RayScene.entries(s: RayScene) -> [pe_gpu_abi.BindGroupEntry; 2] {
+    [
+        pe_gpu_abi.BindGroupEntry { binding: BIND_TRACED_SCENE, res_kind: pe_gpu_abi.RES_TLAS, res_id: s.tlas.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: BIND_TRACED_ROWS, res_kind: pe_gpu_abi.RES_BUFFER, res_id: s.rows.id, offset: 0u32, size: 0u32 },
+    ]
+}
+
+pub fn RayScene.summary(s: RayScene) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("models", s.models)
+    w.field_u64("instances", s.instances)
+    w.field_u64("triangles", s.triangles)
+    w.field_u64("bytes", s.bytes)
+    w.field_u64("blasBuilds", s.model_builds)
+    w.field_u64("tlasRefits", s.tree_builds)
+    if s.reason is .Some(why) { w.field_str("reason", why) } else { w.field_null("reason") }
+    if s.failed is .Some(why) { w.field_str("failed", why) } else { w.field_null("failed") }
+    w.end_object()
+    w.finish()
+}

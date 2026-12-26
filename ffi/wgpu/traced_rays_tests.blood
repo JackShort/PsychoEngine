@@ -1,0 +1,370 @@
+/// Rays against the same models and placements, by the walk of the shaders and by the ray queries of
+/// the card. Both run in the text that the shaders of the renderer have with ray queries.
+namespace pe.ffi.wgpu
+
+/// Ten numbers for each way a ray goes: distance, colour, glow, normal, whether it met the front, and
+/// the distance as a ray of shadow.
+const BOTH_WAYS: str = """
+struct TestRay{o:vec3f,tmin:f32,d:vec3f,tmax:f32}
+@group(0) @binding(60) var<storage,read> test_rays:array<TestRay>;
+@group(0) @binding(61) var<storage,read_write> test_found:array<array<f32,10>>;
+fn test_keep(at:u32,h:MeshHit,shade:f32){
+    test_found[at]=array<f32,10>(h.t,h.albedo.x,h.albedo.y,h.albedo.z,h.emission,h.n.x,h.n.y,h.n.z,select(0.,1.,h.front),shade);
+}
+@compute @workgroup_size(64) fn trace_both(@builtin(global_invocation_id) at:vec3u){
+    if at.x>=arrayLength(&test_rays){return;}
+    let r=test_rays[at.x];
+    test_keep(at.x*2u,mesh_trace_walk(r.o,r.d,r.tmin,r.tmax,f.mesh.w,false),mesh_trace_walk(r.o,r.d,r.tmin,r.tmax,f.mesh.w,true).t);
+    test_keep(at.x*2u+1u,mesh_trace(r.o,r.d,r.tmin,r.tmax,f.mesh.w,false),mesh_trace(r.o,r.d,r.tmin,r.tmax,f.mesh.w,true).t);
+}
+"""
+
+/// Copies rows out of a buffer that only shaders read.
+const COPY_ROWS: str = """
+@group(0) @binding(0) var<storage,read> kept:array<vec4f>;
+@group(0) @binding(1) var<storage,read_write> copied:array<vec4f>;
+@compute @workgroup_size(64) fn copy(@builtin(global_invocation_id) at:vec3u){if at.x<arrayLength(&copied){copied[at.x]=kept[at.x];}}
+"""
+
+/// The rows of a level start behind this many others.
+const RAY_BASE: u32 = 8192u32
+const RAY_COUNT: u64 = 4096u64
+const RAY_REACH: f32 = 200.0f32
+
+/// A context whose card has ray queries.
+fn ray_card() -> Option<u64> needs { WgpuRaw } {
+    let ctx = { let .Some(c) = Card.open(FEAT_RAY_QUERY) else { return .None }; c.ctx }
+    let info = PeWgpuAdapterInfo {
+        backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32
+        features: 0u32, name_len: 0u32, name: [0u8; 96]
+    }
+    if WgpuRaw.context_adapter_info(ctx, mut info) == 0i32 && (info.features & FEAT_RAY_QUERY) != 0u32 { return .Some(ctx) }
+    WgpuRaw.context_destroy(ctx)
+    .None
+}
+
+/// Sends a list off and waits for what it asked for as `request`.
+fn ray_answer(ctx: u64, mut k: pe_render.Keeper, e: pe_gpu_abi.CommandEncoder, request: u32, words: u64) -> Vec<u32> needs { WgpuRaw, std.test.Asserts } fails { pe_gpu_abi.AbiError } {
+    let fence = k.submit(e)?
+    send(ctx, mut k.dev)
+    let got = answer(ctx, request, words)
+    assert k.dev.complete_fence(fence)
+    send(ctx, mut k.dev)
+    got
+}
+
+/// What a pass of `pipeline` over `groups` groups of 64 writes to `out`.
+fn ray_pass(
+    mut k: pe_render.Keeper, mut e: pe_gpu_abi.CommandEncoder, pipeline: pe_gpu_abi.ComputePipeline,
+    entries: [pe_gpu_abi.BindGroupEntry], groups: u32, out: pe_gpu_abi.Buffer, request: u32,
+) fails { pe_gpu_abi.AbiError } {
+    let group = k.dev.create_bind_group(pipeline.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries)?
+    let none: [u32; 0] = []
+    e.begin_compute_pass("rays")
+    e.set_compute_pipeline(pipeline)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, none)
+    e.dispatch_workgroups(groups, 1u32, 1u32)
+    e.end_compute_pass()
+    let copy = k.dev.create_buffer("answer", gpu.BufferDesc { size: out.size, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST) })?
+    e.copy_buffer_to_buffer(out, 0u32, copy, 0u32, out.size.to_u32())
+    e.read_later(request, copy, 0u32, out.size.to_u32())
+}
+
+/// The digest of the first `rows` rows that the card holds, after building what waits.
+fn rows_on_card(ctx: u64, mut k: pe_render.Keeper, mut s: pe_render.RayScene, pipeline: pe_gpu_abi.ComputePipeline, rows: u64, request: u32) -> u64 needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let e = pe_gpu_abi.CommandEncoder.new()
+    assert s.build(mut k, mut e)
+    let out = k.buffer(.Rest, "rows", rows * art.RAY_ROW_BYTES, STORED)?
+    let entries: [pe_gpu_abi.BindGroupEntry; 2] = [whole(0u32, s.rows), whole(1u32, out)]
+    ray_pass(mut k, mut e, pipeline, entries, (rows.to_u32() * 3u32 + 63u32) / 64u32, out, request)?
+    let got = ray_answer(ctx, mut k, e, request, rows * 12u64)?
+    let h = 0xcbf2_9ce4_8422_2325u64
+    for w in got { h = (h ^ w.to_u64()).wrapping_mul(0x100_0000_01b3u64) }
+    h
+}
+
+/// The digests are what Rust prints at commit 01d63e8e for the same objects and updates, read back
+/// from the card as here.
+test "rows beside the structures on the card are those of Rust" {
+    provide { WgpuRaw } {
+        let .Some(ctx) = ray_card() else { assert !pe_render.RayChoice.new(false, true, .On).probes(); return }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let k = pe_render.Keeper.new(4u32, 4u32, 1u64 << 28u64)
+        let module = k.dev.create_shader_module("rows", COPY_ROWS)?
+        let pipeline = k.dev.create_compute_pipeline(0u32, module, "copy", false)?
+        for (budget, triangles, rounds, slots, coloured, again, digest) in [
+            (
+                40_000u64, 1651u64
+                [0x3a68_4662_cb20_7853u64, 0xf008_be0b_48bc_29b2u64, 0x83f6_99a8_3edf_0b63u64, 0x1798_9e0c_3f98_17fcu64, 0xac0f_72ec_7f9f_72a5u64, 0xb7b6_8f1e_9dc0_7cb0u64]
+                [1u32, 3u32, 4u32, 5u32, 11u32, 12u32, 13u32, 15u32, 16u32, 17u32, 18u32, 19u32, 20u32, 21u32].to_vec(), 0x84f6_cf2e_aa66_4efau64
+                [1u32, 2u32, 3u32, 4u32, 5u32, 8u32, 11u32, 12u32, 13u32, 14u32].to_vec(), 0xd658_ae96_43ce_2968u64
+            ),
+            (
+                700u64, 418u64
+                [0x9b95_cac7_be6d_90eeu64, 0xf61f_53f2_59db_b162u64, 0xb7d8_092c_5fc9_3733u64, 0xc9fb_0744_c390_ad8fu64, 0xf9d2_03ed_1a09_caf8u64, 0x3e4b_57c6_84c5_f87fu64]
+                [1u32, 3u32, 4u32, 5u32, 11u32].to_vec(), 0x0424_526e_e9ac_ddffu64
+                [1u32, 2u32, 3u32, 4u32, 5u32, 8u32, 11u32, 12u32].to_vec(), 0x4d53_9fae_3aab_0ba2u64
+            ),
+        ] {
+            let (l, m) = pe_render.test_traced_level(budget)
+            let s = pe_render.RayScene.new(mut k, m.rows.len(), 1u32 << 24u32, m)?
+            let rows = s.slots.to_u64() + triangles
+            let d = pe_math.Dice.new(1234u32)
+            for round in 0u64..6u64 {
+                let moves = pe_render.test_moves(mut d, l, m, round)
+                assert m.refit_instances(RAY_BASE, moves)
+                // The first round comes before the first build.
+                s.update_instances(mut k, m)?
+                assert rows_on_card(ctx, mut k, mut s, pipeline, rows, round.to_u32())? == rounds[round]
+            }
+            let maps = pe_render.test_maps(mut d)
+            assert m.apply_albedo_slots(maps, [5u32]) == slots
+            s.update_triangle_rows(mut k, m, slots)?
+            assert rows_on_card(ctx, mut k, mut s, pipeline, rows, 6u32)? == coloured
+            // Everything again, with a map that comes before the build.
+            s.install(mut k, m)
+            assert m.apply_albedo_slots(maps, [3u32]) == again
+            s.update_triangle_rows(mut k, m, again)?
+            assert rows_on_card(ctx, mut k, mut s, pipeline, rows, 7u32)? == digest
+            assert s.model_builds == 2u64 && s.tree_builds == 5u64
+        }
+    }
+}
+
+/// Loose triangles whose colours tell them apart, open and closed ones.
+fn coloured_triangles(mut d: pe_math.Dice, n: u64, reach: f32) -> Vec<art.RayTriangle> {
+    let out: Vec<art.RayTriangle> = []
+    for i in 0u64..n {
+        let p = pe_math.vec3(d.f(-reach, reach), d.f(-reach, reach), d.f(-reach, reach))
+        let points = [p; 3]
+        for k in 0u64..3u64 { points[k] = p.add(pe_math.vec3(d.f(-0.8f32, 0.8f32), d.f(-0.8f32, 0.8f32), d.f(-0.8f32, 0.8f32))) }
+        let albedo = pe_math.vec3(d.f(0.05f32, 0.99f32), d.f(0.05f32, 0.99f32), d.f(0.05f32, 0.99f32))
+        out.push(art.RayTriangle { points, albedo, emission: (i % 5u64).to_f32(), two_sided: i % 2u64 == 0u64 })
+    }
+    out
+}
+
+/// What the card needs to trace a mesh both ways.
+struct RayBench {
+    pipeline: pe_gpu_abi.ComputePipeline
+    frame: pe_gpu_abi.Buffer
+    nodes: pe_gpu_abi.Buffer
+    rays: pe_gpu_abi.Buffer
+    found: pe_gpu_abi.Buffer
+}
+
+/// Rays from everywhere. Three of four aim at a point of a triangle that shows.
+fn some_rays(mut d: pe_math.Dice, m: pe_render.TraceMesh, slots: u32) -> Vec<f32> {
+    let of = pe_render.lay_out_rays(m, slots)
+    let shown = [i for i in 0u64..m.placed.len() if m.placed[i].active]
+    let out = Vec.with_capacity<f32>(RAY_COUNT * 8u64)
+    for i in 0u64..RAY_COUNT {
+        let o = pe_math.vec3(d.f(-20.0f32, 20.0f32), d.f(-20.0f32, 20.0f32), d.f(-20.0f32, 20.0f32))
+        let to = pe_math.vec3(d.f(-20.0f32, 20.0f32), d.f(-20.0f32, 20.0f32), d.f(-20.0f32, 20.0f32))
+        if i % 4u64 != 0u64 && !shown.is_empty() {
+            let p = m.placed[shown[d.next_u32().to_u64() % shown.len()]]
+            let (first, end) = (of.firsts[p.model.to_u64()] - slots, of.firsts[p.model.to_u64() + 1u64] - slots)
+            let c = of.corners[(first + d.next_u32() % (end - first)).to_u64()].points
+            let (u, v) = (d.f(0.05f32, 0.45f32), d.f(0.05f32, 0.45f32))
+            let mixed = { k: u64 => c[k] * (1.0f32 - u - v) + c[k + 3u64] * u + c[k + 6u64] * v }
+            to = p.world.transform_point3(pe_math.vec3(mixed(0u64), mixed(1u64), mixed(2u64)))
+        }
+        let along = to.sub(o).normalize()
+        for x in [o.x, o.y, o.z, 0.001f32, along.x, along.y, along.z, RAY_REACH] { out.push(x) }
+    }
+    out
+}
+
+fn words_of(of: Vec<f32>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(of.len() * 4u64)
+    for x in of { out.push_u32_le(std.f32.to_bits(x)) }
+    out
+}
+
+/// How often a ray met something, and how often the ways of tracing it disagreed.
+@derive(Copy, Eq, Show)
+struct RayCount { met: u64, shaded: u64, apart: u64, shade_apart: u64, unlike_here: u64 }
+
+const NO_RAYS: RayCount = RayCount { met: 0u64, shaded: 0u64, apart: 0u64, shade_apart: 0u64, unlike_here: 0u64 }
+
+fn RayCount.agreed(n: RayCount) needs { std.test.Asserts } {
+    assert n.met > RAY_COUNT / 2u64 && n.shaded > RAY_COUNT / 2u64
+    assert (n.apart, n.shade_apart, n.unlike_here) == (0u64, 0u64, 0u64)
+}
+
+fn RayBench.trace(
+    b: RayBench, ctx: u64, mut k: pe_render.Keeper, mut s: pe_render.RayScene, m: pe_render.TraceMesh, mut d: pe_math.Dice, request: u32,
+) -> RayCount needs { WgpuRaw, std.test.Asserts } fails { pe_gpu_abi.AbiError } {
+    let rays = some_rays(mut d, m, s.slots)
+    k.dev.queue_write_buffer(b.rays, 0u32, words_of(rays).view_of())?
+    k.dev.queue_write_buffer(b.nodes, RAY_BASE * 48u32, std.pod.vec_as_bytes<art.RayRow>(m.rows))?
+    let block = pe_render.FrameBlock.new()
+    let .Some(frame) = pe_render.wgsl_struct_layout(pe_render.WGSL_GLOBAL, "Frame") else { assert false; fail .InvalidLayout }
+    let .Some(at) = frame.offset("mesh") else { assert false; fail .InvalidLayout }
+    block.words(at, [RAY_BASE, m.tree, 7u32, 100_000u32])
+    k.dev.queue_write_buffer(b.frame, 0u32, block.bytes.view_of())?
+    let e = pe_gpu_abi.CommandEncoder.new()
+    assert s.build(mut k, mut e)
+    let of = s.entries()
+    let entries: [pe_gpu_abi.BindGroupEntry; 6] = [whole(0u32, b.frame), whole(13u32, b.nodes), of[0u64], of[1u64], whole(60u32, b.rays), whole(61u32, b.found)]
+    ray_pass(mut k, mut e, b.pipeline, entries, RAY_COUNT.to_u32() / 64u32, b.found, request)?
+    let got = ray_answer(ctx, mut k, e, request, RAY_COUNT * 20u64)?
+    // The same rows, traced by the processor.
+    let rows = Vec.filled<art.RayRow>(RAY_BASE.to_u64(), art.RayRow.zero())
+    rows.append_copy(m.rows)
+    let n = NO_RAYS
+    for i in 0u64..RAY_COUNT {
+        let (w, q) = ([0.0f32; 10], [0.0f32; 10])
+        for c in 0u64..10u64 {
+            w[c] = std.f32.from_bits(got[i * 20u64 + c])
+            q[c] = std.f32.from_bits(got[i * 20u64 + 10u64 + c])
+        }
+        let r = { c: u64 => rays[i * 8u64 + c] }
+        if q[0u64] < RAY_REACH { n.met += 1u64 }
+        if q[9u64] < RAY_REACH { n.shaded += 1u64 }
+        let along = pe_math.vec3(r(4u64), r(5u64), r(6u64))
+        if !same_hit(w, q, along) { n.apart += 1u64 }
+        // A ray of shadow stops at any surface that it meets from outside.
+        if (w[9u64] < RAY_REACH) != (q[9u64] < RAY_REACH) { n.shade_apart += 1u64 }
+        let here = art.trace_rays(rows, RAY_BASE.to_u64(), (RAY_BASE + m.tree).to_u64(), pe_math.vec3(r(0u64), r(1u64), r(2u64)), along, r(3u64), r(7u64))
+        let h = [RAY_REACH, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32]
+        if here is .Some(x) {
+            h = [x.t, x.albedo.x, x.albedo.y, x.albedo.z, x.emission, x.normal.x, x.normal.y, x.normal.z, if x.front { 1.0f32 } else { 0.0f32 }, 0.0f32]
+        }
+        if !same_hit(h, w, along) { n.unlike_here += 1u64 }
+    }
+    n
+}
+
+/// The same triangle of the same placement, from the same side and at the same distance. The distance
+/// counts across the surface: along a ray that almost lies in a triangle, rounding moves the point by
+/// centimetres.
+fn same_hit(a: [f32; 10], b: [f32; 10], along: pe_math.Vec3) -> bool {
+    if a[8u64] != b[8u64] || (a[0u64] < RAY_REACH) != (b[0u64] < RAY_REACH) { return false }
+    for c in 1u64..5u64 { if std.f32.abs(a[c] - b[c]) > 0.00001f32 { return false } }
+    for c in 5u64..8u64 { if std.f32.abs(a[c] - b[c]) > 0.0001f32 { return false } }
+    let across = std.f32.abs(along.dot(pe_math.vec3(a[5u64], a[6u64], a[7u64])))
+    std.f32.abs(a[0u64] - b[0u64]) * across < 0.0002f32
+}
+
+test "rays meet the same triangles by the walk and by ray queries" {
+    provide { WgpuRaw } {
+        let .Some(ctx) = ray_card() else { assert !pe_render.RayChoice.new(false, true, .On).probes(); return }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let k = pe_render.Keeper.new(4u32, 4u32, 1u64 << 28u64)
+        let module = k.dev.create_shader_module("both ways", pe_render.ray_query_text(BOTH_WAYS, pe_render.TextOptions {})?)?
+        let pipeline = k.dev.create_compute_pipeline(0u32, module, "trace_both", false)?
+        let room = 131_072u64
+        let b = RayBench {
+            pipeline
+            frame: k.buffer(.Rest, "frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+            nodes: k.buffer(.Geometry, "nodes", (RAY_BASE.to_u64() + room) * art.RAY_ROW_BYTES, gpu.BUF_STORAGE)?
+            rays: k.buffer(.Rest, "rays", RAY_COUNT * 32u64, gpu.BUF_STORAGE)?
+            found: k.buffer(.Rest, "found", RAY_COUNT * 80u64, STORED)?
+        }
+
+        let d = pe_math.Dice.new(4242u32)
+        let l = pe_render.TraceLibrary.new(room)
+        let models: Vec<u32> = []
+        for n in [60u64, 1u64, 300u64, 24u64] {
+            models.push(l.model(coloured_triangles(mut d, n, 2.0f32), [], .None) ?? 0xffff_ffffu32)
+        }
+        for i in 0u32..40u32 {
+            let p = pe_render.TraceInstance.still(models[(i % 4u32).to_u64()], art.test_stood(mut d, 12.0f32), pe_math.vec3(d.f(0.2f32, 1.0f32), d.f(0.2f32, 1.0f32), d.f(0.2f32, 1.0f32)), d.f(0.0f32, 2.0f32), 2001u32 + i)
+            p.dynamic = i % 2u32 == 0u32
+            p.active = i % 10u32 != 4u32
+            assert l.place(p) == .Some(i)
+        }
+        let m = pe_render.assemble_trace([l], RAY_BASE)
+        let s = pe_render.RayScene.new(mut k, room, 1u32 << 24u32, m)?
+        b.trace(ctx, mut k, mut s, m, mut d, 0u32)?.agreed()
+        assert s.instances == 36u64 && s.model_builds == 1u64 && s.tree_builds == 0u64
+        // Those that can move do, some hide, and in the end all of them.
+        for (round, shown) in [(1u32, 33u64), (2u32, 33u64), (3u32, 20u64)] {
+            let moves: Vec<pe_render.TraceUpdate> = []
+            for slot in 0u32..40u32 {
+                if slot % 2u32 != 0u32 { continue }
+                let world = art.test_stood(mut d, 12.0f32)
+                let tint = pe_math.vec3(d.f(0.2f32, 1.0f32), d.f(0.2f32, 1.0f32), d.f(0.2f32, 1.0f32))
+                moves.push(pe_render.TraceUpdate { slot, world, tint, emission: d.unit(), active: round != 3u32 && slot % 6u32 != 2u32 })
+            }
+            assert m.refit_instances(RAY_BASE, moves)
+            s.update_instances(mut k, m)?
+            b.trace(ctx, mut k, mut s, m, mut d, round)?.agreed()
+            assert s.instances == shown && s.model_builds == 1u64 && s.tree_builds == round.to_u64()
+        }
+        // Other models come in their place, with surfaces and joints.
+        let (l, m) = pe_render.test_traced_level(40_000u64)
+        s.install(mut k, m)
+        b.trace(ctx, mut k, mut s, m, mut d, 4u32)?.agreed()
+        assert m.refit_instances(RAY_BASE, pe_render.test_moves(mut d, l, m, 0u64))
+        s.update_instances(mut k, m)?
+        b.trace(ctx, mut k, mut s, m, mut d, 5u32)?.agreed()
+        assert s.models == 22u64 && s.model_builds == 2u64 && s.tree_builds == 4u64
+        assert k.dev.leases.retired_count() == 0u64
+        // So many that the card is still busy with them when the tree over them comes.
+        let l = pe_render.TraceLibrary.new(room)
+        for i in 0u32..300u32 {
+            let model = l.model(coloured_triangles(mut d, 130u64, 2.0f32), [], .None) ?? 0xffff_ffffu32
+            assert l.place(pe_render.TraceInstance.still(model, art.test_stood(mut d, 18.0f32), pe_math.Vec3.one(), 0.0f32, 2001u32 + i)) == .Some(i)
+        }
+        let m = pe_render.assemble_trace([l], RAY_BASE)
+        s.install(mut k, m)
+        b.trace(ctx, mut k, mut s, m, mut d, 6u32)?.agreed()
+        assert s.instances == 300u64 && s.triangles == 39_000u64
+        // One that moves and then hides leaves a tree of nothing, and so does a mesh of nothing.
+        let l = pe_render.TraceLibrary.new(room)
+        let p = pe_render.TraceInstance.still(l.model(coloured_triangles(mut d, 60u64, 2.0f32), [], .None) ?? 0xffff_ffffu32, art.test_stood(mut d, 5.0f32), pe_math.Vec3.one(), 0.0f32, 2001u32)
+        p.dynamic = true
+        assert l.place(p) == .Some(0u32)
+        let m = pe_render.assemble_trace([l], RAY_BASE)
+        s.install(mut k, m)
+        for (request, active) in [(7u32, true), (8u32, false)] {
+            assert m.refit_instances(RAY_BASE, [pe_render.TraceUpdate { slot: 0u32, world: art.test_stood(mut d, 5.0f32), tint: pe_math.Vec3.one(), emission: 0.0f32, active }])
+            s.update_instances(mut k, m)?
+            let n = b.trace(ctx, mut k, mut s, m, mut d, request)?
+            if active { n.agreed() } else { assert n == NO_RAYS }
+            assert s.instances == (if active { 1u64 } else { 0u64 })
+        }
+        let none = pe_render.TraceMesh.empty()
+        s.install(mut k, none)
+        assert b.trace(ctx, mut k, mut s, none, mut d, 9u32)? == NO_RAYS
+        assert s.models == 0u64 && s.failed is .None
+
+        let e = pe_gpu_abi.CommandEncoder.new()
+        s.release(mut k, mut e)
+        let _ = k.submit(e)?
+        send(ctx, mut k.dev)
+    }
+}
+
+test "a build that the card refuses turns the rays to the walk" {
+    provide { WgpuRaw } {
+        let .Some(ctx) = ray_card() else { assert !pe_render.RayChoice.new(false, true, .On).probes(); return }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let k = pe_render.Keeper.new(4u32, 4u32, 1u64 << 28u64)
+        let (_, m) = pe_render.test_traced_level(700u64)
+        let s = pe_render.RayScene.new(mut k, m.rows.len(), 1u32 << 24u32, m)?
+        let choice = pe_render.RayChoice.new(true, true, .FailBuild)
+        assert choice.probes()
+        s.fail_on_purpose = true
+        let e = pe_gpu_abi.CommandEncoder.new()
+        assert s.build(mut k, mut e)
+        let _ = k.submit(e)?
+        let report = PeWgpuExecReport.zero()
+        let _ = WgpuRaw.execute_stream(ctx, k.dev.stream.cmds.view_of(), k.dev.stream.payload.view_of(), mut report)
+        k.dev.begin_frame()
+        assert report.validation_errors != 0u32
+        let why = Vec.filled<u8>(2000u64, 0u8)
+        let n = WgpuRaw.context_last_error(ctx, mut why.items.slice_mut(0u64, 2000u64))
+        s.fail(why.to_str_range(0u64, std.num.min(n, 2000u64)) ?? "?")
+        choice.build_failed(s.failed ?? "")
+        assert !choice.probes() && choice.path is .BuildFailed(_)
+        let e = pe_gpu_abi.CommandEncoder.new()
+        assert !s.build(mut k, mut e) && e.stream.cmds.is_empty()
+        // The device goes on.
+        s.release(mut k, mut e)
+        let _ = k.submit(e)?
+        send(ctx, mut k.dev)
+    }
+}

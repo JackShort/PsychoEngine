@@ -102,7 +102,8 @@ priv fn test_roots() -> Vec<TraceRoot> {
     roots
 }
 
-priv fn test_maps(mut d: pe_math.Dice) -> SurfaceAlbedoCache {
+/// Maps for some of the slots of these models.
+pub fn test_maps(mut d: pe_math.Dice) -> SurfaceAlbedoCache {
     let cache = SurfaceAlbedoCache.new()
     for (slot, edge) in [(3u32, 16u32), (5u32, 64u32), (7u32, 8u32)] {
         let rgba: Vec<u8> = []
@@ -110,6 +111,32 @@ priv fn test_maps(mut d: pe_math.Dice) -> SurfaceAlbedoCache {
         assert cache.insert_rgba(slot, edge, rgba)
     }
     cache
+}
+
+/// What of these objects finds room in `budget` rows, and with some scenery a mesh whose rows go to
+/// the card from the row 8192 on.
+pub fn test_traced_level(budget: u64) -> (TraceLibrary, TraceMesh) {
+    let (models, g, cooked) = art.test_ray_models()
+    let (l, _) = trace_parts(test_roots(), models, cooked, g, budget)
+    let land = scenery_library(art.test_hills(), art.RayCooked.none(), 1000u64)
+    let m = assemble_trace([land, l], 8192u32)
+    (l, m)
+}
+
+/// About two thirds of the instances of `l` that can move, moved and coloured by chance.
+pub fn test_moves(mut d: pe_math.Dice, l: TraceLibrary, m: TraceMesh, round: u64) -> Vec<TraceUpdate> {
+    let updates: Vec<TraceUpdate> = []
+    for slot in 0u64..l.instances.len() {
+        let pick = d.next_u32()
+        if !l.instances[slot].dynamic || pick % 3u32 == 0u32 { continue }
+        let world = art.test_stood(mut d, 30.0f32)
+        let tint = pe_math.vec3(d.unit(), d.unit(), d.unit())
+        let emission = d.f(0.0f32, 4.0f32)
+        // In every other round what shows only moves.
+        let active = if round % 2u64 == 1u64 { m.placed[m.visual_offset + slot].active } else { pick % 5u32 != 0u32 }
+        updates.push(TraceUpdate { slot: slot.to_u32(), world, tint, emission, active })
+    }
+    updates
 }
 
 /// What Rust prints for a budget: the rows, the number of models, instances and refused triangles,
@@ -142,17 +169,7 @@ priv fn compared(p: Printed) {
     assert digest_of_surfaces(l) == p.surfaces
     let d = pe_math.Dice.new(1234u32)
     for round in 0u64..p.rounds.len() {
-        let updates: Vec<TraceUpdate> = []
-        for slot in 0u64..l.instances.len() {
-            let pick = d.next_u32()
-            if !l.instances[slot].dynamic || pick % 3u32 == 0u32 { continue }
-            let world = art.test_stood(mut d, 30.0f32)
-            let tint = pe_math.vec3(d.unit(), d.unit(), d.unit())
-            let emission = d.f(0.0f32, 4.0f32)
-            // In every other round what shows only moves.
-            let active = if round % 2u64 == 1u64 { m.placed[m.visual_offset + slot].active } else { pick % 5u32 != 0u32 }
-            updates.push(TraceUpdate { slot: slot.to_u32(), world, tint, emission, active })
-        }
+        let updates = test_moves(mut d, l, m, round)
         let (tree, top, all) = p.rounds[round]
         assert m.refit_instances(base, updates) == !updates.is_empty()
         assert m.tree == tree && art.test_rows_digest(m.rows) == all
