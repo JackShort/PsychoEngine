@@ -2,6 +2,10 @@
 /// (`crates/world/src/physics.rs`). The first fault counts.
 namespace world
 
+/// The most that a mesh may have. A corner's number has 16 bits.
+const MAX_MESH_CORNERS: u64 = 65536u64
+const MAX_MESH_FACES: u64 = 131072u64
+
 /// Half a turn in radians, as `main` has it in single precision.
 priv const HALF_TURN: f32 = 3.1415927f32
 
@@ -31,8 +35,8 @@ pub fn Shape.validate(s: Shape) -> Result<(), str> {
     .Err("Shape dimensions must be 0.001–1000 m. Capsule halfHeight may be zero")
 }
 
-priv fn check_mesh(vertices: [[f32; 3]], triangles: [[u16; 3]]) -> Result<(), str> {
-    let near = vertices.len() >= 3u64 && vertices.len() <= 65536u64 && triangles.len() >= 1u64 && triangles.len() <= 131072u64
+fn check_mesh(vertices: [[f32; 3]], triangles: [[u16; 3]]) -> Result<(), str> {
+    let near = vertices.len() >= 3u64 && vertices.len() <= MAX_MESH_CORNERS && triangles.len() >= 1u64 && triangles.len() <= MAX_MESH_FACES
     for i in 0u64..vertices.len() { if !bounded3(vertices[i], 10000.0f32) { near = false; break } }
     if !near { return .Err("Mesh requires 3–65,536 local vertices (±10,000 m) and 1–131,072 triangles") }
     for i in 0u64..triangles.len() {
@@ -122,6 +126,15 @@ fn Body.check_around(b: Body) -> Result<(), str> {
     if b.surface is .Some(s) {
         if !valid_surface(s) { return .Err("Invalid body surface identifier \"${s}\"") }
     }
+    if b.separate_sections || !b.triangle_sections.is_empty() {
+        let .Mesh { triangles, .. } = b.shape else {
+            return .Err("Body surfaces, triangleSurfaces, triangleSections and uvs require a mesh shape")
+        }
+        let count = b.triangle_sections.len()
+        if count > 0u64 && count != triangles.len() {
+            return .Err("Mesh triangleSections length (${count}) must match triangles (${triangles.len()})")
+        }
+    }
     if b.layer == 0u32
         || !physics_within(b.mass, 0.001f32, 1.0e6f32)
         || !physics_within(b.friction, 0.0f32, 8.0f32)
@@ -141,6 +154,7 @@ fn Body.check_around(b: Body) -> Result<(), str> {
 }
 
 pub fn Body.validate(b: Body) -> Result<(), str> {
+    if b.separate_sections { let _ = b.solid_runs()? }
     let built = b.shape.build()?
     b.check_around()?
     b.check_solids(built)

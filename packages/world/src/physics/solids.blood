@@ -1,0 +1,396 @@
+/// A static mesh of many solids, like a building of its walls and floors (`crates/world/src/physics/solids.rs`
+/// of `main`). Each solid keeps the tree over its own faces inside the tree of the body. So a body that
+/// loses some of them takes over all the others as they are.
+namespace world
+
+/// Where one solid lies in the lists of its body and of the body's tree.
+@derive(Copy, Eq, Show)
+pub struct SolidPlace {
+    /// Its number, which hits report as their section
+    pub section: u16
+    pub corner: u64
+    pub corners: u64
+    pub face: u64
+    pub faces: u64
+    /// The first node is the root of its own tree
+    pub node: u64
+    pub nodes: u64
+    pub flat: u64
+    pub flats: u64
+    /// How far its corners reach from the middle of the body
+    pub radius: f64
+}
+
+/// Marks a solid that was not there before.
+priv const NEW_SOLID: u64 = 0xffff_ffff_ffff_ffffu64
+priv const NO_CORNER: u32 = 0xffff_ffffu32
+priv const MIXED_SECTIONS: str = "separateSections needs a mesh whose sections follow each other, each with its own vertices"
+
+/// Adds a solid to a body whose shape is only such solids. Any other shape makes room for it. The
+/// numbers have to rise, corners that no face has are left out. With an error the body stays as it was.
+pub fn Body.add_solid(mut b: Body, section: u16, vertices: [[f32; 3]], triangles: [[u16; 3]]) -> Result<(), str> {
+    let number = Vec.with_capacity<u32>(vertices.len())
+    for _ in 0u64..vertices.len() { number.push(NO_CORNER) }
+    let corners = Vec.with_capacity<[f32; 3]>(vertices.len())
+    let faces = Vec.with_capacity<[u16; 3]>(triangles.len())
+    for i in 0u64..triangles.len() {
+        let face = [0u16, 0u16, 0u16]
+        for k in 0u64..3u64 {
+            let v = triangles[i][k].to_u64()
+            if v >= vertices.len() { return .Err("Mesh index outside vertices") }
+            if number[v] == NO_CORNER {
+                number[v] = corners.len().to_u32()
+                corners.push(zero3(vertices[v]))
+            }
+            face[k] = number[v].to_u16()
+        }
+        faces.push(face)
+    }
+    check_mesh(corners.view_of(), faces.view_of())?
+
+    let first = 0u64
+    let known = 0u64
+    if b.separate_sections {
+        if b.shape is .Mesh { vertices: there, .. } { first = there.len() }
+        known = b.triangle_sections.len()
+    }
+    if known > 0u64 && b.triangle_sections[known - 1u64] >= section { return .Err("The solids of a body need rising numbers") }
+    let all = first + corners.len()
+    let most = known + faces.len()
+    if all > MAX_MESH_CORNERS || most > MAX_MESH_FACES {
+        return .Err("A body takes 1 to ${MAX_MESH_CORNERS} corners and ${MAX_MESH_FACES} faces, not ${all} and ${most}")
+    }
+
+    if known == 0u64 {
+        b.triangle_sections.clear()
+        b.shape = .Mesh { vertices: move corners, triangles: move faces }
+    } else {
+        let shape = std.mem.replace(mut b.shape, Shape.Sphere { radius: 0.5f32 })
+        if move shape is .Mesh { vertices: there, triangles: old } {
+            let vs = move there
+            let ts = move old
+            for i in 0u64..corners.len() { vs.push(corners[i]) }
+            let by = first.to_u16()
+            for i in 0u64..faces.len() { ts.push([faces[i][0u64] + by, faces[i][1u64] + by, faces[i][2u64] + by]) }
+            b.shape = .Mesh { vertices: move vs, triangles: move ts }
+        }
+    }
+    for _ in known..most { b.triangle_sections.push(section) }
+    b.separate_sections = true
+    .Ok(())
+}
+
+/// The solids of a body with `separate_sections`, by its corners and faces. The places in a tree are
+/// still open.
+fn Body.solid_runs(b: Body) -> Result<Vec<SolidPlace>, str> {
+    let .Mesh { vertices, triangles } = b.shape else { return .Err(MIXED_SECTIONS.clone()) }
+    let count = triangles.len()
+    if count == 0u64 || b.triangle_sections.len() != count { return .Err(MIXED_SECTIONS.clone()) }
+    let out = Vec.new<SolidPlace>()
+    let face = 0u64
+    let first = 0u64
+    while face < count {
+        let section = b.triangle_sections[face]
+        let end = face
+        let lo = vertices.len()
+        let hi = 0u64
+        while end < count && b.triangle_sections[end] == section {
+            for k in 0u64..3u64 {
+                let v = triangles[end][k].to_u64()
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+            end += 1u64
+        }
+        let rises = face == 0u64 || b.triangle_sections[face - 1u64] < section
+        if lo != first || hi >= vertices.len() || !rises { return .Err(MIXED_SECTIONS.clone()) }
+        out.push(SolidPlace {
+            section: section, corner: first, corners: hi + 1u64 - first, face: face, faces: end - face
+            node: 0u64, nodes: 0u64, flat: 0u64, flats: 0u64, radius: 0.0
+        })
+        face = end
+        first = hi + 1u64
+    }
+    if first != vertices.len() { return .Err(MIXED_SECTIONS.clone()) }
+    .Ok(move out)
+}
+
+/// For each solid of `now` the place of the same one in `old`, or `NEW_SOLID`. The same one has the
+/// same number, corners and faces.
+priv fn known_solids(before: Body, old: [SolidPlace], after: Body, now: [SolidPlace]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(now.len())
+    let i = 0u64
+    for j in 0u64..now.len() {
+        while i < old.len() && old[i].section < now[j].section { i += 1u64 }
+        let same = i < old.len() && old[i].section == now[j].section && same_solid(before, old[i], after, now[j])
+        out.push(if same { i } else { NEW_SOLID })
+    }
+    out
+}
+
+priv fn same_solid(before: Body, p: SolidPlace, after: Body, q: SolidPlace) -> bool {
+    if p.corners != q.corners || p.faces != q.faces { return false }
+    let .Mesh { vertices: v, triangles: t } = before.shape else { return false }
+    let .Mesh { vertices: w, triangles: u } = after.shape else { return false }
+    for i in 0u64..p.corners {
+        for k in 0u64..3u64 { if v[p.corner + i][k] != w[q.corner + i][k] { return false } }
+    }
+    for i in 0u64..p.faces {
+        for k in 0u64..3u64 {
+            if t[p.face + i][k].to_u64() - p.corner != u[q.face + i][k].to_u64() - q.corner { return false }
+        }
+    }
+    true
+}
+
+/// The tree over one solid of a body, with its own numbers of corners and faces.
+priv fn Body.solid_tree(b: Body, run: SolidPlace) -> MeshTree {
+    let vs = Vec.with_capacity<[f32; 3]>(run.corners)
+    let ts = Vec.with_capacity<[u16; 3]>(run.faces)
+    if b.shape is .Mesh { vertices, triangles } {
+        let by = run.corner.to_u16()
+        for i in run.corner..run.corner + run.corners { vs.push(vertices[i]) }
+        for i in run.face..run.face + run.faces {
+            let t = triangles[i]
+            ts.push([t[0u64] - by, t[1u64] - by, t[2u64] - by])
+        }
+    }
+    MeshTree.build(vs.view_of(), ts.view_of())
+}
+
+/// Appends the solid at `p` of another tree. Its nodes wait in `staged` for their place, and there a
+/// branch counts from the root of its solid.
+priv fn MeshTree.take_solid(mut t: MeshTree, mut staged: Vec<MeshBvhNode>, from: MeshTree, p: SolidPlace, run: SolidPlace) {
+    let node = staged.len()
+    let flat = t.vertex_flat.len()
+    for i in p.node..p.node + p.nodes {
+        let n = from.nodes[i]
+        n.first = if n.count > 0u32 { (n.first.to_u64() - p.face + run.face).to_u32() } else { n.first - p.node.to_u32() }
+        staged.push(n)
+    }
+    for i in p.face..p.face + p.faces {
+        t.order.push((from.order[i].to_u64() - p.face + run.face).to_u32())
+        t.tri_normals.push(from.tri_normals[i])
+        t.tri_edges.push(from.tri_edges[i])
+    }
+    for i in p.corner..p.corner + p.corners { t.canon.push((from.canon[i].to_u64() - p.flat + flat).to_u32()) }
+    for i in p.flat..p.flat + p.flats { t.vertex_flat.push(from.vertex_flat[i]) }
+    t.radius = pe_math.f64_max(t.radius, p.radius)
+    t.solids.push(SolidPlace {
+        section: run.section, corner: run.corner, corners: run.corners, face: run.face, faces: run.faces
+        node: node, nodes: p.nodes, flat: flat, flats: p.flats, radius: p.radius
+    })
+}
+
+/// One tree over all solids of a body. Those that `old` has too, at the places in `known`, come from there.
+priv fn MeshTree.of_solids(b: Body, runs: [SolidPlace], old: MeshTree, known: [u64]) -> MeshTree {
+    let t = MeshTree.empty()
+    let staged = Vec.new<MeshBvhNode>()
+    let items = Vec.with_capacity<TriItem>(runs.len())
+    for i in 0u64..runs.len() {
+        let root = staged.len()
+        if known[i] == NEW_SOLID {
+            let made = b.solid_tree(runs[i])
+            let whole = SolidPlace {
+                section: runs[i].section, corner: 0u64, corners: runs[i].corners, face: 0u64, faces: runs[i].faces
+                node: 0u64, nodes: made.nodes.len(), flat: 0u64, flats: made.vertex_flat.len(), radius: made.radius
+            }
+            t.take_solid(mut staged, made, whole, runs[i])
+        } else {
+            t.take_solid(mut staged, old, old.solids[known[i]], runs[i])
+        }
+        items.push(TriItem { idx: i.to_u32(), bounds: staged[root].bounds })
+    }
+    let nodes = Vec.with_capacity<MeshBvhNode>(staged.len() + runs.len())
+    let places = Vec.with_capacity<SolidPlace>(runs.len())
+    for i in 0u64..runs.len() { places.push(t.solids[i]) }
+    place_solids(mut nodes, mut places, staged.view_of(), mut items.slice_mut(0u64, runs.len()))
+    t.nodes = move nodes
+    t.solids = move places
+    t
+}
+
+/// The branches above the solids, split like the faces of a mesh. A walk comes to the solids in the
+/// same order as on `main`, where two of them share a leaf.
+@deterministic
+priv fn place_solids(mut nodes: Vec<MeshBvhNode>, mut solids: Vec<SolidPlace>, staged: [MeshBvhNode], mut items: [TriItem]) {
+    let count = items.len()
+    let here = nodes.len()
+    if count == 1u64 {
+        let k = items[0u64].idx.to_u64()
+        let p = solids[k]
+        for i in p.node..p.node + p.nodes {
+            let n = staged[i]
+            if n.count == 0u32 { n.first += here.to_u32() }
+            nodes.push(n)
+        }
+        solids[k].node = here
+        return
+    }
+    let bounds = items[0u64].bounds
+    for i in 1u64..count { bounds = bounds.union_b(items[i].bounds) }
+    if count > 2u64 { sort_tri_items(mut items, bounds.widest_axis()) }
+    let mid = count / 2u64
+    nodes.push(MeshBvhNode { bounds, first: 0u32, count: 0u32 })
+    place_solids(mut nodes, mut solids, staged, mut items[0u64..mid])
+    nodes[here].first = nodes.len().to_u32()
+    place_solids(mut nodes, mut solids, staged, mut items[mid..count])
+}
+
+/// All that contacts need of a body after its checks.
+fn Built.of_body(b: Body) -> Built {
+    if !b.separate_sections { return Built.of(b.shape) }
+    let .Ok(runs) = b.solid_runs() else { return .None }
+    let known = Vec.with_capacity<u64>(runs.len())
+    for _ in 0u64..runs.len() { known.push(NEW_SOLID) }
+    .Tree { tree: MeshTree.of_solids(b, runs.view_of(), MeshTree.empty(), known.view_of()) }
+}
+
+// ---------------------------------------------------------------------------
+// Another shape for a body that is there
+// ---------------------------------------------------------------------------
+
+/// What `next` needs in the place of this body, and where the two shapes differ. That is known only if
+/// the body stays where it is, and if both consist of solids or both have sections.
+fn BodyEntry.remade(e: BodyEntry, next: Body, translation: [f32; 3], rotation: [f32; 4]) -> (Built, Option<Vec<[[f32; 3]; 2]>>) {
+    let before = e.body
+    let stays = e.pose.enabled && e.pose.translation == translation && e.pose.rotation == rotation
+        && before.kind == next.kind && before.sensor == next.sensor && before.layer == next.layer && before.mask == next.mask
+    if before.separate_sections && next.separate_sections && e.built is .Tree { tree } {
+        let .Ok(runs) = next.solid_runs() else { return (Built.None, Option<Vec<[[f32; 3]; 2]>>.None) }
+        let known = known_solids(before, tree.solids.view_of(), next, runs.view_of())
+        let change: Option<Vec<[[f32; 3]; 2]>> = .None
+        if stays { change = .Some(changed_solids(tree, next, runs.view_of(), known.view_of(), translation, rotation)) }
+        return (Built.Tree { tree: MeshTree.of_solids(next, runs.view_of(), tree, known.view_of()) }, move change)
+    }
+    let change: Option<Vec<[[f32; 3]; 2]>> = .None
+    if stays { change = changed_sections(before, next, translation, rotation) }
+    (Built.of_body(next), move change)
+}
+
+/// The bounds of every solid that only one of the two has, or that differs.
+priv fn changed_solids(
+    old: MeshTree, next: Body, now: [SolidPlace], known: [u64], at: [f32; 3], turn: [f32; 4],
+) -> Vec<[[f32; 3]; 2]> {
+    let out = Vec.new<[[f32; 3]; 2]>()
+    let i = 0u64
+    let j = 0u64
+    while i < old.solids.len() || j < now.len() {
+        let takes_old = i < old.solids.len() && (j >= now.len() || old.solids[i].section <= now[j].section)
+        let takes_new = j < now.len() && (i >= old.solids.len() || now[j].section <= old.solids[i].section)
+        if !(takes_old && takes_new && known[j] == i) {
+            let b = if takes_old { old.nodes[old.solids[i].node].bounds } else { next.solid_bounds(now[j]) }
+            if takes_old && takes_new { b = b.union_b(next.solid_bounds(now[j])) }
+            out.push(box_in_world(b.min.as_vec3(), b.max.as_vec3(), at, turn))
+        }
+        if takes_old { i += 1u64 }
+        if takes_new { j += 1u64 }
+    }
+    out
+}
+
+priv fn Body.solid_bounds(b: Body, run: SolidPlace) -> Bounds {
+    let .Mesh { vertices, triangles } = b.shape else { return Bounds.point(pe_math.DVec3.zero()) }
+    let out = Bounds.point(vec3_d(vertices[triangles[run.face][0u64].to_u64()]))
+    for i in run.face..run.face + run.faces {
+        for k in 0u64..3u64 { out = out.with_pt(vec3_d(vertices[triangles[i][k].to_u64()])) }
+    }
+    out
+}
+
+/// A section of a mesh whose sections may share corners: the corners of its faces, one face after the other.
+priv struct SectionCorners {
+    section: u16
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    corners: Vec<[f32; 3]>
+}
+
+/// The sections of a mesh in the order of their numbers. None for a body without any.
+priv fn Body.section_corners(b: Body) -> Option<Vec<SectionCorners>> {
+    let .Mesh { vertices, triangles } = b.shape else { return .None }
+    let count = triangles.len()
+    if count == 0u64 || b.triangle_sections.len() != count { return .None }
+    let order = Vec.with_capacity<u64>(count)
+    for i in 0u64..count { order.push(b.triangle_sections[i].to_u64() << 32u64 | i) }
+    order.sort_by(|m: u64, n: u64| -> Ordering { if m < n { .Less } else if m > n { .Greater } else { .Equal } })
+    let far = std.f32.INFINITY
+    let out = Vec.new<SectionCorners>()
+    for i in 0u64..count {
+        let section = (order[i] >> 32u64).to_u16()
+        let t = triangles[order[i] & 0xffff_ffffu64]
+        if out.is_empty() || out[out.len() - 1u64].section != section {
+            out.push(SectionCorners {
+                section: section, lo: pe_math.Vec3.new(far, far, far), hi: pe_math.Vec3.new(-far, -far, -far), corners: Vec.new<[f32; 3]>()
+            })
+        }
+        let last = out.len() - 1u64
+        for k in 0u64..3u64 {
+            let p = vertices[t[k].to_u64()]
+            out[last].lo = out[last].lo.min(pe_math.Vec3.from_array(p))
+            out[last].hi = out[last].hi.max(pe_math.Vec3.from_array(p))
+            out[last].corners.push(p)
+        }
+    }
+    .Some(move out)
+}
+
+/// The bounds of every section in which two meshes differ: first those that the old one has.
+priv fn changed_sections(before: Body, next: Body, at: [f32; 3], turn: [f32; 4]) -> Option<Vec<[[f32; 3]; 2]>> {
+    let .Some(old) = before.section_corners() else { return .None }
+    let .Some(now) = next.section_corners() else { return .None }
+    let out = Vec.new<[[f32; 3]; 2]>()
+    for i in 0u64..old.len() {
+        let j = place_of_section(now, old[i].section)
+        let lo = old[i].lo
+        let hi = old[i].hi
+        if j < now.len() {
+            if same_corners(old[i].corners.view_of(), now[j].corners.view_of()) { continue }
+            lo = lo.min(now[j].lo)
+            hi = hi.max(now[j].hi)
+        }
+        out.push(box_in_world(lo, hi, at, turn))
+    }
+    for j in 0u64..now.len() {
+        if place_of_section(old, now[j].section) == old.len() { out.push(box_in_world(now[j].lo, now[j].hi, at, turn)) }
+    }
+    .Some(move out)
+}
+
+/// The place of a section in a list in rising order, or the length of the list.
+priv fn place_of_section(list: Vec<SectionCorners>, section: u16) -> u64 {
+    let lo = 0u64
+    let hi = list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if list[mid].section < section { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < list.len() && list[lo].section == section { lo } else { list.len() }
+}
+
+priv fn same_corners(a: [[f32; 3]], b: [[f32; 3]]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        for k in 0u64..3u64 { if a[i][k] != b[i][k] { return false } }
+    }
+    true
+}
+
+@deterministic
+priv fn box_in_world(l: pe_math.Vec3, h: pe_math.Vec3, at: [f32; 3], turn: [f32; 4]) -> [[f32; 3]; 2] {
+    let raw = pe_math.Quat { x: turn[0u64], y: turn[1u64], z: turn[2u64], w: turn[3u64] }
+    let q = raw.normalize()
+    let from = pe_math.Vec3.from_array(at)
+    let far = std.f32.INFINITY
+    let lo = pe_math.Vec3.new(far, far, far)
+    let hi = pe_math.Vec3.new(-far, -far, -far)
+    for k in 0u64..8u64 {
+        let corner = pe_math.Vec3.new(
+            if k % 2u64 == 0u64 { l.x } else { h.x }, if k / 2u64 % 2u64 == 0u64 { l.y } else { h.y }, if k < 4u64 { l.z } else { h.z },
+        )
+        let p = from.add(q.mul_vec3(corner))
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    [lo.to_array(), hi.to_array()]
+}
