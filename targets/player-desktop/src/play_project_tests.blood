@@ -85,6 +85,14 @@ priv fn first_played() -> PlayedGame needs { std.sys.Fs, std.test.Asserts } {
 
 priv fn silent_speaker() -> SoundOutput needs { pe.ffi.sdl3.Sdl3Raw } { SoundOutput.open(.File, sound.SoundPlan.new(), sound.SoundPrefs.new()) }
 
+/// One turn of the loop without its window. Gives how many ticks it had.
+priv fn go_on_with(mut p: PlayedGame, passed_ns: u64, mut devices: DeviceInput, mut speaker: SoundOutput) -> u32 needs { pe.ffi.sdl3.Sdl3Raw } {
+    let turn = p.begin_turn(passed_ns, mut devices)
+    while p.play_tick(mut turn, mut speaker) { continue }
+    p.end_turn(turn, mut devices, mut speaker)
+    turn.played
+}
+
 test "a project from its folder has the digest of a game out of a message" {
     provide { std.sys.SystemFs, pe.ffi.sdl3.Sdl3Raw } {
         let p = first_played()
@@ -94,9 +102,9 @@ test "a project from its folder has the digest of a game out of a message" {
         assert p.phase == .Playing && p.log.told == p.game.events().len()
         // Six turns of ten milliseconds are 3.6 ticks
         let played = 0u32
-        for _ in 0u64..6u64 { played += p.go_on(10000000u64, mut devices, mut speaker) }
+        for _ in 0u64..6u64 { played += go_on_with(mut p, 10000000u64, mut devices, mut speaker) }
         assert played == 3u32 && p.game.tick() == 3u32
-        while p.game.tick() < 60u32 { let _ = p.go_on(16666667u64, mut devices, mut speaker) }
+        while p.game.tick() < 60u32 { let _ = go_on_with(mut p, 16666667u64, mut devices, mut speaker) }
         let known = std.sys.Fs.read_text("tests/fixtures/first-game.states/state-60.json") catch { _ => "" }
         assert !known.is_empty() && p.game.digest() == pe_codec.digest_str(known)
         SoundOutput.close(move speaker)
@@ -113,12 +121,12 @@ test "a key reaches the next tick, and one that comes and goes between two ticks
         // E, down and up before any tick is due
         devices.hear(key_event(pe.ffi.sdl3.EV_KEY_DOWN, 8i64), seen_window(), true, false)
         devices.hear(key_event(pe.ffi.sdl3.EV_KEY_UP, 8i64), seen_window(), true, false)
-        assert p.go_on(1000000u64, mut devices, mut speaker) == 0u32
-        assert p.go_on(16000000u64, mut devices, mut speaker) == 1u32 && axis(p, "use") == 1.0f32
-        assert p.go_on(17000000u64, mut devices, mut speaker) == 1u32 && axis(p, "use") == 0.0f32
+        assert go_on_with(mut p, 1000000u64, mut devices, mut speaker) == 0u32
+        assert go_on_with(mut p, 16000000u64, mut devices, mut speaker) == 1u32 && axis(p, "use") == 1.0f32
+        assert go_on_with(mut p, 17000000u64, mut devices, mut speaker) == 1u32 && axis(p, "use") == 0.0f32
         // W stays down over a turn with several ticks
         devices.hear(key_event(pe.ffi.sdl3.EV_KEY_DOWN, 26i64), seen_window(), true, false)
-        assert p.go_on(50000000u64, mut devices, mut speaker) == 3u32 && axis(p, "moveY") == 1.0f32
+        assert go_on_with(mut p, 50000000u64, mut devices, mut speaker) == 3u32 && axis(p, "moveY") == 1.0f32
         SoundOutput.close(move speaker)
     }
 }
@@ -133,14 +141,14 @@ test "a game that has ended is told to the sound once and stands still" {
         let speaker = silent_speaker()
         let devices = DeviceInput.new(world.ControlPlan.none(), true)
         p.begin(mut speaker)
-        assert p.go_on(200000000u64, mut devices, mut speaker) == 5u32 && p.phase == .Over
-        assert p.go_on(200000000u64, mut devices, mut speaker) == 0u32 && p.game.tick() == 5u32
+        assert go_on_with(mut p, 200000000u64, mut devices, mut speaker) == 5u32 && p.phase == .Over
+        assert go_on_with(mut p, 200000000u64, mut devices, mut speaker) == 0u32 && p.game.tick() == 5u32
         SoundOutput.close(move speaker)
     }
 }
 
 test "the sounds of a game come from its file, and news are told once" {
-    assert sounds_of_game("").cues.is_empty() && sounds_of_game("{\"play\":{}}").cues.is_empty()
+    assert sounds_of_game("").cues.len() == 0u64 && sounds_of_game("{\"play\":{}}").cues.len() == 0u64
     let plan = sounds_of_game("{\"play\":{\"audio\":{\"cues\":{\"hit\":{\"preset\":\"beep\"}},\"events\":{\"goal\":\"hit\"}}}}")
     assert plan.cues.len() == 1u64 && plan.cues[0u64].name == "hit" && plan.events.len() == 1u64
 
@@ -148,5 +156,5 @@ test "the sounds of a game come from its file, and news are told once" {
     let events = [world.SimEvent.new(0u32, "match.started", ""), world.SimEvent.new(7u32, "goal", "left")]
     let news = log.news(events)
     assert news.len() == 1u64 && news[0u64].tick == 7i64 && news[0u64].kind == "goal" && news[0u64].detail == "left"
-    assert log.news(events).is_empty()
+    assert log.news(events).len() == 0u64
 }
