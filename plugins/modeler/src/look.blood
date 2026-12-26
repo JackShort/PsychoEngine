@@ -1,0 +1,300 @@
+/// How a material's surface looks once its preset, its name and its settings are worked out. The
+/// painter, the exporter and the previews all start here. Words that name nothing fall back to
+/// neutral clay instead of failing, because a picture must always appear.
+namespace pe_modeler
+
+/// The opacity of glass that sets none.
+pub const GLASS_OPACITY: f32 = 0.1f32
+
+pub struct MaterialLook {
+    pub name: str
+    pub preset: Option<str>
+    /// Linear, like every colour here.
+    pub color: [f32; 3]
+    pub roughness: f32
+    pub metal: f32
+    pub wear: f32
+    pub scale: f32
+    pub seed: u32
+    pub shading: Option<Shading>
+    pub anisotropy: Option<Anisotropy>
+    /// The ID of the project's own material. The engine draws that one.
+    pub shared: Option<str>
+    pub dirt: f32 = USED
+    /// The colour between bricks.
+    pub mortar: Option<[f32; 3]> = .None
+    /// `cast`, `sand` or `hammered`.
+    pub relief: Option<str> = .None
+    pub glow: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// Below 1 the material is seen through, like glass.
+    pub opacity: f32 = 1.0f32
+}
+
+/// How worn and how dirty something looks when nothing says so.
+priv const USED: f32 = 0.15f32
+
+/// Neutral clay, for what names no surface.
+priv const CLAY: u32 = 0xb4b2adu32
+priv const CLAY_ROUGHNESS: f32 = 0.6f32
+
+priv struct Known {
+    word: str
+    /// sRGB.
+    rgb: u32
+    metal: f32
+    roughness: f32
+}
+
+/// The first of these that the preset or the name has as a whole word wins, so in "red paint" the
+/// paint does. Metal colours follow published reflectance at normal incidence.
+priv const KNOWN: [Known; 60] = [
+    Known { word: "gunmetal", rgb: 0x6a6e75u32, metal: 1.0f32, roughness: 0.42f32 },
+    Known { word: "blued", rgb: 0x465063u32, metal: 1.0f32, roughness: 0.35f32 },
+    Known { word: "parkerized", rgb: 0x5f635fu32, metal: 1.0f32, roughness: 0.6f32 },
+    Known { word: "anodized", rgb: 0x54575du32, metal: 1.0f32, roughness: 0.45f32 },
+    Known { word: "anodised", rgb: 0x54575du32, metal: 1.0f32, roughness: 0.45f32 },
+    Known { word: "stainless", rgb: 0xd3cfc9u32, metal: 1.0f32, roughness: 0.3f32 },
+    Known { word: "blacksteel", rgb: 0x54575du32, metal: 1.0f32, roughness: 0.45f32 },
+    Known { word: "steel", rgb: 0xc0c2c4u32, metal: 1.0f32, roughness: 0.36f32 },
+    Known { word: "chrome", rgb: 0xd1d5d7u32, metal: 1.0f32, roughness: 0.05f32 },
+    Known { word: "aluminium", rgb: 0xf5f6f6u32, metal: 1.0f32, roughness: 0.48f32 },
+    Known { word: "aluminum", rgb: 0xf5f6f6u32, metal: 1.0f32, roughness: 0.48f32 },
+    Known { word: "titanium", rgb: 0xa9a199u32, metal: 1.0f32, roughness: 0.4f32 },
+    Known { word: "castiron", rgb: 0x6f7074u32, metal: 1.0f32, roughness: 0.65f32 },
+    Known { word: "iron", rgb: 0xa3a19fu32, metal: 1.0f32, roughness: 0.5f32 },
+    Known { word: "silver", rgb: 0xfbf9f5u32, metal: 1.0f32, roughness: 0.18f32 },
+    Known { word: "brass", rgb: 0xd9b45cu32, metal: 1.0f32, roughness: 0.3f32 },
+    Known { word: "bronze", rgb: 0xb08150u32, metal: 1.0f32, roughness: 0.38f32 },
+    Known { word: "copper", rgb: 0xdc9478u32, metal: 1.0f32, roughness: 0.32f32 },
+    Known { word: "gold", rgb: 0xf0c05au32, metal: 1.0f32, roughness: 0.25f32 },
+    Known { word: "rust", rgb: 0x7a4429u32, metal: 0.1f32, roughness: 0.9f32 },
+    Known { word: "metal", rgb: 0xa8aaadu32, metal: 1.0f32, roughness: 0.42f32 },
+    Known { word: "rubber", rgb: 0x26262au32, metal: 0.0f32, roughness: 0.85f32 },
+    Known { word: "polymer", rgb: 0x333538u32, metal: 0.0f32, roughness: 0.6f32 },
+    Known { word: "plastic", rgb: 0x54575cu32, metal: 0.0f32, roughness: 0.45f32 },
+    Known { word: "carbon", rgb: 0x26282bu32, metal: 0.0f32, roughness: 0.35f32 },
+    Known { word: "walnut", rgb: 0x5e3d28u32, metal: 0.0f32, roughness: 0.55f32 },
+    Known { word: "oak", rgb: 0xa57e52u32, metal: 0.0f32, roughness: 0.6f32 },
+    Known { word: "wood", rgb: 0xa07850u32, metal: 0.0f32, roughness: 0.6f32 },
+    Known { word: "leather", rgb: 0x63402au32, metal: 0.0f32, roughness: 0.65f32 },
+    Known { word: "glass", rgb: 0x9fb6bdu32, metal: 0.0f32, roughness: 0.05f32 },
+    Known { word: "concrete", rgb: 0x8d8b86u32, metal: 0.0f32, roughness: 0.9f32 },
+    Known { word: "plaster", rgb: 0xd9d2c3u32, metal: 0.0f32, roughness: 0.88f32 },
+    Known { word: "rooftile", rgb: 0xa1583cu32, metal: 0.0f32, roughness: 0.82f32 },
+    Known { word: "foliage", rgb: 0x4d6b2fu32, metal: 0.0f32, roughness: 0.55f32 },
+    Known { word: "stone", rgb: 0x85827bu32, metal: 0.0f32, roughness: 0.85f32 },
+    Known { word: "rock", rgb: 0x7a766fu32, metal: 0.0f32, roughness: 0.9f32 },
+    Known { word: "brick", rgb: 0x8f4f3cu32, metal: 0.0f32, roughness: 0.9f32 },
+    Known { word: "ceramic", rgb: 0xe4e2dcu32, metal: 0.0f32, roughness: 0.2f32 },
+    Known { word: "porcelain", rgb: 0xeeece6u32, metal: 0.0f32, roughness: 0.12f32 },
+    Known { word: "enamel", rgb: 0xd8d8d4u32, metal: 0.0f32, roughness: 0.2f32 },
+    Known { word: "fabric", rgb: 0x6f7378u32, metal: 0.0f32, roughness: 0.95f32 },
+    Known { word: "cloth", rgb: 0x6f7378u32, metal: 0.0f32, roughness: 0.95f32 },
+    Known { word: "skin", rgb: 0xc9967au32, metal: 0.0f32, roughness: 0.55f32 },
+    Known { word: "bone", rgb: 0xd8cdb4u32, metal: 0.0f32, roughness: 0.6f32 },
+    Known { word: "paint", rgb: 0xa9adb0u32, metal: 0.0f32, roughness: 0.4f32 },
+    Known { word: "lamp", rgb: 0xfff1d0u32, metal: 0.0f32, roughness: 0.4f32 },
+    Known { word: "black", rgb: 0x222326u32, metal: 0.0f32, roughness: 0.5f32 },
+    Known { word: "white", rgb: 0xe8e8e6u32, metal: 0.0f32, roughness: 0.5f32 },
+    Known { word: "grey", rgb: 0x85878au32, metal: 0.0f32, roughness: 0.5f32 },
+    Known { word: "gray", rgb: 0x85878au32, metal: 0.0f32, roughness: 0.5f32 },
+    Known { word: "red", rgb: 0xb3382cu32, metal: 0.0f32, roughness: 0.45f32 },
+    Known { word: "orange", rgb: 0xd9782au32, metal: 0.0f32, roughness: 0.45f32 },
+    Known { word: "yellow", rgb: 0xe0b83au32, metal: 0.0f32, roughness: 0.45f32 },
+    Known { word: "green", rgb: 0x4c7a45u32, metal: 0.0f32, roughness: 0.45f32 },
+    Known { word: "olive", rgb: 0x5d6040u32, metal: 0.0f32, roughness: 0.55f32 },
+    Known { word: "tan", rgb: 0xb59c74u32, metal: 0.0f32, roughness: 0.55f32 },
+    Known { word: "sand", rgb: 0xc2ad84u32, metal: 0.0f32, roughness: 0.7f32 },
+    Known { word: "blue", rgb: 0x355f9cu32, metal: 0.0f32, roughness: 0.45f32 },
+    Known { word: "purple", rgb: 0x6a4a92u32, metal: 0.0f32, roughness: 0.45f32 },
+    Known { word: "brown", rgb: 0x6b4a33u32, metal: 0.0f32, roughness: 0.55f32 }
+]
+
+/// The words of a name in lower case: `DarkSteel_2` has "dark" and "steel".
+priv fn look_words(s: str) -> Vec<str> {
+    let bytes: [u8] = s
+    let out = Vec.new<str>()
+    let word = Vec.new<u8>()
+    let lower_before = false
+    for b in bytes {
+        let upper = b >= 'A' && b <= 'Z'
+        let lower = b >= 'a' && b <= 'z'
+        if !word.is_empty() && (!(upper || lower) || (upper && lower_before)) {
+            out.push((try std.text.from_utf8_slice(word.view_of())).ok() ?? "")
+            word.clear()
+        }
+        if upper { word.push(b + 32u8) } else if lower { word.push(b) }
+        lower_before = lower
+    }
+    if !word.is_empty() { out.push((try std.text.from_utf8_slice(word.view_of())).ok() ?? "") }
+    out
+}
+
+/// `word` itself or its plural.
+priv fn look_names(word: str, known: str) -> bool {
+    word == known || (word.len == known.len + 1u64 && word.starts_with(known) && word.ends_with("s"))
+}
+
+/// The first known surface that `s` names, also as a plural or in two words, as in "bricks" and
+/// "cast iron". A part of a word names nothing.
+priv fn known_surface(s: str) -> Option<Known> {
+    let words = look_words(s)
+    for k in KNOWN {
+        for i in 0u64..words.len() {
+            if look_names(words[i], k.word) { return .Some(k.clone()) }
+            if i + 1u64 < words.len() {
+                if look_names("${words[i]}${words[i + 1u64]}", k.word) { return .Some(k.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn unit_f32(x: f64) -> f32 { std.f64.clamp(x, 0.0, 1.0).to_f32() }
+
+/// A JSON number, or none for any other value.
+pub fn json_number(v: std.json.Value) -> Option<f64> {
+    if v is .Number(n) { (try std.num.parse_f64(n.text)).ok() } else { .None }
+}
+
+/// `"#4a4e54"`, `"#fff"`, a known word, `[r, g, b]` from 0 to 1 in linear light, or a single grey
+/// level.
+pub fn look_color(v: std.json.Value) -> Option<[f32; 3]> {
+    match v {
+        .Str(s) => {
+            if parse_hex_color(s) is .Some(c) { return .Some(c) }
+            if s.len == 4u64 && s.starts_with("#") {
+                let b: [u8] = s
+                let long = [35u8, b[1u64], b[1u64], b[2u64], b[2u64], b[3u64], b[3u64]]
+                return parse_hex_color((try std.text.from_utf8_slice(long)).ok() ?? "")
+            }
+            if known_surface(s) is .Some(k) { return .Some(hex_u32_to_linear(k.rgb)) }
+            .None
+        }
+        .Number(_) => {
+            let g = unit_f32(json_number(v) ?? 0.0)
+            .Some([g, g, g])
+        }
+        .List(items) => {
+            let c = Vec.new<f32>()
+            for i in 0u64..items.len() {
+                if json_number(items[i]) is .Some(x) { c.push(unit_f32(x)) }
+            }
+            if c.len() >= 3u64 { .Some([c[0u64], c[1u64], c[2u64]]) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// The value of the first of `names` that the settings have.
+priv fn setting(settings: Map<str, std.json.Value>, names: [str]) -> Option<std.json.Value> {
+    for n in names {
+        if settings.get_view_str(n) is .Some(v) { return .Some(v.to_owned()) }
+    }
+    .None
+}
+priv fn setting_number(settings: Map<str, std.json.Value>, names: [str]) -> Option<f64> {
+    if setting(settings, names) is .Some(v) { json_number(v) } else { .None }
+}
+priv fn setting_color(settings: Map<str, std.json.Value>, names: [str]) -> Option<[f32; 3]> {
+    if setting(settings, names) is .Some(v) { return look_color(v) }
+    .None
+}
+
+/// The look of a material that a document declares. `finish` is the document's, whose `wear` and
+/// `dirt` count for every material that sets none.
+pub fn MaterialLook.of(m: DocMaterial, finish: Map<str, std.json.Value>) -> MaterialLook {
+    let named: Option<Known> = .None
+    if m.shared is .None {
+        if m.preset is .Some(p) { named = known_surface(p) }
+        if named is .None { named = known_surface(m.name) }
+    }
+    let out = MaterialLook {
+        name: m.name.clone()
+        preset: m.preset.clone()
+        color: hex_u32_to_linear(CLAY)
+        roughness: CLAY_ROUGHNESS
+        metal: 0.0f32
+        wear: 0.0f32
+        scale: 1.0f32
+        seed: 0u32
+        shading: match m.shading { .Some(s) => .Some(s.clone_shading()), .None => .None }
+        anisotropy: m.anisotropy
+        shared: m.shared.clone()
+        dirt: 0.0f32
+    }
+    if named is .Some(k) {
+        out.color = hex_u32_to_linear(k.rgb)
+        out.metal = k.metal
+        out.roughness = k.roughness
+        if k.metal == 0.0f32 && k.roughness < 0.06f32 { out.opacity = GLASS_OPACITY }
+    }
+    if setting_color(m.settings, ["color", "colour", "baseColor", "albedo", "tint"]) is .Some(c) { out.color = c }
+    if setting_number(m.settings, ["metal", "metallic", "metalness"]) is .Some(x) { out.metal = unit_f32(x) }
+    if setting_number(m.settings, ["roughness", "rough"]) is .Some(x) { out.roughness = unit_f32(x) }
+    if setting_number(m.settings, ["opacity"]) is .Some(x) { out.opacity = unit_f32(x) }
+    if setting_color(m.settings, ["emissive", "emission", "glow"]) is .Some(c) {
+        let by = setting_number(m.settings, ["emissiveStrength", "strength", "intensity"]) ?? 1.0
+        let k = std.f64.clamp(by, 0.0, 4.0).to_f32()
+        out.glow = [c[0u64] * k, c[1u64] * k, c[2u64] * k]
+    }
+    // A material without a preset is a plain colour and stays clean.
+    let used = if m.preset is .Some(_) { USED.to_f64() } else { 0.0 }
+    out.wear = unit_f32(setting_number(m.settings, ["wear"]) ?? (setting_number(finish, ["wear"]) ?? used))
+    out.dirt = unit_f32(setting_number(m.settings, ["dirt"]) ?? (setting_number(finish, ["dirt"]) ?? used))
+    out.scale = std.f64.max(setting_number(m.settings, ["scale"]) ?? 1.0, 0.001).to_f32()
+    out.seed = spread_seed(setting_number(m.settings, ["seed"]) ?? 0.0)
+    out.mortar = setting_color(m.settings, ["mortar"])
+    if setting(m.settings, ["relief"]) is .Some(v) {
+        if v is .Str(s) { out.relief = .Some(s.clone()) }
+    }
+    out
+}
+
+/// A recipe's seed, far from the next one, so that a pattern can count on from it. The top bits
+/// stay free, or the counting would run over.
+priv fn spread_seed(seed: f64) -> u32 {
+    let far = std.f64.max(seed, 0.0).to_u64().wrapping_mul(7919u64)
+    ((far ^ (far >> 32u64)) & 0x3fffffffu64).to_u32()
+}
+
+/// A look by hand, for tests and for pictures that need two plain colours.
+pub fn MaterialLook.named(name: str, preset: str, color: [f32; 3], roughness: f32, metal: f32) -> MaterialLook {
+    MaterialLook {
+        name: name.clone()
+        preset: if preset.is_empty() { .None } else { .Some(preset.clone()) }
+        color, roughness, metal
+        wear: USED, scale: 1.0f32, seed: 1u32
+        shading: .None, anisotropy: .None, shared: .None
+    }
+}
+
+/// Bricks in their usual colour.
+pub fn MaterialLook.brick(name: str, wear: f32, dirt: f32, mortar: Option<[f32; 3]>) -> MaterialLook {
+    let out = MaterialLook.named(name, "brick", hex_u32_to_linear(0x8f4f3cu32), 0.9f32, 0.0f32)
+    out.wear = wear
+    out.dirt = dirt
+    out.mortar = mortar
+    out
+}
+
+pub fn MaterialLook.clone_mat(m: MaterialLook) -> MaterialLook {
+    MaterialLook {
+        name: m.name.clone(), preset: m.preset.clone()
+        color: m.color, roughness: m.roughness, metal: m.metal
+        wear: m.wear, scale: m.scale, seed: m.seed
+        shading: match m.shading { .Some(s) => .Some(s.clone_shading()), .None => .None }
+        anisotropy: m.anisotropy, shared: m.shared.clone()
+        dirt: m.dirt, mortar: m.mortar, relief: m.relief.clone()
+        glow: m.glow, opacity: m.opacity
+    }
+}
+
+/// Seen through.
+pub fn MaterialLook.clear(m: MaterialLook) -> bool { m.opacity < 0.95f32 }
+
+pub fn MaterialLook.family(m: MaterialLook) -> ShadingFamily {
+    if m.shading is .Some(s) { return s.family }
+    if m.preset is .Some(p) { if p == "glass" { return .Glass } }
+    .Standard
+}

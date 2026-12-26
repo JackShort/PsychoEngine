@@ -29,8 +29,7 @@ priv fn eval_node(
     let out_marks = Vec.new<MarkFrame>()
     let res = match node.op {
         .Box { .. } | .Wedge { .. } | .Cylinder { .. } | .Tube { .. }
-        | .Sphere { .. } | .Capsule { .. } | .Torus { .. } | .Ellipsoid { .. }
-        | .Rock { .. } | .Mesh { .. } | .Extrude { .. } | .Revolve { .. }
+        | .Sphere { .. } | .Capsule { .. } | .Torus { .. } | .Mesh { .. } | .Extrude { .. } | .Revolve { .. }
         | .Sweep { .. } | .Loft { .. } => build_shape(node.op)?
 
         .Union { items } => {
@@ -53,6 +52,20 @@ priv fn eval_node(
             for i in 0u64..items.len() { list.push(solids[items[i].to_u64()].clone_solid()) }
             csg_hull(list.view_of())?
         }
+        .Blend { .. } => fail Fault.new("not_built_yet", "blend() is not built in this version of the modeler yet.")
+            .with_fix("union([a, b]).bevel(...)")
+        .Group { items } => {
+            if items.is_empty() { fail Fault.new("no_items", "group needs at least one shape.") }
+            let ms = marks[items[0u64].to_u64()].view_of()
+            for mi in 0u64..ms.len() { out_marks.push(ms[mi].clone_mark()) }
+            let whole = solids[items[0u64].to_u64()].clone_solid()
+            for i in 1u64..items.len() { whole.append(solids[items[i].to_u64()]) }
+            whole
+        }
+        .Follow { .. } => fail Fault.new("not_built_yet", "follow() is not built in this version of the modeler yet.")
+            .with_fix("Move both shapes with the same place().")
+        .Reach { .. } => fail Fault.new("not_built_yet", "reach() is not built in this version of the modeler yet.")
+            .with_fix("part(\"ram\", shape, { reach: { from, to, on } })")
         .Slice { of, point, normal, label } => {
             csg_slice(solids[of.to_u64()], DVec3.new(point[0u64], point[1u64], point[2u64]), DVec3.new(normal[0u64], normal[1u64], normal[2u64]), label)?
         }
@@ -78,7 +91,8 @@ priv fn eval_node(
             mod_reduce(solids[of.to_u64()], triangles)?
         }
         .Displace { of, by, size, relief, seed, detail, stretch } => {
-            mod_displace(solids[of.to_u64()], by, size, relief, seed, detail, stretch)?
+            let along: [f64; 3] = match stretch { .Along(k) => [k, 1.0, 1.0], .Axes(v) => v }
+            mod_displace(solids[of.to_u64()], by, size, relief, seed, detail, along)?
         }
         .Transform { of, move_by, rotate, scale, pivot } => {
             mod_transform(solids[of.to_u64()], move_by, rotate, scale, pivot)?
@@ -97,7 +111,7 @@ priv fn eval_node(
         .Paint { of, material, surfaces, bare, grain } => {
             let ms = marks[of.to_u64()].view_of()
             for mi in 0u64..ms.len() { out_marks.push(ms[mi].clone_mark()) }
-            mod_paint_checked(solids[of.to_u64()], material, surfaces, bare, grain)?
+            mod_paint_checked(solids[of.to_u64()], material, surfaces, bare ?? false, grain)?
         }
         .Rename { of, surfaces, name } => {
             let ms = marks[of.to_u64()].view_of()
@@ -127,7 +141,7 @@ priv fn eval_node(
 
 /// Evaluate a validated `Doc` into a complete `Model` under a deterministic `MemoryBudget`.
 @deterministic
-pub fn evaluate_doc_with_budget(doc: Doc, mut cache: EvalCache, mut mem: std.fuel.MemoryBudget) -> Model fails { Fault } {
+pub fn evaluate_doc_with_budget(name: str, doc: Doc, mut cache: EvalCache, mut mem: std.fuel.MemoryBudget) -> Model fails { Fault } {
     verify_doc(doc)?
     let n = doc.nodes.len()
     let solids = Vec.with_capacity<Solid>(n)
@@ -148,9 +162,9 @@ pub fn evaluate_doc_with_budget(doc: Doc, mut cache: EvalCache, mut mem: std.fue
         marks.push(move ms)
     }
 
-    let model = Model.empty(doc.name)
+    let model = Model.empty(name)
     for mi in 0u64..doc.materials.len() {
-        model.materials.push(doc.materials[mi].clone_mat())
+        model.materials.push(MaterialLook.of(doc.materials[mi], doc.finish))
     }
 
     // Build parts in declaration order, resolving parent indices, pivots, joints, sockets, decals, colliders.
@@ -263,7 +277,10 @@ pub fn evaluate_doc_with_budget(doc: Doc, mut cache: EvalCache, mut mem: std.fue
                     .None => 0.0f32
                 }
             }
-            let col = match dd.color { .Some(c) => c, .None => [0.95f32, 0.95f32, 0.95f32] }
+            let paint = |c: Option<str>| -> Option<[f32; 3]> {
+                match c { .Some(text) => look_color(std.json.Value.Str { value: text.clone() }), .None => .None }
+            }
+            let col = paint(dd.color) ?? [0.95f32, 0.95f32, 0.95f32]
             mdecals.push(ModelDecal {
                 origin: orig
                 right: r_dir
@@ -274,8 +291,8 @@ pub fn evaluate_doc_with_budget(doc: Doc, mut cache: EvalCache, mut mem: std.fue
                 size: [w_m, h_m]
                 depth: depth_f
                 color: col
-                glow: dd.glow
-                strength: dd.strength
+                glow: paint(dd.glow)
+                strength: (dd.strength ?? 1.0).to_f32()
             })
         }
 
@@ -425,7 +442,7 @@ pub fn evaluate_doc_with_budget(doc: Doc, mut cache: EvalCache, mut mem: std.fue
 
 /// Convenience evaluator with default 64 MiB deterministic memory budget.
 @deterministic
-pub fn evaluate_doc(doc: Doc, mut cache: EvalCache) -> Model fails { Fault } {
+pub fn evaluate_doc(name: str, doc: Doc, mut cache: EvalCache) -> Model fails { Fault } {
     let mem = std.fuel.MemoryBudget.new(64u64 * 1024u64 * 1024u64)
-    evaluate_doc_with_budget(doc, mut cache, mut mem)?
+    evaluate_doc_with_budget(name, doc, mut cache, mut mem)?
 }

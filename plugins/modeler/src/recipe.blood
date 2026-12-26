@@ -85,9 +85,7 @@ pub fn profile_scale_xy(move of: Profile, by: [f64; 2]) -> Profile fails { Fault
             ).with_fix(OUTLINE_SCALE_EXAMPLE)
         }
     }
-    let inner = Vec.with_capacity<Profile>(1u64)
-    inner.push(move of)
-    .Moved { of: move inner, by: [0.0, 0.0], rotate: 0.0, scale: 1.0, stretch: by }
+    .Moved { of: ProfileOf.new(move of), by: [0.0, 0.0], rotate: 0.0, scale: 1.0, stretch: .Some(by) }
 }
 
 /// Outcome of a metered recipe run: document, logs, and exact deterministic fuel consumed.
@@ -101,6 +99,7 @@ pub struct RecipeRun {
 /// Pure-Venom fluent recipe builder enforcing deterministic `MemoryBudget` & fuel charges
 /// on every operation (zero Psychoscript, zero FFI, Wasm32-clean!).
 pub struct RecipeBuilder {
+    pub name: str
     pub doc: Doc
     pub logs: Vec<str>
     pub mem: std.fuel.MemoryBudget
@@ -108,7 +107,8 @@ pub struct RecipeBuilder {
 
 pub fn RecipeBuilder.new(name: str, mem_limit_bytes: u64) -> RecipeBuilder {
     RecipeBuilder {
-        doc: Doc.empty(name)
+        name: name.clone()
+        doc: Doc.empty()
         logs: Vec.new<str>()
         mem: std.fuel.MemoryBudget.new(mem_limit_bytes)
     }
@@ -155,8 +155,30 @@ pub fn RecipeBuilder.param(mut rb: RecipeBuilder, name: str, value: f64, min: Op
     if max is .Some(hi) {
         if value > hi { fail Fault.new("out_of_range", "Parameter `${brief(name, 48u64)}` (${value}) is above max ${hi}.") }
     }
-    rb.doc.params.push(DocParam { name: brief(name, 128u64), value, min, max, about: about.clone() })
+    let _ = rb.doc.params.insert(brief(name, 128u64), DocParam { value: json_of(value), min, max, options: [], about: about.clone() })
     value
+}
+
+/// A number as a JSON value.
+pub fn json_of(x: f64) -> std.json.Value { .Number { value: std.json.Number { text: std.json.encode(x) } } }
+
+/// A list of JSON values.
+priv fn json_list(items: [std.json.Value]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items { out.push(item.clone()) }
+    .List { items: move out }
+}
+
+/// A material of one colour (linear), without the engine's extra layers.
+pub fn plain_material(name: str, preset: str, color: [f32; 3], roughness: f32, metal: f32) -> DocMaterial {
+    let settings = Map.new<str, std.json.Value>()
+    let _ = settings.insert("color", json_list([json_of(color[0u64].to_f64()), json_of(color[1u64].to_f64()), json_of(color[2u64].to_f64())]))
+    let _ = settings.insert("roughness", json_of(roughness.to_f64()))
+    let _ = settings.insert("metal", json_of(metal.to_f64()))
+    DocMaterial {
+        name: name.clone(), preset: if preset.is_empty() { .None } else { .Some(preset.clone()) }
+        settings: move settings, shading: .None, anisotropy: .None, shared: .None
+    }
 }
 
 pub fn RecipeBuilder.material(mut rb: RecipeBuilder, move m: DocMaterial) -> u32 fails { Fault } {
@@ -254,7 +276,7 @@ pub fn RecipeBuilder.add_mirror(mut rb: RecipeBuilder, of: u32, axis: Axis, at: 
 }
 
 pub fn RecipeBuilder.add_paint(mut rb: RecipeBuilder, of: u32, material: u32, surfaces: Option<str>) -> u32 fails { Fault } {
-    rb.push_op(.Paint { of, material, surfaces: match surfaces { .Some(s) => .Some(s.clone()), .None => .None }, bare: false, grain: .None }, .None)?
+    rb.push_op(.Paint { of, material, surfaces: match surfaces { .Some(s) => .Some(s.clone()), .None => .None }, bare: .None, grain: .None }, .None)?
 }
 
 pub fn RecipeBuilder.add_part(
@@ -277,6 +299,7 @@ pub fn RecipeBuilder.add_part(
         joint: move joint
         sockets: Vec.new<DocSocket>()
         decals: Vec.new<DocDecal>()
+        coats: Vec.new<DocCoat>()
         colliders: Vec.new<DocCollider>()
         touches: Vec.new<str>()
         mass: .None
@@ -305,6 +328,7 @@ pub fn RecipeBuilder.add_reach_part(
         joint: .None
         sockets: Vec.new<DocSocket>()
         decals: Vec.new<DocDecal>()
+        coats: Vec.new<DocCoat>()
         colliders: Vec.new<DocCollider>()
         touches: Vec.new<str>()
         mass: .None
@@ -368,7 +392,7 @@ pub fn build_recipe_metered(
     let run = run_recipe_metered(name, fuel_budget, mem_limit_bytes, body)?
     let eval_mem = std.fuel.MemoryBudget.new(mem_limit_bytes)
     let cache = EvalCache.new()
-    let model = evaluate_doc_with_budget(run.doc, mut cache, mut eval_mem)?
+    let model = evaluate_doc_with_budget(name, run.doc, mut cache, mut eval_mem)?
     (move model, move run)
 }
 
@@ -390,8 +414,8 @@ pub const STOCK_PARTS: [str; 5] = [
 pub fn build_stock_recipe(mut rb: RecipeBuilder, preset: str, scale: f64) fails { Fault } {
     let sc = if !std.f64.is_finite(scale) || scale <= 0.0 { 1.0 } else { scale }
     if preset == "crate" {
-        let wood = rb.material(DocMaterial.named("oak", "wood", [0.46f32, 0.30f32, 0.16f32], 0.72f32, 0.0f32))?
-        let iron = rb.material(DocMaterial.named("iron", "metal", [0.22f32, 0.23f32, 0.25f32], 0.42f32, 0.88f32))?
+        let wood = rb.material(plain_material("oak", "wood", [0.46f32, 0.30f32, 0.16f32], 0.72f32, 0.0f32))?
+        let iron = rb.material(plain_material("iron", "metal", [0.22f32, 0.23f32, 0.25f32], 0.42f32, 0.88f32))?
         let body = rb.add_box([0.8 * sc, 0.8 * sc, 0.8 * sc], 0.0, .None)?
         let body_lifted = rb.add_transform(body, [0.0, 0.4 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
         let recessed = rb.add_bevel(body_lifted, .Word("all"), 0.025 * sc, .Some(1u32))?
@@ -409,16 +433,14 @@ pub fn build_stock_recipe(mut rb: RecipeBuilder, preset: str, scale: f64) fails 
             offset: [0.0, 0.0]
             angle: 0.0
             depth: .Some(0.001)
-            color: .Some([0.92f32, 0.72f32, 0.12f32])
-            glow: .None
-            strength: 0.0f32
+            color: .Some("#f6de62")
         })
         rb.doc.parts[1u64].touches.push("body")
         return
     }
     if preset == "barrel" {
-        let wood = rb.material(DocMaterial.named("stave", "wood", [0.40f32, 0.24f32, 0.13f32], 0.70f32, 0.0f32))?
-        let steel = rb.material(DocMaterial.named("hoop", "metal", [0.24f32, 0.25f32, 0.27f32], 0.38f32, 0.90f32))?
+        let wood = rb.material(plain_material("stave", "wood", [0.40f32, 0.24f32, 0.13f32], 0.70f32, 0.0f32))?
+        let steel = rb.material(plain_material("hoop", "metal", [0.24f32, 0.25f32, 0.27f32], 0.38f32, 0.90f32))?
         let hull = rb.add_cylinder(0.32 * sc, .Some(0.32 * sc), 0.90 * sc, .Y, .Some(20u32))?
         let hull_up = rb.add_transform(hull, [0.0, 0.45 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
         let hoop0 = rb.add_tube(0.335 * sc, 0.015 * sc, 0.05 * sc, .Y, .Some(20u32))?
@@ -431,8 +453,8 @@ pub fn build_stock_recipe(mut rb: RecipeBuilder, preset: str, scale: f64) fails 
         return
     }
     if preset == "lantern" {
-        let brass = rb.material(DocMaterial.named("brass", "metal", [0.76f32, 0.58f32, 0.24f32], 0.30f32, 0.92f32))?
-        let glass_m = DocMaterial.named("glass", "glass", [0.95f32, 0.88f32, 0.72f32], 0.08f32, 0.0f32)
+        let brass = rb.material(plain_material("brass", "metal", [0.76f32, 0.58f32, 0.24f32], 0.30f32, 0.92f32))?
+        let glass_m = plain_material("glass", "glass", [0.95f32, 0.88f32, 0.72f32], 0.08f32, 0.0f32)
         glass_m.shading = .Some(Shading.new(.Glass))
         let glass = rb.material(move glass_m)?
         let base = rb.add_cylinder(0.11 * sc, .Some(0.09 * sc), 0.05 * sc, .Y, .Some(16u32))?
@@ -463,8 +485,8 @@ pub fn build_stock_recipe(mut rb: RecipeBuilder, preset: str, scale: f64) fails 
         return
     }
     if preset == "sword" {
-        let blade_m = rb.material(DocMaterial.named("steel", "metal", [0.80f32, 0.82f32, 0.86f32], 0.22f32, 0.96f32))?
-        let grip_m = rb.material(DocMaterial.named("leather", "fabric", [0.28f32, 0.16f32, 0.10f32], 0.78f32, 0.0f32))?
+        let blade_m = rb.material(plain_material("steel", "metal", [0.80f32, 0.82f32, 0.86f32], 0.22f32, 0.96f32))?
+        let grip_m = rb.material(plain_material("leather", "fabric", [0.28f32, 0.16f32, 0.10f32], 0.78f32, 0.0f32))?
         let blade = rb.add_box([0.05 * sc, 0.82 * sc, 0.012 * sc], 0.0, .None)?
         let blade_p = rb.add_transform(blade, [0.0, 0.62 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
         let guard = rb.add_box([0.22 * sc, 0.025 * sc, 0.03 * sc], 0.0, .None)?
@@ -486,7 +508,7 @@ pub fn build_stock_recipe(mut rb: RecipeBuilder, preset: str, scale: f64) fails 
         return
     }
     if preset == "chest" {
-        let wood = rb.material(DocMaterial.named("oak", "wood", [0.42f32, 0.26f32, 0.14f32], 0.68f32, 0.0f32))?
+        let wood = rb.material(plain_material("oak", "wood", [0.42f32, 0.26f32, 0.14f32], 0.68f32, 0.0f32))?
         let box_raw = rb.add_box([0.9 * sc, 0.45 * sc, 0.55 * sc], 0.0, .None)?
         let box_up = rb.add_transform(box_raw, [0.0, 0.225 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
         let box_hollow = rb.add_shell(box_up, 0.04 * sc, ["top"])?
@@ -503,7 +525,7 @@ pub fn build_stock_recipe(mut rb: RecipeBuilder, preset: str, scale: f64) fails 
         return
     }
     if preset == "desk" {
-        let wood = rb.material(DocMaterial.named("walnut", "wood", [0.36f32, 0.22f32, 0.12f32], 0.58f32, 0.0f32))?
+        let wood = rb.material(plain_material("walnut", "wood", [0.36f32, 0.22f32, 0.12f32], 0.58f32, 0.0f32))?
         let top = rb.add_box([1.4 * sc, 0.05 * sc, 0.7 * sc], 0.0, .None)?
         let top_p = rb.add_transform(top, [0.0, 0.75 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
         let leg = rb.add_box([0.06 * sc, 0.725 * sc, 0.06 * sc], 0.0, .None)?
@@ -516,8 +538,8 @@ pub fn build_stock_recipe(mut rb: RecipeBuilder, preset: str, scale: f64) fails 
         return
     }
     if preset == "turret" {
-        let paint = rb.material(DocMaterial.named("olive", "paint", [0.28f32, 0.34f32, 0.22f32], 0.52f32, 0.15f32))?
-        let steel = rb.material(DocMaterial.named("gunmetal", "metal", [0.26f32, 0.28f32, 0.30f32], 0.35f32, 0.90f32))?
+        let paint = rb.material(plain_material("olive", "paint", [0.28f32, 0.34f32, 0.22f32], 0.52f32, 0.15f32))?
+        let steel = rb.material(plain_material("gunmetal", "metal", [0.26f32, 0.28f32, 0.30f32], 0.35f32, 0.90f32))?
         let ped = rb.add_cylinder(0.45 * sc, .Some(0.35 * sc), 0.4 * sc, .Y, .Some(16u32))?
         let ped_p = rb.add_transform(ped, [0.0, 0.2 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
         let head = rb.add_box([0.5 * sc, 0.35 * sc, 0.6 * sc], 0.0, .None)?
@@ -542,8 +564,8 @@ pub fn build_stock_recipe(mut rb: RecipeBuilder, preset: str, scale: f64) fails 
         return
     }
     if preset == "cart" {
-        let wood = rb.material(DocMaterial.named("oak", "wood", [0.45f32, 0.30f32, 0.16f32], 0.70f32, 0.0f32))?
-        let iron = rb.material(DocMaterial.named("iron", "metal", [0.22f32, 0.22f32, 0.24f32], 0.45f32, 0.85f32))?
+        let wood = rb.material(plain_material("oak", "wood", [0.45f32, 0.30f32, 0.16f32], 0.70f32, 0.0f32))?
+        let iron = rb.material(plain_material("iron", "metal", [0.22f32, 0.22f32, 0.24f32], 0.45f32, 0.85f32))?
         let bed = rb.add_box([1.2 * sc, 0.18 * sc, 0.8 * sc], 0.0, .None)?
         let bed_p = rb.add_transform(bed, [0.0, 0.38 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
         let wheel = rb.add_cylinder(0.28 * sc, .Some(0.28 * sc), 0.07 * sc, .Z, .Some(16u32))?

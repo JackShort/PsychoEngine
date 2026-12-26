@@ -1,0 +1,92 @@
+/// The document's JSON form. A recipe hands this text to the kernel, so what it says has to come
+/// back exactly, and a word that means nothing has to be refused.
+namespace pe_modeler
+
+/// Read a document and write it again.
+priv fn again(text: str) -> str fails { Fault } { std.json.encode(Doc.parse(text)?) }
+
+/// A document with these nodes and a part that shows the last one.
+priv fn holding(nodes: str) -> str {
+    "{\"version\":1,\"nodes\":[$nodes],\"parts\":[{\"name\":\"body\",\"node\":0}],\"budget\":{}}"
+}
+
+priv const SHAPES: [str; 12] = [
+    "{\"op\":\"box\",\"size\":[1.0,2.0,3.0],\"round\":0.0,\"segments\":null}"
+    "{\"op\":\"box\",\"size\":[1.0,2.0,3.0],\"round\":0.1,\"segments\":4,\"line\":12}"
+    "{\"op\":\"cylinder\",\"radius\":0.5,\"top\":null,\"height\":1.0,\"axis\":\"z\",\"segments\":null}"
+    "{\"op\":\"union\",\"items\":[0,1]}"
+    "{\"op\":\"cut\",\"from\":0,\"tools\":[1,2],\"label\":\"bore\"}"
+    "{\"op\":\"group\",\"items\":[0,1]}"
+    "{\"op\":\"follow\",\"of\":0,\"to\":1}"
+    "{\"op\":\"mirror\",\"of\":0,\"axis\":\"x\",\"at\":0.0,\"both\":true}"
+    "{\"op\":\"extrude\",\"profile\":{\"kind\":\"rect\",\"size\":[1.0,1.0],\"round\":0.0},\"height\":1.0,\"axis\":\"y\",\"taper\":1.0,\"twist\":0.0,\"segments\":null}"
+    "{\"op\":\"bevel\",\"of\":0,\"edges\":\"top\",\"width\":0.01,\"segments\":null,\"shape\":null}"
+    "{\"op\":\"bevel\",\"of\":0,\"edges\":[\"top\",{\"between\":[\"a\",\"b\"]}],\"width\":0.01,\"segments\":null,\"shape\":null}"
+    "{\"op\":\"bevel\",\"of\":0,\"edges\":{\"convex\":true,\"not\":\"bottom\"},\"width\":0.01,\"segments\":null,\"shape\":null}"
+]
+
+test "every kind of operation comes back as the same text" {
+    for shape in SHAPES {
+        let text = holding(shape)
+        assert again(text)? == text
+    }
+}
+
+test "outlines hold outlines" {
+    let inner = "{\"kind\":\"circle\",\"radius\":1.0,\"segments\":null}"
+    let moved = "{\"kind\":\"moved\",\"of\":$inner,\"by\":[1.0,0.0],\"rotate\":0.0,\"scale\":1.0,\"stretch\":[1.0,2.0]}"
+    let cut = "{\"kind\":\"cut\",\"from\":$moved,\"tools\":[$inner,$moved]}"
+    let text = holding("{\"op\":\"revolve\",\"profile\":$cut,\"axis\":\"y\",\"angle\":360.0,\"segments\":null}")
+    assert again(text)? == text
+    // A thousand outlines in one another are refused instead of filling the stack.
+    let deep = inner
+    for _ in 0u64..1000u64 { deep = "{\"kind\":\"offset\",\"of\":$deep,\"by\":0.1,\"round\":false}" }
+    assert (try Doc.parse(holding("{\"op\":\"revolve\",\"profile\":$deep}"))) is .Err(_)
+}
+
+test "parts and materials keep the values that a recipe gave them" {
+    let text = "{\"version\":1,\"params\":{\"width\":{\"value\":0.9,\"min\":0.1,\"about\":\"across\"},\"style\":{\"value\":\"old\",\"options\":[\"old\",\"new\"]}},\"nodes\":[{\"op\":\"sphere\",\"radius\":1.0,\"segments\":null}],\"parts\":[{\"name\":\"lid\",\"node\":0,\"material\":0,\"joint\":{\"kind\":\"hinge\",\"axis\":[1.0,0.0,0.0],\"pivot\":{\"at\":\"back\"},\"limits\":[0.0,110.0],\"physics\":{\"motorSpeed\":2}},\"coats\":[{\"kind\":\"down\",\"length\":0.02,\"flow\":[{\"way\":[0.0,-1.0,0.0]}],\"bare\":[\"beak\",3]}],\"colliders\":[{\"kind\":\"auto\"}],\"mass\":2.5}],\"materials\":[{\"name\":\"oak\",\"preset\":\"wood\",\"settings\":{\"wear\":0.4,\"color\":\"#aa8866\"}}],\"budget\":{\"triangles\":5000,\"held\":true},\"finish\":{\"atlas\":2048}}"
+    let doc = Doc.parse(text)?
+    assert std.json.encode(doc) == text
+    assert doc.is_held()
+    assert doc.parts[0u64].coats[0u64].bare.len() == 2u64
+}
+
+test "a word that means nothing is refused" {
+    for bad in [
+        "{\"op\":\"box\",\"size\":[1.0,2.0,3.0],\"rounded\":0.1}"
+        "{\"op\":\"bux\",\"size\":[1.0,2.0,3.0]}"
+        "{\"op\":\"box\",\"size\":[1.0,2.0]}"
+        "{\"op\":\"cylinder\",\"radius\":1.0,\"height\":1.0,\"axis\":\"w\"}"
+        "{\"op\":\"bevel\",\"of\":0,\"edges\":{\"betwen\":[\"a\",\"b\"]},\"width\":0.01,\"segments\":null,\"shape\":null}"
+    ] {
+        match try Doc.parse(holding(bad)) {
+            .Ok(_) => assert false
+            .Err(f) => assert f.code == "bad_document"
+        }
+    }
+}
+
+priv fn look_of(name: str, preset: Option<str>, settings: str) -> MaterialLook fails { std.json.Bad } {
+    let m = DocMaterial { name: name.clone(), preset: preset.clone(), settings: std.json.decode<Map<str, std.json.Value>>(settings)?, shading: .None, anisotropy: .None, shared: .None }
+    MaterialLook.of(m, Map.new<str, std.json.Value>())
+}
+
+test "settings beat the preset and the preset beats the name" {
+    let steel = look_of("body", .Some("steel"), "{}")?
+    assert steel.metal == 1.0f32 && steel.color[0u64] > 0.3f32
+    assert look_of("rubber grip", .Some("steel"), "{}")?.color == steel.color
+    let red = look_of("x", .Some("Brushed Steel"), "{\"color\":\"#ff0000\",\"metal\":0,\"roughness\":0.9}")?
+    assert red.color == [1.0f32, 0.0f32, 0.0f32] && red.metal == 0.0f32 && red.roughness == 0.9f32
+    let clay = look_of("mystery", .None, "{}")?
+    // Each hides a known word: red, tan, red, tan, gold, oak, iron, rust.
+    for plain in ["weathered", "standard", "layered", "tank", "marigold", "cloak", "environment", "trusted", "m1"] {
+        assert look_of(plain, .None, "{}")?.color == clay.color
+    }
+    for pair in [("red_paint", "paint"), ("DarkSteel", "steel"), ("steel2", "steel"), ("cast iron", "castiron"), ("old-bricks", "brick"), ("GOLD", "gold")] {
+        let (name, like) = pair
+        assert look_of(name, .None, "{}")?.color == look_of(like, .None, "{}")?.color
+    }
+    assert look_of("pane", .Some("glass"), "{}")?.clear()
+    assert look_of("x", .None, "{\"color\":\"#f00\"}")?.color == [1.0f32, 0.0f32, 0.0f32]
+}

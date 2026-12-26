@@ -33,10 +33,8 @@ test "profiles_2d_booleans_offsets_and_triangulation" {
     assert gtris.len() > 20u64
 
     // 2D Profile Cut: 4x4 rect minus 2x2 rect = area 12
-    let subj = Vec.with_capacity<Profile>(1u64)
-    subj.push(.Rect { size: [4.0, 4.0], round: 0.0 })
-    let tool = Vec.with_capacity<Profile>(1u64)
-    tool.push(.Rect { size: [2.0, 2.0], round: 0.0 })
+    let subj = ProfileOf.new(.Rect { size: [4.0, 4.0], round: 0.0 })
+    let tool = ProfileList { items: [.Rect { size: [2.0, 2.0], round: 0.0 }] }
     let cut_cs = eval_profile(.Cut { from: move subj, tools: move tool })?
     assert cut_cs.len() == 1u64 && cut_cs[0u64].holes.len() == 1u64
     let net_area = ring_signed_area(cut_cs[0u64].outer.pts.view_of()) + ring_signed_area(cut_cs[0u64].holes[0u64].pts.view_of())
@@ -229,7 +227,7 @@ test "hostile_recipe_memory_budget_and_polygon_explosion_rejected_cleanly" {
     assert poly_code == "too_many_triangles"
 
     // 3. Invalid DAG forward/self reference & bad part names rejected cleanly.
-    let bad_doc = Doc.empty("forged")
+    let bad_doc = Doc.empty()
     bad_doc.nodes.push(Node { op: .Mirror { of: 0u32, axis: .X, at: 0.0, both: true }, line: .Some(1u32) })
     let dag_code: str = try {
         verify_doc(bad_doc)?
@@ -301,7 +299,7 @@ test "skeleton_skin_weights_clips_morphs_and_pemodel1_roundtrip" {
     rb.doc.rig = .Some(DocRig { bones: move bones, skin: Vec.new<str>() })
 
     let cache = EvalCache.new()
-    let model = evaluate_doc(rb.doc, mut cache)?
+    let model = evaluate_doc(rb.name, rb.doc, mut cache)?
     let .Some(sk) = model.skeleton else { assert false; return }
     assert sk.bones.len() == 2u64
     let .Some(w) = sk.weights.get_view(0u64) else { assert false; return }
@@ -452,7 +450,7 @@ test "origin/main 333c7d491: reach chains, hoses, and rams follow connected join
     rb.doc.clips.push(DocClip { name: "swing", seconds: 1.0, looping: false, tracks: move tracks })
 
     let cache = EvalCache.new()
-    let model = evaluate_doc(rb.doc, mut cache)?
+    let model = evaluate_doc(rb.name, rb.doc, mut cache)?
     assert model.parts.len() == 3u64
     let .Some(ram_r) = model.parts[2u64].reach else { assert false; return }
     // Moving arm by 20 deg rotates `ram` so its rest reach axis points at arm's pin!
@@ -484,7 +482,7 @@ test "origin/main 333c7d491: reach chains, hoses, and rams follow connected join
         DocReach.stretching("hook", Anchor.at_point([0.0, 0.0, 0.0], [0.0, -1.0, 0.0]), Anchor.at_point([0.0, -0.5, 0.0], [0.0, 1.0, 0.0]), 0.2),
     )?
     let cache2 = EvalCache.new()
-    let m_chain = evaluate_doc(rb2.doc, mut cache2)?
+    let m_chain = evaluate_doc(rb2.name, rb2.doc, mut cache2)?
     assert m_chain.parts.len() >= 5u64
     let findings = check_model_reaches(m_chain)
     assert findings.is_empty()
@@ -505,7 +503,7 @@ test "origin/main 333c7d491: reach chains, hoses, and rams follow connected join
     })
     let bad_code: str = try {
         let c_bad = EvalCache.new()
-        let _ = evaluate_doc(rb_bad.doc, mut c_bad)?
+        let _ = evaluate_doc(rb_bad.name, rb_bad.doc, mut c_bad)?
         "ok"
     } catch { f => f.code }
     assert bad_code == "reach_joint"
@@ -525,7 +523,7 @@ test "origin/main a93626778: coupled joints via times, values table, and closed-
         limits: .None, pitch: .None, follows: .Some(DocFollows.by_times("gear_a", -1.0))
     }))?
     let cache = EvalCache.new()
-    let m = evaluate_doc(rb.doc, mut cache)?
+    let m = evaluate_doc(rb.name, rb.doc, mut cache)?
     let .Some(fb) = m.parts[2u64].follows else { assert false; return }
     assert near_f64(fb.value(0.5), -0.5, 1.0e-9)
     let pose = std.BTreeMap.new<str, f64>()
@@ -549,7 +547,7 @@ test "origin/main a93626778: coupled joints via times, values table, and closed-
         limits: .None, pitch: .None, follows: .Some(DocFollows.by_values("lever", move pairs))
     }))?
     let cv = EvalCache.new()
-    let mv = evaluate_doc(rb_v.doc, mut cv)?
+    let mv = evaluate_doc(rb_v.name, rb_v.doc, mut cv)?
     let .Some(fv) = mv.parts[2u64].follows else { assert false; return }
     assert near_f64(fv.value(30.0 * pe_math.PI_F64 / 180.0), 0.2, 1.0e-6)
     assert near_f64(fv.value(45.0 * pe_math.PI_F64 / 180.0), 0.35, 1.0e-6)
@@ -575,7 +573,7 @@ test "origin/main a93626778: coupled joints via times, values table, and closed-
         DocReach.fixed("rocker", Anchor.at_point([0.0, 0.5, 0.0], [1.0, 0.0, 0.0]), Anchor.at_point([1.0, 0.5, 0.0], [-1.0, 0.0, 0.0])),
     )?
     let ck = EvalCache.new()
-    let mk = evaluate_doc(rb_k.doc, mut ck)?
+    let mk = evaluate_doc(rb_k.name, rb_k.doc, mut ck)?
     let .Some(cr) = mk.parts[3u64].reach else { assert false; return }
     let rest_w = mk.world_rest()
     let rest_len = DVec3.length(rest_w[2u64].transform_point3(cr.at) - rest_w[1u64].transform_point3(cr.from))
@@ -599,7 +597,7 @@ test "origin/main a93626778: coupled joints via times, values table, and closed-
     }))?
     let cyc_code: str = try {
         let cc = EvalCache.new()
-        let _ = evaluate_doc(rb_c.doc, mut cc)?
+        let _ = evaluate_doc(rb_c.name, rb_c.doc, mut cc)?
         "ok"
     } catch { f => f.code }
     assert cyc_code == "follow_cycle"
@@ -625,7 +623,7 @@ test "origin/main ef1625765: export budget, ParcelReceipt inspection, maxTexture
     let cb = rb_clean.add_box([1.0, 1.0, 1.0], 0.0, .None)?
     rb_clean.add_part("cube", cb, .None, .None, .None)?
     let cc_clean = EvalCache.new()
-    let m_clean = evaluate_doc(rb_clean.doc, mut cc_clean)?
+    let m_clean = evaluate_doc(rb_clean.name, rb_clean.doc, mut cc_clean)?
     let r_clean = inspect_model_receipt(m_clean, .None, 1024u64)
     assert r_clean.mesh.open == 0u64 && r_clean.mesh.flat == 0u64 && r_clean.mesh.crowded == 0u64 && r_clean.mesh.doubled == 0u64
 
@@ -669,7 +667,7 @@ test "origin/main b96f5bcfb: building floor grass clearing extraction and placem
     rb.add_part("plank_left", p1t, .None, .None, .None)?
     rb.add_part("plank_right", p2t, .None, .None, .None)?
     let cache = EvalCache.new()
-    let floor_m = evaluate_doc(rb.doc, mut cache)?
+    let floor_m = evaluate_doc(rb.name, rb.doc, mut cache)?
     let .Some(cl) = extract_floor_clearing(floor_m, DVec3.ONE) else { assert false; return }
     assert cl.areas.len() == 1u64 && cl.areas[0u64].size[0u64] > 3.5 && cl.areas[0u64].size[1u64] > 3.5
 
@@ -679,7 +677,7 @@ test "origin/main b96f5bcfb: building floor grass clearing extraction and placem
     let tst = rb_tiny.add_transform(ts, [0.0, 0.05, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
     rb_tiny.add_part("stool", tst, .None, .None, .None)?
     let c_tiny = EvalCache.new()
-    let m_tiny = evaluate_doc(rb_tiny.doc, mut c_tiny)?
+    let m_tiny = evaluate_doc(rb_tiny.name, rb_tiny.doc, mut c_tiny)?
     assert extract_floor_clearing(m_tiny, DVec3.ONE) is .None
 
     // 3. `decide_clearing_change` attaches on ground, removes when lifted, and preserves custom human clearing
@@ -856,14 +854,12 @@ test "origin_main_2cede5a51_build_progress_long_and_short" {
 
 test "origin_main_8f2bfbf2e_outline_stretch_surface_facing_coals_and_options" {
     // 1. an_outline_stretches_each_way_by_its_own_factor
-    let of_c1 = Vec.with_capacity<Profile>(1u64)
-    of_c1.push(Profile.Circle { radius: 1.0, segments: .None })
     let round_p = Profile.Moved {
-        of: move of_c1
+        of: ProfileOf.new(.Circle { radius: 1.0, segments: .None })
         by: [3.0, 0.0]
         rotate: 0.0
         scale: 1.0
-        stretch: [2.0, 0.5]
+        stretch: .Some([2.0, 0.5])
     }
     let contours = eval_profile(round_p)?
     assert contours.len() == 1u64
@@ -881,11 +877,9 @@ test "origin_main_8f2bfbf2e_outline_stretch_surface_facing_coals_and_options" {
 
     // Zero stretch fails with `size_not_positive`
     let bad_stretch_code: str = try {
-        let of_bad = Vec.with_capacity<Profile>(1u64)
-        of_bad.push(Profile.Circle { radius: 1.0, segments: .None })
         let _ = eval_profile(Profile.Moved {
-            of: move of_bad
-            by: [0.0, 0.0], rotate: 0.0, scale: 1.0, stretch: [1.0, 0.0]
+            of: ProfileOf.new(.Circle { radius: 1.0, segments: .None })
+            by: [0.0, 0.0], rotate: 0.0, scale: 1.0, stretch: .Some([1.0, 0.0])
         })?
         ""
     } catch { f => f.code }
@@ -902,7 +896,7 @@ test "origin_main_8f2bfbf2e_outline_stretch_surface_facing_coals_and_options" {
 
     // Empty union fails `no_items`
     let empty_u_code: str = try {
-        let _ = eval_profile(Profile.Union { items: Vec.new<Profile>() })?
+        let _ = eval_profile(Profile.Union { items: ProfileList { items: [] } })?
         ""
     } catch { f => f.code }
     assert empty_u_code == "no_items"
@@ -975,7 +969,7 @@ test "origin_main_f8c75d449_brick_ages_mortar_color_and_seamless_tile" {
     let red_px = |c: [f32; 3]| -> bool { c[0u64] > 0.15f32 }
 
     // 1. Black clay + red mortar, wear=0, dirt=0 -> red joint share in 0.17..0.34
-    let m_new = DocMaterial.brick("b_new", 0.0f32, 0.0f32, .Some([1.0f32, 0.0f32, 0.0f32]))
+    let m_new = MaterialLook.brick("b_new", 0.0f32, 0.0f32, .Some([1.0f32, 0.0f32, 0.0f32]))
     m_new.color = [0.0f32, 0.0f32, 0.0f32]
     let tile_new = paint_brick_tile(m_new, n)
     let red_cnt: u64 = 0u64
@@ -984,15 +978,15 @@ test "origin_main_f8c75d449_brick_ages_mortar_color_and_seamless_tile" {
     assert share >= 0.17f32 && share <= 0.34f32
 
     // 2. Black clay + green mortar -> zero red pixels
-    let m_green = DocMaterial.brick("b_green", 0.0f32, 0.0f32, .Some([0.0f32, 1.0f32, 0.0f32]))
+    let m_green = MaterialLook.brick("b_green", 0.0f32, 0.0f32, .Some([0.0f32, 1.0f32, 0.0f32]))
     m_green.color = [0.0f32, 0.0f32, 0.0f32]
     let tile_green = paint_brick_tile(m_green, n)
     for i in 0u64..tile_green.len() { assert !red_px(tile_green[i]) }
 
     // 3. Red clay + black mortar -> worn bricks (wear=0.9) leave wider dark gaps than fresh (wear=0.0)
-    let m_sharp = DocMaterial.brick("b_sharp", 0.0f32, 0.0f32, .Some([0.0f32, 0.0f32, 0.0f32]))
+    let m_sharp = MaterialLook.brick("b_sharp", 0.0f32, 0.0f32, .Some([0.0f32, 0.0f32, 0.0f32]))
     m_sharp.color = [1.0f32, 0.0f32, 0.0f32]
-    let m_worn = DocMaterial.brick("b_worn", 0.9f32, 0.0f32, .Some([0.0f32, 0.0f32, 0.0f32]))
+    let m_worn = MaterialLook.brick("b_worn", 0.9f32, 0.0f32, .Some([0.0f32, 0.0f32, 0.0f32]))
     m_worn.color = [1.0f32, 0.0f32, 0.0f32]
     let t_sharp = paint_brick_tile(m_sharp, n)
     let t_worn = paint_brick_tile(m_worn, n)
@@ -1005,8 +999,8 @@ test "origin_main_f8c75d449_brick_ages_mortar_color_and_seamless_tile" {
     assert worn_gaps.to_f32() > 1.15f32 * sharp_gaps.to_f32()
 
     // 4. Nearly new wall (wear=0.2 vs wear=0.0) has < 1% broken brick change
-    let t_fresh = paint_brick_tile(DocMaterial.brick("bf", 0.0f32, 0.0f32, .None), n)
-    let t_used = paint_brick_tile(DocMaterial.brick("bu", 0.2f32, 0.0f32, .None), n)
+    let t_fresh = paint_brick_tile(MaterialLook.brick("bf", 0.0f32, 0.0f32, .None), n)
+    let t_used = paint_brick_tile(MaterialLook.brick("bu", 0.2f32, 0.0f32, .None), n)
     let changed: u64 = 0u64
     for i in 0u64..n2 {
         let dr = std.f32.abs(t_fresh[i][0u64] - t_used[i][0u64])
@@ -1018,7 +1012,7 @@ test "origin_main_f8c75d449_brick_ages_mortar_color_and_seamless_tile" {
 
     // 5. Dirt progressively darkens brick mean brightness
     let tile_mean = |dirt: f32| -> f32 {
-        let t = paint_brick_tile(DocMaterial.brick("bd", 0.0f32, dirt, .None), n)
+        let t = paint_brick_tile(MaterialLook.brick("bd", 0.0f32, dirt, .None), n)
         let sum = 0.0f32
         for i in 0u64..t.len() { sum += t[i][0u64] + t[i][1u64] + t[i][2u64] }
         sum
@@ -1029,7 +1023,7 @@ test "origin_main_f8c75d449_brick_ages_mortar_color_and_seamless_tile" {
     assert some < 0.92f32 * clean && much < 0.85f32 * some
 
     // 6. Seamless tile periodicity for old brick (wear=0.9, dirt=0.9)
-    let old_tile = paint_brick_tile(DocMaterial.brick("old", 0.9f32, 0.9f32, .None), 128u32)
+    let old_tile = paint_brick_tile(MaterialLook.brick("old", 0.9f32, 0.9f32, .None), 128u32)
     let edge_diff: f32 = 0.0f32
     for y in 0u64..128u64 {
         let l = old_tile[y * 128u64]
@@ -1044,8 +1038,8 @@ test "origin_main_f8c75d449_brick_ages_mortar_color_and_seamless_tile" {
     assert edge_diff / (256.0f32 * 3.0f32) < 0.06f32
 
     // 7. `mortar` rejected on non-brick preset
-    let bad_mortar = DocMaterial.named("st", "stone", [0.5f32, 0.5f32, 0.5f32], 0.8f32, 0.0f32)
-    bad_mortar.mortar = .Some([1.0f32, 1.0f32, 1.0f32])
+    let bad_mortar = plain_material("st", "stone", [0.5f32, 0.5f32, 0.5f32], 0.8f32, 0.0f32)
+    let _ = bad_mortar.settings.insert("mortar", .Str { value: "#ffffff" })
     let rejected_mortar: bool = try {
         bad_mortar.check()?
         false
@@ -1567,7 +1561,7 @@ test "origin_main_b79448f7d_231d4d729_grain_lamps_colliders_textures_and_hearth"
     // 4. a_picture_on_a_model_is_measured_in_the_scene + receipt parity + texture & coarse checks
     let wall_solid = shape_box([1.0, 1.0, 0.1], 0.0, .None)?
     let wall_model = Model.empty("wall")
-    wall_model.materials.push(DocMaterial.brick("brick", 0.0f32, 0.15f32, .None))
+    wall_model.materials.push(MaterialLook.brick("brick", 0.0f32, 0.15f32, .None))
     let wd = wall_solid.digest()
     wall_model.parts.push(ModelPart {
         name: "wall", parent: .None, origin: DVec3.new(0.0, 0.5, 0.0), solid: move wall_solid,
