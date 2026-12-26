@@ -1,0 +1,202 @@
+/// The parts of the mixer. Numbers with a tolerance were printed by `main` for the same input.
+namespace sound
+
+/// Compares samples with those of `main`. The sines of two libraries differ in the last digit.
+fn near(name: str, got: f32, wanted: f32, room: f32) needs { std.test.Asserts } {
+    if std.f32.abs(got - wanted) > room { std.test.assert_eq(name, "${got}", "${wanted}") }
+}
+
+/// Noise from -1 to 1 that is the same on every system.
+pub struct TestNoise { seed: u32 }
+
+@overflow(wrap)
+fn TestNoise.next(mut n: TestNoise) -> f32 {
+    n.seed = n.seed * 1664525u32 + 1013904223u32
+    (n.seed.to_f64() / 2147483648.0f64 - 1.0f64).to_f32()
+}
+
+test "a level follows its plan" {
+    let p = Param.new(0.0f32)
+    p.turn(10u64, Turn.Set { level: 1.0f32 })
+    p.turn(20u64, Turn.Approach { level: 0.0f32, seconds: 0.001f32 })
+    assert p.tick(9u64, 48000.0f32) == 0.0f32
+    for f in 10u64..20u64 { assert p.tick(f, 48000.0f32) == 1.0f32 }
+    for f in 20u64..2000u64 { let _ = p.tick(f, 48000.0f32) }
+    assert p.value < 1e-6f32
+    // A cancelled change never comes.
+    p.turn(3000u64, Turn.Approach { level: 0.5f32, seconds: 1.0f32 })
+    p.turn(2500u64, .Cancel)
+    p.turn(4000u64, Turn.Line { level: 0.5f32, end: 4100u64 })
+    for f in 2000u64..4100u64 {
+        let wanted = if f > 3999u64 { (f - 3999u64).to_f32() / 200.0f32 } else { 0.0f32 }
+        near("frame ${f}", p.tick(f, 48000.0f32), wanted, 1e-4f32)
+    }
+    assert p.tick(4100u64, 48000.0f32) == 0.5f32 && p.tick(5000u64, 48000.0f32) == 0.5f32
+}
+
+test "changes happen in their order in time" {
+    let p = Param.new(0.0f32)
+    p.turn(30u64, Turn.Set { level: 3.0f32 })
+    p.turn(10u64, Turn.Set { level: 1.0f32 })
+    p.turn(20u64, Turn.Set { level: 9.0f32 })
+    // Of two for one frame the later call wins.
+    p.turn(20u64, Turn.Set { level: 2.0f32 })
+    assert p.tick(10u64, 48000.0f32) == 1.0f32 && p.tick(20u64, 48000.0f32) == 2.0f32 && p.tick(35u64, 48000.0f32) == 3.0f32
+}
+
+test "the filters give the samples of the version before" {
+    let at: [u64; 8] = [0u64, 1u64, 2u64, 3u64, 10u64, 50u64, 120u64, 399u64]
+    let band: [f32; 8] = [0.052146167f32, 0.098312356f32, 0.086496636f32, 0.07501494f32, 0.009513335f32, 0.0024085124f32, 4.3609944e-5f32, -4.708538e-13f32]
+    let low: [f32; 8] = [0.0057546548f32, 0.022136115f32, 0.041627586f32, 0.057620395f32, 0.08592439f32, 0.0036545063f32, -3.7333204e-5f32, -4.8370657e-14f32]
+    let b = silent_filter()
+    tune_band(mut b, 800.0f32, 0.95f32, 48000.0f32)
+    let l = silent_filter()
+    tune_low(mut l, 1200.0f32, 48000.0f32)
+    // The same at another rate, where all frequencies are half as high
+    let half = silent_filter()
+    tune_low(mut half, 600.0f32, 24000.0f32)
+    let k = 0u64
+    for i in 0u64..400u64 {
+        let x = if i == 0u64 { 1.0f64 } else { 0.0f64 }
+        let y = b.tick([x, 0.0f64])[0u64].to_f32()
+        let z = l.tick([0.0f64, x])[1u64].to_f32()
+        near("half rate ${i}", half.tick([x, 0.0f64])[0u64].to_f32(), z, 1e-6f32)
+        if i == at[k] {
+            near("band ${i}", y, band[k], 1e-6f32)
+            near("low ${i}", z, low[k], 1e-6f32)
+            if k < 7u64 { k += 1u64 }
+        }
+    }
+    // Each side has a memory of its own.
+    assert b.tick([0.0f64, 0.0f64])[1u64] == 0.0f64
+}
+
+test "a sound keeps its power on the way to a side" {
+    let rows: [[f32; 3]; 5] = [[-1.0f32, 0.75f32, 0.0f32], [-0.4f32, 0.6469463f32, 0.20225427f32], [0.0f32, 0.5f32, 0.25f32], [0.3f32, 0.44550326f32, 0.4769953f32], [1.0f32, 0.0f32, 0.75f32]]
+    for i in 0u64..5u64 {
+        let (l, r) = panned(0.5f32, 0.25f32, rows[i][0u64])
+        near("left ${i}", l, rows[i][1u64], 1e-6f32)
+        near("right ${i}", r, rows[i][2u64], 1e-6f32)
+    }
+}
+
+/// Plays through the room in pieces of `piece` frames.
+fn through(mut room: Room, mut l: Vec<f32>, mut r: Vec<f32>, piece: u64) {
+    let n = l.len()
+    let at = 0u64
+    while at < n {
+        let end = if at + piece < n { at + piece } else { n }
+        room.run(mut l.items.slice_mut(at, end), mut r.items.slice_mut(at, end))
+        at = end
+    }
+}
+
+test "a room is the sum of all its echoes" {
+    let frames = 1300u64
+    let impulse = Vec.filled<f32>(frames * 4u64, 0.0f32)
+    impulse[0u64] = 0.5f32
+    impulse[3u64 * 4u64 + 1u64] = -0.25f32
+    impulse[700u64 * 4u64 + 2u64] = 0.75f32
+    impulse[1299u64 * 4u64 + 3u64] = 1.0f32
+    impulse[600u64 * 4u64] = 0.125f32
+    let room = Room.new(impulse.view_of(), 4u64, 1.0f32)
+    let n = 4096u64
+    let noise = TestNoise { seed: 7u32 }
+    let l = Vec.filled<f32>(n, 0.0f32)
+    let r = Vec.filled<f32>(n, 0.0f32)
+    for i in 0u64..2000u64 {
+        l[i] = noise.next()
+        r[i] = noise.next()
+    }
+    let dry_l = l.clone()
+    let dry_r = r.clone()
+    through(mut room, mut l, mut r, 100u64)
+    let back = |v: [f32], i: u64, by: u64| -> f32 { if i >= by { v[i - by] } else { 0.0f32 } }
+    for i in 0u64..ROOM_BLOCK { assert l[i] == 0.0f32 && r[i] == 0.0f32 }
+    for i in ROOM_BLOCK..n {
+        let j = i - ROOM_BLOCK
+        let (a, b) = (dry_l.view_of(), dry_r.view_of())
+        near("left ${i}", l[i], 0.5f32 * back(a, j, 0u64) + 0.125f32 * back(a, j, 600u64) + 0.75f32 * back(b, j, 700u64), 2e-3f32)
+        near("right ${i}", r[i], -0.25f32 * back(a, j, 3u64) + back(b, j, 1299u64), 2e-3f32)
+    }
+}
+
+test "a room gives the samples of the version before" {
+    let at: [u64; 12] = [491u64, 511u64, 512u64, 600u64, 1000u64, 1535u64, 1536u64, 2000u64, 2700u64, 2900u64, 3400u64, 5999u64]
+    let scales: [f32; 2] = [0.02026728f32, 0.010049897f32]
+    let left: [[f32; 12]; 2] = [
+        [0.0f32, 0.0f32, -0.00049375f32, -0.0010913862f32, -0.017561309f32, -0.0021202136f32, -0.037116602f32, -0.020631379f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0003682403f32, -0.0012238366f32, -0.0009531074f32, 0.005908972f32, -0.015610563f32, 0.012351344f32, -0.002497097f32, 0.0f32, 0.0f32, 0.0f32]
+    ]
+    let right: [[f32; 12]; 2] = [
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32, -0.004367454f32, 0.030058745f32, -0.0072079934f32, 0.01996053f32, 0.010213893f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0005038446f32, -0.0035623228f32, 0.0006432113f32, -0.007935806f32, 0.0016052143f32, -0.0133329965f32, -0.0040762383f32, 0.0f32, 0.0f32, 0.0f32]
+    ]
+    // One generator for both rooms, as there
+    let noise = TestNoise { seed: 7u32 }
+    for turn in 0u64..2u64 {
+        let channels = 2u64 * (turn + 1u64)
+        let impulse = Vec.with_capacity<f32>(1500u64 * channels)
+        for i in 0u64..(1500u64 * channels) {
+            let v = noise.next() * 0.1f32
+            impulse.push(if i < 20u64 * channels { 0.0f32 } else { v })
+        }
+        let scale = room_scale(impulse.view_of(), channels, 48000.0f32)
+        near("scale", scale, scales[turn], 1e-6f32)
+        let room = Room.new(impulse.view_of(), channels, scale)
+        let l = Vec.with_capacity<f32>(6000u64)
+        for i in 0u64..6000u64 { l.push(if i < 700u64 { noise.next() } else { 0.0f32 }) }
+        let r = Vec.with_capacity<f32>(6000u64)
+        for i in 0u64..6000u64 { r.push(if i >= 300u64 && i < 900u64 { noise.next() } else { 0.0f32 }) }
+        through(mut room, mut l, mut r, 128u64)
+        for k in 0u64..12u64 {
+            near("left ${channels} ${at[k]}", l[at[k]], left[turn][k], 2e-6f32)
+            near("right ${channels} ${at[k]}", r[at[k]], right[turn][k], 2e-6f32)
+        }
+        // It has rung out, and then it costs nothing and is silent to the last digit.
+        for i in 3400u64..6000u64 { assert l[i] == 0.0f32 && r[i] == 0.0f32 }
+    }
+}
+
+test "silence before an echo pays for the delay of the room" {
+    let impulse = Vec.filled<f32>(2000u64, 0.0f32)
+    impulse[1200u64] = 1.0f32
+    impulse[1201u64] = 1.0f32
+    let room = Room.new(impulse.view_of(), 2u64, 1.0f32)
+    let l = Vec.filled<f32>(2048u64, 0.0f32)
+    let r = Vec.filled<f32>(2048u64, 0.0f32)
+    l[10u64] = 1.0f32
+    r[20u64] = -1.0f32
+    through(mut room, mut l, mut r, 2048u64)
+    for i in 0u64..2048u64 {
+        near("left ${i}", l[i], if i == 610u64 { 1.0f32 } else { 0.0f32 }, 1e-3f32)
+        near("right ${i}", r[i], if i == 620u64 { -1.0f32 } else { 0.0f32 }, 1e-3f32)
+    }
+}
+
+test "the limiter tames a loud sound and lifts a quiet one" {
+    let m = Limiter.new(48000.0f32)
+    let at: [u64; 8] = [0u64, 287u64, 288u64, 289u64, 400u64, 1000u64, 5000u64, 47999u64]
+    let left: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.99682593f32, 0.8966333f32, 0.7878077f32, 0.7831454f32, 0.7831454f32]
+    let k = 0u64
+    for i in 0u64..48000u64 {
+        let (l, r) = m.run(1.5f32, -0.75f32)
+        if i == at[k] {
+            near("left ${i}", l, left[k], 2e-5f32)
+            near("right ${i}", r, -0.5f32 * left[k], 1e-5f32)
+            if k < 7u64 { k += 1u64 }
+        }
+    }
+    near("reduction", m.reduction, -9.490187f32, 1e-3f32)
+    // It lets go slowly.
+    for _ in 0u32..4800u32 { let _ = m.run(0.1f32, 0.1f32) }
+    let (l, _) = m.run(0.1f32, 0.1f32)
+    near("after", l, 0.07624452f32, 1e-5f32)
+    let fresh = Limiter.new(48000.0f32)
+    let quiet = 0.0f32
+    for _ in 0u32..4800u32 {
+        let (x, _) = fresh.run(0.1f32, 0.1f32)
+        quiet = x
+    }
+    assert quiet > 0.1f32 && quiet < 0.25f32
+}

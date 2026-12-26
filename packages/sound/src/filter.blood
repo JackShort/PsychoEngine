@@ -1,0 +1,32 @@
+/// The filters of the output, and the place of a sound between left and right.
+namespace sound
+
+pub const PI: f32 = 3.14159265358979323846f32
+
+/// A filter that lets everything stop until it is tuned.
+pub fn silent_filter() -> pe_audio.Biquad { pe_audio.Biquad.new([0.0f64; 3], [0.0f64; 2]) }
+
+/// Tunes a filter while it plays. It keeps what the last samples left in it. The filters of the
+/// plugin count at 48 kHz, so a frequency at another rate takes its place there.
+priv fn tune(mut f: pe_audio.Biquad, kind: pe_audio.FilterKind, hz: f32, q: f32, rate: f32) {
+    let next = pe_audio.Biquad.filter(kind, std.f32.clamp(hz / rate, 1e-5f32, 0.4999f32) * 48000.0f32, q)
+    f.b = next.b
+    f.a = next.a
+}
+
+/// Lets a band around `hz` pass, with its middle unchanged.
+pub fn tune_band(mut f: pe_audio.Biquad, hz: f32, q: f32, rate: f32) { tune(mut f, .Bandpass, hz, std.f32.max(q, 1e-4f32), rate) }
+
+/// Lets what lies below `hz` pass, with a resonance of 1 dB: 10 to the power of 1/20.
+pub fn tune_low(mut f: pe_audio.Biquad, hz: f32, rate: f32) { tune(mut f, .Lowpass, hz, 1.1220185f32, rate) }
+
+/// Moves a stereo sound to a side with the same power, from -1 on the left to 1 on the right.
+@inline
+pub fn panned(l: f32, r: f32, pan: f32) -> (f32, f32) {
+    let p = std.f32.clamp(pan, -1.0f32, 1.0f32)
+    let share = if p <= 0.0f32 { p + 1.0f32 } else { p }
+    let x = share * PI / 2.0f32
+    let gl = std.f32.cos(x)
+    let gr = std.f32.sin(x)
+    if p <= 0.0f32 { (l + r * gl, r * gr) } else { (l * gl, r + l * gr) }
+}
