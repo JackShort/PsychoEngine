@@ -5,7 +5,7 @@ fn kit_text(name: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("kits/
 
 /// A kit `cells` with one component, one prefab and what else is given.
 priv fn cells(version: str, field: str, more: str) -> str {
-    let text = r##"{"id":"cells","version":"@version","engineApi":1,"targets":["headless","web"],"permissions":[],"license":"Made for this test","components":["cells.Charge"],"schemas":{"cells.Charge":{"type":"object","properties":{"@field":{"type":"integer","minimum":0}},"required":["@field"],"additionalProperties":false}},"sdk":{"events":{"cells.empty":{"type":"object"}},"prefabs":{"cells.cell":{"Visual":{"kind":"box"},"cells.Charge":{"@field":4}}}}@more}"##
+    let text = r##"{"id":"cells","version":"@version","engineApi":1,"targets":["headless","web"],"permissions":[],"license":"Made for this test","components":["cells.Charge"],"schemas":{"cells.Charge":{"type":"object","properties":{"@field":{"type":"integer","minimum":0}},"required":["@field"],"additionalProperties":false}},"sdk":{"events":{"cells.empty":{"type":"object"}},"prefabs":{"cells.cell":{"Visual":{"kind":"box"},"Custom":{"cells.Charge":{"@field":4}}}}}@more}"##
     text.replace("@version", version).replace("@field", field).replace("@more", more)
 }
 
@@ -16,7 +16,7 @@ test "a kit brings its parts and takes them away again" {
         let .Some(p) = yard() else { assert false; return }
         let saves = kit_text("saves/1.1.0")
         assert run_ops(mut p, apply_text(kit_text("quest/1.0.0"))).contains("the kit 'saves' is needed and not here")
-        assert run_ops(mut p, "[{\"op\":\"kit.apply\",\"digest\":\"0\",\"manifest\":${saves}}]").starts_with("digest_mismatch")
+        assert run_ops(mut p, "[{\"op\":\"kit.apply\",\"digest\":\"0\",\"manifest\":${saves}}]").contains("\"code\":\"digest_mismatch\"")
         std.test.assert_eq("saves", run_ops(mut p, apply_text(saves)), "")
         assert value_at(p, "game.json", "play/sdk/libraries") == "{\"saves.slots\":\"saves.slots\"}"
         assert value_at(p, "game.json", "play/sdk/events").contains("saves.written")
@@ -28,7 +28,7 @@ test "a kit brings its parts and takes them away again" {
 
         std.test.assert_eq("quest", run_ops(mut p, apply_text(kit_text("quest/1.0.0"))), "")
         assert run_ops(mut p, "[{\"op\":\"kit.remove\",\"id\":\"saves\"}]").contains("the kit 'saves' is needed and not here")
-        assert run_ops(mut p, "[{\"op\":\"kit.remove\",\"id\":\"none\"}]").starts_with("not_found")
+        assert run_ops(mut p, "[{\"op\":\"kit.remove\",\"id\":\"none\"}]").contains("\"code\":\"not_found\"")
         std.test.assert_eq("both", run_ops(mut p, "[{\"op\":\"kit.remove\",\"id\":\"quest\"},{\"op\":\"kit.remove\",\"id\":\"saves\"}]"), "")
         assert value_at(p, "game.json", "play/sdk/events") == "{}" && value_at(p, "game.json", "requirements") == "[]"
         assert file_text_of(p, "scripts/saves.slots.venom") == "" && file_text_of(p, "kits/saves.json") == ""
@@ -76,16 +76,16 @@ test "a newer version of a kit changes the data that it had" {
         let .Some(p) = yard() else { assert false; return }
         let first = cells("1.0.0", "power", "")
         std.test.assert_eq("first", run_ops(mut p, apply_text(first)), "")
-        std.test.assert_eq("users", run_ops(mut p, "[{\"op\":\"prefab.instantiate\",\"prefab\":\"cells.cell\",\"id\":\"cell-1\"},{\"op\":\"prefab.instantiate\",\"prefab\":\"cells.cell\",\"id\":\"cell-2\",\"components\":{\"cells.Charge\":{\"power\":9}}},{\"op\":\"create\",\"id\":\"lamp-9\",\"components\":{\"cells.Charge\":{\"power\":2}}}]"), "")
+        std.test.assert_eq("users", run_ops(mut p, "[{\"op\":\"prefab.instantiate\",\"prefab\":\"cells.cell\",\"id\":\"cell-1\"},{\"op\":\"prefab.instantiate\",\"prefab\":\"cells.cell\",\"id\":\"cell-2\",\"components\":{\"Custom\":{\"cells.Charge\":{\"power\":9}}}},{\"op\":\"create\",\"id\":\"lamp-9\",\"components\":{\"Custom\":{\"cells.Charge\":{\"power\":2}}}}]"), "")
         assert run_ops(mut p, "[{\"op\":\"component.set\",\"entity\":\"lamp-9\",\"component\":\"cells.Charge\",\"value\":{\"power\":-1}},{\"op\":\"kit.apply\",\"manifest\":${first}}]").contains("lamp-9.cells.Charge.power is outside of its range")
 
         assert run_ops(mut p, apply_text(cells("0.9.0", "power", ""))).contains("needs a higher one")
         assert run_ops(mut p, apply_text(cells("2.0.0", "charge", ""))).contains("no migrations to it")
         let steps = r##","migrations":[{"from":"1.0.0","to":"1.5.0","component":"cells.Charge","rename":{"power":"level"}},{"from":"1.5.0","to":"2.0.0","component":"cells.Charge","rename":{"level":"charge"},"defaults":{"charge":1}}]"##
         std.test.assert_eq("newer", run_ops(mut p, apply_text(cells("2.0.0", "charge", steps))), "")
-        assert in_scene(p, "cell-1", "cells.Charge") == "{\"charge\":4}"
-        assert in_scene(p, "cell-2", "cells.Charge") == "{\"charge\":9}"
-        assert in_scene(p, "lamp-9", "cells.Charge") == "{\"charge\":2}"
+        assert in_scene(p, "cell-1", "Custom") == "{\"cells.Charge\":{\"charge\":4}}"
+        assert in_scene(p, "cell-2", "Custom") == "{\"cells.Charge\":{\"charge\":9}}"
+        assert in_scene(p, "lamp-9", "Custom") == "{\"cells.Charge\":{\"charge\":2}}"
         assert !file_text_of(p, "scenes/main.scene.json").contains("\"power\"")
 
         // What uses the kit keeps it
@@ -104,8 +104,8 @@ test "nothing of the project is overwritten by a kit" {
         assert run_ops(mut p, taken).contains("has a 'cells.cell' of its own")
         std.test.assert_eq("saves", run_ops(mut p, apply_text(kit_text("saves/1.1.0"))), "")
         let edited = "{\"op\":\"script.set\",\"id\":\"saves.slots\",\"source\":\"pub fn step(s: str, _i: str) -> Result<str, str> { .Ok(s) }\"}"
-        assert run_ops(mut p, "[${edited},{\"op\":\"kit.remove\",\"id\":\"saves\"}]").starts_with("changed_kit: 'saves.slots'")
-        assert run_ops(mut p, "[${edited},{\"op\":\"kit.apply\",\"manifest\":${kit}}]").starts_with("changed_kit: 'saves.slots'")
+        assert run_ops(mut p, "[${edited},{\"op\":\"kit.remove\",\"id\":\"saves\"}]").contains("\"code\":\"changed_kit\",\"detail\":\"'saves.slots'")
+        assert run_ops(mut p, "[${edited},{\"op\":\"kit.apply\",\"manifest\":${kit}}]").contains("\"code\":\"changed_kit\",\"detail\":\"'saves.slots'")
         assert run_ops(mut p, "[{\"op\":\"game.set\",\"field\":\"play\",\"value\":null},{\"op\":\"kit.apply\",\"manifest\":${kit}}]") != ""
     }
 }

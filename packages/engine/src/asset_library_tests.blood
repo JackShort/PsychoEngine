@@ -7,6 +7,13 @@ test "an asset is kept, found and used in another project of its owner" {
     }
 }
 
+/// Like `service_with_folder`, with a session that may keep assets. Nobody gets that unasked.
+priv fn service_of_keeper(name: str) -> Result<(EngineService, SqliteProjectStore, str), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, _) = service_with_folder(name)?
+    let sid = value_in(svc.call("session.open", "{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"acquire\"]}")?, "session")
+    .Ok((move svc, move db, sid))
+}
+
 /// Puts an asset `bell` with the bytes `a sound` into `main`, with one more file and `settings`.
 priv fn put_bell(mut svc: EngineService, root: str, sid: str, settings: str) -> Result<str, EngineFault> needs { std.sys.Fs } {
     let (digest, note) = (pe_codec.digest_str("a sound"), pe_codec.digest_str("a note"))
@@ -21,7 +28,7 @@ priv fn put_bell(mut svc: EngineService, root: str, sid: str, settings: str) -> 
 }
 
 fn keeps_and_uses() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
-    let (svc, db, sid) = service_with_folder("keeps")?
+    let (svc, db, sid) = service_of_keeper("keeps")?
     let ask = "\"session\":\"${sid}\""
     assert folder_asks(mut svc, "library.search", ask).starts_with("no_library\n")
     let home = "${db.root}/state"
@@ -88,7 +95,7 @@ test "an asset of a marketplace is kept and used only under its terms" {
 }
 
 fn keeps_the_terms() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
-    let (svc, db, sid) = service_with_folder("terms")?
+    let (svc, db, sid) = service_of_keeper("terms")?
     svc.library.home = "${db.root}/state"
     let from = pe_codec.digest_str("an original")
     let made = put_bell(mut svc, db.root, sid, ",\"provenance\":{\"uid\":\"u-1\",\"provider\":\"Fab\",\"digest\":\"${from}\",\"title\":\"Bells\",\"seller\":\"Somebody\"}")?
