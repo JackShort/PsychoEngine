@@ -81,13 +81,16 @@ impl Node {
     }
     /// Return the number of node and leaf AABB tests for profiling.
     fn visit<T>(&self, items: &[Item<T>], region: Bounds, f: &mut impl FnMut(&T)) -> usize {
+        self.visit_if(items, &|b| b.intersects(region), f)
+    }
+    fn visit_if<T>(&self, items: &[Item<T>], meets: &impl Fn(Bounds) -> bool, f: &mut impl FnMut(&T)) -> usize {
         match self {
-            Node::Branch { bounds, children } if bounds.intersects(region) => {
-                1 + children[0].visit(items, region, f) + children[1].visit(items, region, f)
+            Node::Branch { bounds, children } if meets(*bounds) => {
+                1 + children[0].visit_if(items, meets, f) + children[1].visit_if(items, meets, f)
             }
-            Node::Leaf { bounds, first, len } if bounds.intersects(region) => {
+            Node::Leaf { bounds, first, len } if meets(*bounds) => {
                 for item in &items[*first..*first + *len] {
-                    if item.bounds.intersects(region) {
+                    if meets(item.bounds) {
                         f(&item.data)
                     }
                 }
@@ -238,14 +241,39 @@ impl Physics {
     }
 }
 impl QueryIndex<'_> {
+    /// A long diagonal can span most of the scene. Prune nodes and bodies
+    /// outside the segment before looking them up or testing their meshes.
+    pub(super) fn visit_motion(&self, motion: Motion, region: Bounds, f: &mut impl FnMut(&str, &Entry)) {
+        let (origin, travel) = (motion.collider.p, motion.travel);
+        // The box already fits an axis-aligned ray. Sweeps and planar
+        // projections have a different footprint, so keep their usual test.
+        if !matches!(motion.collider.shape, Shape::Sphere { radius: 0. })
+            || self.config_plane()
+            || travel.cmpne(V::ZERO).bitmask().count_ones() < 2
+        {
+            return self.visit(region, f);
+        }
+        self.visit_if(|b| {
+            if !b.intersects(region) {
+                return false;
+            }
+            // Allow more than CAST_EPS, rounding in the fixed mesh walk
+            // and the scale-dependent tolerance on convex face planes.
+            let padded = b.grow(1e-5 * (1. + (b.max - b.min).max_element()));
+            mesh::slab(origin, travel, padded.min, padded.max).is_some()
+        }, f);
+    }
     pub(super) fn visit(&self, region: Bounds, f: &mut impl FnMut(&str, &Entry)) {
+        self.visit_if(|b| b.intersects(region), f);
+    }
+    fn visit_if(&self, meets: impl Fn(Bounds) -> bool, f: &mut impl FnMut(&str, &Entry)) {
         if let Some(fixed) = &self.fixed
             && let Some(root) = &fixed.root
         {
-            root.visit(&fixed.items, region, &mut |id| f(id, &self.physics.0.bodies[id]));
+            root.visit_if(&fixed.items, &meets, &mut |id| f(id, &self.physics.0.bodies[id]));
         }
         if let Some(root) = &self.root {
-            root.visit(&self.items, region, &mut |&(id, body)| f(id, body));
+            root.visit_if(&self.items, &meets, &mut |&(id, body)| f(id, body));
         }
     }
     pub fn most_hits(&self) -> usize {
@@ -502,5 +530,56 @@ impl FrameQueries {
             }
         }
         self.stats.set(stats);
+    }
+}
+
+#[cfg(test)]
+mod ray_tests {
+    use super::*;
+
+    #[test]
+    fn a_diagonal_tests_only_the_bodies_on_its_way() {
+        let mut p = Physics::default();
+        for z in 0..24 {
+            for x in 0..24 {
+                let body = Body {
+                    kind: if x % 3 == 0 { BodyKind::Kinematic } else { BodyKind::Static },
+                    shape: Shape::Box { half_extents: [0.5; 3] },
+                    ..Default::default()
+                };
+                p.insert(&format!("wall{x}r{z}"), &body, [x as f32 * 3., 0., z as f32 * 3.], IDENTITY).unwrap();
+            }
+        }
+        let index = p.query_index();
+        let point = Shape::Sphere { radius: 0. };
+        let motion = Motion {
+            collider: Collider { shape: &point, hull: None, tree: None, p: dvec3(-1., 0., -1.), q: Q::IDENTITY },
+            travel: dvec3(71., 0., 71.),
+            spin: V::ZERO,
+            center: V::ZERO,
+        };
+        let region = motion.bounds().grow(CAST_EPS);
+        let (mut boxed, mut crossed) = (0, 0);
+        index.visit(region, &mut |_, _| boxed += 1);
+        index.visit_motion(motion, region, &mut |_, _| crossed += 1);
+        assert_eq!((boxed, crossed), (24 * 24, 24));
+
+        let terrain = Terrain { form: crate::Landform::Void, ..Default::default() };
+        for (origin, direction, distance) in [
+            ([-50_000., 35_000., 40_000.], [50_000., -35_000., -40_000.], 75_000.),
+            ([-1., 0., -1.], [1., 0., 1.], 101.),
+            ([70., 0.5, 70.], [-1., 0., -1.], 101.),
+            ([-1., 0.5_f32.next_up(), -1.], [1., 0., 1.], 101.),
+            ([0., 0., 0.], [1., 0., 1.], 0.),
+            ([0., 0., 0.], [0., -1., 0.], 1.),
+            ([-1., 0., 0.5], [1., 0., 0.], 0.5),
+            ([0., 0., -1.], [f32::from_bits(1), 0., 1.], 101.),
+            ([0., 0., -1.], [-1., 0., 1.], 2.),
+        ] {
+            let q = PhysicsQuery::Ray { origin, direction, distance, filter: QueryFilter { limit: 8, ..Default::default() } };
+            let hits = p.query(&terrain, &q).unwrap();
+            assert!(!hits.is_empty(), "{q:?}");
+            assert_eq!(index.query(&terrain, &q).unwrap(), hits, "{q:?}");
+        }
     }
 }

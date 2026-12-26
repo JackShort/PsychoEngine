@@ -569,7 +569,8 @@ impl Physics {
                 return;
             }
             let other = time.collider_for(id, e);
-            if !bounds.intersects(other.bounds_in(plane)) {
+            // An immutable index already tested this exact pose's bounds.
+            if !matches!(time, ScanTime::Indexed(_)) && !bounds.intersects(other.bounds_in(plane)) {
                 return;
             }
             let hit = if length == 0. {
@@ -593,7 +594,7 @@ impl Physics {
             }
         };
         match time {
-            ScanTime::Indexed(index) => index.visit(bounds, &mut candidate),
+            ScanTime::Indexed(index) => index.visit_motion(motion, bounds, &mut candidate),
             ScanTime::Frame(index, _) => index.visit(self, bounds, &mut candidate),
             ScanTime::SharedTree(tree, _) => {
                 tree.visit(self, bounds, &mut candidate);
