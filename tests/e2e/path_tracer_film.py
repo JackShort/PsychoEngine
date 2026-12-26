@@ -108,8 +108,13 @@ def read_exr(path):
 
 def film_players(project):
     """Process ids of the players that trace a film of this project."""
-    rows = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, check=True).stdout.splitlines()
-    return [int(row.split()[0]) for row in rows if "--film-worker " + str(project) in row]
+    command = ["ps", "-axo", "pid=,command="]
+    if os.name == "nt":
+        command = ["powershell", "-NoProfile", "-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process"
+                   " -Filter \"Name = 'psychoengine-player.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"]
+    rows = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", check=True).stdout.splitlines()
+    # Windows quotes a path with spaces.
+    return [int(row.split()[0]) for row in rows if "--film-worker " + str(project) in row.replace('"', "")]
 
 
 def apart(a, b):
@@ -212,14 +217,17 @@ def main():
         shutil.rmtree(film.folder / plan)
         plan = film.plan([4], samples=1024, bounces=4)
         job = c("film.render", plan=plan, requestKey="hurt")["id"]
-        ended, until = [], time.monotonic() + 300
+        players, ended, until = [], [], time.monotonic() + 300
         while time.monotonic() < until:
             state = c("job.status", job=job)
             assert state["state"] in ("queued", "running"), str(state)[:1200]
-            if (state.get("progress") or {}).get("traced"):
-                ended = film_players(film.folder.parents[1].resolve())
+            if not players:
+                # Listing them takes Windows longer than a fast card needs for the frame, so do it early.
+                players = film_players(film.folder.parents[1].resolve())
+            elif (state.get("progress") or {}).get("traced"):
+                ended = players
                 assert len(ended) == 1, ended
-                os.kill(ended[0], signal.SIGKILL)
+                os.kill(ended[0], getattr(signal, "SIGKILL", signal.SIGTERM))  # Windows ends it at once for either.
                 break
             time.sleep(.1)
         job = await_build(c, dict(id=job, state="running"), 900)
