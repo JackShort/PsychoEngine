@@ -818,6 +818,7 @@ impl Transport{
     let max_dynamic=(rigid::ROWS.saturating_sub(self.statics.len())+1)/2;
     // A picture of a film depends on nothing before it.
     if film{self.chosen.forget();self.tree.forget()}
+    if film&&invalidate{self.forget()}
     self.chosen.follow(&raw,focus,max_dynamic);
     let mut dynamic=self.chosen.pick(&raw);
     let mut remapped_planes:Vec<(usize,BoxProxy)>=Vec::new();
@@ -1004,6 +1005,12 @@ impl Transport{
         f.grid_old[k]=l.place(field.before[k]).extend(field.ready[k]as u32 as f32);
         f.grid_reach[k]=l.centre(focus).extend(l.fade);
     }
+ }
+ /// Forget what last woke probes. Else a box or lamp that moved in the picture before, or a
+ /// slow change that added up over several, would wake probes in the middle of the next one.
+ fn forget(&mut self){
+    self.seen.clear();self.seen_lamps.clear();self.hot.clear();
+    self.going=Going::default();self.drift=Default::default();
  }
  /// Restart the probes that this frame's changes reach. Answers whether an
  /// object moved. While as many boxes stand as before, only the `fresh` ones can have.
@@ -1689,6 +1696,30 @@ impl Transport{
     assert!(emitter_delta.x > 1.5, "near-field emitter must brighten bounce: {emitter_delta:?}");
  }
  #[cfg(not(target_arch="wasm32"))]
+ #[test]
+ fn a_picture_of_a_film_wakes_the_same_probes_whatever_came_before(){
+    let Some((d,q))=crate::test_card::open(|a|a.limits()) else { return; };
+    let (env,terrain)=(world::Environment::default(),world::Terrain::default());
+    let lamp=|x:f32,watts:f32|Radiance{pos_radius:[x,2.,0.,6.],color_watts:[1.,1.,1.,watts],..Default::default()};
+    let actor=|x:f32|BoxProxy::bounds(vec3(x,0.,2.),vec3(x+1.,2.,3.),Vec3::splat(0.7),2,0.);
+    // What each draw of a picture traces and wakes. Nothing moves within one.
+    let picture=|t:&mut Transport,x:f32,watts:f32,sun:f32|(0..12).map(|i|{
+        let mut f=Frame::default();
+        f.counts[3]=i;f.sun=vec4(0.,1.,0.,sun);
+        t.update(&q,&mut f,Vec3::Y,&terrain,env.water_y,&[actor(x)],&[],&[lamp(x,watts)],i==0,64,(0,&[]),false);
+        (t.changed,t.field.list.clone(),t.hot.clone())
+    }).collect::<Vec<_>>();
+    let new=||Transport::new(&d,&Manifest::default(),false,&terrain,&env,crate::traced::Mesh::default());
+    let alone=picture(&mut new(),1.,40.,1.);
+    assert!(alone[1..].iter().all(|v|v.0==0),"nothing moves within the picture");
+    // A step that counts, one too short to count, another lamp and a slightly different sun.
+    for (x,watts,sun) in [(0.7,40.,1.),(0.99,40.,1.),(1.,60.,1.),(1.,40.,0.995)]{
+        let mut t=new();
+        // The step has to come within a picture as well as between two.
+        picture(&mut t,x-0.3,watts,sun);picture(&mut t,x,watts,sun);
+        assert!(picture(&mut t,1.,40.,1.)==alone,"after {x} {watts} {sun}");
+    }
+ }
  #[test]
  fn install_traced_grows_acceleration_preserves_rigid_rows_and_rebuilds_hardware(){
     fn wait<T>(d:Option<&w::Device>,fut:impl std::future::Future<Output=T>)->T{
