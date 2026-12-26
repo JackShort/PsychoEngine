@@ -1,0 +1,182 @@
+/// What scripts and plugins change about a body, with the checks, the sentences and the arithmetic of
+/// `main` (`crates/world/src/physics/motion.rs`). A change that is refused leaves everything as it was.
+namespace world
+
+/// The changes that come in large numbers. Whether a body takes one of them depends on nothing that
+/// another one alters.
+@derive(Copy, Eq, Show)
+pub enum BodyChange {
+    Velocity
+    Spin
+    Impulse
+    AngularImpulse
+    /// Where a led body has to be after the tick.
+    Target
+}
+
+priv fn Body.check_push(b: Body, v: [f32; 3]) -> Result<(), str> {
+    if !(b.kind is .Dynamic) { return .Err("Forces and impulses require a dynamic body") }
+    if !bounded3(v, MAX_FORCE) { return .Err("Invalid force, torque or impulse") }
+    .Ok(())
+}
+
+/// `turn` counts for a target only.
+fn BodyEntry.check_change(e: BodyEntry, change: BodyChange, v: [f32; 3], turn: [f32; 4]) -> Result<(), str> {
+    let still = [0.0f32, 0.0f32, 0.0f32]
+    match change {
+        .Velocity => e.body.check_motion(v, still)
+        .Spin => e.body.check_motion(still, v)
+        .Impulse => e.body.check_push(v)
+        .AngularImpulse => e.body.check_push(v)
+        .Target => {
+            if !(e.body.kind is .Kinematic) { return .Err("Only kinematic bodies accept a target") }
+            check_transform(v, turn)?
+            let way = vec3_d(v).sub(vec3_d(e.pose.translation))
+            let arc = rotation_delta(quat_d(e.pose.rotation), quat_d(turn))
+            e.body.check_motion(arr_f32(way.scale(HZ.to_f64())), arr_f32(arc.scale(HZ.to_f64())))
+        }
+    }
+}
+
+/// Makes a change that `check_change` has passed. What an impulse would throw too fast goes on at the
+/// limit in the same direction. `Physics.touch` has to follow.
+fn BodyEntry.make_change(mut e: BodyEntry, change: BodyChange, v: [f32; 3], turn: [f32; 4]) {
+    match change {
+        .Velocity => {
+            e.pose.velocity = zero3(v)
+            e.target = .None
+            e.controller = .None
+        }
+        .Spin => {
+            e.pose.angular_velocity = zero3(v)
+            e.target = .None
+            e.controller = .None
+        }
+        .Impulse => {
+            let push = vec3_d(v)
+            if !dvec3_is_zero(push) {
+                let mass = e.body.mass.to_f64()
+                let next = vec3_d(e.pose.velocity).add(pe_math.DVec3.new(push.x / mass, push.y / mass, push.z / mass))
+                hold_vec(mut next, MAX_SPEED)
+                e.pose.velocity = arr_f32(next)
+            }
+        }
+        .AngularImpulse => {
+            let push = vec3_d(v)
+            if !dvec3_is_zero(push) && !e.body.lock_rotation {
+                // Not `inv_inertia_world`: `main` goes through the axes of the body here
+                let q = quat_d(e.pose.rotation)
+                let axes = match e.body.inertia_orientation { .Some(o) => q.mul_quat(quat_d(o)), .None => q }
+                let local = dvec3_recip(e.moments).mul(axes.conjugate().mul_vec3(push))
+                let next = vec3_d(e.pose.angular_velocity).add(axes.mul_vec3(local))
+                hold_vec(mut next, MAX_SPIN)
+                e.pose.angular_velocity = arr_f32(next)
+            }
+        }
+        .Target => {
+            e.target = .Some((zero3(v), unit_quat(turn)))
+            e.controller = .None
+        }
+    }
+}
+
+priv fn Physics.change(mut w: Physics, idx: u64, change: BodyChange, v: [f32; 3], turn: [f32; 4]) -> Result<(), str> {
+    w.entries[idx].check_change(change, v, turn)?
+    w.entries[idx].make_change(change, v, turn)
+    .Ok(())
+}
+
+/// Lets a body ride on another one, or no longer.
+priv fn Physics.change_frame(mut w: Physics, idx: u64, frame: Option<str>) -> Result<(), str> {
+    let motion: Option<([f32; 3], [f32; 3])> = .None
+    if frame is .Some(ship) {
+        let id = w.entries[idx].id.clone()
+        if ship == id { return .Err("Body ${id} cannot use itself as a reference frame") }
+        let (found, at) = w.find_body(ship)
+        if !found { return .Err("Unknown reference frame body ${ship}") }
+        let p = w.entries[at].pose
+        if !(p.frame is .None) { return .Err("Reference frame ${ship} cannot itself ride another reference frame") }
+        motion = .Some((p.velocity, p.angular_velocity))
+    }
+    if w.entries[idx].body.kind is .Static { return .Err("Static bodies cannot ride a moving reference frame") }
+    // Whoever rides there already keeps what is known of the motion
+    if w.entries[idx].pose.frame != frame {
+        w.entries[idx].pose.frame = match frame { .Some(ship) => .Some(ship.clone()), .None => .None }
+        w.entries[idx].frame_motion = motion
+    }
+    .Ok(())
+}
+
+pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), str> {
+    let (found, idx) = w.find_body(id)
+    if !found { return .Err("Unknown body ${id}") }
+    let upright = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let still = [0.0f32, 0.0f32, 0.0f32]
+    match action {
+        .Velocity { v } => { w.change(idx, .Velocity, v, upright)? }
+        .AngularVelocity { w: spin } => { w.change(idx, .Spin, spin, upright)? }
+        .Impulse { v } => { w.change(idx, .Impulse, v, upright)? }
+        .AngularImpulse { w: spin } => { w.change(idx, .AngularImpulse, spin, upright)? }
+        .KinematicTarget { translation, rotation } => { w.change(idx, .Target, translation, rotation)? }
+        .Force { v } => {
+            w.entries[idx].body.check_push(v)?
+            let next = arr_f32(vec3_d(w.entries[idx].force).add(vec3_d(v)))
+            if !bounded3(next, MAX_FORCE) { return .Err("Invalid force, torque or impulse") }
+            w.entries[idx].force = next
+        }
+        .Torque { w: twist } => {
+            w.entries[idx].body.check_push(twist)?
+            if !w.entries[idx].body.lock_rotation {
+                let next = arr_f32(vec3_d(w.entries[idx].torque).add(vec3_d(twist)))
+                if !bounded3(next, MAX_FORCE) { return .Err("Invalid force, torque or impulse") }
+                w.entries[idx].torque = next
+            }
+        }
+        .Teleport { translation, rotation } => {
+            check_transform(translation, rotation)?
+            w.entries[idx].pose.translation = zero3(translation)
+            w.entries[idx].pose.rotation = unit_quat(rotation)
+            w.entries[idx].pose.grounded = false
+            w.entries[idx].pose.support = .None
+            w.entries[idx].pose.movement = .None
+            w.entries[idx].target = .None
+            w.entries[idx].controller = .None
+        }
+        .MoveAndSlide { request } => {
+            if !(w.entries[idx].body.kind is .Kinematic) || w.entries[idx].body.sensor {
+                return .Err("Character movement needs a solid kinematic body")
+            }
+            if w.entries[idx].body.shape is .Mesh { .. } {
+                return .Err("Character movement cannot sweep a mesh. Use a primitive, convex, compound, cylinder or cone shape")
+            }
+            request.validate()?
+            let walk = request
+            walk.displacement = zero3(request.displacement)
+            walk.step_height = zero_f32(request.step_height)
+            walk.snap_distance = zero_f32(request.snap_distance)
+            walk.max_slope_degrees = zero_f32(request.max_slope_degrees)
+            // A target that came first says where the body faces during the walk
+            if w.entries[idx].target is .Some((_, facing)) {
+                w.entries[idx].pose.rotation = facing
+                w.entries[idx].target = .None
+            }
+            w.entries[idx].controller = .Some(walk)
+        }
+        .Frame { frame } => { w.change_frame(idx, frame)? }
+        .Enabled { enabled } => {
+            w.entries[idx].pose.enabled = enabled
+            w.entries[idx].pose.movement = .None
+            if !enabled {
+                w.entries[idx].pose.grounded = false
+                w.entries[idx].pose.support = .None
+                w.entries[idx].force = still
+                w.entries[idx].torque = still
+                w.entries[idx].target = .None
+                w.entries[idx].controller = .None
+            }
+        }
+        .Wake => {}
+    }
+    w.touch(idx, (action is .Enabled { .. }) || (action is .Frame { frame: .Some(_) }))
+    .Ok(())
+}
