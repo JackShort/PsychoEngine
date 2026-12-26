@@ -66,7 +66,10 @@ impl Records {
         if self.fallbacks != 0 || last.is_empty() || last.len() != seen.len() {
             return false;
         }
-        let aligned = last.len() == dynamic.len();
+        // A replacement at one end and a removal at the other keep the count
+        // but shift all the owners in between. Match by owner in that case too.
+        let aligned = last.len() == dynamic.len()
+            && raw.iter().zip(seen).all(|(a, b)| a.min[3] == b.min[3]);
         let mut old = seen.iter().zip(last).filter(|(_, b)| b.min[3] != 0.).peekable();
         let mut taken = vec![false; self.rows.len()];
         let mut pending = Vec::new();

@@ -231,15 +231,47 @@ fn cover(proxies:&[BoxProxy],covered:&std::collections::BTreeSet<u32>)->Vec<BoxP
 pub fn shadow_matrix(center:Vec3,sun:Vec3,width:f32,res:u32)->Mat4{
     crate::cascades::matrix(center,sun,width,res,118.)
 }
+/// Half-metre strips for finding a lamp in a long list. Hash collisions only
+/// add candidates. Exact matching still decides whether to wake a probe.
+struct LampStrips{last:[usize;256],prior:Vec<usize>}
+impl LampStrips{
+    fn new(n:usize)->Self{Self{last:[usize::MAX;256],prior:Vec::with_capacity(n)}}
+    fn key(x:f32)->u8{(x*2.) as i32 as u8}
+    fn push(&mut self,x:f32){
+        let last=&mut self.last[Self::key(x)as usize];
+        self.prior.push(std::mem::replace(last,self.prior.len()));
+    }
+    fn strip(&self,key:u8)->impl Iterator<Item=usize>+'_{
+        let mut i=self.last[key as usize];
+        std::iter::from_fn(move||{
+            let next=*self.prior.get(i)?;
+            Some(std::mem::replace(&mut i,next))
+        })
+    }
+}
 /// Lamps that only one of two lists has. A list in another order has the same.
 /// Beside each lamp of `now` goes the one of `old` that it is the same as.
 fn apart<'a>(old:&'a [Radiance],now:&'a [Radiance],same:impl Fn(&Radiance,&Radiance)->bool)->(Vec<&'a Radiance>,Vec<Option<usize>>){
     let mut left=vec![true;old.len()];
+    let index=old.len()>=96&&old.iter().all(|l|l.pos_radius[0].is_finite());
+    let mut strips=None;
     // Lamps that came or went shift all those behind them by as much.
     let mut offset=0isize;
     let found=now.iter().enumerate().map(|(i,l)|{
         let near=i.wrapping_add_signed(offset);
-        let k=if old.get(near).is_some_and(|o|same(o,l)){Some(near)}else{old.iter().position(|o|same(o,l))};
+        let k=if old.get(near).is_some_and(|o|same(o,l)){Some(near)}
+        else if index&&l.pos_radius[0].is_finite(){
+            let all=strips.get_or_insert_with(||{
+                let mut all=LampStrips::new(old.len());
+                for o in old{all.push(o.pos_radius[0]);}
+                all
+            });
+            // Both equality and alike require positions within 5 cm. The
+            // first match in the original list wins even across a boundary.
+            let b=LampStrips::key(l.pos_radius[0]);
+            [b.wrapping_sub(1),b,b.wrapping_add(1)].into_iter()
+                .flat_map(|key|all.strip(key)).filter(|&k|same(&old[k],l)).min()
+        }else{old.iter().position(|o|same(o,l))};
         if let Some(k)=k{offset=k as isize-i as isize;left[k]=false;}
         k
     }).collect::<Vec<_>>();
@@ -264,6 +296,18 @@ const LAMP_BOUNCE:[f32;3]=[9.,6.,20.];
 /// The most that a lamp in one place may change for the probes to follow without starting again.
 /// So few rays as a restart takes would show more than such a step.
 const LAMP_FADE:f32=0.25;
+fn bright_positions(hot:&mut Vec<Vec4>,lights:&[Radiance],changed:&[&Radiance]){
+    hot.clear();
+    let mut strips=LampStrips::new(lights.len()+changed.len());
+    for lamp in lights.iter().chain(changed.iter().copied()){
+        let p=Vec4::from_array(lamp.pos_radius);
+        let c=Vec4::from_array(lamp.color_watts);
+        if c.truncate().max_element()*c.w>28.&&!strips.strip(LampStrips::key(p.x)).any(|i|hot[i]==p){
+            strips.push(p.x);
+            hot.push(p);
+        }
+    }
+}
 fn wake_lamps(field:&mut field::Field,lamps:&[&Radiance]){
     let mut done:Vec<(Vec4,u8)>=vec![];
     for (i,lamp) in lamps.iter().enumerate(){
@@ -1108,13 +1152,8 @@ impl Transport{
         if !lamps.is_empty()||changed{
             wake_lamps(&mut self.field,&lamps);
             // Extra rays go near a bright source, and near one that just went out.
-            self.hot.clear();
             self.glow=GLOW;
-            for lamp in lights.iter().chain(lamps){
-                let position=Vec4::from_array(lamp.pos_radius);
-                let color=Vec4::from_array(lamp.color_watts);
-                if color.truncate().max_element()*color.w>28.&&!self.hot.contains(&position){self.hot.push(position)}
-            }
+            bright_positions(&mut self.hot,lights,&lamps);
         }
         // The others keep the light they last woke probes with, so a slow change adds up.
         self.seen_lamps=lights.iter().zip(found).map(|(l,k)|k.map_or(*l,|k|self.seen_lamps[k])).collect();
@@ -1362,6 +1401,33 @@ impl Transport{
     let first=going.step(&[],|k|if k==2{None}else{Some(k-1)});
     let rest=(0..10).flat_map(|_|going.step(&[],same)).collect::<Vec<_>>();
     assert!(first.is_empty()&&rest==[4],"{rest:?}");
+ }
+ #[test]fn lamp_strips_keep_the_first_match_and_bright_position_order(){
+    let source=|x|Radiance{pos_radius:[x,1.,0.,6.],color_watts:[1.,1.,1.,40.],..Default::default()};
+    let mut old:Vec<_>=(0..900).map(|i|source((i as f32-360.)*0.47)).collect();
+    old[3]=source(127.99);
+    old[4]=source(128.01);
+    old[5]=source(-0.);
+    let mut now=old.clone();
+    now.rotate_left(315);
+    now[0]=source(128.);
+    now[1]=source(0.);
+    for l in now.iter_mut().skip(5).step_by(13){l.pos_radius[0]+=0.023}
+    let (changed,found)=apart(&old,&now,alike);
+    let mut offset=0isize;
+    for (i,lamp) in now.iter().enumerate(){
+        let near=i.wrapping_add_signed(offset);
+        let hit=if old.get(near).is_some_and(|l|alike(l,lamp)){Some(near)}else{old.iter().position(|l|alike(l,lamp))};
+        assert_eq!(found[i],hit);
+        if let Some(k)=hit{offset=k as isize-i as isize;}
+    }
+    let (mut hot,mut expected)=(vec![],vec![]);
+    bright_positions(&mut hot,&now,&changed);
+    for lamp in now.iter().chain(changed){
+        let p=Vec4::from_array(lamp.pos_radius);
+        if !expected.contains(&p){expected.push(p);}
+    }
+    assert_eq!(hot,expected);
  }
  #[test]fn a_moved_lamp_wakes_both_places_and_a_new_order_none(){
     let source=|x|Radiance{pos_radius:[x,1.,0.,6.],color_watts:[1.;4],..Default::default()};

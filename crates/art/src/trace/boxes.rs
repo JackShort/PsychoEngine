@@ -170,6 +170,8 @@ pub struct BoxTree {
     boxes: Vec<BoxProxy>,
     marks: Vec<u64>,
     models: Vec<Own>,
+    /// Owner runs used to lay out the current slots.
+    order: Vec<Model>,
     /// Which models get new cuts next.
     turn: usize,
     /// The rows of the last frame while new ones replace them, where they began, and the sum of
@@ -206,8 +208,18 @@ impl BoxTree {
         if known && !moved && self.first == head.len() && self.boxes.len() == boxes.len()
             && let Some(rows) = self.fit(&mut out[head.len()..], boxes, planes)
         {
+            self.order.clear();
+            self.order.extend_from_slice(models);
             return rows;
         }
+        if known && !moved && self.first == 0 && head.is_empty()
+            && (self.boxes.len() != boxes.len() || self.order != models)
+            && self.resize(out, boxes, planes, models)
+        {
+            return std::iter::once(0..out.len()).collect();
+        }
+        self.order.clear();
+        self.order.extend_from_slice(models);
         self.last.clear();
         if known && self.first == 0 {
             // Without a static prefix the output is exactly the previous tree.
@@ -224,6 +236,189 @@ impl BoxTree {
         self.boxes.extend_from_slice(boxes);
         self.seated = false;
         std::iter::once(0..out.len()).filter(|all| !all.is_empty()).collect()
+    }
+    /// Insert or remove a few leaves in an otherwise stable tree. Matching
+    /// owner runs suggests seats only. Every matched input is still compared
+    /// bitwise, even when a key recurs or a run is out of order.
+    fn resize(&mut self, out: &mut Vec<BoxProxy>, boxes: &[BoxProxy], planes: usize, models: &[Model]) -> bool {
+        if boxes.len() < 4096 || self.boxes.len().abs_diff(boxes.len()) > 64 || models.is_empty() || self.order.is_empty() {
+            return false;
+        }
+        if !self.seated {
+            self.seat(out);
+        }
+        if self.surface[0] > self.surface[1] * Self::TIRED {
+            return false;
+        }
+        // live maps each old tree row to a new box index. As we walk
+        // backwards, its high bit also records which rooms need refitting.
+        const CHANGED: u32 = 1 << 31;
+        let mut displaced = 0;
+        let words = bytemuck::cast_slice::<BoxProxy, [u32; 12]>;
+        let (prev, now_words) = (words(&self.boxes), words(boxes));
+        let mut live = vec![Self::NONE; out.len()];
+        let mut add = vec![];
+        let (mut a, mut b) = (0, 0);
+        let (mut i, mut j, mut changes) = (0, 0, 0);
+        while a < self.order.len() || b < models.len() {
+            let before = self.order.get(a);
+            let now = models.get(b);
+            let old = before.filter(|m| now.is_none_or(|n| m.key <= n.key)).map_or(0, |m| m.boxes as usize);
+            let new = now.filter(|n| before.is_none_or(|m| n.key <= m.key)).map_or(0, |m| m.boxes as usize);
+            changes += old.abs_diff(new);
+            if old == 0 && new == 0 || changes > 64 || i + old > prev.len() || j + new > now_words.len() {
+                return false;
+            }
+            for k in 0..old.min(new) {
+                let at = self.rows[i + k] as usize;
+                if (out[at].albedo[3] < 0.) != (boxes[j + k].max[3] < 0.) {
+                    return false;
+                }
+                let changed = prev[i + k].iter().zip(now_words[j + k]).fold(0, |t, (&a, b)| t | (a ^ b)) != 0;
+                if changed && (prev[i + k][..3] != now_words[j + k][..3] || prev[i + k][4..7] != now_words[j + k][4..7]) {
+                    displaced += 1;
+                    if displaced > boxes.len() / 4 {
+                        return false;
+                    }
+                }
+                live[at] = (j + k) as u32 | if changed { CHANGED } else { 0 };
+            }
+            for k in old..new {
+                let mut at = 0;
+                // Descend toward the child whose surface grows least.
+                // Keep covered and open boxes on their respective sides.
+                let target = room(&boxes[j + k]);
+                let covered = boxes[j + k].max[3] < 0.;
+                let mut depth = 0;
+                let extra = |v: &BoxProxy| {
+                    let mut r = room(v);
+                    let was = r.cost(1);
+                    r.add(target.lo, target.hi);
+                    r.cost(1) - was
+                };
+                while out[at].max[3] == 0. {
+                    let left = at + 1;
+                    let right = out[left].min[3] as usize;
+                    depth += 1;
+                    if depth >= DEPTH {
+                        return false;
+                    }
+                    let choose_left = if (out[left].albedo[3] < 0.) != (out[right].albedo[3] < 0.) {
+                        (out[left].albedo[3] < 0.) == covered
+                    } else {
+                        extra(&out[left]) <= extra(&out[right])
+                    };
+                    at = if choose_left { left } else { right };
+                }
+                if (out[at].albedo[3] < 0.) != covered {
+                    return false;
+                }
+                add.push((at, j + k));
+            }
+            i += old;
+            j += new;
+            a += usize::from(old > 0);
+            b += usize::from(new > 0);
+        }
+        if i != self.boxes.len() || j != boxes.len() {
+            return false;
+        }
+        // Reject piles of insertions in one place rather than growing a
+        // long chain of internal rows that wastes the ray visit budget.
+        add.sort_unstable();
+        if add.chunk_by(|a, b| a.0 == b.0).any(|run| run.len() > 4) {
+            return false;
+        }
+        // Backwards preorder visits both children first. NONE means the
+        // entire branch went away. A single surviving child replaces its
+        // parent. A clean pair keeps its exact bounds and subtree sum.
+        let count = 2 * boxes.len() - 1;
+        self.last.resize(count, BoxProxy::default());
+        self.rows.resize(boxes.len(), Self::NONE);
+        self.marks.resize(boxes.len(), 0);
+        self.above.resize(count, Self::NONE);
+        self.new_sums.resize(count, 1);
+        let mut at = count;
+        for (old, node) in out.iter().enumerate().rev() {
+            if node.max[3] == 0. {
+                let (left, right) = (live[old + 1], live[out[old + 1].min[3] as usize]);
+                if left == Self::NONE || right == Self::NONE {
+                    live[old] = if left == right { Self::NONE } else { CHANGED };
+                    self.surface[0] -= room(node).cost(1) as f64;
+                } else {
+                    at -= 1;
+                    live[old] = (left | right) & CHANGED;
+                    if live[old] == 0 {
+                        let jump = at + (node.min[3] as usize - old);
+                        let second = at + (out[old + 1].min[3] as usize - old);
+                        self.last[at] = *node;
+                        self.last[at].min[3] = jump as f32;
+                        self.above[at + 1] = at as u32;
+                        self.above[second] = at as u32;
+                        self.new_sums[at] = self.sums[old];
+                    } else {
+                        self.surface[0] -= room(node).cost(1) as f64;
+                        self.put_parent(at);
+                    }
+                }
+            } else {
+                if live[old] != Self::NONE {
+                    at -= 1;
+                    let i = (live[old] & !CHANGED) as usize;
+                    if live[old] & CHANGED != 0 {
+                        self.put_leaf(at, i, boxes, planes);
+                    } else {
+                        self.last[at] = *node;
+                        self.last[at].min[3] = (at + 1) as f32;
+                        self.new_sums[at] = self.sums[old];
+                        self.marks[i] = self.sums[old];
+                        self.rows[i] = at as u32;
+                    }
+                }
+                // New siblings were sorted by old leaf and input index.
+                while add.last().is_some_and(|k| k.0 == old) {
+                    let index = add.pop().unwrap().1;
+                    at -= 1;
+                    self.put_leaf(at, index, boxes, planes);
+                    if live[old] != Self::NONE {
+                        at -= 1;
+                        self.put_parent(at);
+                    }
+                    live[old] = CHANGED;
+                }
+            }
+        }
+        debug_assert_eq!(at, 0);
+        self.above[0] = Self::NONE;
+        std::mem::swap(out, &mut self.last);
+        std::mem::swap(&mut self.sums, &mut self.new_sums);
+        self.order.clear();
+        self.order.extend_from_slice(models);
+        self.boxes.clear();
+        self.boxes.extend_from_slice(boxes);
+        true
+    }
+    /// Emit a new or moved leaf and keep both its row and its mark.
+    fn put_leaf(&mut self, at: usize, i: usize, boxes: &[BoxProxy], planes: usize) {
+        let mut row = leaf(&boxes[i], planes);
+        self.new_sums[at] = mark(&row);
+        self.marks[i] = self.new_sums[at];
+        self.rows[i] = at as u32;
+        row.min[3] = (at + 1) as f32;
+        self.last[at] = row;
+    }
+    /// Both children are already in the new row buffer.
+    fn put_parent(&mut self, at: usize) {
+        let (surface, second) = fit_row(&mut self.last, at, 0);
+        self.above[at + 1] = at as u32;
+        self.above[second] = at as u32;
+        self.surface[0] += surface as f64;
+        self.last[at].min[3] = self.last[second].min[3];
+        self.last[at].albedo[1..3].fill(0.);
+        self.last[at].albedo[3] = if self.last[at + 1].albedo[3] < 0. && self.last[second].albedo[3] < 0. { -1. } else { 0. };
+        self.last[at].max[3] = 0.;
+        // A later full recut must not copy a refitted branch.
+        self.new_sums[at] = 1;
     }
     /// Let the next `follow` build everything, so that nothing before it matters.
     pub fn forget(&mut self) {
@@ -776,6 +971,48 @@ mod tests {
         }
         tree.seat(&rows);
         assert_eq!(tree.rows, expected);
+    }
+
+    #[test]
+    fn a_sparse_edit_keeps_the_tree_dense_and_ready_for_the_next_refit() {
+        let mut rng = Dice::new(61);
+        let mut boxes = cloud(&mut rng, 4200);
+        let mut models: Vec<_> = (0..boxes.len()).map(|k| Model { key: 2 * k as u32, boxes: 1 }).collect();
+        for (i, b) in boxes.iter_mut().enumerate() {
+            if i % 5 == 0 { b.max[3] = -1. - b.max[3]; }
+            if i % 7 == 0 { *b = b.ground(); }
+        }
+        let (mut tree, mut nodes) = (BoxTree::default(), vec![]);
+        tree.follow(&mut nodes, &[], false, &boxes, 0, &models);
+        for step in 0..16 {
+            let first = 8 + 17 * step;
+            let removed = if step % 2 == 0 { 4 } else { 1 };
+            boxes.drain(first..first + removed);
+            models.drain(first..first + removed);
+            for i in 0..2 {
+                let k = 900 + 37 * step + i * 9;
+                boxes.insert(k, boxes[k]);
+                models.insert(k, Model { key: models[k].key - 1, boxes: 1 });
+            }
+            let writes = tree.follow(&mut nodes, &[], false, &boxes, 0, &models);
+            assert_eq!(writes, [0..nodes.len()]);
+            assert!(tree.seated, "a sparse edit should keep the existing seats");
+            assert_eq!(nodes.len(), 2 * boxes.len() - 1);
+            sound(&nodes, 0, &boxes);
+            for (at, v) in nodes.iter().enumerate().filter(|(_, v)| v.max[3] == 0.) {
+                assert_eq!(tree.above[at + 1], at as u32);
+                assert_eq!(tree.above[nodes[at + 1].min[3] as usize], at as u32);
+                assert!(v.min[3] as usize > at + 2);
+            }
+            for (i, row) in tree.rows.iter().enumerate() {
+                assert_eq!(tree.sums[*row as usize], mark(&leaf(&boxes[i], 0)));
+            }
+            for b in boxes.iter_mut().skip(step).step_by(79) {
+                b.min[0] -= 0.01;
+            }
+            tree.follow(&mut nodes, &[], false, &boxes, 0, &models);
+            sound(&nodes, 0, &boxes);
+        }
     }
 
     #[test]
