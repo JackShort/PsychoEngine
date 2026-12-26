@@ -177,3 +177,25 @@ test "a work folder goes only when nothing in it has changed for a day" {
         let _ = try std.sys.Fs.remove_tree(root)
     }
 }
+
+test "the log of a failed job goes after a week, and nothing else with it" {
+    provide { std.sys.SystemFs } {
+        let root = "${JOB_END_DIR}/old-logs"
+        let _ = try std.sys.Fs.remove_tree(root)
+        assert sweep_old_job_logs(root, 4102444800u64) == 0u64
+        let id = "job_00112233445566778899aabbccddeeff"
+        let failed: JobEnd = .Failed { fault: EngineFault.new("a", "b"), recovery: "" }
+        assert keep_job_log(root, id, failed, log_of("it broke\n")) is .Ok(_)
+        let path = "${root}/${job_log_path(id)}"
+        let notes = "${root}/.engine/work/job_notes.log"
+        assert (try std.sys.Fs.write(notes, std.bytes.of_str("mine"))).is_ok()
+        let made = changed_at(path)
+        assert made > 0u64
+        assert sweep_old_job_logs(root, made + JOB_LOG_KEPT_SECONDS - 60u64) == 0u64
+        assert (std.sys.Fs.exists(path) catch { _ => false })
+        assert sweep_old_job_logs(root, made + JOB_LOG_KEPT_SECONDS + 60u64) == 1u64
+        assert !(std.sys.Fs.exists(path) catch { _ => true })
+        assert (std.sys.Fs.exists(notes) catch { _ => false })
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
