@@ -1,0 +1,106 @@
+/// Tests of the tree over the bodies of a tick, of the labels of a search, and of what `travel` keeps.
+namespace pe_walk
+
+/// A number in 0..1 that depends only on `n`
+fn some_f32(n: u32) -> f32 {
+    let x = n.wrapping_mul(0x9e37_79b1u32)
+    x = (x ^ (x >> 15u32)).wrapping_mul(0x85eb_ca77u32)
+    ((x ^ (x >> 13u32)) % 65536u32).to_f32() / 65536.0f32
+}
+
+fn scattered(bodies: u32) -> NavPhysics {
+    let p = NavPhysics.new()
+    for i in 0u32..bodies {
+        let r = |k: u32| -> f32 { some_f32(i * 16u32 + k) }
+        let at: [f32; 3] = [r(1u32) * 400.0f32 - 200.0f32, r(2u32) * 6.0f32, r(3u32) * 400.0f32 - 200.0f32]
+        // One in sixteen is as large as a street
+        let wide = if i % 16u32 == 0u32 { 90.0f32 } else { 4.0f32 }
+        add_box(mut p, "body-${1000u32 + i}", .Static, at, [r(4u32) * wide + 0.1f32, r(5u32) * 3.0f32 + 0.1f32, r(6u32) * wide + 0.1f32])
+    }
+    p
+}
+
+test "a query meets the bodies that a look at all of them finds, each once" {
+    let p = scattered(300u32)
+    let t = p.tree_of_all()
+    assert t.wide.len() > 0u64 && t.items.len() > 300u64
+    let met = 0u64
+    for q in 0u32..400u32 {
+        let r = |k: u32| -> f32 { some_f32(q * 8u32 + k + 90000u32) }
+        let from: [f32; 3] = [r(1u32) * 440.0f32 - 220.0f32, r(2u32) * 6.0f32, r(3u32) * 440.0f32 - 220.0f32]
+        // From a step to a line over more squares than the table is asked for
+        let far = if q % 4u32 == 0u32 { 900.0f32 } else { 12.0f32 }
+        let of = near_capsule(from, 0.4f32, 0.6f32, [(r(4u32) - 0.5f32) * far, 0.0f32, (r(5u32) - 0.5f32) * far])
+        let found: Vec<u32> = []
+        let walk = t.around(of)
+        while true {
+            let i = t.next(mut walk)
+            if i == NEAR_NONE { break }
+            found.push(i)
+        }
+        found.sort_by(|a, b| a.cmp(b))
+        let all: Vec<u32> = []
+        for i in 0u64..t.bodies.len() { if t.boxes[i].meets(of) { all.push(i.to_u32()) } }
+        assert found == all
+        met += all.len()
+    }
+    assert met > 1000u64
+}
+
+test "a capsule that touches two bodies names the first of the list" {
+    let p = NavPhysics.new()
+    // The second stands in more squares than the first, and in the wide list there is a third
+    add_box(mut p, "a", .Static, [0.6f32, 1.0f32, 0.0f32], [0.5f32, 1.0f32, 0.5f32])
+    add_box(mut p, "b", .Static, [-8.6f32, 1.0f32, 0.0f32], [8.5f32, 1.0f32, 8.5f32])
+    add_box(mut p, "c", .Static, [0.0f32, -1.0f32, 0.0f32], [200.0f32, 1.1f32, 200.0f32])
+    let t = p.tree_of_all()
+    let idx = t.part(BODY_LIVE)
+    let filter = Profile.default().filter(.None)
+    assert idx.overlap_capsule([0.0f32, 0.9f32, 0.0f32], 0.3f32, 0.6f32, filter) is .Some(h) && h.id == "a"
+    filter.ignore = .Some("a")
+    assert idx.overlap_capsule([0.0f32, 0.9f32, 0.0f32], 0.3f32, 0.6f32, filter) is .Some(h) && h.id == "b"
+    assert t.part(BODY_BAKED).overlap_capsule([0.0f32, 0.9f32, 0.0f32], 0.3f32, 0.6f32, filter) is .None
+}
+
+test "the labels of a search are found by their cell while the table grows" {
+    let labels = SearchLabels.new()
+    let label = |cell: u32, cost: u32| -> SearchLabel { SearchLabel { cell, cost, parent: cell, link: .None, closed: false } }
+    for i in 0u32..3000u32 { labels.insert(label(i * 7919u32 % 100003u32, i)) }
+    labels.insert(label(7919u32, 9u32))
+    assert labels.items.len() == 3000u64
+    for i in 0u32..3000u32 {
+        let cost = if i == 1u32 { 9u32 } else { i }
+        assert labels.get(i * 7919u32 % 100003u32) is .Some(l) && l.cost == cost
+    }
+    assert labels.get(50000u32) is .None && labels.mark_closed(50000u32) is .None
+    assert labels.mark_closed(7919u32) == .Some(9u32)
+    assert labels.get(7919u32) is .Some(l) && l.closed
+}
+
+test "an agent that cannot walk ends the tick, and the others keep their way" {
+    let t = NavTerrain.flat_dry()
+    let p = NavPhysics.new()
+    for id in ["a", "b", "c"] {
+        let z = if id == "a" { -2.25f32 } else if id == "b" { 0.25f32 } else { 2.25f32 }
+        let _ = try p.insert(id, NavBody.default_kinematic_capsule(0.3f32, 0.6f32), [-3.25f32, 0.9f32, z], UNIT_QUAT)
+    }
+    let mesh = NavMesh.bake(WalkConfig.new([-6.0f32, -4.0f32, 6.0f32, 4.0f32], 0.5f32), t, -2.0f32, p) catch { NavError { .. } => { assert false; return } }
+    let water = NavWaterSource.from_terrain(t, -2.0f32)
+    let agents = NavAgents.new()
+    let goals = pe_codec.SortedMap.new<Goal>()
+    for id in ["a", "b", "c"] { let _ = goals.insert(id.clone(), Goal.to_point([3.25f32, 0.0f32, 0.25f32])) }
+    let moves = agents.travel(mesh, t, p, 3u32, goals, LevelFrame.empty(), water) catch { NavError { .. } => { assert false; return } }
+    assert moves.len() == 3u64 && moves.get_view("b") is .Some(m) && m.displacement[0u64] > 0.0f32
+    // Tick 4 begins with `b`, whose profile is unknown now, and ends there
+    let wrong = Goal.to_point([3.25f32, 0.0f32, 0.25f32])
+    wrong.profile = "nobody"
+    let _ = goals.insert("b", move wrong)
+    assert (try agents.travel(mesh, t, p, 4u32, goals, LevelFrame.empty(), water)).is_err()
+    assert agents.followers.len() == 3u64
+    for id in ["a", "c"] { assert agents.followers.get_view(id) is .Some(ag) && ag.route is .Some(_) && ag.track.status == "moving" }
+    // Without it the others go on with the routes that they have
+    let _ = goals.remove("b")
+    let next = agents.travel(mesh, t, p, 5u32, goals, LevelFrame.empty(), water) catch { NavError { .. } => { assert false; return } }
+    assert next.len() == 2u64 && agents.followers.len() == 2u64
+    assert agents.followers.get_view("a") is .Some(ag) && ag.track.plans == 1u32
+}

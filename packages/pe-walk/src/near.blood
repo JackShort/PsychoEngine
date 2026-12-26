@@ -1,0 +1,211 @@
+/// The bodies of one tick, lent by the physics, with a table that finds those near a place: a box of any
+/// query looks only at the squares it touches, and nobody copies a body.
+namespace pe_walk
+
+/// Width of a square in metres
+const NEAR_CELL: f32 = 8.0f32
+/// A body over more squares than this stands in no square and is looked at by every query
+const NEAR_WIDE: i64 = 64i64
+/// A query over more squares than this looks at all bodies
+const NEAR_ALL: i64 = 256i64
+/// Room for what rounding does to the edge of a box
+const NEAR_ROOM: f32 = 0.01f32
+const NEAR_NONE: u32 = 0xffff_ffffu32
+
+/// What a body is to those who ask: part of the baked mesh, or in the way of the walkers now
+pub const BODY_BAKED: u8 = 1u8
+pub const BODY_LIVE: u8 = 2u8
+/// A baked body that is no heap of triangles
+pub const BODY_SIMPLE: u8 = 4u8
+
+@derive(Copy)
+pub struct NearBox { lo: [f32; 3], hi: [f32; 3] }
+
+@derive(Copy)
+struct NearSpan { x0: i32, x1: i32, z0: i32, z1: i32 }
+
+/// A body in one square of the table
+@derive(Copy)
+struct NearItem { body: u32, x: i32, z: i32 }
+
+pub struct BodyTree {
+    pub bodies: Vec<view NavBodyEntry>
+    pub sorts: Vec<u8>
+    /// The mark of the pose of each live body
+    pub marks: Vec<BlockerMark>
+    pub terrain_layer: u32
+    boxes: Vec<NearBox>
+    spans: Vec<NearSpan>
+    wide: Vec<u32>
+    /// Where the items of a slot begin; one more entry than slots, and the count of slots is a power of two
+    starts: Vec<u32>
+    items: Vec<NearItem>
+}
+
+/// A walk over the bodies near a box
+@derive(Copy)
+struct NearWalk { of: NearBox, span: NearSpan, all: bool, x: i32, z: i32, at: u32, end: u32, wide: u32 }
+
+@deterministic
+fn near_square(v: f32) -> i32 {
+    let s = std.f32.floor(v / NEAR_CELL)
+    if s > -1000000.0f32 && s < 1000000.0f32 { return s.to_i32() }
+    if s > 0.0f32 { 1000000i32 } else { -1000000i32 }
+}
+
+@deterministic
+fn NearBox.span(b: NearBox) -> NearSpan {
+    NearSpan { x0: near_square(b.lo[0u64]), x1: near_square(b.hi[0u64]), z0: near_square(b.lo[2u64]), z1: near_square(b.hi[2u64]) }
+}
+
+@deterministic
+fn NearSpan.squares(s: NearSpan) -> i64 { (s.x1 - s.x0 + 1i32).to_i64() * (s.z1 - s.z0 + 1i32).to_i64() }
+
+@deterministic
+fn near_slot(x: i32, z: i32, slots: u64) -> u64 {
+    // `near_square` keeps both above -2 million
+    let h = (x + 2000000i32).to_u32().wrapping_mul(0x9e37_79b1u32) ^ (z + 2000000i32).to_u32().wrapping_mul(0x85eb_ca77u32)
+    ((h ^ (h >> 15u32)).to_u64()) & (slots - 1u64)
+}
+
+@deterministic
+pub fn BodyTree.new(room: u64, terrain_layer: u32) -> BodyTree {
+    BodyTree {
+        bodies: Vec.with_capacity<view NavBodyEntry>(room), sorts: Vec.with_capacity<u8>(room)
+        marks: Vec.with_capacity<BlockerMark>(room), terrain_layer
+        boxes: Vec.with_capacity<NearBox>(room), spans: Vec.with_capacity<NearSpan>(room), wide: Vec.new<u32>()
+        starts: Vec.new<u32>(), items: Vec.new<NearItem>()
+    }
+}
+
+@deterministic
+pub fn BodyTree.put(mut t: BodyTree, e: view NavBodyEntry, sort: u8) { t.put_marked(e, sort, BlockerMark.zero()) }
+
+@deterministic
+fn BodyTree.put_marked(mut t: BodyTree, e: view NavBodyEntry, sort: u8, mark: BlockerMark) {
+    t.bodies.push(move e)
+    t.sorts.push(sort)
+    t.marks.push(mark)
+}
+
+/// Whether body `i` is in the way of a walker with this layer and mask
+@deterministic
+fn BodyTree.in_way(t: BodyTree, i: u64, layer: u32, mask: u32) -> bool {
+    let b = t.bodies[i].body
+    (t.sorts[i] & BODY_LIVE) != 0u8 && (b.mask & layer) != 0u32 && (b.layer & mask) != 0u32
+}
+
+@deterministic
+pub fn BodyTree.part(t: BodyTree, parts: u8) -> NavQueryIndex { NavQueryIndex { tree: t, parts } }
+
+/// Sorts the bodies into their squares; whoever puts bodies in calls it once after the last
+@deterministic
+pub fn BodyTree.settle(mut t: BodyTree) {
+    let n = t.bodies.len()
+    for i in 0u64..n {
+        let e = t.bodies[i]
+        let (lo, hi) = shape_world_aabb(e.body.shape, e.pose.translation, e.pose.rotation)
+        let b = NearBox { lo, hi }
+        t.boxes.push(b)
+        t.spans.push(b.span())
+    }
+    let slots = 16u64
+    while slots < n * 2u64 { slots *= 2u64 }
+    t.starts = Vec.filled<u32>(slots + 1u64, 0u32)
+    let count = 0u64
+    for i in 0u64..n {
+        let s = t.spans[i]
+        if s.squares() > NEAR_WIDE { t.wide.push(i.to_u32()); continue }
+        for z in s.z0..=s.z1 { for x in s.x0..=s.x1 {
+            t.starts[near_slot(x, z, slots) + 1u64] += 1u32
+            count += 1u64
+        } }
+    }
+    for k in 1u64..=slots { t.starts[k] += t.starts[k - 1u64] }
+    let next = t.starts.clone()
+    t.items = Vec.filled<NearItem>(count, NearItem { body: 0u32, x: 0i32, z: 0i32 })
+    for i in 0u64..n {
+        let s = t.spans[i]
+        if s.squares() > NEAR_WIDE { continue }
+        for z in s.z0..=s.z1 { for x in s.x0..=s.x1 {
+            let slot = near_slot(x, z, slots)
+            t.items[next[slot].to_u64()] = NearItem { body: i.to_u32(), x, z }
+            next[slot] += 1u32
+        } }
+    }
+}
+
+/// The box of a capsule that goes from `from` along `way`
+@deterministic
+fn near_capsule(from: [f32; 3], radius: f32, half_height: f32, way: [f32; 3]) -> NearBox {
+    let tall = radius + half_height
+    near_box(from, way, [radius, tall, radius])
+}
+
+@deterministic
+fn near_box(from: [f32; 3], way: [f32; 3], half: [f32; 3]) -> NearBox {
+    let b = NearBox { lo: from, hi: from }
+    for k in 0u64..3u64 {
+        let to = from[k] + way[k]
+        b.lo[k] = pe_math.f32_min(from[k], to) - half[k] - NEAR_ROOM
+        b.hi[k] = pe_math.f32_max(from[k], to) + half[k] + NEAR_ROOM
+    }
+    b
+}
+
+@deterministic
+fn BodyTree.around(t: BodyTree, of: NearBox) -> NearWalk {
+    let span = of.span()
+    let w = NearWalk { of, span, all: span.squares() > NEAR_ALL, x: span.x0, z: span.z0, at: 0u32, end: 0u32, wide: 0u32 }
+    if !w.all && t.items.len() > 0u64 {
+        let slot = near_slot(w.x, w.z, t.starts.len() - 1u64)
+        w.at = t.starts[slot]
+        w.end = t.starts[slot + 1u64]
+    }
+    w
+}
+
+@deterministic
+fn NearBox.meets(a: NearBox, b: NearBox) -> bool {
+    !(a.hi[0u64] < b.lo[0u64] || a.lo[0u64] > b.hi[0u64] || a.hi[2u64] < b.lo[2u64]
+        || a.lo[2u64] > b.hi[2u64] || a.hi[1u64] < b.lo[1u64] || a.lo[1u64] > b.hi[1u64])
+}
+
+/// The next body whose box meets that of the walk, each once and in no order; `NEAR_NONE` at the end
+@deterministic
+fn BodyTree.next(t: BodyTree, mut w: NearWalk) -> u32 {
+    if w.all {
+        while w.wide.to_u64() < t.bodies.len() {
+            let i = w.wide
+            w.wide += 1u32
+            if t.boxes[i.to_u64()].meets(w.of) { return i }
+        }
+        return NEAR_NONE
+    }
+    while w.wide.to_u64() < t.wide.len() {
+        let i = t.wide[w.wide.to_u64()]
+        w.wide += 1u32
+        if t.boxes[i.to_u64()].meets(w.of) { return i }
+    }
+    if t.items.len() == 0u64 { return NEAR_NONE }
+    while true {
+        while w.at < w.end {
+            let it = t.items[w.at.to_u64()]
+            w.at += 1u32
+            if it.x != w.x || it.z != w.z { continue }
+            // A body in several of the squares counts in the first that both of them touch
+            let s = t.spans[it.body.to_u64()]
+            if it.x != std.num.max(s.x0, w.span.x0) || it.z != std.num.max(s.z0, w.span.z0) { continue }
+            if t.boxes[it.body.to_u64()].meets(w.of) { return it.body }
+        }
+        if w.x < w.span.x1 { w.x += 1i32 } else {
+            if w.z >= w.span.z1 { return NEAR_NONE }
+            w.z += 1i32
+            w.x = w.span.x0
+        }
+        let slot = near_slot(w.x, w.z, t.starts.len() - 1u64)
+        w.at = t.starts[slot]
+        w.end = t.starts[slot + 1u64]
+    }
+    NEAR_NONE
+}

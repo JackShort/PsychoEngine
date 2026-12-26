@@ -1542,39 +1542,42 @@ pub fn capsule_sweep_shape(
 // Filtered Query Index (`NavQueryIndex`, matching `world::physics::QueryIndex`)
 // ---------------------------------------------------------------------------
 
+/// Some bodies of a tree, by what they are to those who ask (`BODY_BAKED`, `BODY_LIVE`, `BODY_SIMPLE`)
+@derive(Copy)
 pub struct NavQueryIndex {
-    pub bodies: Vec<NavBodyEntry>
-    pub terrain_layer: u32
+    pub tree: view BodyTree
+    pub parts: u8
 }
 
-pub fn NavPhysics.query_index_ids(p: NavPhysics, ids: [str]) -> NavQueryIndex {
-    let out = Vec.with_capacity<NavBodyEntry>(ids.len())
+/// The bodies `ids` names, as the baked part of a tree
+@deterministic
+pub fn NavPhysics.tree_of(p: NavPhysics, ids: [str]) -> BodyTree {
+    let t = BodyTree.new(ids.len(), p.terrain_layer)
     for i in 0u64..ids.len() {
-        if p.entries.get_view(ids[i]) is .Some(e) {
-            if e.pose.enabled {
-                out.push(e.clone_entry())
-            }
-        }
+        let .Some(e) = p.entries.get_view(ids[i]) else { continue }
+        if e.pose.enabled { t.put(e, if e.body.shape.is_soup() { BODY_BAKED } else { BODY_BAKED | BODY_SIMPLE }) }
     }
-    NavQueryIndex { bodies: move out, terrain_layer: p.terrain_layer }
+    t.settle()
+    t
 }
-
-pub fn NavPhysics.query_index_all(p: NavPhysics) -> NavQueryIndex {
-    let out = Vec.with_capacity<NavBodyEntry>(p.entries.len())
-    for i in 0u64..p.entries.len() {
-        if p.entries.val_at_view(i) is .Some(e) {
-            if e.pose.enabled {
-                out.push(e.clone_entry())
-            }
-        }
-    }
-    NavQueryIndex { bodies: move out, terrain_layer: p.terrain_layer }
-}
-
-@inline pub fn NavQueryIndex.most_hits(idx: NavQueryIndex) -> u64 { idx.bodies.len() + 1u64 }
 
 @deterministic
-priv fn filter_accepts_entry(f: NavQueryFilter, e: NavBodyEntry) -> bool {
+fn NavPhysics.tree_of_all(p: NavPhysics) -> BodyTree {
+    let t = BodyTree.new(p.entries.len(), p.terrain_layer)
+    for i in 0u64..p.entries.len() {
+        let .Some(e) = p.entries.val_at_view(i) else { continue }
+        if e.pose.enabled { t.put(e, BODY_LIVE) }
+    }
+    t.settle()
+    t
+}
+
+@inline pub fn NavQueryIndex.most_hits(idx: NavQueryIndex) -> u64 { idx.tree.bodies.len() + 1u64 }
+
+@deterministic
+priv fn NavQueryIndex.takes(idx: NavQueryIndex, f: NavQueryFilter, i: u32) -> bool {
+    if (idx.tree.sorts[i.to_u64()] & idx.parts) == 0u8 { return false }
+    let e = idx.tree.bodies[i.to_u64()]
     if !e.pose.enabled { return false }
     if !f.sensors && e.body.sensor { return false }
     if (e.body.layer & f.mask) == 0u32 || (e.body.mask & f.layer) == 0u32 { return false }
@@ -1594,7 +1597,7 @@ pub fn NavQueryIndex.ray(
     filter: NavQueryFilter,
 ) -> Vec<NavHit> {
     let hits = Vec.new<NavHit>()
-    if filter.terrain && !(terrain.form is .Void) && (idx.terrain_layer & filter.mask) != 0u32 {
+    if filter.terrain && !(terrain.form is .Void) && (idx.tree.terrain_layer & filter.mask) != 0u32 {
         // Vertical downward ray against terrain
         if std.f32.abs(direction[0u64]) < 1.0e-5f32 && std.f32.abs(direction[2u64]) < 1.0e-5f32 && direction[1u64] < -0.5f32 {
             let x = origin[0u64]
@@ -1614,9 +1617,12 @@ pub fn NavQueryIndex.ray(
             }
         }
     }
-    for i in 0u64..idx.bodies.len() {
-        let e = idx.bodies[i]
-        if !filter_accepts_entry(filter, e) { continue }
+    let walk = idx.tree.around(near_box(origin, [direction[0u64] * distance, direction[1u64] * distance, direction[2u64] * distance], [0.0f32; 3]))
+    while true {
+        let i = idx.tree.next(mut walk)
+        if i == NEAR_NONE { break }
+        if !idx.takes(filter, i) { continue }
+        let e = idx.tree.bodies[i.to_u64()]
         if ray_vs_shape(e.body.shape, e.pose.translation, e.pose.rotation, origin, direction, distance) is .Some((d, n)) {
             let pt = [
                 origin[0u64] + direction[0u64] * d,
@@ -1661,9 +1667,16 @@ pub fn NavQueryIndex.vertical_faces(
 ) {
     let orig: [f32; 3] = [x, 100000.0f32, z]
     let dir: [f32; 3] = [0.0f32, -1.0f32, 0.0f32]
-    for i in 0u64..idx.bodies.len() {
-        let e = idx.bodies[i]
-        if !filter_accepts_entry(filter, e) || !e.body.shape.is_soup() { continue }
+    let list = Vec.new<u32>()
+    let walk = idx.tree.around(near_box(orig, [0.0f32, -200000.0f32, 0.0f32], [0.0f32; 3]))
+    while true {
+        let i = idx.tree.next(mut walk)
+        if i == NEAR_NONE { break }
+        if idx.takes(filter, i) && idx.tree.bodies[i.to_u64()].body.shape.is_soup() { list.push(i) }
+    }
+    list.sort_by(|a, b| a.cmp(b))
+    for i in list {
+        let e = idx.tree.bodies[i.to_u64()]
         collect_vertical_faces_shape(e.body.shape, e.pose.translation, e.pose.rotation, e.id, orig, dir, mut out)
     }
 }
@@ -1717,14 +1730,21 @@ pub fn NavQueryIndex.overlap_capsule(
     half_height: f32,
     filter: NavQueryFilter,
 ) -> Option<NavHit> {
-    for i in 0u64..idx.bodies.len() {
-        let e = idx.bodies[i]
-        if !filter_accepts_entry(filter, e) { continue }
+    // Of all that touch, the first of the list
+    let first = NEAR_NONE
+    let best: Option<NavHit> = .None
+    let walk = idx.tree.around(near_capsule(center, radius, half_height, [0.0f32; 3]))
+    while true {
+        let i = idx.tree.next(mut walk)
+        if i == NEAR_NONE { break }
+        if i > first || !idx.takes(filter, i) { continue }
+        let e = idx.tree.bodies[i.to_u64()]
         if capsule_overlap_shape(center, radius, half_height, e.body.shape, e.pose.translation, e.pose.rotation) is .Some((pen, n, pt)) {
-            return .Some(NavHit { id: e.id.clone(), point: pt, normal: n, distance: 0.0f32, penetration: pen })
+            first = i
+            best = .Some(NavHit { id: e.id.clone(), point: pt, normal: n, distance: 0.0f32, penetration: pen })
         }
     }
-    .None
+    best
 }
 
 @deterministic
@@ -1737,9 +1757,12 @@ pub fn NavQueryIndex.sweep_capsule(
     filter: NavQueryFilter,
 ) -> Option<NavHit> {
     let best: Option<NavHit> = .None
-    for i in 0u64..idx.bodies.len() {
-        let e = idx.bodies[i]
-        if !filter_accepts_entry(filter, e) { continue }
+    let walk = idx.tree.around(near_capsule(center, radius, half_height, disp))
+    while true {
+        let i = idx.tree.next(mut walk)
+        if i == NEAR_NONE { break }
+        if !idx.takes(filter, i) { continue }
+        let e = idx.tree.bodies[i.to_u64()]
         if capsule_sweep_shape(center, radius, half_height, disp, e.body.shape, e.pose.translation, e.pose.rotation) is .Some((d, n, pt)) {
             let take = match best {
                 .None => true
@@ -1766,9 +1789,12 @@ pub fn NavQueryIndex.touches_capsule(
     if dv.length_squared() <= 1.0e-12f32 {
         return idx.overlap_capsule(center, radius, half_height, filter) is .Some(_)
     }
-    for i in 0u64..idx.bodies.len() {
-        let e = idx.bodies[i]
-        if !filter_accepts_entry(filter, e) { continue }
+    let walk = idx.tree.around(near_capsule(center, radius, half_height, disp))
+    while true {
+        let i = idx.tree.next(mut walk)
+        if i == NEAR_NONE { break }
+        if !idx.takes(filter, i) { continue }
+        let e = idx.tree.bodies[i.to_u64()]
         if capsule_sweep_shape(center, radius, half_height, disp, e.body.shape, e.pose.translation, e.pose.rotation) is .Some(_) {
             return true
         }
@@ -1869,7 +1895,7 @@ pub fn NavQueryIndex.move_and_slide(
     let foot_y = cur[1u64] - foot_off
 
     // Check terrain floor
-    if use_terrain && !(terrain.form is .Void) && (idx.terrain_layer & mask) != 0u32 && !terrain.hole(cur[0u64], cur[2u64]) {
+    if use_terrain && !(terrain.form is .Void) && (idx.tree.terrain_layer & mask) != 0u32 && !terrain.hole(cur[0u64], cur[2u64]) {
         let ty = terrain.height(cur[0u64], cur[2u64])
         let tn = terrain.normal(cur[0u64], cur[2u64])
         if foot_y <= ty + 0.005f32 {
@@ -2014,7 +2040,9 @@ pub fn NavPhysics.step_at(mut p: NavPhysics, terrain: NavTerrain, _water_y: f32,
         }
     }
     // 2. Execute pending MoveAndSlide intents against updated world
-    let idx = p.query_index_all()
+    let tree = p.tree_of_all()
+    let idx = tree.part(BODY_LIVE)
+    let walked = Vec.new<NavBodyEntry>()
     for i in 0u64..keys.len() {
         let id = keys[i]
         let .Some(old) = p.entries.get_view(id) else { continue }
@@ -2059,8 +2087,9 @@ pub fn NavPhysics.step_at(mut p: NavPhysics, terrain: NavTerrain, _water_y: f32,
             res.displacement[2u64] * SIM_HZ,
         ]
         e.pose.movement = .Some(move res)
-        let _ = p.entries.insert(id.clone(), move e)
+        walked.push(move e)
     }
+    for e in move walked { let _ = p.entries.insert(e.id.clone(), move e) }
 }
 
 // ============================================================================

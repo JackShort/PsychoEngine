@@ -99,42 +99,36 @@ pub fn BlockerMark.minus(a: BlockerMark, b: BlockerMark) -> BlockerMark {
     }
 }
 
+/// What stands in the way of everybody who walks with one profile, for one tick
 pub struct LiveShared {
-    pub index: NavQueryIndex
-    pub whole: NavQueryIndex
+    pub tree: view BodyTree
+    /// How many bodies of the tree are in the way, and the columns near them
+    pub count: u64
     pub near_bits: Vec<u64>
-    pub moved: Vec<str>
-    pub marks: Vec<BlockerMark>
     pub sum: BlockerMark
     pub head: [u8; 32]
-}
-
-pub fn LiveShared.clone_shared(s: LiveShared) -> LiveShared {
-    let nb = Vec.with_capacity<u64>(s.near_bits.len())
-    for i in 0u64..s.near_bits.len() { nb.push(s.near_bits[i]) }
-    let mv = Vec.with_capacity<str>(s.moved.len())
-    for i in 0u64..s.moved.len() { mv.push(s.moved[i].clone()) }
-    let mk = Vec.with_capacity<BlockerMark>(s.marks.len())
-    for i in 0u64..s.marks.len() { mk.push(s.marks[i]) }
-    LiveShared {
-        index: NavQueryIndex { bodies: clone_entries_vec(s.index.bodies.view_of()), terrain_layer: s.index.terrain_layer }
-        whole: NavQueryIndex { bodies: clone_entries_vec(s.whole.bodies.view_of()), terrain_layer: s.whole.terrain_layer }
-        near_bits: move nb
-        moved: move mv
-        marks: move mk
-        sum: s.sum
-        head: s.head
-    }
+    layer: u32
+    mask: u32
 }
 
 @deterministic
 pub fn validate_static_bodies(mesh: NavMesh, physics: NavPhysics) fails { NavError } {
+    // Both lists are in the order of their names
+    let at = 0u64
     for i in 0u64..mesh.fixed.len() {
         if mesh.fixed.key_at(i) is .Some(id) && mesh.fixed.val_at_view(i) is .Some(pose_pair) {
-            let .Some(e) = physics.body_view(id) else {
-                fail nav_err("static navigation input ${id} changed. Declare it in navigation.blockers or use a kinematic body")
+            let same = false
+            while physics.entries.val_at_view(at) is .Some(e) {
+                match pe_codec.cmp_str_bytes(e.id, id) {
+                    .Less => { at += 1u64 }
+                    .Greater => break
+                    .Equal => {
+                        same = e.pose.enabled && e.pose.translation == pose_pair.0 && e.pose.rotation == pose_pair.1
+                        break
+                    }
+                }
             }
-            if !e.pose.enabled || e.pose.translation != pose_pair.0 || e.pose.rotation != pose_pair.1 {
+            if !same {
                 fail nav_err("static navigation input ${id} changed. Declare it in navigation.blockers or use a kinematic body")
             }
         }
@@ -160,59 +154,59 @@ priv fn is_live_static_id(cfg: WalkConfig, id: str) -> bool {
     false
 }
 
+/// Every body that a walker on `mesh` can meet: the baked ones, and the live ones that `skip` does not name
+/// by their place in the list of the physics (an empty `skip` names none)
 @deterministic
-pub fn LiveShared.collect(
-    mesh: NavMesh,
-    physics: NavPhysics,
-    profile_name: str,
-    actor: Option<str>,
-    skip: [str],
-) -> LiveShared fails { NavError } {
+pub fn NavPhysics.live_tree(p: NavPhysics, mesh: NavMesh, skip: [bool]) -> BodyTree {
+    let layers = 0u32
+    let masks = 0u32
+    for i in 0u64..mesh.layers.len() {
+        if mesh.layers.val_at_view(i) is .Some(l) {
+            layers = layers | l.profile.layer
+            masks = masks | l.profile.mask
+        }
+    }
+    let n = p.entries.len()
+    let t = BodyTree.new(n, p.terrain_layer)
+    let at = 0u64
+    for i in 0u64..n {
+        let .Some(e) = p.entries.val_at_view(i) else { continue }
+        if !e.pose.enabled { continue }
+        let baked = if mesh.is_tiled {
+            (e.body.kind is .Static) && !is_live_static_id(mesh.config, e.id)
+        } else {
+            // Both lists are in the order of their names
+            while mesh.fixed.key_at(at) is .Some(k) && pe_codec.cmp_str_bytes(k, e.id) is .Less { at += 1u64 }
+            mesh.fixed.key_at(at) is .Some(k) && k == e.id
+        }
+        if baked {
+            t.put(e, BODY_BAKED)
+        } else if !(i < skip.len() && skip[i]) && !e.body.sensor && (e.body.mask & layers) != 0u32 && (e.body.layer & masks) != 0u32 {
+            t.put_marked(e, BODY_LIVE, BlockerMark.from_pose(e.id, e.pose.translation, e.pose.rotation))
+        }
+    }
+    t.settle()
+    t
+}
+
+@deterministic
+pub fn LiveShared.collect(mesh: NavMesh, physics: NavPhysics, tree: BodyTree, profile_name: str) -> LiveShared fails { NavError } {
     let layer = mesh.layer_view(profile_name)?
     let profile = layer.profile
     validate_static_bodies(mesh, physics)?
-    let moved = Vec.new<str>()
-    let marks = Vec.new<BlockerMark>()
-    let sum = BlockerMark.zero()
-    let live_entries = Vec.new<NavBodyEntry>()
-    let whole_entries = Vec.new<NavBodyEntry>()
-    for i in 0u64..physics.entries.len() {
-        let .Some(e) = physics.entries.val_at_view(i) else { continue }
-        if !e.pose.enabled { continue }
-        let baked_static = if mesh.is_tiled {
-            (e.body.kind is .Static) && !is_live_static_id(mesh.config, e.id)
-        } else {
-            mesh.fixed.contains(e.id)
-        }
-        let is_actor = match actor { .Some(a) => a == e.id, .None => false }
-        let is_live = !baked_static
-            && !is_actor
-            && !str_in_slice(skip, e.id)
-            && !e.body.sensor
-            && (e.body.mask & profile.layer) != 0u32
-            && (e.body.layer & profile.mask) != 0u32
-        if is_live {
-            let mk = BlockerMark.from_pose(e.id, e.pose.translation, e.pose.rotation)
-            moved.push(e.id.clone())
-            marks.push(mk)
-            sum = sum.plus(mk)
-            live_entries.push(e.clone_entry())
-            whole_entries.push(e.clone_entry())
-        } else if baked_static {
-            whole_entries.push(e.clone_entry())
-        }
-    }
     // Build spatial column near-bitset for live blockers
     let grid = layer.grid
     let total_cols = grid.count()
     let nwords = (total_cols + 63u64) / 64u64
     let near_bits = Vec.filled<u64>(nwords, 0u64)
     let reach = 2.0f32 * profile.radius + profile.padding + pe_math.Vec2.from_array(grid.spacing).length() + 0.05f32
-    for mi in 0u64..moved.len() {
-        let .Some((lo, hi)) = physics.bounds(moved[mi]) else {
-            for wi in 0u64..nwords { near_bits[wi] = 0xffffffffffffffffu64 }
-            break
-        }
+    let count = 0u64
+    let sum = BlockerMark.zero()
+    for bi in 0u64..tree.bodies.len() {
+        if !tree.in_way(bi, profile.layer, profile.mask) { continue }
+        count += 1u64
+        sum = sum.plus(tree.marks[bi])
+        let NearBox { lo, hi } = tree.boxes[bi]
         let x0 = std.f32.floor((lo[0u64] - reach - grid.bounds[0u64]) / grid.spacing[0u64]).to_i64()
         let x1 = std.f32.floor((hi[0u64] + reach - grid.bounds[0u64]) / grid.spacing[0u64]).to_i64()
         let z0 = std.f32.floor((lo[2u64] - reach - grid.bounds[1u64]) / grid.spacing[1u64]).to_i64()
@@ -237,13 +231,13 @@ pub fn LiveShared.collect(
     let hraw = std.bytes.Bytes.into_vec(move hb)
     let head = pe_codec.digest_bytes(hraw.view_of())
     LiveShared {
-        index: NavQueryIndex { bodies: move live_entries, terrain_layer: physics.terrain_layer }
-        whole: NavQueryIndex { bodies: move whole_entries, terrain_layer: physics.terrain_layer }
+        tree
+        count
         near_bits: move near_bits
-        moved: move moved
-        marks: move marks
         sum
         head
+        layer: profile.layer
+        mask: profile.mask
     }
 }
 
@@ -254,77 +248,71 @@ pub fn LiveShared.is_near(s: LiveShared, column: u64) -> bool {
     ((s.near_bits[w] >> (column % 64u64)) & 1u64) == 1u64
 }
 
+/// Where the body `id` stands in the tree if it is in the way of this profile
 @deterministic
-pub fn LiveShared.revision(s: LiveShared, actor: Option<str>) -> str {
-    let others = s.sum
-    if actor is .Some(aid) {
-        // Binary search `moved` (sorted because `physics.entries` is sorted)
-        let lo: u64 = 0u64
-        let hi: u64 = s.moved.len()
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2u64
-            match pe_codec.cmp_str_bytes(s.moved[mid], aid) {
-                .Less => { lo = mid + 1u64 }
-                .Greater => { hi = mid }
-                .Equal => {
-                    others = s.sum.minus(s.marks[mid])
-                    break
-                }
-            }
+fn LiveShared.place_of(s: LiveShared, id: str) -> Option<u64> {
+    let lo = 0u64
+    let hi = s.tree.bodies.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(s.tree.bodies[mid].id, id) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => return if s.tree.in_way(mid, s.layer, s.mask) { .Some(mid) } else { .None }
         }
     }
+    .None
+}
+
+/// What one walker sees of it: everything but itself
+pub struct LiveView {
+    pub shared: view LiveShared
+    pub actor: Option<str>
+    pub revision: str
+    /// Whether anything is in its way at all
+    pub live: bool
+}
+
+/// `actor` has passed `Profile.check_actor`
+@deterministic
+pub fn LiveShared.seen_by(s: LiveShared, actor: Option<str>) -> LiveView {
+    let others = s.sum
+    let count = s.count
     let b = std.bytes.Bytes.with_capacity(64u64 + 32u64)
-    for i in 0u64..32u64 { b.push_byte(s.head[i]) }
+    b.push_bytes(s.head)
+    if actor is .Some(aid) && s.place_of(aid) is .Some(i) {
+        others = others.minus(s.tree.marks[i])
+        count -= 1u64
+    }
     for i in 0u64..4u64 { b.push_u64_le(others.words[i]) }
     if actor is .Some(aid) { b.push_str(aid) }
     let raw = std.bytes.Bytes.into_vec(move b)
-    pe_codec.digest(raw.view_of())
+    LiveView {
+        shared: s
+        actor: match actor { .Some(a) => .Some(a.clone()), .None => .None }
+        revision: pe_codec.digest(raw.view_of())
+        live: count > 0u64
+    }
 }
 
-pub struct LiveView {
-    pub profile_name: str
-    pub actor: Option<str>
-    pub revision: str
-    pub shared: LiveShared
-    pub ignore: Option<str>
-}
+/// The bodies in the way now, and with the baked ones
+@inline fn LiveView.index(v: LiveView) -> NavQueryIndex { v.shared.tree.part(BODY_LIVE) }
+@inline fn LiveView.whole(v: LiveView) -> NavQueryIndex { v.shared.tree.part(BODY_BAKED | BODY_LIVE) }
 
+/// For a question of one actor or of nobody: what `seen_by` needs, after the checks of the actor
 @deterministic
-pub fn LiveView.new(mesh: NavMesh, physics: NavPhysics, profile_name: str, actor: Option<str>) -> LiveView fails { NavError } {
+pub fn LiveShared.alone(mesh: NavMesh, physics: NavPhysics, tree: BodyTree, profile_name: str, actor: Option<str>) -> LiveShared fails { NavError } {
     let layer = mesh.layer_view(profile_name)?
     if actor is .Some(aid) {
         let _ = layer.profile.check_actor(physics, aid)?
     }
-    let empty_skip = Vec.new<str>()
-    let shared = LiveShared.collect(mesh, physics, profile_name, actor, empty_skip.view_of())?
-    let rev = shared.revision(actor)
-    LiveView {
-        profile_name: profile_name.clone()
-        actor: match actor { .Some(a) => .Some(a.clone()), .None => .None }
-        revision: rev
-        shared: move shared
-        ignore: .None
-    }
-}
-
-@deterministic
-pub fn LiveView.member(shared: LiveShared, mesh: NavMesh, physics: NavPhysics, profile_name: str, actor: str) -> LiveView fails { NavError } {
-    let layer = mesh.layer_view(profile_name)?
-    let _ = layer.profile.check_actor(physics, actor)?
-    let rev = shared.revision(.Some(actor.clone()))
-    LiveView {
-        profile_name: profile_name.clone()
-        actor: .Some(actor.clone())
-        revision: rev
-        shared: shared.clone_shared()
-        ignore: .Some(actor.clone())
-    }
+    LiveShared.collect(mesh, physics, tree, profile_name)?
 }
 
 @deterministic
 pub fn LiveView.blocked(v: LiveView, layer: NavLayer, from: [f32; 3], to: [f32; 3], link: Option<NavLink>) -> Option<Block> {
-    if v.shared.moved.is_empty() { return .None }
-    let .Some(h) = bake_blocked(v.shared.index, layer.profile, from, to, v.ignore) else { return .None }
+    if !v.live { return .None }
+    let .Some(h) = bake_blocked(v.index(), layer.profile, from, to, v.actor) else { return .None }
     let is_door = match link {
         .Some(l) => match l.body {
             .Some(bid) => (l.kind is .Door) && bid == h.id
@@ -340,7 +328,7 @@ pub fn LiveView.blocked(v: LiveView, layer: NavLayer, from: [f32; 3], to: [f32; 
 pub fn LiveView.wedged(v: LiveView, layer: NavLayer, from: [f32; 3], to: [f32; 3]) -> bool {
     let bare = layer.profile
     bare.padding = 0.0f32
-    bake_blocked(v.shared.index, bare, from, to, v.ignore) is .Some(_)
+    bake_blocked(v.index(), bare, from, to, v.actor) is .Some(_)
 }
 
 @deterministic
@@ -365,7 +353,7 @@ pub fn LiveView.straight(v: LiveView, layer: NavLayer, a: [f32; 3], b: [f32; 3])
     if !(layer.pick(b) is .Some(end_c) && end_c == here) { return false }
     let bare = layer.profile
     bare.padding = 0.0f32
-    bake_blocked(v.shared.whole, bare, a, b, v.ignore) is .None
+    bake_blocked(v.whole(), bare, a, b, v.actor) is .None
 }
 
 @deterministic
@@ -417,7 +405,7 @@ pub fn LiveView.beside(v: LiveView, layer: NavLayer, from: [f32; 3], to: [f32; 3
 
 @deterministic
 pub fn LiveView.dock(v: LiveView, layer: NavLayer, terrain: NavTerrain, link: NavLink, at: [f32; 3], tolerance: f32) -> bool {
-    let .Some(hit) = bake_support(v.shared.index, terrain, layer.profile, at, tolerance, v.ignore) else { return false }
+    let .Some(hit) = bake_support(v.index(), terrain, layer.profile, at, tolerance, v.actor) else { return false }
     match link.body {
         .Some(bid) => hit.id == bid
         .None => false
@@ -426,7 +414,7 @@ pub fn LiveView.dock(v: LiveView, layer: NavLayer, terrain: NavTerrain, link: Na
 
 @deterministic
 pub fn LiveView.check_hop(v: LiveView, layer: NavLayer, l: NavLink, a: [f32; 3], b: [f32; 3]) -> Option<Block> fails { NavError } {
-    if v.shared.moved.is_empty() { return .None }
+    if !v.live { return .None }
     let course = HopCourse.new(layer.profile.traversal, l.kind, a, b)?
     let pts = course.path()
     for i in 1u64..pts.len() {
@@ -464,7 +452,7 @@ pub fn LiveView.check_link(
             .Some(e) => e.pose.enabled
             .None => false
         }
-        if !body_enabled || !str_in_slice(v.shared.moved.view_of(), body_id) {
+        if !body_enabled || v.shared.place_of(body_id) is .None {
             return .Some(Block.new("platformDisabled", .Some(body_id.clone()), .Some(l.id.clone())))
         }
         if l.ride is .Some(ride) {
@@ -505,7 +493,7 @@ pub fn LiveView.check_edge(
         }
         return v.check_link(mesh, layer, terrain, physics, lid)?
     }
-    if v.shared.moved.is_empty()
+    if !v.live
         || (layer.profile.medium.is_walk() && !v.shared.is_near(layer.column_of(n)))
     {
         return .None
@@ -524,14 +512,14 @@ priv fn LiveView.check_passage(v: LiveView, layer: NavLayer, terrain: NavTerrain
     let p = layer.profile
     let straight = v.blocked(layer, a.at, b.at, .None)
     if !p.medium.is_walk() || !a.steps_to(b) { return straight }
-    let filter = p.filter(v.ignore)
+    let filter = p.filter(v.actor)
     let block = match straight {
         .Some(bl) => bl
         .None => {
             let level = pe_math.f32_min(a.normal[1u64], b.normal[1u64]) >= 0.99999f32
             let (_low, high, front) = step_tread(p, a.at, b.at)
             let (cr, chh, clift) = p.crown_capsule(if level { 0.0f32 } else { p.step_height })
-            match bake_swept(v.shared.index, cr, chh, clift, filter, [front[0u64], high[1u64], front[2u64]], high) {
+            match bake_swept(v.index(), cr, chh, clift, filter, [front[0u64], high[1u64], front[2u64]], high) {
                 .Some(h) => Block.new("obstacle", .Some(h.id.clone()), .None)
                 .None => return .None
             }
@@ -539,12 +527,12 @@ priv fn LiveView.check_passage(v: LiveView, layer: NavLayer, terrain: NavTerrain
     }
     let (dn_r, dn_hh, dn_lift) = p.crown_capsule(-p.step_height)
     if v.blocked(layer, b.at, b.at, .None) is .Some(_)
-        || bake_swept(v.shared.index, dn_r, dn_hh, dn_lift, filter, a.at, b.at) is .Some(_)
+        || bake_swept(v.index(), dn_r, dn_hh, dn_lift, filter, a.at, b.at) is .Some(_)
         || v.blocked(layer, a.at, a.at, .None) is .Some(_)
     {
         return .Some(block)
     }
-    let free_ok = graph_walk_check(v.shared.whole, terrain, p, v.ignore, [a.at, b.at])
+    let free_ok = graph_walk_check(v.whole(), terrain, p, v.actor, [a.at, b.at])
     if free_ok { .None } else { .Some(block) }
 }
 
@@ -955,60 +943,64 @@ priv fn rank_less(a: OpenRank, b: OpenRank) -> bool {
     a.cell < b.cell
 }
 
-/// Deterministic sorted label table indexed by `cell: u32` (binary search, exact `BTreeMap` order).
+/// The labels of a search in the order in which it reached the cells, found by their cell
 @derive(Eq)
 pub struct SearchLabels {
     pub items: Vec<SearchLabel>
+    /// One more than the place of a label, or 0; their count is a power of two and at least twice the labels
+    slots: Vec<u32>
 }
 
 pub fn SearchLabels.new() -> SearchLabels {
-    SearchLabels { items: Vec.new<SearchLabel>() }
+    SearchLabels { items: Vec.new<SearchLabel>(), slots: Vec.filled<u32>(16u64, 0u32) }
 }
 
 pub fn SearchLabels.clone_labels(ls: SearchLabels) -> SearchLabels {
-    let items = Vec.with_capacity<SearchLabel>(ls.items.len())
-    for i in 0u64..ls.items.len() { items.push(ls.items[i]) }
-    SearchLabels { items: move items }
+    SearchLabels { items: ls.items.clone(), slots: ls.slots.clone() }
+}
+
+/// The slot that names the label of `cell`, or the empty one where it belongs
+@deterministic
+fn label_slot(slots: [u32], items: [SearchLabel], cell: u32) -> u64 {
+    let last = slots.len() - 1u64
+    let h = cell.wrapping_mul(0x9e37_79b1u32)
+    let at = (h ^ (h >> 15u32)).to_u64() & last
+    while slots[at] != 0u32 && items[(slots[at] - 1u32).to_u64()].cell != cell { at = (at + 1u64) & last }
+    at
 }
 
 @deterministic
-priv fn labels_find(items: [SearchLabel], cell: u32) -> (bool, u64) {
-    let lo: u64 = 0u64
-    let hi: u64 = items.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        let c = items[mid].cell
-        if c < cell { lo = mid + 1u64 }
-        else if c > cell { hi = mid }
-        else { return (true, mid) }
-    }
-    (false, lo)
+fn labels_find(ls: SearchLabels, cell: u32) -> (bool, u64) {
+    let named = ls.slots[label_slot(ls.slots.view_of(), ls.items.view_of(), cell)]
+    if named == 0u32 { (false, 0u64) } else { (true, (named - 1u32).to_u64()) }
 }
 
 @deterministic
 pub fn SearchLabels.get(ls: SearchLabels, cell: u32) -> Option<SearchLabel> {
-    let (found, idx) = labels_find(ls.items.view_of(), cell)
+    let (found, idx) = labels_find(ls, cell)
     if found { .Some(ls.items[idx]) } else { .None }
 }
 
 @deterministic
 pub fn SearchLabels.insert(mut ls: SearchLabels, lbl: SearchLabel) {
-    let (found, idx) = labels_find(ls.items.view_of(), lbl.cell)
-    if found {
-        ls.items[idx] = lbl
+    let at = label_slot(ls.slots.view_of(), ls.items.view_of(), lbl.cell)
+    if ls.slots[at] != 0u32 {
+        ls.items[(ls.slots[at] - 1u32).to_u64()] = lbl
         return
     }
     ls.items.push(lbl)
-    let j = ls.items.len() - 1u64
-    while j > idx {
-        ls.items.swap(j, j - 1u64)
-        j -= 1u64
+    ls.slots[at] = ls.items.len().to_u32()
+    if ls.items.len() * 2u64 < ls.slots.len() { return }
+    ls.slots = Vec.filled<u32>(ls.slots.len() * 4u64, 0u32)
+    for i in 0u64..ls.items.len() {
+        let to = label_slot(ls.slots.view_of(), ls.items.view_of(), ls.items[i].cell)
+        ls.slots[to] = i.to_u32() + 1u32
     }
 }
 
 @deterministic
 pub fn SearchLabels.mark_closed(mut ls: SearchLabels, cell: u32) -> Option<u32> {
-    let (found, idx) = labels_find(ls.items.view_of(), cell)
+    let (found, idx) = labels_find(ls, cell)
     if !found { return .None }
     ls.items[idx].closed = true
     .Some(ls.items[idx].cost)
@@ -1513,7 +1505,9 @@ pub fn NavMesh.route_in(
     let req_b = match r.budget { .Some(b) => b, .None => MAX_EXPANSIONS }
     let budget = if available < req_b { available } else { req_b }
     let budget = if budget > MAX_EXPANSIONS { MAX_EXPANSIONS } else { budget }
-    let v = LiveView.new(m, physics, r.profile, r.actor)?
+    let tree = physics.live_tree(m, [])
+    let shared = LiveShared.alone(m, physics, tree, r.profile, r.actor)?
+    let v = shared.seen_by(r.actor)
     let layer = m.layer_view(r.profile)?
     let start = route_request_start(r, layer.profile, physics)?
     let leave = frame.leave_plan(r.to_level, r.exit, r.to)?
@@ -1601,7 +1595,9 @@ pub fn NavMesh.check(m: NavMesh, terrain: NavTerrain, physics: NavPhysics, req: 
             reason: .Some("meshChanged"), blocked: .Some(Block.new("meshChanged", .None, .None)),
         }
     }
-    let v = LiveView.new(m, physics, req.ticket.profile, req.ticket.actor)?
+    let tree = physics.live_tree(m, [])
+    let shared = LiveShared.alone(m, physics, tree, req.ticket.profile, req.ticket.actor)?
+    let v = shared.seen_by(req.ticket.actor)
     let layer = m.layer_view(req.ticket.profile)?
     let hit = req.ticket.verify(v, m, layer, terrain, physics, req.from_index)?
     match hit {
@@ -1632,7 +1628,9 @@ pub fn NavMesh.regions(
     limit: u64,
 ) -> RegionsReport fails { NavError } {
     if limit == 0u64 || limit > 256u64 { fail nav_err("navigation page limit 1-256") }
-    let v = LiveView.new(m, physics, profile, actor)?
+    let tree = physics.live_tree(m, [])
+    let shared = LiveShared.alone(m, physics, tree, profile, actor)?
+    let v = shared.seen_by(actor)
     let layer = m.layer_view(profile)?
     let start: Option<[f32; 3]> = match (actor, from) {
         (.Some(aid), .None) => .Some(layer.profile.check_actor(physics, aid)?)
@@ -1822,7 +1820,9 @@ pub fn NavMesh.overlay(
     if q.to is .None && (q.from is .Some(_) || q.budget is .Some(_)) {
         fail nav_err("navigation overlay needs to:[x,y,z] with from or budget")
     }
-    let v = LiveView.new(m, physics, q.profile, q.actor)?
+    let tree = physics.live_tree(m, [])
+    let shared = LiveShared.alone(m, physics, tree, q.profile, q.actor)?
+    let v = shared.seen_by(q.actor)
     let layer = m.layer_view(q.profile)?
     let grid = layer.grid
     let closed: u64 = 0u64
@@ -1904,9 +1904,11 @@ pub fn NavMesh.overlay(
     }
 }
 
-/// Shared read-only navigation probe for batched path-cost queries (`search.rs::NavProbe`).
+/// Shared read-only navigation probe for batched path-cost queries (`search.rs::NavProbe`), over the tree
+/// that `NavPhysics.live_tree` made.
 pub struct NavProbe {
-    pub view: LiveView
+    pub shared: LiveShared
+    pub actor: Option<str>
     pub profile: str
     pub start: [f32; 3]
 }
@@ -1915,6 +1917,7 @@ pub struct NavProbe {
 pub fn NavProbe.new(
     mesh: NavMesh,
     physics: NavPhysics,
+    tree: BodyTree,
     profile: str,
     actor: Option<str>,
     from: Option<[f32; 3]>,
@@ -1941,8 +1944,8 @@ pub fn NavProbe.new(
         (.None, .None) => fail nav_err("reachable/pathCost requires an actor or origin")
     }
     if !finite_point(start) { fail nav_err("navigation start outside +/-100000 m") }
-    let view = LiveView.new(mesh, physics, profile, nav_actor)?
-    NavProbe { view: move view, profile: profile.clone(), start }
+    let shared = LiveShared.alone(mesh, physics, tree, profile, nav_actor)?
+    NavProbe { shared: move shared, actor: move nav_actor, profile: profile.clone(), start }
 }
 
 @derive(Copy, Eq, Show)
@@ -1963,13 +1966,14 @@ pub fn NavProbe.path_cost(
 ) -> ProbeCost fails { NavError } {
     if !finite_point(to) { return ProbeCost { cost_m: .None, expansions: 0u64, exhausted: false } }
     let layer = mesh.layer_view(probe.profile)?
-    let init = NavSearch.new_direct(probe.view, mesh, layer, probe.start, to)
+    let view = probe.shared.seen_by(probe.actor)
+    let init = NavSearch.new_direct(view, mesh, layer, probe.start, to)
     let search = match init {
         .Started { search } => search
         .Blocked { .. } => return ProbeCost { cost_m: .None, expansions: 0u64, exhausted: false }
     }
     if budget == 0u64 { return ProbeCost { cost_m: .None, expansions: 0u64, exhausted: true } }
-    let out = search.advance(probe.view, mesh, layer, terrain, physics, probe.profile, to, budget, MAX_EXPANSIONS)?
+    let out = search.advance(view, mesh, layer, terrain, physics, probe.profile, to, budget, MAX_EXPANSIONS)?
     match out {
         .Ready { cost, .. } => ProbeCost { cost_m: .Some(cost.to_f32() / 1000.0f32), expansions: search.expansions, exhausted: false }
         .Failed { .. } => ProbeCost { cost_m: .None, expansions: search.expansions, exhausted: false }
