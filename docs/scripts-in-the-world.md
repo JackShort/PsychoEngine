@@ -1,6 +1,6 @@
 # Scripts in `Arcade` and `Run`
 
-How the world calls the scripts of a game, for whoever writes that call. It closes row 3 of the [list of what is ported](port-status.md), and what is true of the call then stays here.
+How the world calls the scripts of a game. `Run.start_scripted` starts one (`packages/world/src/scripted.blood`). `ScriptGame.look` there tells the scripts what the last tick left, `tick_world.blood` answers what they ask, and `script_wishes.blood` carries out what they want. What is still missing stands in 5 and 6.
 
 Everything named here is in `packages/world/src/script_*.blood` (namespace `world`), `packages/pe-play` (namespace `pe`) and
 `packages/pe-script` (namespace `pe_script`). `script_stage.blood` is the small adapter that does all of it
@@ -22,9 +22,9 @@ for a world without an engine: read `ScriptStage.go`, `carry_out`, `keep`, `back
 
 `world_id` is the id of the project: the log names it in every handle.
 
-The number of an actor (`pe.Id.index`, `CommandRow.target.index`, all lists of `ScriptSeen`) is its place in `run.plan.actors`. That is the order in
-which the actors were given to `ScriptPlan.new`. `Arcade.wish_actor` wants the place in `sdk.actors`. If both lists do not come from
-the same loop, make a table once with `plan.names` (name to number).
+The number of an actor (`pe.Id.index`, `CommandRow.target.index`, all lists of `ScriptSeen`) is its place in `run.plan.actors`. They stand in the
+order of their names there, whatever the order was in which `ScriptPlan.new` got them. `Arcade.wish_actor` wants the place in `sdk.actors`,
+which is that of the scene. `ScriptGame.actors` and `numbers` lead from one to the other.
 
 ## 2. Before the scripts of a tick: `ScriptSeen`
 

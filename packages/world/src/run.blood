@@ -177,7 +177,7 @@ pub fn Run.with_plugins<M: GameplayModule, P: PluginSet>(
     let set_copy = PluginSet.copy_without_tables(plugins)
 
     let events = Vec.new<SimEvent>()
-    events.push(SimEvent.new(0u32, "match.started", ""))
+    events.push(SimEvent.new(0u32, "match.started", "${initial_state.seed}"))
     .Ok(Run {
         simulation: sim_digest
         state: move initial_state
@@ -246,6 +246,14 @@ pub fn Run.start_with<M: GameplayModule, P: PluginSet>(
     }
 }
 
+/// What a project lacks for a game, whoever plays it
+fn opening_fault(project: Project) -> Option<str> {
+    if project.game.play is .None { return .Some("project requires game.play") }
+    let .Some(lens) = project.opening_lens() else { return .Some("a scripted world needs an opening Camera") }
+    if !lens.is_valid() { return .Some("camera requires distinct eye and target and FOV 5–155 degrees") }
+    .None
+}
+
 priv fn start_of<M: GameplayModule, P: PluginSet>(
     project: Project,
     script_source: str,
@@ -253,9 +261,9 @@ priv fn start_of<M: GameplayModule, P: PluginSet>(
     move plugins: P,
     seed: u32,
 ) -> Result<Run<M, P>, str> {
+    if opening_fault(project) is .Some(why) { return .Err(why) }
     let .Some(play) = project.game.play else { return .Err("project requires game.play") }
-    let .Some(lens) = project.opening_lens() else { return .Err("a scripted world needs an opening Camera") }
-    if !lens.is_valid() { return .Err("camera requires distinct eye and target and FOV 5–155 degrees") }
+    if play.sdk_json is .Some(_) { return .Err("game.play.sdk: a game with scripts starts with Run.start_scripted") }
     if module.restore_state_json(play.state_json) is .Err(e) { return .Err(e.message()) }
     let run = run_of(project, script_source, move module, move plugins, seed)?
     run.is_game = true
@@ -269,7 +277,19 @@ priv fn run_of<M: GameplayModule, P: PluginSet>(
     move plugins: P,
     seed: u32,
 ) -> Result<Run<M, P>, str> {
-    let arc = Arcade.from_project(project)?
+    run_in(project, script_source, move module, move plugins, Arcade.from_project(project)?, seed)
+}
+
+/// The run in a world that was made of the project already
+fn run_in<M: GameplayModule, P: PluginSet>(
+    project: Project,
+    script_source: str,
+    move module: M,
+    move plugins: P,
+    move world: Arcade,
+    seed: u32,
+) -> Result<Run<M, P>, str> {
+    let arc = move world
     PluginSet.refresh(mut plugins, arc.terrain, arc.physics, arc.poses)?
     let walk = WalkGround.of_level(project, arc.terrain, arc.water_y, arc.physics, PluginSet.has_own_water(plugins))?
     if walk.is_there() { arc.walk_tick = .Some(0u32) }
@@ -392,6 +412,7 @@ pub fn Run.save_snapshot<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> RunSn
 }
 
 pub fn Run.restore_snapshot<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, snap: RunSnapshot<P>) -> Result<str, str> {
+    r.stays_here()?
     let restored_mod = r.module.clone_module()
     if restored_mod.restore_state_json(snap.rules) is .Err(e) {
         return .Err(e.message())
@@ -416,6 +437,12 @@ pub fn Run.restore_snapshot<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, s
         r.receipts = move rc
     }
     .Ok(r.digest())
+}
+
+/// The scripts keep no states to go back to yet.
+fn Run.stays_here<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Result<(), str> {
+    if PluginSet.has_scripts(r.plugins) { return .Err("this version cannot take a game with scripts to another tick yet") }
+    .Ok(())
 }
 
 /// The plugins as they were at another tick of this run. Their tables stay.
@@ -457,6 +484,7 @@ pub fn Run.hot_reload<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move ne
 pub fn Run.seek<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, target_tick: u32) -> Result<str, str> {
     if target_tick > r.horizon { return .Err("seek_past_horizon") }
     if target_tick == r.state.tick { return .Ok(r.digest()) }
+    r.stays_here()?
 
     let best_idx: Option<u64> = .None
     let best_tick: u32 = 0u32
@@ -478,7 +506,7 @@ pub fn Run.seek<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, target_tick: 
             let start = PluginSet.duplicate(r.initial_plugins)
             r.go_back_to(start)
             r.events.clear()
-            r.events.push(SimEvent.new(0u32, "match.started", ""))
+            r.events.push(SimEvent.new(0u32, "match.started", "${r.state.seed}"))
             r.receipts.clear()
         }
     }
@@ -492,6 +520,7 @@ pub fn Run.seek<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, target_tick: 
 
 /// Forks an independent deterministic `Run<M, P>` branched at `tick` (dropping future inputs after `tick`).
 pub fn Run.fork<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, tick: u32) -> Result<Run<M, P>, str> {
+    r.stays_here()?
     let saved_tick = r.state.tick
     let _ = r.seek(tick)?
     let forked_state = r.state.clone_state()

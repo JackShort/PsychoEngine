@@ -1,0 +1,347 @@
+/// What answers the scripts of a game while they run: the bodies, the ground, the poses and the plugins as
+/// the last tick left them (`crates/world/src/sdk/scene.rs`, `world_view.rs` and `commit.rs::request`).
+///
+/// An answer to `Frame.request` goes into the state of the game, so its text is that of `main`: the
+/// members in the same order, and every fraction written as a number of 64 bits.
+namespace world
+
+/// It holds the parts of the world for the length of a tick's scripts and gives them back
+/// (`ScriptGame.play`).
+struct TickWorld<S> {
+    physics: Physics
+    terrain: Terrain
+    poses: Poses
+    /// Always one
+    set: Vec<S>
+    at: PluginTick
+    /// `Driver.data` of every actor by its number in the plan, or an empty text
+    data: Vec<str>
+    /// Made at the first question about bodies, and again after a plugin was told to do something
+    index: Option<QueryIndex>
+}
+
+/// Questions that this version cannot answer. The scripts are told so.
+priv const LATER_QUESTIONS: [str; 11] = [
+    "atmosphere", "previewMove", "bone", "hitRegions", "route", "routeCheck", "spots", "path", "sight", "reachable", "nativePlugin"
+]
+
+/// A JSON text of 32-bit numbers as `main` hands it to a script: 0.1 becomes 0.10000000149011612.
+fn wide_text(text: str) -> str {
+    let .Ok(v) = json_parse(text) else { return text.clone() }
+    let jb = JsonBuf.with_capacity(text.len() * 2u64)
+    push_wide(mut jb, v)
+    jb.into_str()
+}
+
+priv fn push_wide(mut jb: JsonBuf, v: std.json.Value) {
+    match v {
+        .Null => jb.push_raw("null")
+        .Bool { value } => jb.push_bool(value)
+        .Str { value } => jb.push_str(value)
+        .Number { value } => {
+            if value.text.contains(".") || value.text.contains("e") || value.text.contains("E") {
+                let x = std.num.parse_f64(value.text) catch { _ => 0.0f64 }
+                jb.push_f64(x.to_f32().to_f64())
+            } else { jb.push_raw(value.text) }
+        }
+        .List { items } => {
+            jb.push_byte(91u8)
+            for i in 0u64..items.len() {
+                if i > 0u64 { jb.push_byte(44u8) }
+                push_wide(mut jb, items[i])
+            }
+            jb.push_byte(93u8)
+        }
+        .Object { keys, values } => {
+            jb.push_byte(123u8)
+            for i in 0u64..keys.len() {
+                if i > 0u64 { jb.push_byte(44u8) }
+                jb.push_key(keys[i])
+                push_wide(mut jb, values[i])
+            }
+            jb.push_byte(125u8)
+        }
+    }
+}
+
+/// `value` as `,"name":…` if it is there
+priv fn push_share(mut jb: JsonBuf, name: str, value: Option<f32>) {
+    let .Some(x) = value else { return }
+    jb.push_byte(44u8)
+    jb.push_key(name)
+    jb.push_f32(x)
+}
+
+/// The numbers under `point`, if there are exactly that many and nothing else but `type` was said.
+priv fn point_of(query: std.json.Value, size: u64) -> Result<Vec<f32>, str> {
+    let .Some(list) = query.get_view("point") else { return .Err("missing field `point`") }
+    if query.len() != 2u64 { return .Err("only `type` and `point` are known here") }
+    let out = Vec.with_capacity<f32>(size)
+    for i in 0u64..list.len() {
+        if list.at_view(i) is .Some(x) && x.as_f64() is .Some(n) { out.push(n.to_f32()) }
+    }
+    if !list.is_array() || list.len() != size || out.len() != size { return .Err("`point` needs ${size} numbers") }
+    .Ok(move out)
+}
+
+/// The seconds of the tick before, which is what the scripts see.
+priv fn TickWorld.seconds<S>(w: TickWorld<S>) -> f32 { (w.at.tick - std.num.min(w.at.tick, 1u32)).to_f32() / 60.0f32 }
+
+/// The water at a place, from the plugin that has some or from the ground.
+priv fn TickWorld.water<S: PluginSet + PluginServices>(w: TickWorld<S>, p: pe_math.Vec3) -> Option<pe_plugin.WaterSurfaceSample> {
+    if PluginSet.has_own_water(w.set[0u64]) { return PluginServices.water(w.set[0u64], p, w.seconds()) }
+    if !w.terrain.water_at(p.x, p.z) { return .None }
+    let s = pe_plugin.WaterSurfaceSample.default()
+    s.height = w.at.water_y
+    s.kind = if w.terrain.water is .Sea { 1u8 } else { 3u8 }
+    .Some(s)
+}
+
+/// Height, slope and road. `asked` is for `Frame.request`, which also tells the height of the water. A
+/// question within the tick tells whether there is any ground.
+priv fn TickWorld.ground<S: PluginSet + PluginServices>(w: TickWorld<S>, query: std.json.Value, asked: bool) -> Result<str, str> {
+    let point = point_of(query, 2u64)?
+    let x = point[0u64]
+    let z = point[1u64]
+    if (try pe_plugin.validate_water_point([x, 0.0f32, z])) is .Err(e) { return .Err(if asked { "invalid query point" } else { "${e}" }) }
+    let n = w.terrain.normal(x, z)
+    let jb = JsonBuf.with_capacity(192u64)
+    jb.push_raw("{\"height\":")
+    jb.push_f64(w.terrain.height(x, z).to_f64())
+    jb.push_raw(",\"normal\":[")
+    jb.push_f64(n.x.to_f64())
+    jb.push_byte(44u8)
+    jb.push_f64(n.y.to_f64())
+    jb.push_byte(44u8)
+    jb.push_f64(n.z.to_f64())
+    jb.push_raw("],\"road\":")
+    jb.push_f64(w.terrain.road(x, z).to_f64())
+    if !asked {
+        jb.push_raw(",\"ground\":")
+        jb.push_bool(!(w.terrain.form is .Void))
+        jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+    jb.push_raw(",\"water\":")
+    if PluginSet.has_own_water(w.set[0u64]) {
+        match PluginServices.water(w.set[0u64], pe_math.Vec3.new(x, w.at.water_y, z), w.seconds()) {
+            .Some(s) => {
+                if (try pe_plugin.validate_water_sample(s)) is .Err(e) { return .Err("${e}") }
+                jb.push_f64(s.height.to_f64())
+            }
+            .None => jb.push_raw("null")
+        }
+    } else { jb.push_f64(w.at.water_y.to_f64()) }
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+/// What the water is like at a place, or `null` if there is none or if the place lies below the ground.
+priv fn TickWorld.wet<S: PluginSet + PluginServices>(w: TickWorld<S>, query: std.json.Value) -> Result<str, str> {
+    let point = match point_of(query, 3u64) { .Ok(p) => move p, .Err(e) => { return .Err("water request: ${e}") } }
+    if (try pe_plugin.validate_water_point([point[0u64], point[1u64], point[2u64]])) is .Err(e) { return .Err("${e}") }
+    let p = pe_math.Vec3.new(point[0u64], point[1u64], point[2u64])
+    let floor = w.terrain.ground(p.x, p.z)
+    if floor is .Some(h) { if p.y < h { return .Ok("null") } }
+    let .Some(s) = w.water(p) else { return .Ok("null") }
+    let n = match try pe_plugin.validate_water_sample(s) { .Ok(v) => v, .Err(e) => { return .Err("${e}") } }
+    if floor is .Some(h) { if h >= s.height { return .Ok("null") } }
+    let falls = s.is_waterfall || s.kind == 4u8
+    let depth = if falls { 0.0f32 } else { std.f32.max(s.height - p.y, 0.0f32) }
+    let below: Option<f32> = if falls { .Some(0.0f32) } else { match floor { .Some(h) => .Some(std.f32.max(s.height - h, 0.0f32)), .None => .None } }
+    let jb = JsonBuf.with_capacity(384u64)
+    jb.push_raw("{\"height\":")
+    jb.push_f32(s.height)
+    jb.push_raw(",\"normal\":")
+    jb.push_f32_3([n.x, n.y, n.z])
+    jb.push_raw(",\"velocity\":")
+    jb.push_f32_3([s.velocity.x, s.velocity.y, s.velocity.z])
+    jb.push_raw(",\"depth\":")
+    jb.push_f32(depth)
+    jb.push_raw(",\"waterDepth\":")
+    match below { .Some(x) => jb.push_f32(x), .None => jb.push_raw("null") }
+    push_share(mut jb, "foam", .Some(pe_math.f32_clamp(s.foam, 0.0f32, 1.0f32)))
+    push_share(mut jb, "wake", .Some(pe_math.f32_clamp(s.wake, 0.0f32, 1.0f32)))
+    push_share(mut jb, "edge", .Some(s.edge))
+    jb.push_raw(",\"kind\":")
+    jb.push_str(pe_plugin.water_kind_name(s))
+    jb.push_raw(",\"submerged\":")
+    jb.push_bool(depth > 0.0f32)
+    push_share(mut jb, "seconds", .Some(w.seconds()))
+    jb.push_byte(125u8)
+    .Ok(wide_text(jb.into_str()))
+}
+
+priv fn TickWorld.hits<S>(mut w: TickWorld<S>, query: PhysicsQuery) -> Result<Vec<Hit>, str> {
+    if w.index is .None { w.index = .Some(w.physics.query_index()) }
+    let .Some(index) = w.index else { return .Err("no index of the bodies") }
+    index.query(w.physics, w.terrain, query)
+}
+
+/// A ray, a sweep or an overlap
+priv fn TickWorld.bodies<S>(mut w: TickWorld<S>, query: std.json.Value) -> Result<str, str> {
+    let issues: Vec<Issue> = []
+    let read = PhysicsQuery.from_json(query.clone(), "query", mut issues)
+    if !issues.is_empty() { return .Err(all_reasons(issues)) }
+    let .Some(question) = move read else { return .Err("unknown query ${text_in(query, "type")}") }
+    let found = w.hits(question)?
+    .Ok(wide_text(hits_json(found.view_of())))
+}
+
+priv fn is_later_question(kind: str) -> bool { for k in LATER_QUESTIONS { if k == kind { break true } } else { false } }
+
+/// `why_no_answer` names the plugin and the method, and so does the desk of the scripts.
+priv fn without_name(why: str, plugin: str, method: str) -> str {
+    let name = "${plugin}.${method}: "
+    if why.starts_with(name) { why[name.len()..why.len()].clone() } else { why.clone() }
+}
+
+priv fn looks_json(p: ActorPose) -> str {
+    let jb = JsonBuf.with_capacity(256u64)
+    jb.push_raw("{\"clip\":")
+    match p.clip { .Some(c) => jb.push_str(c), .None => jb.push_raw("null") }
+    push_share(mut jb, "seconds", .Some(p.seconds))
+    jb.push_raw(",\"tint\":")
+    jb.push_f32_3(p.tint)
+    jb.push_raw(",\"visible\":")
+    jb.push_bool(p.visible)
+    push_share(mut jb, "emission", .Some(p.emission))
+    push_share(mut jb, "opacity", .Some(p.opacity))
+    if p.sort_offset != 0.0f32 { push_share(mut jb, "sortOffset", .Some(p.sort_offset)) }
+    push_share(mut jb, "roughness", p.roughness)
+    push_share(mut jb, "metallic", p.metallic)
+    push_share(mut jb, "wetness", p.wetness)
+    if p.wetness_direct is .Some(on) {
+        jb.push_raw(",\"wetnessDirect\":")
+        jb.push_bool(on)
+    }
+    push_share(mut jb, "layerBlend", p.layer_blend)
+    push_share(mut jb, "layerBlendOffset", p.layer_blend_offset)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// The members of a body without its place, which `Transform` has
+priv fn body_component(text: str) -> str {
+    let .Ok(v) = json_parse(text) else { return "" }
+    let jb = JsonBuf.with_capacity(text.len() * 2u64)
+    jb.push_byte(123u8)
+    let first = true
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == "translation" || keys[i] == "rotation" { continue }
+            if !first { jb.push_byte(44u8) }
+            first = false
+            jb.push_key(keys[i])
+            push_wide(mut jb, values[i])
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+impl<S: PluginSet + PluginServices + std.Storable> ScriptWorld for TickWorld<S> {
+    fn component(mut w: TickWorld<S>, plan: ScriptPlan, actor: u32, name: str) -> str {
+        let id = plan.actors[actor.to_u64()].id
+        let .Some(pose) = w.poses.get_view(id) else { return "" }
+        if name == "Transform" {
+            // An actor with a body is where that is.
+            let (found, i) = w.physics.find_body(id)
+            let place = if found { w.physics.entries[i].pose.translation } else { pose.at.translation }
+            let turn = if found { w.physics.entries[i].pose.rotation } else { pose.at.rotation }
+            let jb = JsonBuf.with_capacity(256u64)
+            jb.push_raw("{\"translation\":")
+            jb.push_f32_3(place)
+            jb.push_raw(",\"rotation\":")
+            jb.push_f32_4(turn)
+            jb.push_raw(",\"scale\":")
+            jb.push_f32_3(pose.at.scale)
+            jb.push_byte(125u8)
+            return wide_text(jb.into_str())
+        }
+        if name == "Visual" { return wide_text(looks_json(pose)) }
+        if name == "Body" { return match w.physics.body_text(id) { .Some(text) => body_component(text), .None => "" } }
+        if name == "Driver" {
+            let own = w.data[actor.to_u64()]
+            return if own.is_empty() { "{\"data\":null}" } else { "{\"data\":${own}}" }
+        }
+        let jb = JsonBuf.with_capacity(256u64)
+        if name == "Light" { if pose.light is .Some(l) { push_light_json(mut jb, l) } }
+        if name == "Emitter" { if pose.emitter is .Some(e) { push_emission_json(mut jb, e) } }
+        if name == "Animation" { if pose.animation is .Some(a) { push_animation_json(mut jb, a) } else { jb.push_raw("{}") } }
+        let text = jb.into_str()
+        if text.is_empty() { text } else { wide_text(text) }
+    }
+
+    fn scene(mut w: TickWorld<S>, _plan: ScriptPlan, query: std.json.Value) -> Result<str, str> {
+        let kind = text_in(query, "type")
+        if kind == "terrain" { return w.ground(query, false) }
+        if kind == "water" { return w.wet(query) }
+        if is_later_question(kind) { return .Err("this version cannot answer ${kind} yet") }
+        match w.bodies(query) { .Ok(t) => .Ok(move t), .Err(e) => .Err("scene query: ${e}") }
+    }
+
+    fn cast(mut w: TickWorld<S>, plan: ScriptPlan, row: pe.CastRow, mut names: Vec<str>) -> Result<Vec<pe.RayHit>, str> {
+        if row.flags & pe.CAST_REGIONS != 0u32 { return .Err("this version cannot find hit regions with a ray yet") }
+        if row.flags & pe.CAST_TIMED != 0u32 { return .Err("this version cannot cast a ray at a part of a tick yet") }
+        let ignore: Option<str> = if row.ignore.to_u64() < plan.actors.len() { .Some(plan.actors[row.ignore.to_u64()].id.clone()) } else { .None }
+        let found = w.hits(PhysicsQuery.Ray {
+            origin: row.origin, direction: row.direction, distance: row.distance
+            filter: QueryFilter {
+                layer: row.layer, mask: row.mask, ignore, sensors: row.flags & pe.CAST_SENSORS != 0u32
+                terrain: row.flags & pe.CAST_TERRAIN != 0u32, limit: row.limit.to_u64()
+            }
+        })?
+        let out: Vec<pe.RayHit> = Vec.with_capacity(found.len())
+        for h in found {
+            let who = pe.Id.none()
+            if plan.names.get_cloned(h.id) is .Some(actor) && w.poses.id_of(h.id) is .Some(known) { who = pe.Id { index: actor, generation: known.generation } }
+            let surface = 0u32
+            if h.surface is .Some(name) {
+                names.push(name.clone())
+                surface = names.len().to_u32()
+            }
+            out.push(pe.RayHit {
+                actor: who.index, generation: who.generation, flags: if h.sensor { pe.HIT_SENSOR } else { 0u32 }, triangle: h.triangle ?? pe.NONE
+                point: h.point, distance: h.distance, normal: h.normal, fraction: h.fraction, penetration: h.penetration
+                part: match h.part { .Some(n) => n.to_u32(), .None => pe.NONE }, section: h.section ?? pe.NONE
+                surface, uv: [0.0f32, 0.0f32], hit_region: 0u32, bone: 0u32
+            })
+        }
+        .Ok(move out)
+    }
+
+    fn plugin_query(mut w: TickWorld<S>, plugin: str, method: str, args: str) -> Result<str, str> {
+        match PluginSet.query(w.set[0u64], plugin, method, args, w.at, w.terrain, w.physics, w.poses) {
+            .Ok(t) => .Ok(move t)
+            .Err(e) => .Err(without_name(e, plugin, method))
+        }
+    }
+
+    fn plugin_rows(mut w: TickWorld<S>, plugin: str, method: str, args: str) -> Result<(u32, Vec<u8>), str> {
+        let rows = match PluginSet.query_rows(w.set[0u64], plugin, method, args, w.at, w.terrain, w.physics, w.poses) {
+            .Ok(r) => move r
+            .Err(e) => { return .Err(without_name(e, plugin, method)) }
+        }
+        // The size of a row goes in front of the rows.
+        let bytes = rows.bytes_view()
+        if bytes.len() < 4u64 { return .Err("the rows have no size") }
+        let size = bytes[0u64].to_u32() | (bytes[1u64].to_u32() << 8u32) | (bytes[2u64].to_u32() << 16u32) | (bytes[3u64].to_u32() << 24u32)
+        .Ok((size, bytes[4u64..bytes.len()].to_vec()))
+    }
+
+    fn plugin_command(mut w: TickWorld<S>, plugin: str, method: str, args: str) -> Result<str, str> {
+        w.index = .None
+        PluginSet.command(mut w.set[0u64], plugin, method, args, w.at, w.terrain, mut w.physics, mut w.poses)
+    }
+
+    fn request(mut w: TickWorld<S>, _plan: ScriptPlan, query: std.json.Value) -> Result<str, str> {
+        let kind = text_in(query, "type")
+        if kind == "terrain" { return w.ground(query, true) }
+        if kind == "water" { return w.wet(query) }
+        if is_later_question(kind) { return .Err("this version cannot answer ${kind} yet") }
+        w.bodies(query)
+    }
+
+    fn sequence_fault(_w: TickWorld<S>, _order: std.json.Value) -> str { "this version cannot play sequences yet" }
+}
