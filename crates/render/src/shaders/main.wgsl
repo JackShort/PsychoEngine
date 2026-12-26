@@ -2072,6 +2072,35 @@ fn sun_wrap(n:vec3f,V:vec3f,trans:f32,canopy:bool)->vec3f{
    let through=vec3f(.96,1.,.64)*(.52+.47*forward);
    return vec3f(mix(back,front,facing))+through*mix(front,back,facing);
 }
+// What reaches the eye of a surface that brings its own light: that light through the
+// air between them. Debug views show what the surface is made of.
+fn unlit_light(p:vec3f,V:vec3f,dist:f32,pos_w:f32,n:vec3f,base:vec3f,emission:vec3f,rough:f32,metal:f32,ao:f32)->vec3f{
+   let is_viewmodel=(f.shading.y&SHADE_VIEWMODEL)!=0u;
+   var c:vec3f;
+   let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel);
+   c=emission;
+   if f.settings.z==0u{
+       c=clamp(mix(horizon(-V),c,through),vec3f(0.),vec3f(65000.));
+   }else{
+       switch f.settings.z{
+           case 1u,2u,3u,6u,8u,17u,19u,20u,21u,24u:{c=vec3f(0.);}
+           case 5u:{c=.5+.5*n;}
+           case 7u:{c=base;}
+           case 9u:{c=p+vec3f(96.);}
+           case 10u:{c=emission;}
+           case 11u:{c=vec3f(pos_w); if pos_w>0.{c=vec3f(1./pos_w);}}
+           case 13u:{c=atmosphere(p,vec3f(0.),-V,dist);}
+           case 14u:{c=n;}
+           case 15u:{c=vec3f(rough,metal,ao);}
+           case 18u:{c=vec3f(1.,cloud_shadow(p),aerial_transmittance(f.eye.xyz,p,dist));}
+           case 22u:{c=vec3f(.04);}
+           case 23u:{c=vec3f(rough,metal,0.);}
+           default:{}
+       }
+       c=min(c,vec3f(65000.));
+   }
+   return c;
+}
 fn shade_lit_surface(s:LitInput,of_model:bool,of_living:bool,of_deep:bool)->Pixel{
    let model_slot=of_model||TOLD;let living=of_living&&!TOLD;let deep=of_deep&&!TOLD;
    let lightmapped=s.lightmapped&&!TOLD;
@@ -2092,28 +2121,7 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_living:bool,of_deep:bool)->Pixe
    if s.unlit||!oe_has(oe_lit){
        // True unlit short-circuit: skip sun, local lamps, DDGI, IBL, traced
        // environment, clearcoat, sheen, and SSAO ambient share.
-       let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel);
-       c=s.emission;
-       if f.settings.z==0u{
-           c=clamp(mix(horizon(-V),c,through),vec3f(0.),vec3f(65000.));
-       }else{
-           switch f.settings.z{
-               case 1u,2u,3u,6u,8u,17u,19u,20u,21u,24u:{c=vec3f(0.);}
-               case 5u:{c=.5+.5*n;}
-               case 7u:{c=base;}
-               case 9u:{c=p+vec3f(96.);}
-               case 10u:{c=s.emission;}
-               case 11u:{c=vec3f(s.pos_w); if s.pos_w>0.{c=vec3f(1./s.pos_w);}}
-               case 13u:{c=atmosphere(p,vec3f(0.),-V,dist);}
-               case 14u:{c=n;}
-               case 15u:{c=vec3f(rough,metal,ao);}
-               case 18u:{c=vec3f(1.,cloud_shadow(p),aerial_transmittance(f.eye.xyz,p,dist));}
-               case 22u:{c=vec3f(.04);}
-               case 23u:{c=vec3f(rough,metal,0.);}
-               default:{}
-           }
-           c=min(c,vec3f(65000.));
-       }
+       c=unlit_light(p,V,dist,s.pos_w,n,base,s.emission,rough,metal,ao);
        color_alpha=select(0.,-max(.001,dist),is_viewmodel);
    }else{
        let spread=min(2.*s.spec_var,.18)+s.relief;
@@ -2504,8 +2512,10 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_living:bool,of_deep:bool)->Pixe
    /*OE_INDIRECT_OUT*/
    return o;
 }
-fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,spec_var:f32)->Pixel{
-   let built=select(s.kind,0u,model_slot);
+struct ModelGlow{light:vec3f,baked:vec3f,change:f32,lightmapped:bool,screen:bool}
+// What the glow of a model's piece gives: its colour times its map, a picture that
+// another camera drew, or light that was baked into it.
+fn model_glow(v:Varying,model_slot:bool,repaint:vec3f,ds:vec2f,dt:vec2f)->ModelGlow{
    // Static UV2 lightmaps carry baked indirect diffuse light in the emissive slot
    // (flag bit 128). Skip redundant live diffuse probe GI so static lightmaps and
    // dynamic GI probes compose without double-lighting.
@@ -2514,7 +2524,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
        &&(u32(surfaces.layer[glow_slot].z)&128u)!=0u;
    var baked_indirect=vec3f(0.);
    if lightmapped{
-       baked_indirect=v.dye.xyz*baked(glow_slot,v.uv,max(length(ds),length(dt))).base*s.repaint;
+       baked_indirect=v.dye.xyz*baked(glow_slot,v.uv,max(length(ds),length(dt))).base*repaint;
    }
    var glow=vec3f(0.);
    var picture_change=0.;
@@ -2529,7 +2539,15 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
        }
        /*OE_RTT_SAMPLE*/
    }
-   let rtt_screen=direct.x<.5;
+   return ModelGlow(glow,baked_indirect,picture_change,lightmapped,direct.x<.5);
+}
+fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,spec_var:f32)->Pixel{
+   let built=select(s.kind,0u,model_slot);
+   let own=model_glow(v,model_slot,s.repaint,ds,dt);
+   let glow_slot=varying_glow_slot(v.props);
+   let lightmapped=own.lightmapped;let baked_indirect=own.baked;let picture_change=own.change;
+   var glow=own.light;
+   let rtt_screen=own.screen;
    if built==15u{
        var power=1.;
        if v.props.w!=0u{
@@ -3024,6 +3042,74 @@ struct Held{
 }
 @fragment fn transparent(v:Varying)->Veiled{return see_through(v);}
 @fragment fn transparent_held(v:Varying)->Held{let o=see_through(v);return Held(o.color,o.motion);}
+// The scene behind a surface that shifts it by `bend` metres.
+fn bent_view(v:Varying,bend:vec2f)->vec3f{
+   let size=vec2f(textureDimensions(scene_color));
+   let here=v.pos.xy/size;
+   let uv=here+vec2f(bend.x,-bend.y)*f.lens.x*v.pos.w/size;
+   let border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
+   let bent=mix(here,uv,smoothstep(0.,.03,border));
+   let straight=textureLoad(scene_color,vec2i(v.pos.xy),0).rgb;
+   // A surface in front of this one is not behind it.
+   return select(textureSampleLevel(scene_color,scene_filter,bent,0.).rgb,straight,scene_z(bent)>v.pos.z);
+}
+// What a model gives to the material of a surface that brings its own light.
+struct Shown{base:vec3f,n:vec3f,uv:vec2f,V:vec3f,dist:f32,rough:f32,metal:f32,ao:f32,veil:f32,wetness:f32}
+fn shown_model(v:Varying,facing:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f)->Shown{
+   let away=v.p-f.eye.xyz;let dist=length(away);
+   let flags=v.props.x>>8u;
+   var o=Shown(v.albedo.rgb,facing,v.uv,-away/max(.001,dist),dist,1.-f32(v.props.x&255u)/255.,f32(v.props.y&255u)/255.,1.,1.,
+       select(f.storm.z*v.data.z,v.data.z,(flags&1024u)!=0u));
+   vertex_frame=vec4f(0.);
+   if abs(v.tangent.w)>.5&&(f.shading.x&SHADE_VERTEX_TANGENTS)!=0u{
+       let along=v.tangent.xyz-facing*dot(facing,v.tangent.xyz);
+       if dot(along,along)>1e-12{vertex_frame=vec4f(normalize(along),sign(v.tangent.w));}
+   }
+   if v.props.z>=MODEL_LAYER_END{return o;}
+   let slot=v.props.z-64u;
+   let detail=surface_detail(slot,Coating(0u,0.,0.,.04),v.uv,facing,o.V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,flags&255u,(flags&2048u)!=0u,v.p,v.blend_v,v.slab.z);
+   o.ao=detail.occlusion;o.uv=detail.uv;
+   if surfaces.layer[slot].x<=0.{return o;}
+   let sample=baked_grad(slot,o.uv,ds,dt);
+   o.veil=sample.alpha;o.base*=sample.base;
+   var bump=sample.detail;
+   if (flags&256u)==0u{o.rough*=sample.roughness;}
+   if (flags&512u)==0u{o.metal*=sample.metal;}
+   if detail.blend>0.{
+       let over=baked_grad(detail.layer,o.uv,ds,dt);
+       o.base=mix(o.base,over.base,detail.blend);
+       bump=mix(bump,over.detail,detail.blend);
+       o.rough=mix(o.rough,over.roughness,detail.blend);
+       o.metal=mix(o.metal,over.metal,detail.blend);
+   }
+   o.n=cotangent(o.n,bump,dx,dy,ds,dt);
+   if (u32(surfaces.layer[slot].z)&2u)!=0u{
+       // Foliage, as in eval_surface_material.
+       let n=normalize(mix(v.n,o.n,.58)+vec3f(0.,.0001,0.));
+       o.n=select(n,-n,dot(n,o.V)<0.);
+       o.metal=0.;o.rough=max(.51,o.rough);
+       let lod=clamp(log2(max(.0001,dist*31./f.lens.x)),.0,7.);
+       let fleck=detail_tex(v.p.xz*.32+v.p.y*.087-fract(f.origin.xz*.32+f.origin.y*.087),lod+.9);
+       o.base*=.72+.36*fleck.b+.22*fleck.a;
+   }
+   return o;
+}
+// See-through surfaces that bring their own light, such as smoke and fire, lie over
+// each other more than any others. So their programs end here and leave out all that a
+// lit surface or glass needs: the less one has to keep at hand, the more pixels the
+// graphics card works on at once. `light` and `alpha` come from the material.
+fn shining(v:Varying,shown:Shown,n:vec3f,light:vec3f,alpha:f32,ao:f32,coverage:f32,bend:vec2f,ds:vec2f,dt:vec2f)->Veiled{
+   let bends=any(bend!=vec2f(0.))&&f.refraction.x>0.&&f.settings.z==0u&&textureDimensions(scene_color).x>1u;
+   if coverage<v.dye.w||(alpha<.005&&!bends){discard;return Veiled();}
+   let glow=model_glow(v,true,vec3f(1.),ds,dt).light;
+   var c=unlit_light(v.p,shown.V,shown.dist,v.pos.w,n,vec3f(0.),glow+light,1.,0.,ao);
+   var blend=alpha;
+   if bends{
+       blend=1.;
+       c=clamp(c*alpha+bent_view(v,bend)*(1.-alpha),vec3f(0.),vec3f(65504.));
+   }
+   return Veiled(vec4f(c,blend),vec4f(v.pos.xy/f.screen.xy-uv_for(v.old),.93,alpha),vec4f(shown.dist,1.,0.,alpha));
+}
 fn see_through(v:Varying)->Veiled{
    let ux=dpdx(v.uv);let uy=dpdy(v.uv);
    let span=max(length(ux),length(uy));
@@ -3051,6 +3137,7 @@ fn see_through(v:Varying)->Veiled{
    }
    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*v.vertex_mask;
    /*OE_CUSTOM_MATERIAL_SCENE_GAP*/
+   /*OE_CUSTOM_MATERIAL_UNLIT*/
    let lit=oe_has(oe_lit);
    on_glass=lit&&coating(v.props.w).family==2u;
    let state=eval_surface_material(v,true,lit,true,px,py,ux,uy,nx,ny,lpx,lpy);
@@ -3151,14 +3238,7 @@ fn see_through(v:Varying)->Veiled{
        out.color=vec4f(clamp(light,vec3f(-65504.),vec3f(65504.)),out.color.a);
    }
    if bends&&layer.family!=2u{
-       let size=vec2f(textureDimensions(scene_color));
-       let here=v.pos.xy/size;
-       let uv=here+vec2f(bend.x,-bend.y)*f.lens.x*v.pos.w/size;
-       let border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
-       let bent=mix(here,uv,smoothstep(0.,.03,border));
-       let straight=textureLoad(scene_color,vec2i(v.pos.xy),0).rgb;
-       // A surface in front of this one is not behind it.
-       let found=select(textureSampleLevel(scene_color,scene_filter,bent,0.).rgb,straight,scene_z(bent)>v.pos.z);
+       let found=bent_view(v,bend);
        // The copy was taken right before this surface and holds the smoke and
        // glass behind it. The shifted view replaces the picture. A difference
        // from the straight view would show as a ghost where two sides of one

@@ -311,7 +311,7 @@ impl<'a> Turn<'a>{
             // It stands in the row. The last field takes its place, so scripts see the order they always have.
             if let Some(at)=shared.iter().position(|(k,_)|*k=="state"){shared.swap_remove(at);}
             if self.plan.config.actor_view.as_ref().is_some_and(|v|!v.joints()){shared.retain(|(k,_)|*k!="joints");}
-            return Ok(Frame{module:None,shared,plugins:Default::default(),mode,rows})
+            return Ok(Frame{module:None,shared,plugins:Default::default(),mode,rows,state:Some(&self.state)})
         }
         let spec=&self.plan.config.behaviors[module];
         let view=|name|self.frozen.get(name).map(|v|(name,v));
@@ -321,7 +321,7 @@ impl<'a> Turn<'a>{
         shared.extend(["soundParameters","soundCursors","joints","subtick","sequenceState","sequenceEvents"].into_iter().filter_map(view));
         let plugins=self.frozen.get("nativePlugins").and_then(Value::as_object).into_iter().flatten()
             .filter(|(k,_)|spec.plugins.contains(*k)).map(|(k,v)|(k.clone(),v.clone())).collect();
-        Ok(Frame{module:Some(Module{name:module,batch:spec.batch,hooks:&spec.hooks,pooled:!spec.spawn.is_empty()}),shared,plugins,mode,rows})
+        Ok(Frame{module:Some(Module{name:module,batch:spec.batch,hooks:&spec.hooks,pooled:!spec.spawn.is_empty()}),shared,plugins,mode,rows,state:None})
     }
     /// One entry into the VM, with what the script may see of the scene and the world.
     fn enter(&self,call:&Call<'_>,steps:u32,rules:&mut impl OrderPolicy,seen:&mut Vec<metrics::Seen>)->Result<(Answer,Option<crate::rules::ScriptTiming>)>{

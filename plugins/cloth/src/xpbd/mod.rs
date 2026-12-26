@@ -5334,7 +5334,7 @@ pub(crate) mod tests {
             let mut live = runner.attach_cloth(&d, &cpu, &deltas);
             for frame in 1..=(2. * fps) as usize {
                 let root = Mat4::from_translation(vec3(0., 0., frame as f32 / fps * 3.));
-                let prep = runner.prepare_live_cloth(&q, &mut live, root, &cpu, Vec3::ZERO, 1. / fps, false);
+                let prep = runner.prepare_live_cloth(&q, &mut live, root, &cpu, Vec3::ZERO, 1. / fps, false, f32::MAX);
                 let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
                 runner.encode_live(&mut simulation_pass(&mut enc), &live, prep);
                 q.submit([enc.finish()]);

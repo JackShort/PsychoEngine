@@ -197,6 +197,19 @@ In addition to multi-variant `run.sweep` parallelism in `engine`, the `world` cr
 | **SDK read-phase (`crates/world/src/sdk/dispatch.rs`)** | `Turn::new` parallelizes pending contact JSON projection and bound animated actor marker extraction. `Turn::frame` parallelizes pure read-only behavior batch row assembly (`Turn::row`) for `batch: true` modules (up to 128 owners per frame). | **Psychoscript VM execution** (`rules.bounded` / `rules.timed_frame`), pool handle reservation, and transactional `commit::Changeset::apply` remain **strictly serial** in canonical `(priority, module, owner)` order because the Psychoscript VM is `!Send` and state writes must commit atomically. |
 | **Formation simulation (`crates/world/src/sim.rs`)** | `State::steer` parallelizes target selection and independent per-formation steering, A* `nav.path` queries, obstacle separation, and compression checks (snapshotting immutable `g.center` first). `State::plans` precomputes multi-group `Move`/`Regroup` paths in parallel. `State::resolve` evaluates per-pair contest distributions in parallel. | Events, contest damage hits, unit gestures, trace contributions, morale updates, and elimination checks commit in exact canonical formation/pair/unit index order. |
 
+Four more places share out their work and put the results together in the order of the names:
+
+| Place | On several threads | In order |
+| --- | --- | --- |
+| Changes of a script (`Changes::from_json`) | From 64 actors on, each actor's row is read by itself. | The changes are applied one after another. |
+| Trails of moving emitters (`record_emitter_trails`) | The place, speed and samples of each trail. | New trails enter the table by the number of their emitter. |
+| Falling wrecks (`plugins/destruction/src/wreck/fall.rs`) | The copy that a tick may write, for every wreck that moves. | Bodies are changed one wreck after another. |
+| Tables with one row for each actor (`shared::Shared`) | From 256 rows on, a tick's copy of a table that the last tick still holds. | |
+
+`shared::Shared` keeps two old copies of a table and writes over them, so that a tick needs no new memory for it.
+
+`parallel.rs` also has helpers for work that is no loop: `beside(a, b)` does two things at once and waits for both, `errand` gives a small task to a thread that waits for them, `aside` starts a longer one whose result somebody collects later, and `discard` lets another thread free what is no longer needed. On WebAssembly all of them do the work where they are called.
+
 ### Intra-tick benchmark
 
 Run the release benchmark (which also asserts exact bit-identical digests across `threads = 1, 2, 4, 8`):

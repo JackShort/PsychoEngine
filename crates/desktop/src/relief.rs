@@ -24,6 +24,10 @@ const LOW: &[Step] = &[
 ];
 /// Take a step once the GPU needs this many times its budget.
 const DEMOTE: f64 = 1.8;
+/// Pictures come late once they take this many times what they should.
+const LATE: f64 = 1.03;
+/// And the GPU is why if it works for this share of that time.
+const BUSY: f64 = 0.8;
 const DEMOTE_WINDOWS: u32 = 2;
 const PROMOTE_WINDOWS: u32 = 6;
 
@@ -35,23 +39,49 @@ pub struct Window {
     pub memory: bool,
     pub gpu_budget: f64,
     pub interval: f64,
+    /// The GPU time of the middle frame, and how long a picture took on average until the next.
+    pub p50: Option<f64>,
+    pub pace: Option<f64>,
+}
+/// A display with many fine lines loses little if the scene is put together from fewer of them,
+/// and the interface keeps them all. That comes before any shading goes.
+#[derive(Default)]
+struct Lines {
+    allowed: bool,
+    fewer: bool,
+    /// The GPU time with all lines before the change, and then how many times as much that was.
+    before: Option<f64>,
+    gain: Option<f64>,
 }
 pub struct Relief {
     steps: &'static [Step],
     step: usize,
+    lines: Lines,
     slow: u32,
     fast: u32,
     last: Value,
 }
 impl Relief {
     pub fn new(low: bool) -> Self {
-        Self { steps: if low { LOW } else { STANDARD }, step: 0, slow: 0, fast: 0, last: Value::Null }
+        Self { steps: if low { LOW } else { STANDARD }, step: 0, lines: Lines::default(), slow: 0, fast: 0, last: Value::Null }
     }
     pub fn active(&self) -> bool {
-        self.step > 0
+        self.step > 0 || self.lines.fewer
+    }
+    /// Whether the scene should be put together from fewer lines than the display has.
+    pub fn fewer_lines(&self) -> bool {
+        self.lines.fewer
+    }
+    /// Whether that is possible: not if the display has few lines or the player picked a number.
+    pub fn allow_fewer_lines(&mut self, allowed: bool) {
+        self.lines = Lines { allowed, ..if allowed { std::mem::take(&mut self.lines) } else { Lines::default() } };
+    }
+    fn label(&self) -> &'static str {
+        if self.step == 0 && self.lines.fewer { "fewer-lines" } else { self.steps[self.step].label }
     }
     pub fn clear(&mut self) {
         self.step = 0;
+        self.lines = Lines { allowed: self.lines.allowed, ..Lines::default() };
         self.last = Value::Null;
         self.reset_window();
     }
@@ -64,12 +94,12 @@ impl Relief {
     }
     /// The switches for the renderer's `shading` option.
     pub fn shading(&self) -> Option<Value> {
-        self.active()
+        (self.step > 0)
             .then(|| Value::Object(self.disabled().into_iter().map(|k| (k.into(), json!(false))).collect::<Map<_, _>>()))
     }
     /// The step as the interface's `display.relief` shows it.
     pub fn summary(&self) -> Value {
-        json!({"tier":self.step,"label":self.steps[self.step].label,"disabled":self.disabled()})
+        json!({"tier":self.step,"label":self.label(),"disabled":self.disabled(),"fewerLines":self.lines.fewer})
     }
     /// For a window at the floor. Returns the change it leads to.
     pub fn evaluate(&mut self, w: &Window) -> Option<Value> {
@@ -78,10 +108,21 @@ impl Relief {
             return None;
         };
         let demote = w.gpu_budget * DEMOTE;
-        let promote = (w.gpu_budget * 0.65).min(w.interval * 0.88);
-        self.last = json!({"frame":w.frame,"p90":p90,"drops":w.drops,"memory":w.memory,
-            "demoteBudget":round2(demote),"promoteBudget":round2(promote),"tier":self.step,"label":self.steps[self.step].label});
-        if p90 > demote {
+        let mut promote = (w.gpu_budget * 0.65).min(w.interval * 0.88);
+        if self.lines.fewer && self.step == 0 {
+            if let Some((before, now)) = self.lines.before.take().zip(w.p50) {
+                self.lines.gain = Some((before / now).clamp(1.1, 2.5));
+            }
+            // All lines come back once they would fit with some room.
+            promote = self.lines.gain.map_or(promote, |gain| w.gpu_budget * 1.1 / gain);
+        }
+        let to_fewer = self.lines.allowed && !self.lines.fewer && self.step == 0;
+        // A shade is worth more than the last few pictures a second, but lines are not.
+        let late = to_fewer
+            && w.pace.zip(w.p50).is_some_and(|(pace, ms)| pace > w.interval * LATE && ms > pace * BUSY);
+        self.last = json!({"frame":w.frame,"p90":p90,"drops":w.drops,"memory":w.memory,"pace":w.pace.map(round2),
+            "demoteBudget":round2(demote),"promoteBudget":round2(promote),"tier":self.step,"label":self.label()});
+        if p90 > demote || late {
             self.slow += 1;
             self.fast = 0;
         } else if self.active() && !w.memory && p90 < promote && w.drops.is_none_or(|d| d < 0.04) {
@@ -91,11 +132,17 @@ impl Relief {
             self.reset_window();
         }
         let from = self.step;
-        let reason = if self.slow >= DEMOTE_WINDOWS && self.step + 1 < self.steps.len() {
+        let reason = if self.slow >= DEMOTE_WINDOWS && to_fewer {
+            self.lines = Lines { allowed: true, fewer: true, before: w.p50, gain: None };
+            "gpu relief"
+        } else if self.slow >= DEMOTE_WINDOWS && self.step + 1 < self.steps.len() {
             self.step += 1;
             "gpu relief"
-        } else if self.fast >= PROMOTE_WINDOWS {
+        } else if self.fast >= PROMOTE_WINDOWS && self.step > 0 {
             self.step -= 1;
+            "relief headroom"
+        } else if self.fast >= PROMOTE_WINDOWS {
+            self.lines = Lines { allowed: true, ..Lines::default() };
             "relief headroom"
         } else {
             return None;
@@ -106,12 +153,13 @@ impl Relief {
         change["reason"] = json!(reason);
         change["fromTier"] = json!(from);
         change["toTier"] = json!(self.step);
-        change["label"] = json!(self.steps[self.step].label);
+        change["label"] = json!(self.label());
+        change["fewerLines"] = json!(self.lines.fewer);
         change["disabled"] = json!(self.disabled());
         Some(change)
     }
     pub fn report(&self) -> Value {
-        json!({"active":self.active(),"tier":self.step,"maxTier":self.steps.len()-1,"label":self.steps[self.step].label,
+        json!({"active":self.active(),"tier":self.step,"maxTier":self.steps.len()-1,"label":self.label(),"fewerLines":self.lines.fewer,
             "disabled":self.disabled(),"last":self.last})
     }
 }

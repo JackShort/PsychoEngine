@@ -426,6 +426,12 @@ pub struct Platform {
     last_swap: Value,
 }
 
+/// Take over the scene's size from automatic resolution.
+fn follow(size: &mut Size, resolution: &Resolution) {
+    size.scale = resolution.scale;
+    [size.resolve_width, size.resolve_height] = resolution.resolve_size();
+}
+
 fn measure(window: &Window, compact: bool, video: &Video, resolution: &mut Resolution) -> View {
     let own = window.inner_size();
     let factor = window.scale_factor().max(0.25);
@@ -434,8 +440,9 @@ fn measure(window: &Window, compact: bool, video: &Video, resolution: &mut Resol
     let (width, height) = (physical.width.max(64), physical.height.max(48));
     let ratio = f64::from(width) / w;
     // The interface is drawn in all pixels of the surface. Only the scene is capped.
-    let size = video.size([width, height], [w, h], ratio, compact, resolution.scale);
-    resolution.set_resolve_size(size.resolve_width, size.resolve_height);
+    let mut size = video.size([width, height], [w, h], ratio, compact, resolution.scale);
+    resolution.set_resolve_size(size.resolve_width, size.resolve_height, video.picked_output());
+    follow(&mut size, resolution);
     View {
         size,
         logical: [w, h],
@@ -968,7 +975,7 @@ impl Platform {
             "graphicsMemory" => self.runtime.pretend_memory(d["mib"].as_u64().map(|v| v.min(1 << 20) as u32)),
             "resolution" => {
                 if self.resolution.configure(&d["scale"], self.current_frame() as u32) {
-                    self.view.size.scale = self.resolution.scale;
+                    follow(&mut self.view.size, &self.resolution);
                     if let Err(error) = self.video.save_scale(&text(&d["scale"])) {
                         self.note(error);
                     }
@@ -1853,7 +1860,7 @@ impl Platform {
                         let spatial = report["mode"] != "planar";
                         let timestamps = report["device"]["timestampsAvailable"] != false;
                         if self.resolution.update(frame, Memory::read(&report), &gpu, spatial, timestamps, self.cadence.selected).is_some() {
-                            self.view.size.scale = self.resolution.scale;
+                            follow(&mut self.view.size, &self.resolution);
                         }
                     }
                     if whole || !self.telemetry["frame"].is_u64() {

@@ -10,6 +10,27 @@ pub(super) struct Grid {
     pub size: [u32; 3],
     pub bytes: usize,
 }
+/// Air as near as this counts wherever the camera looks, in metres.
+const NEARBY: f32 = 320.;
+/// A distance rounded down to one of `parts` steps between powers of two, or up if `parts` is
+/// negative. Never finer than a metre.
+fn coarser(d: f32, parts: f32) -> f32 {
+    let step = (d.max(1.).log2().floor().exp2() / parts.abs()).max(1.);
+    if parts < 0. { (d / step).ceil() * step } else { (d / step).floor() * step }
+}
+/// The second group of `inject_medium`: with an image of nothing, and with the farthest depth of
+/// every 64 by 64 pixels.
+pub fn bind_behind(d: &Device, p: &ComputePipeline, wide: &w::TextureView) -> [BindGroup; 2] {
+    let none = Image::new(d, "nothing in front of the air", 1, 1, w::TextureFormat::R32Float);
+    [&none.view, wide].map(|v| {
+        d.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("what hides the air"),
+            layout: &p.get_bind_group_layout(1),
+            entries: &[tex(0, v)],
+        })
+    })
+}
+
 impl Grid {
     /// `size` is the tier's froxel grid: width, height and depth slices.
     pub fn new(d: &Device, _project: &world::Project, size: [u32; 3]) -> Self {
@@ -102,18 +123,34 @@ impl Grid {
         if !has_volumes && !has_fog_shafts {
             return;
         }
-        let mut extent = if has_fog_shafts {
-            if f.settings[0] != 0 { 96f32 } else { 144f32 }
-        } else {
-            0f32
-        };
-        for cell in &f.air[..f.air_counts[0] as usize] {
-            extent = extent.max(
-                cell.center.truncate().distance(f.eye.truncate())
-                    + cell.radius.truncate().max_element(),
-            );
+        let near = if f.settings[0] != 0 { 96f32 } else { 144f32 };
+        let mut span = (f32::MAX, 0f32);
+        if has_fog_shafts {
+            // Shafts show where the sun's maps lie, which is about the point the camera looks at,
+            // and around lamps.
+            let ahead = f.eye.truncate().distance(f.view.truncate()) - near;
+            let start = if f.air_reach.w < near { 0. } else { ahead.max(0.) };
+            span = (start, near + ahead.clamp(0., near * 0.5) + (ahead - near * 0.5).max(0.));
         }
-        f.air_counts[2] = extent.clamp(8., 320.).ceil() as u32;
+        let planes = crate::lighting::frustum_planes(f.clip);
+        for cell in &f.air[..f.air_counts[0] as usize] {
+            let (center, radii) = (cell.center.truncate(), cell.radius.truncate());
+            let away = (f.eye.truncate() - center).abs();
+            let from = (away - radii).max(Vec3::ZERO).length();
+            // A bank far off counts only while the camera sees it, so that it takes nothing from
+            // the others.
+            let seen = || planes.is_none_or(|p| p.iter().all(|p| p.truncate().dot(center) + p.w >= -p.truncate().abs().dot(radii)));
+            if from < NEARBY || seen() {
+                span = (span.0.min(from), span.1.max(away.length() + radii.max_element()));
+            }
+        }
+        if span.1 <= 0. {
+            return;
+        }
+        // In steps, because a grid that changes blurs its history.
+        let start = coarser(span.0, 8.).min(16384.);
+        f.air_reach.x = start;
+        f.air_counts[2] = coarser(span.1.min(f.clip_planes.y.max(NEARBY)), -16.).clamp(start + 8., 32768.) as u32;
         f.air_counts[3] = 1;
     }
     pub fn report(&self, f: &Frame, timer: Option<&crate::timing::Timer>) -> Value {
@@ -126,6 +163,6 @@ impl Grid {
             json!({"gpuMs":null,"reason":if active{"No completed device timestamp or below resolution"}else{"No lighting grid dispatched"}})
         };
         json!({"dimensions":self.size,"bytes":self.bytes,"active":active,"temporal":true,
-                "reachMeters":f.air_counts[2],"sources":f.air_counts[1],"timing":timing})
+                "startMeters":f.air_reach.x,"reachMeters":f.air_counts[2],"sources":f.air_counts[1],"timing":timing})
     }
 }

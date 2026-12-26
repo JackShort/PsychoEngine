@@ -196,12 +196,13 @@ impl Renderer{
             f.clip_planes=vec4(optic.near,optic.far,optic.near.recip(),optic.far.recip());
             f.camera_dir=camera_dir.extend(optic.directed as u32 as f32);
             f.air_counts[2]=0;f.air_counts[3]=0;
+            f.air_reach=vec4(0.,last.air_reach.x,0.,0.);
             sub.medium.setup(&mut f);
             let r=&mut self.steady;
             // Weather sprites wrap around each eye and sort toward it.
             let view=View{eye,clip,px:optic.px,compact:self.compact};
             r.fx.prepare(&self.queue,&game.run.state,view,camera.seconds,alpha,shared.weather.x,shared.weather.z,f.storm.x,shared.effects,true);
-            if self.quality.anti_aliasing.temporal()&&r.fx.airborne(){sub.targets.ensure_particles(&self.device,&self.program,&r.closing);}
+            if self.quality.anti_aliasing.temporal()&&r.fx.airborne(){sub.targets.ensure_particles(&self.device,&self.program,&r.uniform,&r.closing,&sub.exposure);}
             r.world.rewind(&self.queue);
             self.queue.write(&r.uniform,0,bytemuck::bytes_of(&f));
             let vm_enabled=crate::lens::viewmodel_enabled(n+1,lens.viewmodel,camera.viewmodel,shared.stereo);
@@ -265,7 +266,7 @@ impl Renderer{
     pub async fn view_pixels(&self,view:u32,resolved:bool)->JsResult<Vec<f32>>{
         let targets=self.view_targets(view as usize)?;
         if self.frames==0||self.film.is_some(){return Err(err("expected a presented game frame"))}
-        let image=if resolved{&targets.history[targets.shown.get()]}else{&targets.color};
+        let image=match (resolved,view){(false,_)=>&targets.color,(true,0)=>self.shown_image(),(true,_)=>&targets.history[targets.shown.get()]};
         let data=self.hdr_region(image,0,0,image.width,image.height).await?;
         Ok(rgb16(&data,image.width,image.height))
     }

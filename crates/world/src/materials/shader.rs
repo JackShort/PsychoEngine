@@ -60,6 +60,8 @@ pub struct CompiledMasterShader {
     pub vertex_shadow_dispatch: String,
     pub scene_gap: &'static str,
     pub scene_bend: &'static str,
+    /// The short way through `transparent` for a surface that brings its own light.
+    pub unlit_dispatch: String,
 }
 
 impl CompiledMasterShader {
@@ -75,6 +77,7 @@ impl CompiledMasterShader {
             .replace("/*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/", &self.vertex_depth_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/", &self.vertex_shadow_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_SCENE_GAP*/", self.scene_gap)
+            .replace("/*OE_CUSTOM_MATERIAL_UNLIT*/", &self.unlit_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_SCENE_BEND*/", self.scene_bend)
     }
 }
@@ -364,6 +367,32 @@ fn oe_bend_scene(metres: vec2f) {
 /// one-sided surface would shift the same copy of the picture once more, so it does not draw.
 const SCENE_BEND_WGSL: &str = "   bend=oe_scene_bend;
    if (v.custom_mat.z&1u)==0u&&dot(facing,f.eye.xyz-v.p)<=0.{discard;}";
+
+/// Calls the material and `shining`, for programs without the code that lights a surface.
+const UNLIT_WGSL: &str = r#"   if !oe_has(oe_lit) {
+        let shown = shown_model(v, facing, px, py, ux, uy, nx, ny);
+        let told = oe_custom_surface(MaterialInput(
+            shown.base, shown.n, facing, opening_place(v.p), shown.uv, shown.V,
+            shown.rough, shown.metal, shown.ao, shown.veil, f.eye.w, shown.wetness, v.albedo,
+        ), oe_unpack_params(v.custom_mat.y));
+        var bend = vec2f(0.0);
+        /*OE_CUSTOM_MATERIAL_SCENE_BEND*/
+        // Only the debug views show the normal.
+        var n = shown.n;
+        if f.settings.z != 0u {
+            let nt = normalize(told.normal_tangent + vec3f(0.0, 0.0, 1e-6));
+            if dot(told.normal_world, told.normal_world) > 1e-6 {
+                n = normalize(told.normal_world);
+            } else if dot(nt.xy, nt.xy) > 1e-8 {
+                n = cotangent(n, clamp(nt.xy, vec2f(-0.99), vec2f(0.99)), px, py, ux, uy);
+            }
+            if (v.custom_mat.z & 1u) != 0u {
+                n = select(n, -n, dot(n, shown.V) < 0.0);
+            }
+        }
+        let light = clamp(told.emission, vec3f(0.0), vec3f(64.0)) + clamp(told.base, vec3f(0.0), vec3f(1.0));
+        return shining(v, shown, n, light, sat(told.opacity), sat(told.ao), coverage, bend, ux, uy);
+    }"#;
 
 const MAIN_SAMPLE_WGSL: &str = r#"
 fn oe_sample_grad(slot: u32, uv: vec2f, du: vec2f, dv: vec2f) -> OETexSample {
@@ -1067,6 +1096,7 @@ pub fn compile_master_shader(
         vertex_shadow_dispatch,
         scene_gap: if bindings.surface_reads_scene { SCENE_GAP_WGSL } else { "" },
         scene_bend: if surface_bends_scene(project, mat) { SCENE_BEND_WGSL } else { "" },
+        unlit_dispatch: if has_surface { UNLIT_WGSL.into() } else { String::new() },
     })
 }
 
@@ -1347,6 +1377,7 @@ pub fn apply_custom_materials(project: &crate::Project, main_wgsl: &str) -> Stri
         .replace("/*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/", "")
         .replace("/*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/", "")
         .replace("/*OE_CUSTOM_MATERIAL_SCENE_GAP*/", SCENE_GAP_WGSL)
+        .replace("/*OE_CUSTOM_MATERIAL_UNLIT*/", "")
         .replace("/*OE_CUSTOM_MATERIAL_SCENE_BEND*/", SCENE_BEND_WGSL)
 }
 

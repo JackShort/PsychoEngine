@@ -291,6 +291,8 @@ The official spatial players expose independent display and graphics settings on
 
 **Quality** takes `auto`, `mobile`, `compact`, `standard`, `high` or `ultra` on both desktop and web. `auto` [chooses from the graphics card](graphics-memory.md#the-tier) on desktop or device heuristics in the browser. Changing tiers reconnects the renderer, so the picture is briefly held, and resets custom `graphics` overrides back to `"auto"` (pass `keepOverrides: true` to preserve them).
 
+**Resolution** is the size that the scene is put together in before the interface goes on top of it at the display's own size. `auto` takes every pixel of the display on Standard and above. If a game then can't keep its frame rate at the lowest render scale because of the graphics card, the desktop player [goes down to two thirds of the lines](profiling.md), but not below 1,440, before it turns any shading off. `outputSize` tells the size in use. A number of lines that the player picks stays as it is.
+
 **Graphics groups** let players tune individual subsystems on the next frame with no renderer reconnect. Every field defaults to `"auto"`, deferring to the active tier and automatic shading relief:
 
 - `shadows` (`auto`, `low`, `medium`, `high`): controls shadow cascades, sun detail cascade, soft sun/local shadow filtering, and local shadow maps.

@@ -547,6 +547,12 @@ pub trait RenderPluginInstance: wgpu::WasmNotSendSync {
         None
     }
 
+    /// Whether this plugin draws anything in [`RenderStage::Overlay`], if it lists that stage.
+    /// The picture then gets its particles before, in a pass of their own.
+    fn draws_overlay(&self) -> bool {
+        true
+    }
+
     /// Whether particles bounce off what this plugin draws in [`RenderStage::Opaque`]. They then
     /// move after that stage, and what the card draws next waits for them.
     fn stops_particles(&self) -> bool {

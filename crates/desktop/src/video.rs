@@ -141,6 +141,11 @@ impl Video {
         self.save(OUTPUT, self.output)
     }
 
+    /// Whether the player picked a number of lines.
+    pub fn picked_output(&self) -> bool {
+        self.output != "auto"
+    }
+
     pub fn anti_aliasing(&mut self, requested: &str) -> Result<(), &'static str> {
         self.aa = Renderer::ANTI_ALIASING_MODES
             .into_iter()

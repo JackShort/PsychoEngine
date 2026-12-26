@@ -29,6 +29,8 @@ pub struct Rules {
     again:Option<Again>,
     /// Whether a view gets the state of the game in one piece, because it can't read it field by field.
     whole:bool,
+    /// The game's states of the last ticks. The next one is written over one that nobody reads any more.
+    states:Vec<crate::Lent<serde_json::Value>>,
     pub invocations:u64,
     pub evaluated:u64
 }
@@ -39,7 +41,7 @@ impl Resting{
     /// With a new VM. It does the same as the old one, since nothing of a run stays in any.
     pub(crate) fn wake(self)->Result<Rules>{
         let Self{crew,invocations,evaluated}=self;
-        Ok(Rules{machine:Some(Machine::start(&crew.module)?),crew,again:None,whole:false,invocations,evaluated})
+        Ok(Rules{machine:Some(Machine::start(&crew.module)?),crew,again:None,whole:false,states:vec![],invocations,evaluated})
     }
 }
 /// A VM with a script in it. It stays on its thread.
@@ -158,7 +160,7 @@ impl Crew{
     fn keep(self:&Arc<Self>,machine:Machine){HANDS.with_borrow_mut(|hands|hands.push((Arc::downgrade(self),machine)))}
     /// This thread's VM, or a new one.
     pub(crate) fn hand(self:&Arc<Self>)->Hand{
-        Hand(Rules{machine:self.take(),crew:self.clone(),again:None,whole:false,invocations:0,evaluated:0})
+        Hand(Rules{machine:self.take(),crew:self.clone(),again:None,whole:false,states:vec![],invocations:0,evaluated:0})
     }
     /// Start the VMs of `threads` threads, so that the first tick need not.
     fn warm(self:&Arc<Self>,threads:usize){
@@ -260,7 +262,7 @@ impl Rules{
     /// The rules of `crew` with the VM of this thread, or a new one. `keep` leaves it for the next.
     pub(crate) fn of_thread(crew:Arc<Crew>)->Self{
         let machine=crew.take().or_else(||Machine::start(&crew.module).ok());
-        Self{machine,crew,again:None,whole:false,invocations:0,evaluated:0}
+        Self{machine,crew,again:None,whole:false,states:vec![],invocations:0,evaluated:0}
     }
     pub(crate) fn keep(mut self){if let Some(machine)=self.machine.take(){self.crew.keep(machine)}}
     fn vm(&mut self)->Result<&mut LiveSession>{
@@ -362,6 +364,8 @@ pub trait CallFrame{
     fn owns(&self,id:&str)->bool;
     fn write<'a>(&self,c:&mut HostCtx<'a>)->Result<Val<'a>>;
     fn json(&self)->Result<serde_json::Value>;
+    /// The state of the game, in the call that returns the next one.
+    fn state(&self)->Option<&crate::Lent<serde_json::Value>>{None}
 }
 impl CallFrame for serde_json::Value{
     fn rows(&self)->Option<usize>{self["rows"].as_array().map(Vec::len)}
@@ -540,8 +544,19 @@ impl OrderPolicy for Rules{
     }
     fn call(&mut self,frame:&dyn CallFrame,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
         self.apart(true);
-        let answer=self.attempt(frame,budget,clock,sample,&whole);
+        let state=frame.state();
+        let last=std::cell::Cell::new(state.and_then(|_|self.unread()));
+        let answer=self.attempt(frame,budget,clock,sample,&|c,v|{
+            let mut out=last.take().map_or(serde_json::Value::Null,reply_with);
+            let mut room=usize::MAX;
+            Detach::new(&mut room,OVERFLOW).write(c,v,0,None,&mut out)?;
+            Ok(out)
+        });
         self.apart(false);
+        if let Some(state)=state{
+            if self.states.len()==STATES{self.states.remove(0);}
+            self.states.push(state.clone());
+        }
         answer
     }
     fn bounded(&mut self,view:&serde_json::Value,budget:u32)->Result<serde_json::Value>{self.update(view,budget)}
@@ -637,6 +652,63 @@ mod tests{
    assert_eq!(errors[0],errors[1]);
   }
  }
+ #[test] fn a_value_written_over_another_is_the_value(){
+  use serde_json::json;
+  let of=|values:&[serde_json::Value]|{
+   let mut rules=Rules::new(&cook_rules("return {step(){}}").unwrap()).unwrap();
+   rules.in_script(|c|{
+    for old in values{for new in values{
+     let v=component(c,new,0)?;
+     let mut out=old.clone();
+     let mut room=usize::MAX;
+     let mut detach=Detach::new(&mut room,OVERFLOW);
+     detach.write(c,v,0,None,&mut out)?;
+     assert!(detach.scratch.is_empty());
+     let left=std::mem::replace(detach.allowance,usize::MAX);
+     // The same as text too, so in the same order, and as large for the limit.
+     assert_eq!(out.to_string(),new.to_string(),"over {old}");
+     assert_eq!(detach.value(c,v,0,None)?.to_string(),new.to_string());
+     assert_eq!(left,*detach.allowance);
+    }}
+    Ok(())
+   });
+  };
+  of(&[
+   json!(null),json!(true),json!(7),json!(0.25),json!("text"),json!(""),json!([]),json!({}),
+   json!([1,"a",[2,3],{"n":1}]),json!([1,"b",[2],{"n":2,"m":3},5]),json!((0..200).collect::<Vec<_>>()),json!([{"n":[1]},[],"x"]),
+   json!({"a":1,"b":[1,2],"c":{"d":"e"}}),json!({"a":2,"b":[3,2,1],"c":{"d":"f"}}),json!({"b":[1],"a":1,"c":{"d":4}}),
+   json!({"a":1,"c":{"d":"e","f":{}}}),json!({"a":1,"b":[1,2],"c":{"d":"e"},"z":0}),json!({"z":{"a":1},"a":"long enough to need more room"}),
+  ]);
+  // The states of a run, each written over one from some ticks before.
+  let code=cook_rules("return {step(f){const s=f.rows[0].state;s.n++;s.list.push({at:s.n/3,id:'i'+s.n});if(s.n%3===0)s.list.shift();if(s.n%7===0){delete s.byId['k'+(s.n-7)];s.byId['k'+s.n]=[s.n]}if(s.n===50)throw 'stop';return {output:{n:s.n},results:[{owner:'world',state:s}]}}}").unwrap();
+  let run=|reuse:bool|{
+   struct Turn(crate::Lent<serde_json::Value>,bool);
+   impl CallFrame for Turn{
+    fn rows(&self)->Option<usize>{None}
+    fn owns(&self,_:&str)->bool{false}
+    fn write<'a>(&self,c:&mut HostCtx<'a>)->Result<Val<'a>>{component(c,&serde_json::json!({"rows":[{"state":*self.0}]}),0)}
+    fn json(&self)->Result<serde_json::Value>{unreachable!()}
+    fn state(&self)->Option<&crate::Lent<serde_json::Value>>{self.1.then_some(&self.0)}
+   }
+   let mut rules=Rules::new(&code).unwrap();
+   let mut state=crate::Lent::from(json!({"n":0,"list":[],"byId":{}}));
+   let (mut seen,mut held)=(vec![],vec![]);
+   for tick in 1..50{
+    let mut reply=rules.call(&Turn(state.clone(),reuse),250_000,None,&mut None).unwrap();
+    assert_eq!(reply["output"]["n"],tick);
+    if tick%5==0{held.push((state.clone(),state.to_string()))}
+    state=reply["results"][0]["state"].take().into();
+    seen.push(state.to_string());
+   }
+   assert_eq!(rules.states.len(),if reuse{STATES}else{0});
+   assert!(rules.call(&Turn(state.clone(),reuse),250_000,None,&mut None).is_err());
+   // Nobody else's copy has changed.
+   for (state,text) in held{assert_eq!(state.to_string(),text)}
+   assert_eq!(state.to_string(),*seen.last().unwrap());
+   seen
+  };
+  assert_eq!(run(true),run(false));
+ }
  #[test] fn roundtrip_arrays_and_validate_detached_records(){
   let code=cook_rules("return {step(f){return f.payload}}").unwrap();
   let mut rules=Rules::new(&code).unwrap();
@@ -664,8 +736,9 @@ mod tests{
 }
 fn whole<'a>(c:&mut HostCtx<'a>,v:Val<'a>)->Result<serde_json::Value>{
     let mut room=usize::MAX;
-    detached(c,v,&mut room,0,"gameplay result overflow")
+    detached(c,v,&mut room,0,OVERFLOW)
 }
+const OVERFLOW:&str="gameplay result overflow";
 /// Bound both the result size and nesting depth. Quantization strips the
 /// last platform-dependent digits of script trigonometric functions.
 pub(crate) fn detached<'a>(c:&mut HostCtx<'a>,v:Val<'a>,allowance:&mut usize,depth:usize,limit:&str)->Result<serde_json::Value>{
@@ -734,7 +807,8 @@ struct Detach<'a,'b>{
     allowance:&'b mut usize,
     limit:&'b str,
     preserve_f32:bool,
-    scratch:Vec<(String,Val<'a>)>,
+    /// The fields of the objects around a value. A name is missing if it is the old one.
+    scratch:Vec<(Option<String>,Val<'a>)>,
 }
 impl<'a,'b> Detach<'a,'b>{
     fn new(allowance:&'b mut usize,limit:&'b str)->Self{
@@ -745,64 +819,93 @@ impl<'a,'b> Detach<'a,'b>{
         Ok(())
     }
     fn value(&mut self,c:&mut HostCtx<'a>,v:Val<'a>,depth:usize,path:Option<&PathNode<'_>>)->Result<serde_json::Value>{
+        let mut out=serde_json::Value::Null;
+        self.write(c,v,depth,path,&mut out)?;
+        Ok(out)
+    }
+    /// Make `out` this value. Names, texts and lists that it already has keep their memory, which is
+    /// most of the work for a large state. After an error it holds some of both.
+    fn write(&mut self,c:&mut HostCtx<'a>,v:Val<'a>,depth:usize,path:Option<&PathNode<'_>>,out:&mut serde_json::Value)->Result<()>{
         use serde_json::Value;
         self.charge(8,path)?;
         if depth>MAX_NESTING{return Err(at_path(format!("gameplay result is cyclic or nested deeper than {MAX_NESTING} levels"),path))}
         if let Some(x)=v.as_f64(){
             if !x.is_finite()||x.abs()>9.007199254740991e15{return Err(at_path("invalid gameplay number",path))}
             let y=canonical_number(x,self.preserve_f32);
-            return Ok(if y.fract()==0.{Value::from(y as i64)}else{Value::from(y)})
+            *out=if y.fract()==0.{Value::from(y as i64)}else{Value::from(y)};
+            return Ok(())
         }
-        if let Some(b)=v.as_bool(){return Ok(Value::Bool(b))}
-        if v.is_null(){return Ok(Value::Null)}
-        if let Some(s)=c.text(v){self.charge(s.len(),path)?;return Ok(Value::String(s.into_owned()))}
+        if let Some(b)=v.as_bool(){*out=Value::Bool(b);return Ok(())}
+        if v.is_null(){*out=Value::Null;return Ok(())}
+        if let Some(s)=c.text(v){
+            self.charge(s.len(),path)?;
+            match out{Value::String(old)=>str::clone_into(&s,old),_=>*out=Value::String(s.into_owned())}
+            return Ok(())
+        }
         if let Some(n)=c.array_len(v){
             if n>65536{return Err(at_path("oversized gameplay list",path))}
-            let mut out=Vec::with_capacity(n);
+            let mut list=match out.take(){Value::Array(old)=>old,_=>vec![]};
+            list.truncate(n);
+            list.reserve(n-list.len());
             for i in 0..n{
                 let field=c.get_index(v,i as u32).map_err(|e|c.format_val(e))?;
                 let next=PathNode{parent:path,seg:PathSeg::Index(i)};
-                out.push(self.value(c,field,depth+1,Some(&next))?)
+                if i==list.len(){list.push(Value::Null)}
+                self.write(c,field,depth+1,Some(&next),&mut list[i])?;
             }
-            return Ok(Value::Array(out))
+            if list.capacity()/4>n.max(16){list.shrink_to_fit()}
+            *out=Value::Array(list);
+            return Ok(())
         }
         if c.type_of(v)!="object"{return Err(at_path(format!("gameplay output contains {}",c.type_of(v)),path))}
+        let mut old=match out.take(){Value::Object(old)=>old,_=>serde_json::Map::new()};
         let base=self.scratch.len();
         let mut oversized=false;
+        // The first fields often have the names of the old ones, in the same order.
+        let mut names=old.keys();
+        let mut same=true;
         if let Err(e)=c.for_each_own(v,|k,field|{
             if self.scratch.len()-base>=65_536{
                 oversized=true;
                 return Err(Val::undefined());
             }
-            self.scratch.push((k.to_owned(),field));
+            same=same&&names.next().is_some_and(|name|name==k);
+            self.scratch.push(((!same).then(||k.to_owned()),field));
             Ok(())
         }){
             self.scratch.truncate(base);
             if oversized{return Err(at_path("oversized gameplay record",path))}
             return Err(c.format_val(e));
         }
+        same=same&&names.next().is_none();
         let end=self.scratch.len();
-        let mut out=serde_json::Map::with_capacity(end-base);
-        for i in base..end{
-            let key=std::mem::take(&mut self.scratch[i].0);
-            let field=self.scratch[i].1;
-            if key=="__proto__"||key.len()>128{
-                self.scratch.truncate(base);
-                return Err(at_path("invalid result field name",path));
-            }
-            if let Err(e)=self.charge(key.len(),path){
-                self.scratch.truncate(base);
-                return Err(e);
-            }
-            let next=PathNode{parent:path,seg:PathSeg::Key(&key)};
-            let value=match self.value(c,field,depth+1,Some(&next)){
-                Ok(v)=>v,
-                Err(e)=>{self.scratch.truncate(base);return Err(e);}
-            };
-            out.insert(key,value);
-        }
+        let mut field=|this:&mut Self,i:usize,key:&str,out:&mut Value|{
+            if key=="__proto__"||key.len()>128{return Err(at_path("invalid result field name",path))}
+            this.charge(key.len(),path)?;
+            let v=this.scratch[i].1;
+            this.write(c,v,depth+1,Some(&PathNode{parent:path,seg:PathSeg::Key(key)}),out)
+        };
+        let made=if same{
+            old.iter_mut().zip(base..end).try_for_each(|((key,out),i)|field(self,i,key,out)).map(|()|old)
+        }else{
+            let mut made=serde_json::Map::with_capacity(end-base);
+            let first=self.scratch[base..end].iter().take_while(|(name,_)|name.is_none()).count();
+            let mut before=old.into_iter();
+            let mut kept=before.by_ref().take(first).collect::<Vec<_>>().into_iter();
+            let mut rest=before.collect::<serde_json::Map<_,_>>();
+            (base..end).try_for_each(|i|{
+                let (key,mut out)=match self.scratch[i].0.take(){
+                    Some(key)=>{let out=rest.remove(&key).unwrap_or(Value::Null);(key,out)}
+                    None=>kept.next().expect("the names before the first other one"),
+                };
+                field(self,i,&key,&mut out)?;
+                made.insert(key,out);
+                Ok(())
+            }).map(|()|made)
+        };
         self.scratch.truncate(base);
-        Ok(Value::Object(out))
+        *out=Value::Object(made?);
+        Ok(())
     }
 }
 // The linked SDK marks the active callback on its private call object.
@@ -820,7 +923,19 @@ fn failed_hook<'a>(c:&mut HostCtx<'a>,arg:Val<'a>,frame:&dyn CallFrame)->Option<
         _=>format!("handler {hook}"),
     })
 }
+/// How many states to wait for. Pictures and the ticks ahead of them still read the newest.
+const STATES:usize=4;
+/// The reply of the world script around its state, as the SDK returns it.
+fn reply_with(state:serde_json::Value)->serde_json::Value{
+    use serde_json::{Map,Value};
+    let around=|key:&str,v|Value::Object(Map::from_iter([(key.to_owned(),v)]));
+    around("results",Value::Array(vec![around("state",state)]))
+}
 impl Rules{
+    fn unread(&mut self)->Option<serde_json::Value>{
+        let at=self.states.iter().position(crate::Lent::alone)?;
+        Some(self.states.remove(at).into_inner())
+    }
     fn update(&mut self,frame:&serde_json::Value,budget:u32)->Result<serde_json::Value>{
         self.transfer(frame,budget,None,&mut None,whole)
     }

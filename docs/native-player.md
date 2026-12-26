@@ -272,11 +272,11 @@ Menus, HUD, pause, settings, rebinding, saves, recordings and level streaming be
 
 A picture uses several threads, and the graphics card works on the next picture before the last one is finished:
 
-- **The simulation runs ahead.** While a picture is drawn, a thread of its own works out the ticks that the next picture owes, from a copy that shares what they don't change. If a command arrives in between that a tick should have seen, those ticks are worked out again. The recording and the digests are the same as without it.
+- **The simulation runs ahead.** While a picture is drawn, a thread of its own works out the ticks that the next picture owes, from a copy that shares what they don't change. If a command arrives in between that a tick should have seen, those ticks are worked out again. The recording and the digests are the same as without it. When these ticks are done before the picture is, the thread goes on with the next ones, and learns of new commands in between.
 - **Models.** The poses, levels of detail and draw lists of the actors are shared out over all cores. What only the main thread may do fills the time it would wait for them: the interface, the particles, the tiles of virtual textures, and sounds and news from the game.
 - **Command lists.** The library turns recorded passes into commands of the graphics card when a list ends, which takes longer than recording them. So a picture is recorded in several lists, and a spare thread encodes each while the next is being recorded. The lists are submitted together and in order.
-- **Pictures overlap on the card.** The card chooses the clusters of the next picture and draws their depth while it still sharpens and grades the last one. The passes that end a picture read a copy of its frame values, so the next picture may already write its own.
-- **Shadows and bounced light** come after the surfaces in the command lists. The card draws the shadows' geometry and traces the light beside the pixels of the surfaces, which need neither.
+- **Pictures overlap on the card.** The card chooses the clusters of the next picture and draws their depth while it still sharpens and grades the last one. The passes that end a picture read a copy of its frame values, so the next picture may already write its own. The main thread waits before a picture only until the scene of the picture before the last one is drawn.
+- **Shadows and bounced light** fill the gaps of the picture. The card draws the shadow maps of the sun while it finds out which clusters are in sight, and those of lamps, the bounced light and the particles' movement beside the passes that write down the surfaces. The light on the surfaces comes after all of them.
 
 A renderer plugin sees nothing of this. Its stages run in the documented order, and what it writes with `queue.write_buffer` in `prepare` belongs to the picture it prepares. In the browser everything runs on one thread, in the same order.
 

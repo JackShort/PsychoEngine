@@ -28,6 +28,16 @@ A rectangle faces along the entity's local −Z, with its width along local X an
 
 A spot can also take its distribution from an IES file or project an image: see [light profiles](light-profiles.md).
 
+### Firelight
+
+`flicker` makes a light as unsteady as a fire, in every picture and without a script:
+
+```js
+Light: {color: "#ffa65c", lumens: 9000, radius: 16, flicker: {amount: 0.4, rate: 9, sway: 0.2}}
+```
+
+`amount` is how much brighter and darker it gets, as a share of its lumens (0–1). `rate` is how many times a second it tends somewhere else (0.1–60). With `sway` it strays up to so many metres from its place (0–10), and the shadows move along. `lumens` and the place stay their mean, and no two lights flicker alike. A script changes it with `light:{flicker:{…}}` and ends it with `flicker:null`. It follows the clock of the game, so it stands still while the game is paused, and a recording shows the same fire again. A light with mapped shadows and `sway` draws its maps again for every picture. Leave `sway` out where many of them burn.
+
 Every lamp, area lights included, is found through the same [light clusters](lighting-depth.md#light-clusters) and shades in the same walk, so area shapes reach plain surfaces, skin, hair, clear coats and glass alike. A mapped rectangle draws the five faces in front of it and skips the one behind its back.
 
 ## Shadow atlas

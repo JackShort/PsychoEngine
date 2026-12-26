@@ -55,6 +55,7 @@ mod refinement;
 mod temporal;
 mod baked;
 mod behind;
+mod bloom;
 mod visbuffer;
 pub(crate) mod custom_gbuf;
 #[cfg(not(target_arch="wasm32"))]

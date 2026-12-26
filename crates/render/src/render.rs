@@ -225,9 +225,9 @@ struct Programs{
     clouds:crate::clouds::CloudPrograms,blits:local_shadow::Blits,sun_tiles:crate::sun_tiles::Programs,
     vis:crate::visbuffer::VisPrograms,
     medium:ComputePipeline,medium_integrate:ComputePipeline,particles:crate::particles::ParticlePrograms,select:scene_order::Stages,behind:crate::behind::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
-    contact_half:ComputePipeline,contact_filter:ComputePipeline,ssgi_half:ComputePipeline,ssgi_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
+    contact_half:ComputePipeline,contact_filter:ComputePipeline,ssgi_half:ComputePipeline,ssgi_filter:ComputePipeline,bloom:crate::bloom::Programs,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
     vel_tile:ComputePipeline,vel_neighbor:ComputePipeline,dof_dilate:ComputePipeline,
-    particle_overlay:RenderPipeline,
+    particle_overlay:RenderPipeline,present_aloft:RenderPipeline,
     compose:RenderPipeline,temporal:crate::temporal::Temporal,spatial:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,scene_mip:RenderPipeline,rtt_blit:RenderPipeline,
     /// Spreads diffuse light under skin. Present with its attachment.
     skin:Option<RenderPipeline>,
@@ -280,12 +280,13 @@ impl Programs{
        forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d,wanted.has(Kind::Clouds)),blits:local_shadow::Blits::new(d),sun_tiles:crate::sun_tiles::Programs::new(d),vis:crate::visbuffer::VisPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
        particles:crate::particles::ParticlePrograms::new(d,look),
        select:scene_order::Stages::new(d,&culling),behind:crate::behind::Stages::new(d,&culling),update,pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
-       contact_half:cs(d,&post,"contact_half"),contact_filter:cs(d,&post,"contact_filter"),ssgi_half:cs(d,&post,"ssgi_half"),ssgi_filter:cs(d,&post,"ssgi_filter"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
+       contact_half:cs(d,&post,"contact_half"),contact_filter:cs(d,&post,"contact_filter"),ssgi_half:cs(d,&post,"ssgi_half"),ssgi_filter:cs(d,&post,"ssgi_filter"),bloom:crate::bloom::Programs::new(d,&post),
        hist_build:cs(d,&post,"histogram_build"),hist_adapt:cs(d,&post,"histogram_adapt"),
        vel_tile:cs(d,&post,"vel_tile_max"),vel_neighbor:cs(d,&post,"vel_neighbor_max"),dof_dilate:cs(d,&post,"dof_near_dilate"),
        skin:signals.scatter.then(||crate::skin::pipeline(d)),
        glossy:signals.keep().map(|keep|crate::glossy::Programs::new(d,keep)),
        particle_overlay:raster(d,&post,"fullscreen",Some("particle_overlay"),&[HDR,TextureFormat::R8Unorm],false),
+       present_aloft:raster(d,&post,"fullscreen",Some("present_aloft"),&[format,TextureFormat::R8Unorm],false),
        compose:screen(d,&post,"compose_lit",HDR),temporal:crate::temporal::Temporal::new(d,&post),spatial:screen(d,&post,"spatial_resolve",HDR),scene_mip:screen(d,&post,"scene_mip",HDR),rtt_blit:screen(d,&post,"rtt_blit",HDR),
        motion_blur:screen(d,&post,"motion_blur",HDR),dof_prefilter:screen(d,&post,"dof_prefilter",HDR),
        dof_bokeh:raster(d,&post,"fullscreen",Some("dof_bokeh"),&[HDR,HDR],false),
@@ -307,8 +308,10 @@ struct ParticleLayer{
     hidden:Image,
     /// How much of the particles outlines let through, held over time for steady edges.
     open:[Image;2],
-    /// Frames have passed without particles, so `open` is out of date.
+    /// The last frame had no particles, so `open` is out of date and `image` shows older ones.
     idle:std::cell::Cell<bool>,
+    /// This frame's particles are in `image`.
+    drawn:std::cell::Cell<bool>,
     overlay:[BindGroup;2],
 }
 impl ParticleLayer{
@@ -317,37 +320,46 @@ impl ParticleLayer{
     let hidden=Image::new(d,"particle layer hidden",motion.width,motion.height,TextureFormat::R8Unorm);
     let open=["particle outlines A","particle outlines B"].map(|name|Image::new(d,name,history[0].width,history[0].height,TextureFormat::R8Unorm));
     let overlay=std::array::from_fn(|i|group(d,&p.particle_overlay,&[buf(0,u),tex(1,&history[i].view),tex(2,&motion.view),sample(4,&p.sampler),
-        tex(5,&open[1-i].view),tex(6,&image.view),tex(18,&hidden.view)]));
-    Self{image,hidden,open,idle:Default::default(),overlay}
+        tex(5,&open[1-i].view),tex(54,&image.view),tex(55,&hidden.view)]));
+    Self{image,hidden,open,idle:std::cell::Cell::new(true),drawn:Default::default(),overlay}
  }
  /// The layer, if this frame has something to draw in it.
- fn drawn(&self,wanted:bool)->Option<&Self>{
-    if !wanted{self.idle.set(true);}
+ fn wanted(&self,wanted:bool)->Option<&Self>{
+    if !wanted{self.idle.set(true);self.drawn.set(false);}
     wanted.then_some(self)
  }
  fn images(&self)->[&Image;4]{[&self.image,&self.hidden,&self.open[0],&self.open[1]]}
- /// Lay the particles over the resolved `history[i]`. The result replaces the other
- /// history image, which this frame has finished reading and the next one overwrites.
- #[allow(clippy::too_many_arguments)]
- fn record(&self,e:&mut w::CommandEncoder,d:&Device,p:&Programs,r:&Persistent,groups:Option<&ParticleGroups>,history:&[Image;2],i:usize)->usize{
-    let (Some(groups),Some(layer_pipe))=(groups,p.particles.layer_pipeline(d,r.fx.look(p.detail)))else{return i};
+ /// Draw this frame's particles, once the scene is finished.
+ fn draw(&self,e:&mut w::CommandEncoder,d:&Device,p:&Programs,r:&Persistent,groups:Option<&ParticleGroups>,i:usize){
+    let (Some(groups),Some(layer_pipe))=(groups,p.particles.layer_pipeline(d,r.fx.look(p.detail)))else{return};
     let clear=|view,color|Some(w::RenderPassColorAttachment{view,depth_slice:None,resolve_target:None,
         ops:w::Operations{load:w::LoadOp::Clear(color),store:w::StoreOp::Store}});
     if self.idle.take(){
         e.begin_render_pass(&w::RenderPassDescriptor{label:Some("particle outlines reset"),
             color_attachments:&[clear(&self.open[1-i].view,w::Color::TRANSPARENT)],..Default::default()});
     }
-    {
-        let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("particle layer"),
-            color_attachments:&[clear(&self.image.view,w::Color::BLACK),clear(&self.hidden.view,w::Color::TRANSPARENT)],..Default::default()});
-        pass.set_pipeline(layer_pipe);pass.set_bind_group(0,&groups.layer,&[]);
-        r.fx.draw(&mut pass);
-    }
+    let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("particle layer"),
+        color_attachments:&[clear(&self.image.view,w::Color::BLACK),clear(&self.hidden.view,w::Color::TRANSPARENT)],..Default::default()});
+    pass.set_pipeline(layer_pipe);pass.set_bind_group(0,&groups.layer,&[]);
+    r.fx.draw(&mut pass);
+    self.drawn.set(true);
+ }
+ /// Lay the particles over the resolved `history[i]`. The result replaces the other
+ /// history image, which this frame has finished reading and the next one overwrites.
+ fn lay(&self,e:&mut w::CommandEncoder,p:&Programs,history:&[Image;2],i:usize)->usize{
     let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("particle overlay"),
         color_attachments:&[attach(&history[1-i].view,false),attach(&self.open[i].view,false)],..Default::default()});
     pass.set_pipeline(&p.particle_overlay);pass.set_bind_group(0,&self.overlay[i],&[]);pass.draw(0..3,0..1);
     1-i
  }
+}
+/// The passes that take the particle layer along instead of a full picture with the
+/// particles on it, each for both history images.
+struct Aloft{
+    /// The last pass, with the outlines that it holds for the next frame.
+    present:[BindGroup;2],
+    /// The glow of the picture before.
+    glow:[BindGroup;2],
 }
 
 /// Everything `Programs::new` reads, owned so that another thread can compile it.
@@ -664,9 +676,9 @@ struct PostTargets{
 impl PostTargets{
  #[allow(clippy::too_many_arguments)]
  fn new(d:&Device,p:&Programs,u:&Buffer,exposure:&Buffer,color:&Image,motion:&Image,
-        history:&[Image;2],bloom:&Image,bloom_up1:&Image,bloom_m1:&Image,lens:bool)->Self{
+        history:&[Image;2],bloom:&crate::bloom::Pyramid,lens:bool)->Self{
     let (full_w,full_h)=(history[0].width,history[0].height);
-    let (w0,h0)=(bloom.width,bloom.height);
+    let (w0,h0)=(bloom.half.width,bloom.half.height);
     let (lens_w,lens_h)=if lens{(full_w,full_h)}else{(1,1)};
     let blur=Image::new(d,"motion blur hdr",lens_w,lens_h,HDR);
     let tw=lens_w.div_ceil(16).max(1);let th=lens_h.div_ceil(16).max(1);
@@ -684,10 +696,10 @@ impl PostTargets{
     let dof_pre_bg=std::array::from_fn(|i|group(d,&p.dof_prefilter,&[buf(0,u),tex(1,&post_sources[i].view),sample(4,&p.sampler)]));
     let dof_dilate_bg=group(d,&p.dof_dilate,&[tex(1,&dof_coc.view),tex(21,&dof_near_tile.view)]);
     let dof_bokeh_bg=group(d,&p.dof_bokeh,&[buf(0,u),tex(1,&dof_coc.view),sample(4,&p.sampler),tex(24,&dof_near_tile.view)]);
-    let filter=std::array::from_fn(|i|group(d,&p.bloom_prefilter,&[buf(0,u),tex(1,&post_sources[i].view),sample(4,&p.sampler),tex(12,&bloom.view),tex(16,&bloom_m1.view)]));
+    let filter=std::array::from_fn(|i|group(d,&p.bloom.prefilter,&[buf(0,u),tex(1,&post_sources[i].view),sample(4,&p.sampler)]));
     let hist=std::array::from_fn(|i|group(d,&p.hist_build,&[tex(1,&post_sources[i].view),buf(14,exposure)]));
     let adapt=group(d,&p.hist_adapt,&[buf(0,u),buf(14,exposure)]);
-    let output=|image:&Image|group(d,&p.present,&[buf(0,u),tex(1,&image.view),sample(4,&p.sampler),tex(6,&bloom.view),tex(10,&bloom_up1.view),buf(15,exposure),tex(19,&dof_near.view),tex(20,&dof_far.view)]);
+    let output=|image:&Image|group(d,&p.present,&[buf(0,u),tex(1,&image.view),sample(4,&p.sampler),tex(6,&bloom.half.view),tex(10,&bloom.quarter.view),buf(15,exposure),tex(19,&dof_near.view),tex(20,&dof_far.view)]);
     let out=std::array::from_fn(|i|output(post_sources[i]));
     let debug=output(color);
     Self{blur,vel_tile,vel_max,dof_coc,dof_near_tile,dof_near,dof_far,vel_tile_bg,vel_neighbor_bg,mb_bg,dof_pre_bg,dof_dilate_bg,dof_bokeh_bg,filter,hist,adapt,out,debug}
@@ -718,15 +730,18 @@ struct Targets{
     viewmodel_depth:Option<Image>,
     /// For each blurred level of `scene`: its view and the group that reads the level above.
     scene_levels:Vec<(w::TextureView,BindGroup)>,
-    color:Image,motion:Image,depth:Image,hiz:Image,wide:Image,reduce:BindGroup,contact:Image,contact_trace:Image,indirect_fallback:Option<Image>,ssgi_trace:Image,ssgi:Image,water:Image,history:[Image;2],post:PostTargets,
-    bloom:Image,bloom_up1:Image,_bloom_mips:[Image;4],
-    bloom_down:BindGroup,bloom_up:BindGroup,
+    color:Image,motion:Image,depth:Image,hiz:Image,wide:Image,reduce:BindGroup,air_behind:[BindGroup;2],contact:Image,contact_trace:Image,indirect_fallback:Option<Image>,ssgi_trace:Image,ssgi:Image,water:Image,history:[Image;2],post:PostTargets,
+    bloom:crate::bloom::Pyramid,
     select:scene_order::Selection,pyramid:BindGroup,contact_pass:BindGroup,contact_filter:BindGroup,ssgi_pass:[BindGroup;2],ssgi_filter:BindGroup,
     compose:[BindGroup;2],compose_indirect:BindGroup,dust:Option<ParticleGroups>,
     /// Allocated for the first frame with airborne particles and temporal filtering.
-    particles:Option<ParticleLayer>,
+    particles:Option<ParticleLayer>,aloft:Option<Aloft>,
+    /// The glow of the picture before, had it no particles.
+    glow:[BindGroup;2],
     /// Which history image the last frame went on to display.
     shown:std::cell::Cell<usize>,
+    /// Only the display got the particles of the last frame, and that image has none.
+    bare:std::cell::Cell<bool>,
     taa:[BindGroup;2],spatial:BindGroup,
     /// The skin filter's inputs: light on skin and scene depth.
     skin:Option<BindGroup>,
@@ -1071,14 +1086,20 @@ impl Targets{
  fn ensure_lens(&mut self,d:&Device,p:&Programs,u:&Buffer,exposure:&Buffer){
     if self.post.blur.width!=self.history[0].width||self.post.blur.height!=self.history[0].height{
         self.post=PostTargets::new(d,p,u,exposure,&self.color,&self.motion,&self.history,
-            &self.bloom,&self.bloom_up1,&self._bloom_mips[0],true);
+            &self.bloom,true);
     }
  }
  /// A custom program reads the finished scene, particles included, so those
  /// scenes keep drawing particles into it.
- fn ensure_particles(&mut self,d:&Device,p:&Programs,u:&Buffer){
+ fn ensure_particles(&mut self,d:&Device,p:&Programs,early:&Buffer,u:&Buffer,exposure:&Buffer){
     if self.particles.is_none()&&self.custom.plan.is_none(){
-        self.particles=Some(ParticleLayer::new(d,p,u,&self.motion,&self.history));
+        let layer=ParticleLayer::new(d,p,u,&self.motion,&self.history);
+        self.aloft=Some(Aloft{
+            present:std::array::from_fn(|i|group(d,&p.present_aloft,&[buf(0,u),tex(1,&self.history[i].view),tex(2,&self.motion.view),sample(4,&p.sampler),
+                tex(5,&layer.open[1-i].view),tex(6,&self.bloom.half.view),tex(10,&self.bloom.quarter.view),buf(15,exposure),tex(54,&layer.image.view),tex(55,&layer.hidden.view)])),
+            glow:std::array::from_fn(|i|self.bloom.bind_before(d,&p.bloom,early,&p.sampler,[&self.history[1-i],&self.motion],Some(&layer.image))),
+        });
+        self.particles=Some(layer);
     }
  }
  #[inline(never)]
@@ -1095,6 +1116,7 @@ impl Targets{
     let hiz=Image::new(d,"visibility depth",w.div_ceil(8),h.div_ceil(8),TextureFormat::R32Float);
     let wide=Image::new(d,"coarse visibility depth",w.div_ceil(64),h.div_ceil(64),TextureFormat::R32Float);
     let reduce=group(d,&p.reduce,&[tex(5,&hiz.view),tex(7,&wide.view)]);
+    let air_behind=medium::bind_behind(d,&p.medium,&wide.view);
     let contact=Image::storage(d,"contact",w.div_ceil(2).max(1),h.div_ceil(2).max(1),TextureFormat::R32Uint);
     let contact_trace=Image::storage(d,"contact trace",contact.width,contact.height,TextureFormat::R32Uint);
     let signals=p.signals.allocate(d,w,h);
@@ -1105,21 +1127,9 @@ impl Targets{
     let water=Image::new(d,"water and particles",w,h,HDR);
     let custom=graphics::Scratch::new(d,&p.graph,&r.closing,&water);
     let history=[Image::new(d,"history A",full_w,full_h,HDR),Image::new(d,"history B",full_w,full_h,HDR)];
-    let w0=full_w.div_ceil(2).max(1);let h0=full_h.div_ceil(2).max(1);
-    let w1=w0.div_ceil(2).max(1);let h1=h0.div_ceil(2).max(1);
-    let w2=w1.div_ceil(2).max(1);let h2=h1.div_ceil(2).max(1);
-    let w3=w2.div_ceil(2).max(1);let h3=h2.div_ceil(2).max(1);
-    let w4=w3.div_ceil(2).max(1);let h4=h3.div_ceil(2).max(1);
-    let mut bloom=Image::storage(d,"bloom",w0,h0,HDR);
-    let bloom_m1=Image::storage(d,"bloom m1",w1,h1,HDR);
-    let bloom_m2=Image::storage(d,"bloom m2",w2,h2,HDR);
-    let bloom_m3=Image::storage(d,"bloom m3",w3,h3,HDR);
-    let bloom_m4=Image::storage(d,"bloom m4",w4,h4,HDR);
-    let bloom_up1=Image::storage(d,"bloom up1",w1,h1,HDR);
-    bloom.bytes+=bloom_m1.bytes+bloom_m2.bytes+bloom_m3.bytes+bloom_m4.bytes+bloom_up1.bytes;
-    let bloom_down=group(d,&p.bloom_down,&[sample(4,&p.sampler),tex(6,&bloom_m1.view),tex(12,&bloom_m2.view),tex(16,&bloom_m3.view),tex(17,&bloom_m4.view)]);
-    let bloom_up=group(d,&p.bloom_up,&[tex(1,&bloom_m1.view),sample(4,&p.sampler),tex(6,&bloom_m4.view),tex(10,&bloom_m3.view),tex(11,&bloom_m2.view),tex(12,&bloom_up1.view)]);
+    let bloom=crate::bloom::Pyramid::new(d,&p.bloom,&p.sampler,[full_w,full_h]);
     let u=&r.uniform;let s=&r.world;
+    let glow=std::array::from_fn(|i|bloom.bind_before(d,&p.bloom,u,&p.sampler,[&history[1-i],&motion],None));
     let skin=p.skin.as_ref().zip(signals.scatter.as_ref()).map(|(filter,light)|crate::skin::bind(d,filter,u,&light.view,&depth.view));
     let select=p.select.bind(d,u,s,&hiz.view);
     let pyramid=group(d,&p.pyramid,&[tex(6,&depth.view),tex(7,&hiz.view)]);
@@ -1136,9 +1146,8 @@ impl Targets{
     let dust=Self::dust_group(d,p,r,&r.closing,&depth,&water,&veil);
     let spatial=group(d,&p.spatial,&[buf(0,u),tex(1,&custom.result(&water).view),sample(4,&p.sampler)]);
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view),buf(15,&r.exposure)]));
-    let post=PostTargets::new(d,p,u,&r.exposure,&color,&motion,&history,&bloom,&bloom_up1,&bloom_m1,lens);
-    let _bloom_mips=[bloom_m1,bloom_m2,bloom_m3,bloom_m4];
-    Box::new(Self{veil,veiled:Default::default(),signals,skin,glossy:None,vis:None,custom_gbuf:None,#[cfg(not(target_arch="wasm32"))]notes:None,custom,clouds,scene,refract,viewmodel_refract,custom_refract,custom_viewmodel_refract,custom_generation,viewmodel_depth,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,indirect_fallback,ssgi_trace,ssgi,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,ssgi_pass,ssgi_filter,compose,compose_indirect,dust,particles:None,shown:Default::default(),taa,spatial})
+    let post=PostTargets::new(d,p,u,&r.exposure,&color,&motion,&history,&bloom,lens);
+    Box::new(Self{veil,veiled:Default::default(),signals,skin,glossy:None,vis:None,custom_gbuf:None,#[cfg(not(target_arch="wasm32"))]notes:None,custom,clouds,scene,refract,viewmodel_refract,custom_refract,custom_viewmodel_refract,custom_generation,viewmodel_depth,scene_levels,color,motion,depth,hiz,wide,reduce,air_behind,contact,contact_trace,indirect_fallback,ssgi_trace,ssgi,water,history,post,bloom,select,pyramid,contact_pass,contact_filter,ssgi_pass,ssgi_filter,compose,compose_indirect,dust,particles:None,aloft:None,glow,shown:Default::default(),bare:Default::default(),taa,spatial})
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
@@ -1154,7 +1163,7 @@ impl Targets{
         +self.custom_gbuf.as_ref().map_or(0,|c|c.memory())+self.note_bytes()
  }
  fn glossy_bytes(&self)->usize{self.glossy.as_ref().map_or(0,|g|g.images().iter().map(|i|i.bytes).sum())}
- fn allocations(&self)->[&Image;21]{[&self.scene,&self.color,&self.motion,&self.depth,&self.hiz,&self.wide,&self.contact,&self.contact_trace,&self.ssgi_trace,&self.ssgi,&self.water,&self.history[0],&self.history[1],&self.post.blur,&self.post.vel_tile,&self.post.vel_max,&self.post.dof_coc,&self.post.dof_near_tile,&self.post.dof_near,&self.post.dof_far,&self.bloom]}
+ fn allocations(&self)->[&Image;21]{[&self.scene,&self.color,&self.motion,&self.depth,&self.hiz,&self.wide,&self.contact,&self.contact_trace,&self.ssgi_trace,&self.ssgi,&self.water,&self.history[0],&self.history[1],&self.post.blur,&self.post.vel_tile,&self.post.vel_max,&self.post.dof_coc,&self.post.dof_near_tile,&self.post.dof_near,&self.post.dof_far,&self.bloom.half]}
 }
 
 #[wasm_bindgen]
@@ -2345,7 +2354,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       let mut f=Frame{
           display:display_params,optics,
           exposure_ctrl:grade.auto_exposure_params(),
-          prev_eye:if reset{eye.extend(0.)}else{last.eye.truncate().extend(last.air_counts[2] as f32)},
+          prev_eye:if reset{eye.extend(0.)}else{last.eye.truncate().extend(last.air_counts[2] as f32)},air_reach:vec4(0.,last.air_reach.x,0.,0.),
           motion_ctrl:if !tier_lens||stereo||!quality.motion_blur{Vec4::ZERO}else{grade.motion_blur_params(lens_optics)}.with_w(settling(self.generation,jitter_phases)),
           shading:[quality.features,0,quality.mesh_lamp_visits,quality.proxy_lamp_visits],refraction:Vec4::from_array(quality.refraction),occlusion:Vec4::from_array(quality.occlusion),occlusion_range:Vec4::from_array(quality.occlusion_range),
           clip,previous:if reset{clip}else{last.clip},
@@ -2479,7 +2488,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       let r=&mut self.steady;
       r.local.plan.detail=r.world.visuals.as_mut().map(|v|v.turn_cut(look)).unwrap_or_default();
       let alone=lenses.len()<2&&due_rtt.is_empty()&&!skip_maps;
-      let from=alone.then(||crate::cascades::Eye::new(proj,self.config.height as f32,eye.distance(center)));
+      let from=alone.then(||crate::cascades::Eye::new(proj,height,eye.distance(center)));
       let frustum_plan=r.distant.frustums(quality.cascades,from,shadows,near_size,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,stale,offline,skip_maps);
       // From one, so that what never moved is older than any depth.
       let look=self.frames.wrapping_add(1).max(1);
@@ -2606,7 +2615,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
           for sub in &mut self.subs{sub.ensure_lens(&self.device,&self.program,&r.closing);}
       }
       if !offline&&self.quality.anti_aliasing.temporal()&&self.steady.fx.airborne(){
-          self.targets.ensure_particles(&self.device,&self.program,&self.steady.closing);
+          self.targets.ensure_particles(&self.device,&self.program,&self.steady.uniform,&self.steady.closing,&self.steady.exposure);
       }
       if !due_rtt.is_empty(){
           self.prepare_rtt_slots(&due_rtt,refractive,rtt_custom_gbuf);
@@ -2820,7 +2829,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       if let Some(layer)=&mut self.overlay{layer.camera=interface_clip.to_cols_array();layer.depth_offset=[jitter.x*0.5,-jitter.y*0.5];}
       if !offline&&self.overlay.as_ref().is_some_and(|l|!l.apart)&&let Some(destination)=&display{
          journal.add(Pass::Overlay);
-         let ts=self.clock.as_ref().filter(|c|c.measures()&&camera.debug==0).map(|c|c.render(10));
+         let ts=self.clock.as_ref().filter(|_|camera.debug==0).and_then(|c|if c.measures(){Some(c.render(10))}else{c.closing(1)});
          // UI and pointer projection use the stable camera after temporal resolve.
          // Only scene-depth reads need the current jitter in texture coordinates.
          let mut layer=self.overlay.take().unwrap();
@@ -3930,7 +3939,7 @@ impl Renderer{
   #[allow(clippy::too_many_arguments)]
   fn record(&mut self,e:&mut w::CommandEncoder,i:usize,shown:bool,display:Option<&w::TextureView>,cluster_depth:bool,journal:&mut Journal,k:usize)->u32{
     let unlit=std::mem::take(&mut self.unlit);
-    let (mut sunless,mut moved)=(unlit,false);
+    let (mut sunless,mut lampless,mut moved)=(unlit,unlit,false);
     let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
     let geo=&r.world;
     let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
@@ -3997,8 +4006,10 @@ impl Renderer{
         drop(pass);
         if noting{self.record_notes(e,Some(first),false,false);}
         // While the card finds out what else is in sight, it draws no pixels of this view. The
-        // shadow maps of the sun fit in there.
+        // shadow maps fit in there. Later the geometry of the lamps' maps would come in between
+        // when that of the surfaces can go on.
         if std::mem::take(&mut sunless){encoded|=self.record_sun(e,journal);}
+        if std::mem::take(&mut lampless){self.record_lamp_shadows(e,journal);}
         if depth_cut||hide{
             if depth_cut{for (cut,_) in geo.cuts(){cut.clear(e,true)}}
             journal.add(Pass::Refine);
@@ -4041,7 +4052,7 @@ impl Renderer{
         // The layers wait for the surfaces, and the card starts passes that draw in order. In front
         // of the layers, the geometry of the lamps' shadows doesn't wait along.
         if unlit{
-            self.record_lamp_shadows(e,journal);
+            if std::mem::take(&mut lampless){self.record_lamp_shadows(e,journal);}
             encoded|=self.record_bounce(e,i,journal);
         }
         self.record_surface_layers(e,cg,&v.depth.view);
@@ -4054,7 +4065,7 @@ impl Renderer{
         if !ids{self.record_told_light(e,cg,&cg.resolve_groups[i]);}
     }
     else if unlit{
-        self.record_lamp_shadows(e,journal);
+        if lampless{self.record_lamp_shadows(e,journal);}
         if sunless{encoded|=self.record_sun(e,journal);}
         encoded|=self.record_bounce(e,i,journal);
     }
@@ -4063,10 +4074,17 @@ impl Renderer{
     if self.frame.air_counts[3]!=0{
         journal.add(Pass::Volume);
         let [x,y,z]=r.medium.size;
-        dispatch_3d(e,"volumetric inject",&p.medium,&b.medium[i],x.div_ceil(4),y.div_ceil(4),z.div_ceil(4),compute(16));
+        {
+            let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some("volumetric inject"),timestamp_writes:compute(16)});
+            pass.set_pipeline(&p.medium);
+            pass.set_bind_group(0,&b.medium[i],&[]);
+            // Without a depth prepass the tiles hold what the last frame showed.
+            pass.set_bind_group(1,&v.air_behind[(depth_cut||hide)as usize],&[]);
+            pass.dispatch_workgroups(x.div_ceil(4),y.div_ceil(4),z.div_ceil(4));
+        }
         dispatch(e,"volumetric integrate",&p.medium_integrate,&b.medium_integrate[i],x.div_ceil(8),y.div_ceil(8),None);
     }
-    let mut besides=false;
+    let mut besides=false;let mut glow=false;
     let glossy=p.glossy.as_ref().zip(v.glossy.as_ref()).filter(|_|self.frame.occlusion_range.w>0.&&!ids);
     // Skin light also holds the notes of glossy surfaces.
     let light_kept=self.frame.shading[1]&1!=0||glossy.is_some();
@@ -4106,6 +4124,8 @@ impl Renderer{
         pass.set_pipeline(&p.sky);pass.set_bind_group(0,&b.sky,&[]);pass.draw(0..3,0..1);
         if let Some((programs,targets))=glossy{
             drop(pass);
+            // The card has little else to draw until the reflections are traced.
+            encoded|=self.glow_ahead(e,i,shown,journal,render(8));glow=true;
             journal.add(Pass::Glossy);
             targets.record(e,programs,i,&v.color.view,compute(crate::timing::Timer::lighting_pair(12)),false);
             // Transparent surfaces go on over the result.
@@ -4151,6 +4171,7 @@ impl Renderer{
         }
         }
     }
+    if !glow{encoded|=self.glow_ahead(e,i,shown,journal,render(8));}
     self.reel.turn(&self.device,e);
     // The coverage test has written every pixel's tile request by now.
     // Every view adds its own; the last one reads them back.
@@ -4174,7 +4195,7 @@ impl Renderer{
             journal.add(Pass::Clouds);
             v.clouds.record(e,&p.clouds,i,timer);
         }
-        let layer=self.particle_layer(shown);
+        let aloft=self.particle_layer(shown).is_some();
         {
             journal.add(Pass::Compose);
             encoded|=1<<6;
@@ -4184,7 +4205,7 @@ impl Renderer{
                 color_attachments:&[attach(&v.water.view,false)],..Default::default()});
             pass.set_pipeline(&p.compose);pass.set_bind_group(0,&v.compose[i],&[]);pass.set_bind_group(1,&v.compose_indirect,&[]);pass.draw(0..3,0..1);
             #[cfg(any(test,feature="path-tracer"))]if self.path.shown(){self.path.draw(&mut pass)}
-            if layer.is_none() && r.fx.airborne() && let (Some(dust),Some(scene_pipe))=(v.dust.as_ref(),p.particles.scene_pipeline(&self.device,r.fx.look(p.detail))){
+            if !aloft&&r.fx.airborne()&&let (Some(dust),Some(scene_pipe))=(v.dust.as_ref(),p.particles.scene_pipeline(&self.device,r.fx.look(p.detail))){
                 pass.set_pipeline(scene_pipe);pass.set_bind_group(0,&dust.scene,&[]);
                 r.fx.draw(&mut pass);
             }
@@ -4198,6 +4219,7 @@ impl Renderer{
         encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::PostLinear,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.water,&b.plugin_frame[i],Some(journal));
         if let Some(plan)=&v.custom.plan{for n in 0..plan.resources.len(){journal.add(Pass::Program(n))}}
         v.custom.record(&p.graph,e,&v.water,timer);
+        if let Some(layer)=v.particles.as_ref().filter(|_|aloft){journal.add(Pass::ParticleLayer);layer.draw(e,&self.device,p,r,v.dust.as_ref(),i);}
         self.reel.turn(&self.device,e);
     }else{
         self.record_viewmodel(e,i,&v.color.view,ids);
@@ -4208,7 +4230,26 @@ impl Renderer{
   }
   /// The particles in the air, if this picture draws them after it is resolved.
   fn particle_layer(&self,shown:bool)->Option<&ParticleLayer>{
-    self.targets.particles.as_ref().and_then(|v|v.drawn(shown&&self.quality.anti_aliasing.temporal()&&self.steady.fx.airborne()))
+    self.targets.particles.as_ref().and_then(|v|v.wanted(shown&&self.quality.anti_aliasing.temporal()&&self.steady.fx.airborne()))
+  }
+  /// Take the glow from the last picture, if there is one that this one goes on from.
+  /// See bloom.rs.
+  fn glow_ahead(&self,e:&mut w::CommandEncoder,i:usize,shown:bool,journal:&mut Journal,times:Option<w::RenderPassTimestampWrites<'_>>)->u32{
+    let f=&self.frame;let v=&self.targets;
+    v.bloom.forget();
+    if !shown||f.display[3].z<=0.||f.settings[1]!=0||f.settings[2]!=0||f.motion_ctrl.w>0.||f.motion_blur()||!self.quality.anti_aliasing.temporal()||self.film.is_some(){return 0}
+    let aloft=v.aloft.as_ref().zip(v.particles.as_ref()).filter(|(_,layer)|!layer.idle.get());
+    journal.add(Pass::Glow);
+    v.bloom.ahead(e,&self.program.bloom,aloft.map_or(&v.glow[i],|(groups,_)|&groups.glow[i]),times);
+    1<<8
+  }
+  /// Whether the last pass can lay the particles over the picture itself, because
+  /// nothing before it asks for a picture that has them.
+  fn lays_last(&self,k:usize)->bool{
+    let f=&self.frame;let history=&self.targets.history[0];
+    k==0&&self.ports.is_empty()&&self.film.is_none()&&[self.config.width,self.config.height]==[history.width,history.height]
+        &&f.settings[2]==0&&!f.uses_lens()&&f.aux.x<=0.&&f.display[4].z<=0.5&&(f.display[3].z<=0.||self.targets.bloom.is_ready())
+        &&!self.native_plugins.iter().any(|p|p.stages().contains(&crate::plugin::RenderStage::Overlay)&&p.draws_overlay())
   }
   /// Make a picture for the display of what `record` drew: put it together over
   /// time, blur, grade. Offline samples stay in scene-linear HDR. Never apply
@@ -4218,8 +4259,8 @@ impl Renderer{
         let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
         let timer=self.clock.as_ref().filter(|c|c.measures()&&k==0);
         let render=|i|timer.map(|clock|clock.render(i));
-        let compute=|i|timer.map(|clock|clock.compute(i));
-        let layer=self.particle_layer(true);
+        let last_pass=||render(9).or_else(||self.clock.as_ref().filter(|_|k==0)?.closing(0));
+        let aloft=self.particle_layer(true).is_some();let last=self.lays_last(k);
         let mut encoded=1<<7;
         if self.path_resolve(e,&v.resolved().view,&v.history[i].view){
             // A traced picture has no motion to follow and no edges to smooth.
@@ -4231,10 +4272,13 @@ impl Renderer{
             journal.add(Pass::Spatial);
             quad(e,"spatial resolve",&p.spatial,&v.spatial,&v.history[i].view,render(7));
         }
-        let shown=layer.map_or(i,|layer|{
-            journal.add(Pass::ParticleLayer);
-            layer.record(e,&self.device,p,r,v.dust.as_ref(),&v.history,i)
-        });
+        let layer=v.particles.as_ref().filter(|l|aloft&&l.drawn.take());
+        let last=layer.zip(v.aloft.as_ref()).filter(|_|last);
+        let shown=if let (Some(layer),None)=(layer,last){
+            journal.add(Pass::ParticleOverlay);
+            layer.lay(e,p,&v.history,i)
+        }else{i};
+        v.bare.set(last.is_some());
         v.shown.set(shown);
         let src_idx=if self.frame.motion_blur(){
             dispatch(e,"velocity tile max",&p.vel_tile,&v.post.vel_tile_bg[shown],v.post.vel_tile.width,v.post.vel_tile.height,None);
@@ -4249,16 +4293,9 @@ impl Renderer{
                 color_attachments:&[attach(&v.post.dof_near.view,false),attach(&v.post.dof_far.view,false)],..Default::default()});
             pass.set_pipeline(&p.dof_bokeh);pass.set_bind_group(0,&v.post.dof_bokeh_bg,&[]);pass.draw(0..3,0..1);
         }
-        if self.frame.display[3].z>0.{
+        if self.frame.display[3].z>0.&&v.bloom.record(e,&p.bloom,&v.post.filter[src_idx],render(8)){
             journal.add(Pass::Bloom);
             encoded|=1<<8;
-            let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some("bloom pyramid"),timestamp_writes:compute(8)});
-            pass.set_pipeline(&p.bloom_prefilter);pass.set_bind_group(0,&v.post.filter[src_idx],&[]);
-            pass.dispatch_workgroups(v.bloom.width.div_ceil(16),v.bloom.height.div_ceil(16),1);
-            pass.set_pipeline(&p.bloom_down);pass.set_bind_group(0,&v.bloom_down,&[]);
-            pass.dispatch_workgroups(v._bloom_mips[1].width.div_ceil(16),v._bloom_mips[1].height.div_ceil(16),1);
-            pass.set_pipeline(&p.bloom_up);pass.set_bind_group(0,&v.bloom_up,&[]);
-            pass.dispatch_workgroups(v.bloom_up1.width.div_ceil(8),v.bloom_up1.height.div_ceil(8),1);
         }
         if self.frame.display[4].z>0.5{
             dispatch(e,"luminance histogram",&p.hist_build,&v.post.hist[src_idx],v.history[i].width.div_ceil(32),v.history[i].height.div_ceil(32),None);
@@ -4266,10 +4303,27 @@ impl Renderer{
         }
         let overlay_color=match src_idx{0=>&v.history[0],1=>&v.history[1],_=>&v.post.blur};
         encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::Overlay,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,overlay_color,&b.plugin_frame[i],Some(journal));
-        journal.add(Pass::Present);
         encoded|=1<<9;
-        self.present(e,"color grade and transfer",&p.present,&v.post.out[src_idx],display,k,render(9));
+        if let Some((layer,groups))=last{
+            journal.add(Pass::PresentAloft);
+            let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("color grade and transfer"),timestamp_writes:last_pass(),
+                color_attachments:&[attach(display,false),attach(&layer.open[i].view,false)],..Default::default()});
+            pass.set_pipeline(&p.present_aloft);pass.set_bind_group(0,&groups.present[i],&[]);pass.draw(0..3,0..1);
+        }else{
+            journal.add(Pass::Present);
+            self.present(e,"color grade and transfer",&p.present,&v.post.out[src_idx],display,k,last_pass());
+        }
         encoded
+  }
+  /// The image that the last frame went on to display, with its particles.
+  fn shown_image(&self)->&Image{
+    let v=&self.targets;
+    if v.bare.take()&&let Some(layer)=&v.particles{
+        let mut e=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("particles over the last picture")});
+        v.shown.set(layer.lay(&mut e,&self.program,&v.history,v.shown.get()));
+        self.queue.submit([e.finish()]);
+    }
+    &v.history[v.shown.get()]
   }
   /// From here on a picture only works on its own pixels. The next one may
   /// already write what the passes before this read, and with that begin.
@@ -4688,7 +4742,7 @@ impl Renderer{
         if self.frames==0||self.generation==0||self.film.is_some()||self.frame.settings[2]!=0{
             return Err(err("expected a presented game frame"))
         }
-        let img=&self.targets.history[self.targets.shown.get()];
+        let img=self.shown_image();
         let data=self.hdr_region(img,x,y,width,height).await?;
         Ok(rgb16(&data,width,height))
     }

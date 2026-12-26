@@ -198,6 +198,7 @@ await call("asset.import", {
 
 - They go from fine to coarse. A level replaces the finer ones while the model is smaller than `below` pixels across, and grows back a little later, so it doesn't flicker between two. Below `threshold` the coarse one takes over.
 - `triangles` must fall from level to level and stay between `triangles` and `coarseTriangles` of the model. `below` must fall as well and not lie below `threshold`.
+- A level stays within its `triangles`, or close to them where the shape allows no fewer. It never comes out larger than the one before it.
 - Every level is reduced from the finest one, and all of them share its page, so the threshold is the only point where a download can be missing.
 - Vertex colours count in each reduction of such a model, the coarse one included. A road that is painted on a sheet of ground keeps its edges. Without a skin the triangles may also become long and thin, which saves most of them on flat ground.
 - Not with blend shapes or [baked UVs](#topology-uvs-and-fidelity). A [clustered](clustered-geometry.md) placement uses the levels of its own hierarchy.

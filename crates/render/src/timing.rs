@@ -252,9 +252,11 @@ const LEGACY_SCREEN_PASS_PAIRS: usize = 4;
 const EXTRA_SCREEN_PASS_PAIRS: usize = world::graphics::MAX_SCREEN_PASSES - LEGACY_SCREEN_PASS_PAIRS;
 /// A pass of its own ahead of all others, see `Timer::begin`.
 const START_PAIR: u32 = LIGHTING_QUERIES / 2 + EXTRA_SCREEN_PASS_PAIRS as u32;
-const QUERIES: u32 = 2 * START_PAIR + 2;
+/// When the picture before a measured one ended: its grading, then its interface. See `Timer::closing`.
+const CLOSE_PAIR: u32 = START_PAIR + 1;
+const QUERIES: u32 = 2 * CLOSE_PAIR + 2;
 /// Every pair after the core passes and the interface.
-const OTHER_PAIRS: std::ops::Range<usize> = PAIRS as usize + 1..QUERIES as usize / 2;
+const OTHER_PAIRS: std::ops::Range<usize> = PAIRS as usize + 1..CLOSE_PAIR as usize;
 const STRIDE: u64 = (QUERIES as u64 * 8).next_multiple_of(w::QUERY_RESOLVE_BUFFER_ALIGNMENT);
 struct ExtraScreenPasses([Option<(u32, f32)>; EXTRA_SCREEN_PASS_PAIRS]);
 impl Default for ExtraScreenPasses {
@@ -352,6 +354,17 @@ impl Timer {
         });
         pass.set_pipeline(&self.marker);
         pass.dispatch_workgroups(1, 1, 1);
+    }
+    /// For the last passes of a picture, `0` its grading and `1` its interface: note when they end
+    /// if the next picture is measured and this one is not. The next one begins while this one is
+    /// still being graded, and without this that time would count as its own. It costs nothing, as
+    /// the note is read out with the next picture.
+    pub fn closing(&self, i: u32) -> Option<w::RenderPassTimestampWrites<'_>> {
+        (!self.measures && self.pictures.is_multiple_of(EVERY)).then(|| w::RenderPassTimestampWrites {
+            query_set: &self.set,
+            beginning_of_pass_write_index: None,
+            end_of_pass_write_index: Some(CLOSE_PAIR * 2 + i),
+        })
     }
     pub fn compute(&self, i: u32) -> w::ComputePassTimestampWrites<'_> {
         w::ComputePassTimestampWrites {
@@ -545,7 +558,10 @@ impl Timer {
                     if list.len() >= 12 * 512 {
                         list.drain(..12 * 32);
                     }
-                    let total_ms = frame_span(start, end, std::mem::replace(&mut *prev_end.borrow_mut(), end)) as f32 * scale;
+                    // A note from an earlier picture than the last is too old to change anything.
+                    let closed = (2 * CLOSE_PAIR as usize..QUERIES as usize).map(t).max().unwrap_or(0);
+                    let before = std::mem::replace(&mut *prev_end.borrow_mut(), end).max(closed);
+                    let total_ms = frame_span(start, end, before) as f32 * scale;
                     list.push(n as f32);
                     list.push(total_ms);
                     let mut intervals = [None; PAIRS as usize];
@@ -715,6 +731,7 @@ mod tests {
         assert_eq!(frame_span(5, 40, 41), 0);
         // The passes that shadows, authored effects and lighting record in.
         assert_eq!(OTHER_PAIRS.start, PAIRS as usize + 1);
+        assert!(!OTHER_PAIRS.contains(&(CLOSE_PAIR as usize)));
         assert!(OTHER_PAIRS.contains(&18) && OTHER_PAIRS.contains(&(LOCAL_QUERIES as usize / 2 + LIGHTING_PAIRS - 1)));
     }
 

@@ -61,6 +61,16 @@ The way of the sunlight and moonlight through the air to each point comes from a
 
 The baseline `fog` scalar multiplies 0.0015 m⁻¹ near the ground and a uniform 0.0011 m⁻¹. Rain multiplies both by `1 + 0.65 × rain`. Snow adds 0.008 m⁻¹ at full cover. The viewer samples free air once, then the shader integrates the exponential height term over each segment. Finite ellipsoid volumes are separate. Each samples density at its moving centre. Light shafts sample both the sun cascades and the volumetric cloud shadow map (`cloud_shadow(p)`), which also folds in the primary light's chord through finite volumes.
 
+### The grid behind fog volumes and shafts
+
+Fog volumes, light shafts and the glow of lamps in the air come from a grid of cells that follows the view: 120 × 68 × 48 in Standard and up to 192 × 108 × 64 in Ultra. Its slices are spaced logarithmically. They cover the stretch where there is something to light, so a camera far above a city still sees the mist in its streets:
+
+- A volume counts from its near side to its far one, at any distance. One more than 320 m away counts only while it is in view.
+- Shafts of sun count around the point that the camera looks at, up to 144 m from it, and 96 m in Compact.
+- With a lamp in the air within that distance of the eye, the grid starts at the eye.
+
+Cells that lie wholly behind what is drawn are skipped. The report has the stretch as `startMeters` and `reachMeters`. It changes in steps, because a grid that has just changed blurs its own history. One wide volume next to the eye and another at the horizon share the same slices, and the far one gets few of them.
+
 ## Planet-scale volumetric clouds
 
 Set `environment.clouds` to a scalar `0–1` coverage (backward-compatible shorthand) or author a declarative cloud object on `environment.clouds` (normalized into `environment.atmosphere.clouds`) or `environment.atmosphere.clouds` directly. Clear-sky scenes (`coverage = 0`, `cirrus = 0`) and authored panorama/constant skies (unless `enabled: true` is set explicitly) stay on a zero-cost dormant fast path with no LUT allocation, no shadow bake and no raymarch dispatches.

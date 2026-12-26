@@ -135,6 +135,10 @@ impl<T: Clone> Lent<T> {
     pub fn shares(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
+    /// Whether no other clone has it.
+    pub fn alone(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
     /// The value itself, copied if another clone still has it.
     pub fn into_inner(self) -> T {
         Arc::unwrap_or_clone(self.0)

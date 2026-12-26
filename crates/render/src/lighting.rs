@@ -79,11 +79,15 @@ pub struct Frame {
     pub origin:Vec4,
     /// Overflow local shadow book in `clusters`: [faces_word_offset, views_word_offset, active_views, 0].
     pub shadow_book:[u32;4],
+    /// Where the grid of the air begins, in metres from the eye, now and in the frame before. It
+    /// ends at `air_counts[2]`. Then nothing, and how near the closest lamp that lights the air
+    /// comes to the eye. See `medium::Grid::setup`.
+    pub air_reach:Vec4,
 }
 impl Default for Frame{
     fn default()->Self{Self::zeroed()}
 }
-fn frustum_planes(clip:Mat4)->Option<[Vec4;6]>{
+pub(crate) fn frustum_planes(clip:Mat4)->Option<[Vec4;6]>{
     if clip==Mat4::ZERO{return None;}
     let (r0,r1,r2,r3)=(clip.row(0),clip.row(1),clip.row(2),clip.row(3));
     let norm=|p:Vec4|{
@@ -1001,7 +1005,12 @@ impl Transport{
             *b=ReflectionBox::default();
         }
     }
-    f.air_counts[1]=lights.iter().filter(|l|l.cone[1]>0.&&l.color_watts[3]>0.).count() as u32;
+    f.air_counts[1]=0;f.air_reach.w=f32::MAX;
+    for l in lights.iter().filter(|l|l.cone[1]>0.&&l.color_watts[3]>0.){
+        let [x,y,z,reach]=l.pos_radius;
+        f.air_counts[1]+=1;
+        f.air_reach.w=f.air_reach.w.min(f.eye.truncate().distance(vec3(x,y,z))-reach);
+    }
     f.counts[1]=nodes as u32;f.counts[2]=lights.len()as u32;
     if !self.field.list.is_empty(){q.write(&self.changes,0,bytemuck::cast_slice(&self.field.list))}
  }

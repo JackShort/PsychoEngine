@@ -135,6 +135,8 @@ pub(super) struct Frame<'a> {
     pub plugins: Map<String, Value>,
     pub mode: &'a str,
     pub rows: Vec<Row<'a>>,
+    /// The state of the game, for the call that returns the next one.
+    pub state: Option<&'a crate::Lent<Value>>,
 }
 impl Frame<'_> {
     /// All fields but the rows, which stand at the end.
@@ -187,6 +189,9 @@ impl CallFrame for Frame<'_> {
     fn json(&self) -> Result<Value> {
         self.json()
     }
+    fn state(&self) -> Option<&crate::Lent<Value>> {
+        self.state
+    }
 }
 
 #[cfg(test)]
@@ -211,10 +216,10 @@ mod tests {
         };
         let shared = vec![("tick", &state["n"]), ("input", &state)];
         let frames = [
-            Frame { module: None, shared: shared.clone(), plugins: Map::new(), mode: "step", rows: vec![row(None)] },
+            Frame { module: None, shared: shared.clone(), plugins: Map::new(), mode: "step", rows: vec![row(None)], state: None },
             Frame {
                 module: Some(Module { name: "m", batch: true, hooks: &hooks, pooled: true }),
-                shared, plugins: Map::from_iter([("p".to_owned(), json!({"q":"query"}))]), mode: "step", rows: vec![row(Some(bound)), row(None)],
+                shared, plugins: Map::from_iter([("p".to_owned(), json!({"q":"query"}))]), mode: "step", rows: vec![row(Some(bound)), row(None)], state: None,
             },
         ];
         let mut rules = Rules::new(&crate::cook_rules("return {step(){}}").unwrap()).unwrap();

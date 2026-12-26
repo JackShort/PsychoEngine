@@ -30,6 +30,8 @@ pub(super) enum Pass {
     Pyramid,
     Particles,
     ParticleLayer,
+    ParticleOverlay,
+    Glow,
     Occlusion,
     Clouds,
     Compose,
@@ -40,6 +42,7 @@ pub(super) enum Pass {
     Spatial,
     Bloom,
     Present,
+    PresentAloft,
     Overlay,
     Debug,
 }
@@ -254,7 +257,7 @@ impl Renderer {
             ("contactTrace", &t.contact_trace),
             ("contact", &t.contact),
             ("scene", &t.water),
-            ("bloom", &t.bloom),
+            ("bloom", &t.bloom.half),
         ] {
             out.image(id, img, false)
         }
@@ -299,7 +302,7 @@ impl Renderer {
         }
         out.image("wide", &t.wide, true);
         if let Some(layer) = &t.particles {
-            out.image("particleLayer", &layer.image, false);
+            out.image("particleLayer", &layer.image, true);
             out.image("particleHidden", &layer.hidden, false);
             out.image("particleOutlinesPrevious", &layer.open[1 - i], true);
             out.image("particleOutlines", &layer.open[i], true);
@@ -678,6 +681,8 @@ impl Renderer {
                 Pass::Spatial => out.stage("spatialResolve", "render", &[&final_scene], &["current"], &[]),
                 Pass::ParticleLayer => {
                     out.stage("particleLayer", "render", &["scene", "depth"], &["particleLayer", "particleHidden"], &["particles"]);
+                }
+                Pass::ParticleOverlay => {
                     out.stage(
                         "particleOverlay",
                         "render",
@@ -687,7 +692,21 @@ impl Renderer {
                     );
                     shown = "previous";
                 }
-                Pass::Bloom => out.stage("bloom", "compute", &[shown], &["bloom"], &[]),
+                Pass::Bloom => out.stage("bloom", "render", &[shown], &["bloom"], &[]),
+                Pass::Glow => {
+                    let mut reads = vec!["previous", "motion"];
+                    if t.particles.is_some() {
+                        reads.push("particleLayer");
+                    }
+                    out.stage("glow", "render", &reads, &["bloom"], &[]);
+                }
+                Pass::PresentAloft => out.stage(
+                    "transfer",
+                    "render",
+                    &[shown, "bloom", "motion", "particleLayer", "particleHidden", "particleOutlinesPrevious"],
+                    &["display", "particleOutlines"],
+                    &[],
+                ),
                 Pass::Present => out.stage(
                     "transfer",
                     "render",

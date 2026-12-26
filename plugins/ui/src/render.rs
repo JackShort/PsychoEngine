@@ -48,6 +48,10 @@ impl RenderPluginInstance for UiRenderInstance {
         &[RenderStage::Overlay]
     }
 
+    fn draws_overlay(&self) -> bool {
+        false
+    }
+
     fn prepare(&mut self, gpu: &GpuCtx<'_>, sim: Option<&dyn PluginState>, frame: &FrameView<'_>) {
         self.extent = gpu.extent;
         self.tick = frame.tick;

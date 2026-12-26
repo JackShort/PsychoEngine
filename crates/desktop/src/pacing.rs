@@ -33,6 +33,17 @@ fn same_even_grid(a: f64, b: f64, resolve_w: u32, resolve_h: u32) -> bool {
     even(resolve_w, a) == even(resolve_w, b) && even(resolve_h, a) == even(resolve_h, b)
 }
 
+/// How far the scene goes down when it is put together from fewer lines than the display has: to
+/// two thirds of them, but not below this many.
+const FEWEST_LINES: u32 = 1440;
+/// The scale that goes with it. It draws about nine tenths of the lines that the floor does with all.
+const FEWER_SCALE: f64 = 0.65;
+/// The size with fewer lines, if that is worth it.
+fn fewer_lines([width, height]: [u32; 2]) -> Option<[u32; 2]> {
+    let lines = (height * 2 / 3).max(FEWEST_LINES);
+    (lines * 10 <= height * 9).then(|| [(f64::from(width) * f64::from(lines) / f64::from(height)).round() as u32, lines])
+}
+
 /// What the renderer reports about its own memory, in bytes.
 #[derive(Clone, Copy)]
 pub struct Memory {
@@ -99,6 +110,8 @@ pub struct Resolution {
     pub mode: Scale,
     resolve_w: u32,
     resolve_h: u32,
+    /// The size with all lines, and whether the game may take fewer by itself.
+    full: [u32; 2],
     boundary: u32,
     seen: u32,
     fast: u32,
@@ -137,6 +150,7 @@ impl Resolution {
             mode: Scale::Auto,
             resolve_w: 0,
             resolve_h: 0,
+            full: [0; 2],
             boundary: 0,
             seen: 0,
             fast: 0,
@@ -160,10 +174,26 @@ impl Resolution {
         }
         this
     }
-    #[allow(dead_code)]
-    pub fn set_resolve_size(&mut self, width: u32, height: u32) {
+    /// The size that the scene is put together in, before the interface goes on top. Automatic
+    /// resolution lowers it on a fine display where the scale alone does not keep the pace. It
+    /// may not if the player `picked` a size.
+    pub fn set_resolve_size(&mut self, width: u32, height: u32, picked: bool) {
+        self.full = [width, height];
+        let was = self.relief.fewer_lines();
+        self.relief.allow_fewer_lines(!picked && !self.compact && fewer_lines(self.full).is_some());
+        if was && !self.relief.fewer_lines() {
+            self.scale = self.floor;
+        }
+        self.fit();
+    }
+    fn fit(&mut self) {
+        let [width, height] = self.resolve_size();
         self.resolve_w = if width >= 16 { width } else { 0 };
         self.resolve_h = if height >= 16 { height } else { 0 };
+    }
+    /// What has become of the size given to `set_resolve_size`.
+    pub fn resolve_size(&self) -> [u32; 2] {
+        Some(self.full).filter(|_| self.relief.fewer_lines()).and_then(fewer_lines).unwrap_or(self.full)
     }
     pub fn promote_windows(&self) -> u32 {
         6 + self.oscillations.min(3) * 4
@@ -220,6 +250,7 @@ impl Resolution {
         self.stable_windows = 0;
         self.last_change_frame = None;
         self.relief.clear();
+        self.fit();
         self.reset(frame);
         true
     }
@@ -297,7 +328,7 @@ impl Resolution {
         let fallback = !timed
             && self.intervals.len() >= 48
             && (!timestamps || frame.saturating_sub(self.seen) > 110);
-        let at_floor = self.scale <= self.floor + 1e-6;
+        let at_floor = self.scale <= self.floor + 1e-6 || self.relief.active();
         let memory = self.weigh(held);
         // Only trigger immediate memory-only backoff while scale can still drop.
         // Once at floor, wait for a full timing window so memory pressure does not
@@ -347,6 +378,7 @@ impl Resolution {
             "headroomRatio": headroom,
             "fits": fits,
         });
+        let pace = (self.intervals.len() >= 24).then(|| self.intervals.iter().sum::<f64>() / self.intervals.len() as f64);
         self.gpu.clear();
         self.intervals.clear();
         let over = match p90 {
@@ -370,9 +402,15 @@ impl Resolution {
         // At the floor, shading gives way, and it all comes back before the
         // scale rises again.
         if at_floor || self.relief.active() {
-            let window = Window { frame, p90, drops, memory, gpu_budget: self.gpu_budget, interval };
+            let window = Window { frame, p90, drops, memory, gpu_budget: self.gpu_budget, interval, p50, pace };
+            let fewer = self.relief.fewer_lines();
             if let Some(mut change) = self.relief.evaluate(&window) {
                 change["from"] = json!(self.scale);
+                if self.relief.fewer_lines() != fewer {
+                    self.scale = if fewer { self.floor } else { FEWER_SCALE };
+                    self.fit();
+                    change["resolve"] = json!(self.resolve_size());
+                }
                 change["to"] = json!(self.scale);
                 self.note(change.clone());
                 self.trial = None;
@@ -542,6 +580,7 @@ impl Resolution {
             "mode": self.mode(),
             "scale": self.scale,
             "floor": self.floor,
+            "resolve": self.resolve_size(),
             "oscillations": self.oscillations,
             "promoteWindows": self.promote_windows(),
             "last": self.last,
@@ -900,7 +939,7 @@ mod tests {
     #[test]
     fn heavy_load_lowers_the_scale_then_the_shading_and_both_recover_without_chatter() {
         let mut r = Resolution::new(false, None);
-        r.set_resolve_size(1920, 1080);
+        r.set_resolve_size(1920, 1080, false);
         assert_eq!((r.floor, Resolution::new(true, None).floor), (0.5, 0.5));
         assert!((quantize_scale(0.42, 1920, 1080, 0.50) - 0.50).abs() < 1e-6);
         assert!((quantize_scale(1.05, 1920, 1080, 0.50) - 1.00).abs() < 1e-6);
@@ -966,6 +1005,86 @@ mod tests {
         assert_eq!((r.scale, r.shading(), r.report()["relief"]["active"].clone()), (0.5, None, json!(false)));
     }
 
+    /// A window in which a picture took `ms` until the next, and the GPU worked for `gpu` of that.
+    fn feed_pace(r: &mut Resolution, frame: &mut u32, gpu: f64, ms: f64) -> Option<Value> {
+        let begin = *frame;
+        *frame += 32;
+        let mut rows = Vec::with_capacity(32 * 12);
+        for f in (begin + 1)..=(begin + 32) {
+            r.present(f, ms, 8.3);
+            rows.extend_from_slice(&gpu_row(f, gpu as f32));
+        }
+        r.update(begin + 32, plain(120.), &rows, true, true, 60.)
+    }
+
+    #[test]
+    fn a_fine_display_gives_up_lines_before_shading_and_gets_them_back() {
+        let at_floor = |width, height, picked| {
+            let mut r = Resolution::new(false, None);
+            r.set_resolve_size(width, height, picked);
+            let mut frame = 0;
+            feed_pace(&mut r, &mut frame, 40., 40.);
+            assert_eq!((r.scale, r.resolve_size()), (0.5, [width, height]));
+            (r, frame)
+        };
+        let (mut r, mut frame) = at_floor(3456, 2234, false);
+        // It needs more than the budget, but every picture comes in time.
+        for _ in 0..6 {
+            assert!(feed_pace(&mut r, &mut frame, 15., 16.7).is_none());
+        }
+        // Pictures come late, but not because of the GPU.
+        for _ in 0..6 {
+            assert!(feed_pace(&mut r, &mut frame, 13., 19.).is_none());
+        }
+        // Now they do. All shading stays.
+        assert!(feed_pace(&mut r, &mut frame, 17., 19.).is_none());
+        let step = feed_pace(&mut r, &mut frame, 17., 19.).expect("expected fewer lines");
+        assert_eq!((&step["label"], &step["from"], &step["to"], &step["resolve"]), (&json!("fewer-lines"), &json!(0.5), &json!(0.65), &json!([2303, 1489])));
+        assert_eq!((r.scale, r.resolve_size(), r.shading()), (0.65, [2303, 1489], None));
+        assert_eq!(r.relief(), json!({"tier":0,"label":"fewer-lines","disabled":[],"fewerLines":true}));
+        // That saved a sixth. The lines stay away while they would not fit.
+        for _ in 0..12 {
+            assert!(feed_pace(&mut r, &mut frame, 14.2, 16.7).is_none());
+        }
+        for _ in 0..5 {
+            assert!(feed_pace(&mut r, &mut frame, 10., 16.7).is_none());
+        }
+        let back = feed_pace(&mut r, &mut frame, 10., 16.7).expect("expected all lines");
+        assert_eq!((&back["reason"], r.scale, r.resolve_size()), (&json!("relief headroom"), 0.5, [3456, 2234]));
+
+        // Far over the budget, shading follows as ever, and comes back first.
+        for _ in 0..2 {
+            feed_pace(&mut r, &mut frame, 26., 28.);
+        }
+        assert_eq!((r.resolve_size(), r.shading()), ([2303, 1489], None));
+        for _ in 0..2 {
+            feed_pace(&mut r, &mut frame, 23., 25.);
+        }
+        assert_eq!((r.resolve_size(), r.shading()), ([2303, 1489], Some(json!({"meshTracing":false}))));
+        for _ in 0..6 {
+            feed_pace(&mut r, &mut frame, 4., 16.7);
+        }
+        assert_eq!((r.resolve_size(), r.shading()), ([2303, 1489], None));
+        // A window that has few lines now needs them all, and so does a size that somebody picked.
+        r.set_resolve_size(1920, 1080, false);
+        assert_eq!((r.scale, r.resolve_size(), r.relief()), (0.5, [1920, 1080], Value::Null));
+        for (width, height, picked) in [(1920, 1080, false), (2560, 1440, false), (3456, 2234, true)] {
+            let (mut r, mut frame) = at_floor(width, height, picked);
+            for _ in 0..6 {
+                assert!(feed_pace(&mut r, &mut frame, 17., 19.).is_none());
+            }
+            assert_eq!(r.resolve_size(), [width, height]);
+        }
+        // A fixed scale ends it.
+        let (mut r, mut frame) = at_floor(3840, 2160, false);
+        for _ in 0..2 {
+            feed_pace(&mut r, &mut frame, 17., 19.);
+        }
+        assert_eq!(r.resolve_size(), [2560, 1440]);
+        assert!(r.configure(&json!(0.5), frame));
+        assert_eq!((r.scale, r.resolve_size()), (0.5, [3840, 2160]));
+    }
+
     /// The same loads, windows and steps as in `tests/unit/resolution.mjs`. A cost is a fixed part
     /// and one for each pixel.
     #[test]
@@ -999,7 +1118,7 @@ mod tests {
         ];
         for (name, windows, load, expected, spike) in cases {
             let mut r = Resolution::new(false, None);
-            r.set_resolve_size(2560, 1440);
+            r.set_resolve_size(2560, 1440, false);
             for w in 0..windows {
                 let (fixed, pixels) = load(w);
                 let cost = |i: u32| if spike > 0. && i % 10 == 0 { spike } else { fixed + pixels * r.scale.powi(2) };
@@ -1023,7 +1142,7 @@ mod tests {
     #[test]
     fn asymmetric_hysteresis_suppresses_borderline_oscillation_and_resize_churn() {
         let mut r = Resolution::new(false, None);
-        r.set_resolve_size(1920, 1080);
+        r.set_resolve_size(1920, 1080, false);
         let mut frame = 0u32;
         let mut transitions = 0u32;
         // Borderline oscillating load: >12 ms at >= 0.80, 7.2 ms (< 7.8 ms initial promotionBudget) below 0.80.

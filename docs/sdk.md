@@ -149,7 +149,7 @@ return {actors:{
 
 `flight:null`, a `translation` without a flight, or `navigate` takes the actor off its way. A flight ends by time and knows nothing of what is in between. The script works out when a shell arrives, as it did when it chose the seconds, or casts a ray first. A kinematic body goes along as with `translation`. A dynamic one is refused, because physics moves it.
 
-A battle that moved 40 rockets, each with flame, light and smoke, and 200 pieces of rubble from its script wrote 350 actor changes in every tick. With flights it writes about 10.
+What a script costs grows with the changes it hands over. A battle with 40 rockets in the air, each with flame, light and smoke, and 200 pieces of rubble took 11.4 ms a tick on an M3 Max while its script moved them, and 10.5 ms with flights.
 
 ### Spawning in a batch
 

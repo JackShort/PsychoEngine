@@ -162,6 +162,16 @@ mod tests {
         }
     }
     #[test]
+    fn a_level_of_a_chain_stays_under_the_one_before() {
+        let (full, _) = stack();
+        let policy = super::super::SimplifyPolicy { chain: true, ..Default::default() };
+        assert!(reduce(&full, 20, true).unwrap().indices.len() > 20 * 6);
+        for budget in [200, 60, 20] {
+            let low = super::super::reduce_with(&full, budget, true, policy, &mut 0.).unwrap();
+            assert!(low.indices.len() <= budget * 6, "{} triangles for {budget}", low.indices.len() / 3);
+        }
+    }
+    #[test]
     fn the_result_is_the_same_each_time_and_uses_only_old_vertices() {
         let (full, _) = stack();
         let low = reduce(&full, 100, true).unwrap();

@@ -419,7 +419,7 @@ impl Source {
         let coarse_policy = SimplifyPolicy {
             lock_borders,
             max_error: max_coarse_error,
-            paint: !levels.is_empty(),
+            chain: !levels.is_empty(),
         };
         let mut coarse_achieved_error = 0.0f32;
         art::refinement::Settings::resolve(settings).map_err(anyhow::Error::msg)?;
@@ -1174,8 +1174,9 @@ fn append_shared(
 struct SimplifyPolicy {
     lock_borders: bool,
     max_error: Option<f32>,
-    /// Count a change of vertex colour as an error.
-    paint: bool,
+    /// The model names several levels. A change of vertex colour counts as an error, and the number
+    /// of triangles matters more than whole planks.
+    chain: bool,
 }
 /// What a change of a vertex colour from none to all of one channel costs, as
 /// a part of the size of the piece.
@@ -1284,7 +1285,7 @@ fn simplify_piece_with(
         if has_wind {
             weights.push(0.08);
         }
-        let painted = policy.paint && v.iter().any(|p| p.color != v[0].color);
+        let painted = policy.chain && v.iter().any(|p| p.color != v[0].color);
         if painted {
             weights.extend([PAINT; 4]);
         }
@@ -1318,7 +1319,7 @@ fn simplify_piece_with(
         let strict_shape = policy.lock_borders || policy.max_error.is_some();
         let mut options = if policy.lock_borders {
             S::Regularize | S::LockBorder
-        } else if policy.paint && piece.skin.is_none() {
+        } else if policy.chain && piece.skin.is_none() {
             // Even triangles would cost a painted sheet its lines, and nothing bends it.
             S::Permissive
         } else {
@@ -1368,7 +1369,10 @@ fn simplify_piece_with(
                 shells::keep(piece, max, some)
             };
             let firm = if coarse {
-                keep(S::Regularize | S::Prune).filter(|f| f.len() <= max * 2).or_else(|| keep(initial_flags))
+                keep(S::Regularize | S::Prune)
+                    .filter(|f| f.len() <= max * 2)
+                    // Each level of a chain has to stay under the one before it.
+                    .or_else(|| keep(initial_flags).filter(|f| !policy.chain || f.len() <= max * 2))
             } else {
                 None
             };
