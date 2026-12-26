@@ -1,0 +1,136 @@
+/// The commands that give a finished build to others: `build.verify`, `publish.plan` and `export.web`.
+/// Nothing is sent anywhere.
+namespace engine
+
+fn is_build_command(op: str) -> bool { op == "build.verify" || op == "publish.plan" || op == "export.web" }
+
+fn EngineService.use_build(mut svc: EngineService, op: str, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let args = parse_json_obj(args_json)?
+    if op == "export.web" { return svc.export_web(args, args_json) }
+    let grant: pe_plugin.Grant = if op == "build.verify" { .Execute } else { .Read }
+    let _ = svc.session_with(args, grant)?
+    let build = j_req_str(args, "build")?
+    let found = Errands.check_build(svc.store.root_label, build, svc.sealed_manifest(build)?)?
+    let out = empty_object()
+    set_member(mut out, "build", text_value(build))
+    set_member(mut out, "verified", std.json.Value.from_u64(checked_files(found)))
+    if op == "build.verify" {
+        set_member(mut out, "bytes", std.json.Value.from_u64(found.bytes))
+        set_member(mut out, "manifestSha256", text_value(found.manifest_sha256))
+        return .Ok(std.json.encode<std.json.Value>(out))
+    }
+    set_member(mut out, "files", published_files(found))
+    set_member(mut out, "published", std.json.Value.Bool { value: false })
+    set_member(mut out, "entry", text_value("index.html"))
+    set_member(mut out, "compression", text_value("Where a file has `brotli`, send PATH.br with Content-Encoding: br to those who accept it, and where it has `gzipSha256`, PATH.gz with Content-Encoding: gzip. Keep the type of the file and set Vary: Accept-Encoding. Send the file itself to all others."))
+    set_member(mut out, "rollback", text_value("Keep the app- folder of the build before. To go back, restore its index.html and its manifest.json together."))
+    warn_about(mut out, found)
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+/// With the page and the manifest
+priv fn checked_files(b: CheckedBuild) -> u64 { b.files + 2u64 }
+
+priv fn EngineService.sealed_manifest(svc: EngineService, build: str) -> Result<str, EngineFault> {
+    match svc.jobs.seals.get_view(build) {
+        .Some(seal) => .Ok(seal.manifest_sha256.clone())
+        .None => .Err(EngineFault.new("unknown_build", "there is no finished build '${build}'. build.list names them"))
+    }
+}
+
+/// What has to be put on a server, with type, digest and size.
+priv fn published_files(b: CheckedBuild) -> std.json.Value {
+    let rows = Vec.new<std.json.Value>()
+    if b.manifest.get_view("files") is .Some(.Object { keys: _, values }) {
+        for i in 0u64..values.len() { rows.push(values[i].clone()) }
+    }
+    let sheet = empty_object()
+    set_member(mut sheet, "path", text_value("manifest.json"))
+    set_member(mut sheet, "sha256", text_value(b.manifest_sha256))
+    set_member(mut sheet, "bytes", std.json.Value.from_u64(b.manifest_bytes))
+    set_member(mut sheet, "type", text_value(mime_for_path("manifest.json")))
+    rows.push(move sheet)
+    let page = value_below(b.manifest, ["entry"])
+    set_member(mut page, "type", text_value(mime_for_path("index.html")))
+    rows.push(move page)
+    list_value(move rows)
+}
+
+/// Tells whoever wants to give the build away that nobody could play it.
+priv fn warn_about(mut out: std.json.Value, b: CheckedBuild) {
+    if b.manifest.get_view("files") is .Some(.Object { keys: _, values }) {
+        for i in 0u64..values.len() { if j_opt_str(values[i], "type") == .Some("application/wasm") { return } }
+    }
+    set_member(mut out, "warnings", texts_value(["This build has no player, so a browser shows an empty page. This version of the engine cannot add one yet"]))
+}
+
+/// `export.web`: a checked copy of a build beneath `dist`, which any file server can offer.
+priv fn EngineService.export_web(mut svc: EngineService, args: std.json.Value, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let op = "export.web"
+    let sess = svc.session_with(args, .Execute)?
+    if svc.answered_before(op, args, args_json)? is .Some(prev) { return .Ok(prev) }
+    // The answer is kept in the history
+    svc.check_hold()?
+    for name in ["compressedOnly", "debugDraw"] {
+        if j_opt_bool(args, name, false) { return .Err(EngineFault.new("not_ported", "This version has no `${name}` yet, as no player reads such a build. Leave it out")) }
+    }
+    let profile = j_opt_str(args, "deliveryProfile") ?? "portable"
+    let asked: Option<u64> = match args.get_view("maxFileBytes") { .None | .Some(.Null) => .None, .Some(_) => .Some(j_opt_u64(args, "maxFileBytes", 0u64)?) }
+    let limits = ExportOptions.from_profile(profile, false, asked)?
+    let path = export_path(svc.store.root_label, j_req_str(args, "path")?)?
+
+    let revision = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    let build = match j_opt_str(args, "build") {
+        .Some(id) => id
+        .None => match svc.newest_build_of(revision) {
+            .Some(id) => id
+            .None => return .Err(EngineFault.new("needs_build", "Nothing has built revision ${revision} yet. Run build.create first, and wait for its job"))
+        }
+    }
+    let sealed = svc.sealed_manifest(build)?
+    let made = Errands.export_build(svc.store.root_label, BuildExport { build: build.clone(), manifest_sha256: sealed, path, most: limits.max_file_bytes })?
+
+    let out = empty_object()
+    set_member(mut out, "path", text_value(made.place))
+    set_member(mut out, "build", text_value(build))
+    if j_opt_str(args, "build") is .None { set_member(mut out, "revision", text_value(revision)) }
+    set_member(mut out, "manifestSha256", text_value(made.build.manifest_sha256))
+    set_member(mut out, "verified", std.json.Value.from_u64(checked_files(made.build)))
+    set_member(mut out, "bytes", std.json.Value.from_u64(made.build.bytes))
+    set_member(mut out, "deliveryProfile", text_value(profile))
+    if limits.max_file_bytes is .Some(most) { set_member(mut out, "maxFileBytes", std.json.Value.from_u64(most)) }
+    warn_about(mut out, made.build)
+    let answer = std.json.encode<std.json.Value>(out)
+    svc.store.save_receipt(svc.actor, op, extract_request_key(args)?, request_hash(args_json), answer)
+    .Ok(answer)
+}
+
+/// The build that was made last for a revision. Two revisions can have the same one, whose seal then
+/// names the first of them, so the jobs are asked before the seals.
+fn EngineService.newest_build_of(svc: EngineService, revision: str) -> Option<str> {
+    for back in 0u64..svc.jobs.order.len() {
+        let .Some(job) = svc.jobs.jobs.get_view(svc.jobs.order[svc.jobs.order.len() - 1u64 - back]) else { continue }
+        if job.operation != "build.create" || job.revision != revision { continue }
+        let .Some(result) = job.result_json else { continue }
+        if j_opt_str(object_value(result), "build") is .Some(id) && svc.jobs.seals.contains(id) { return .Some(id) }
+    }
+    for back in 0u64..svc.jobs.seal_order.len() {
+        let id = svc.jobs.seal_order[svc.jobs.seal_order.len() - 1u64 - back].clone()
+        if svc.jobs.seals.get_view(id) is .Some(seal) && seal.revision == revision { return .Some(id) }
+    }
+    .None
+}
+
+/// A folder beneath `dist`, given from the project's folder or in full. Its name must do on every
+/// system, as people take it with them.
+priv fn export_path(root: str, told: str) -> Result<str, EngineFault> {
+    let clean = path_in_project(root, told)?
+    if !clean.starts_with("dist/") { return .Err(EngineFault.new("invalid_request", "export to a folder beneath dist, such as dist/web")) }
+    let parts = clean.split("/")
+    for i in 0u64..parts.len() {
+        let bad = parts[i].ends_with(".") || parts[i].ends_with(" ")
+        for sign in [":", "*", "?", "\"", "<", ">", "|"] { if parts[i].contains(sign) { bad = true } }
+        if bad { return .Err(EngineFault.new("invalid_request", "'${parts[i]}' is no name for a folder on every system. Use letters, digits, dashes and underscores")) }
+    }
+    .Ok(clean)
+}
