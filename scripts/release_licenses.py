@@ -274,7 +274,8 @@ def _parse_package_blood(rel_dir, raw_bytes):
         "caps": caps,
         "deps": deps,
         "testDeps": sorted(set(test_deps)),
-        "hasFfi": ffi_raw is not None,
+        # An empty block names no symbols. It only lets a package have a layer that calls another's.
+        "hasFfi": ffi_raw is not None and bool(re.sub(r"//[^\n]*", "", ffi_raw).strip("{} \t\r\n")),
         "ffiLinks": ffi_links,
     }
 
