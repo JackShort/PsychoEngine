@@ -577,8 +577,11 @@ fn Edit.scatter(mut e: Edit, op: std.json.Value) -> Result<std.json.Value, Engin
     for name in ["count", "bounds", "seed", "kind", "prefab", "tint", "scale", "clearRoads", "tags"] {
         if op.get_view(name) is .Some(value) { set_member(mut spec, name, value.to_owned()) }
     }
-    if j_opt_bool(spec, "clearRoads", false) {
-        return .Err(EngineFault.new("not_ported", "this version cannot keep roads and water clear yet. Nothing was changed"))
+    let is_clear = j_opt_bool(spec, "clearRoads", false)
+    let water = 0.0f32
+    if is_clear {
+        water = e.water_level()?
+        e.find_ground()?
     }
     let count = j_opt_u64(spec, "count", 16u64)?
     if count > 65536u64 { return .Err(EngineFault.new("invalid_request", "count needs to be at most 65536")) }
@@ -621,7 +624,11 @@ fn Edit.scatter(mut e: Edit, op: std.json.Value) -> Result<std.json.Value, Engin
     let updated = 0u64
     for i in 0u64..count {
         let id = "${layer}--${i}"
-        let made = scattered(id, "${layer} ${i + 1u64}", tags.view_of(), template, seed, i.to_u32(), b, sizes)?
+        let key = world.mix(seed.wrapping_add(i.to_u32().wrapping_mul(73856093u32)))
+        let x = b[0u64] + drawn(key, 1u32) * (b[2u64] - b[0u64])
+        let z = b[1u64] + drawn(key, 2u32) * (b[3u64] - b[1u64])
+        if is_clear && e.is_way_or_water(x, z, water) { continue }
+        let made = scattered(id, "${layer} ${i + 1u64}", tags.view_of(), template, key, [x, z], sizes)?
         if prior.remove(id) is .Some(nth) {
             if e.places.lookup(id) is .Some(at) {
                 let now = refresh_json(originals[nth], e.entities[at], made)
@@ -671,17 +678,32 @@ fn Edit.scatter(mut e: Edit, op: std.json.Value) -> Result<std.json.Value, Engin
     .Ok(move report)
 }
 
+/// How high the water of the game stands. Rivers and lakes from the settings of the ocean are not known here.
+priv fn Edit.water_level(e: Edit) -> Result<f32, EngineFault> {
+    if e.game.get_view("pluginConfigs") is .Some(all) && all.get_view("ocean") is .Some(own) && own.len() > 0u64 {
+        return .Err(EngineFault.new("not_ported", "this version cannot keep the water of pluginConfigs.ocean clear yet. Nothing was changed"))
+    }
+    let level = -0.6f32
+    if e.game.get_view("environment") is .Some(all) && all.get_view("waterY") is .Some(y) && y.as_f64() is .Some(told) { level = told.to_f32() }
+    .Ok(level)
+}
+
+/// Whether a place is on a path, or in the water or at its edge.
+priv fn Edit.is_way_or_water(e: Edit, x: f32, z: f32, water: f32) -> bool {
+    match e.ground {
+        .Some(ground) => ground.road(x, z) < 1.16f32 || ground.bank(x, z, water) < 0.1f32
+        .None => false
+    }
+}
+
 /// One entity of a recipe. The numbers are those of `generate` in `crates/engine/src/author.rs`.
 priv fn scattered(
-    id: str, name: str, tags: [str], template: std.json.Value, seed: u32, number: u32, bounds: [f32; 4], sizes: [f32; 2],
+    id: str, name: str, tags: [str], template: std.json.Value, key: u32, at: [f32; 2], sizes: [f32; 2],
 ) -> Result<std.json.Value, EngineFault> {
-    let key = world.mix(seed.wrapping_add(number.wrapping_mul(73856093u32)))
-    let x = bounds[0u64] + drawn(key, 1u32) * (bounds[2u64] - bounds[0u64])
-    let z = bounds[1u64] + drawn(key, 2u32) * (bounds[3u64] - bounds[1u64])
     let (sine, cosine) = pe_math.libm_sin_cos_f32(drawn(key, 3u32) * pe_math.TAU_F32 * 0.5f32)
     let size = sizes[0u64] + drawn(key, 4u32) * (sizes[1u64] - sizes[0u64])
     let place = empty_object()
-    set_member(mut place, "translation", numbers_value([x, 0.0f32, z]))
+    set_member(mut place, "translation", numbers_value([at[0u64], 0.0f32, at[1u64]]))
     set_member(mut place, "rotation", numbers_value([0.0f32, sine, 0.0f32, cosine]))
     set_member(mut place, "scale", numbers_value([size, size, size]))
     let components = template.clone()
