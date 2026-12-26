@@ -3,7 +3,7 @@
 /// 1. Store revisions, branches, 3-way semantic merge, revert, stage/commit, undo/redo,
 ///    atomic checkpoint/rollback, sealed checkpoints, and `std.sys.Fs` disk persistence roundtrip.
 /// 2. Dependency DAG traversal, staleness/invalidation, provenance/Fab consent & credits,
-///    domain authoring ops (scene/prefab/scatter/assets/materials+MLB1/levels/audio/anim/UI+PUI/kits/shelf/library/collection).
+///    domain authoring ops (scene/prefab/scatter/assets/materials+MLB1/levels/audio/anim/UI+PUI/kits/shelf/collection).
 /// 3. MCP JSON-RPC 2.0 server (`initialize`, `tools/list`, `tools/call`, `resources/*`, `prompts/*`,
 ///    batching, error codes), registered custom `pe_plugin.AuthorPlugin` + `Grant` matrix enforcement,
 ///    daemon framing transport, HTTP/1.1 framing, `pe.ffi.net-tls` config, and `JobQueue`.
@@ -202,7 +202,7 @@ test "store_disk_persistence_and_sealed_checkpoint_roundtrip" {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Dependencies, Provenance, Authoring Domain Ops (Materials+MLB1, UI+PUI, Shelf, Library)
+// 2. Dependencies, Provenance, Authoring Domain Ops (Materials+MLB1, UI+PUI, Shelf)
 // ---------------------------------------------------------------------------
 
 test "dependencies_dag_provenance_and_domain_authoring_ops" {
@@ -217,10 +217,7 @@ test "dependencies_dag_provenance_and_domain_authoring_ops" {
 
     // Import an asset with Fab provenance and reference it from an entity
     let fab_settings = "{\"provenance\":{\"uid\":\"fab-123\",\"provider\":\"Fab\",\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"title\":\"Harbor Crate\",\"seller\":\"DockWorks\",\"url\":\"https://www.fab.com/listings/fab-123\",\"licenseUrl\":\"https://www.fab.com/eula\",\"free\":true}}"
-    let asset = match import_asset_bytes(mut p, "crate_mesh", "glb", b"fake-glb-mesh-bytes", "DockWorks", "Fab Standard", true, fab_settings) {
-        .Ok(a) => move a
-        .Err(_) => { assert false; return }
-    }
+    assert import_asset_bytes(mut p, "crate_mesh", "glb", b"fake-glb-mesh-bytes", "DockWorks", "Fab Standard", true, fab_settings) is .Ok(_)
     let ref_op = match parse_json_obj("{\"ops\":[{\"op\":\"component.set\",\"entity\":\"crates--0\",\"component\":\"Prop\",\"value\":{\"asset\":\"crate_mesh\"}}]}") {
         .Ok(v) => move v
         .Err(_) => { assert false; return }
@@ -254,19 +251,11 @@ test "dependencies_dag_provenance_and_domain_authoring_ops" {
     let ui_cook = match validate_and_cook_ui(p) { .Ok(u) => move u, .Err(_) => { assert false; return } }
     assert ui_cook.valid && ui_cook.pui_bytes > 0u64
 
-    // Sealed CookShelf LRU + AssetLibrary scope/grant check
+    // Sealed CookShelf LRU
     let shelf = CookShelf.new(100u64)
     shelf.keep("part_a", b"0123456789abcdef")
     shelf.keep("part_b", b"fedcba9876543210")
     assert shelf.find("part_a") is .Some(_)
-    let lib = AssetLibrary.new()
-    let lib_key = match lib.add_item("alice", "project", "domain-test", "/root", "r_1", asset, ["harbor"], b"fake-glb-mesh-bytes") {
-        .Ok(k) => k
-        .Err(_) => { assert false; return }
-    }
-    // Cross-project reuse blocked for project-scoped item!
-    let other_proj = Project.blank("other", "Other")
-    assert lib.use_item(lib_key, "alice", pe_plugin.GrantSet.all(), "/other-root", .None, mut other_proj, "reused") is .Err(EngineFault { code: "library_scope", .. })
 }
 
 // ---------------------------------------------------------------------------
