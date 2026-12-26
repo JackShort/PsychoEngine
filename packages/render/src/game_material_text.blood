@@ -12,12 +12,13 @@ pub struct MaterialHosts {
 }
 
 /// `s` is what the lit pass writes. The thin text gets the tags that its coverage programs write.
-pub fn MaterialHosts.new(of: ForwardText, s: Signals) -> MaterialHosts fails { ShaderError } {
-    MaterialHosts { thin: thin_host(of, s.thin())?, lit: lit_host(of, s)? }
+/// `g` holds the code that the project adds to all surfaces.
+pub fn MaterialHosts.new(of: ForwardText, s: Signals, g: Option<world.ScreenGraph>) -> MaterialHosts fails { ShaderError } {
+    MaterialHosts { thin: thin_host(of, s.thin(), g)?, lit: lit_host(of, s, g)? }
 }
 
 /// The shader that lights before a master is in it.
-pub fn lit_host(of: ForwardText, s: Signals) -> str fails { ShaderError } { s.link(forward_text(of)?)? }
+pub fn lit_host(of: ForwardText, s: Signals, g: Option<world.ScreenGraph>) -> str fails { ShaderError } { s.link(with_graph_surfaces(forward_text(of)?, g)?)? }
 
 /// Of the signals of the lit pass, those that shape the programs without light. Without a tag there
 /// is no program with attachments, so a normal shifts no place.
@@ -29,8 +30,8 @@ pub fn Signals.thin(s: Signals) -> Signals {
 }
 
 /// The shader of the thin G-buffer before a master is in it.
-pub fn thin_host(of: ForwardText, s: Signals) -> str fails { ShaderError } {
-    let text = with_surface_reads(WGSL_CUSTOM_GBUF, of)?
+pub fn thin_host(of: ForwardText, s: Signals, g: Option<world.ScreenGraph>) -> str fails { ShaderError } {
+    let text = with_surface_reads(with_graph_surfaces(WGSL_CUSTOM_GBUF, g)?, of)?
     if s.presentation_sim { text = link_streamed(text)? }
     let fields = std.bytes.Bytes.new()
     let tags = std.bytes.Bytes.new()
@@ -65,7 +66,8 @@ pub fn MaterialHosts.thin_text(h: MaterialHosts, m: world.MasterShader) -> str f
     linked_text(m.apply(h.thin), TextOptions { any_uniformity: samples(m) })?
 }
 
-/// The text of one master that lights it.
-pub fn MaterialHosts.lit_text(h: MaterialHosts, m: world.MasterShader) -> str fails { ShaderError } {
-    linked_text(m.apply(h.lit), TextOptions { lighting: true, any_uniformity: samples(m) })?
+/// The text of one master that lights it. With `rays` it traces through the ray queries of the card.
+pub fn MaterialHosts.lit_text(h: MaterialHosts, m: world.MasterShader, rays: bool) -> str fails { ShaderError } {
+    let options = TextOptions { lighting: true, any_uniformity: samples(m) }
+    if rays { ray_query_text(m.apply(h.lit), options)? } else { linked_text(m.apply(h.lit), options)? }
 }

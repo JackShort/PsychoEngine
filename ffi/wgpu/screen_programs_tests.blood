@@ -1,0 +1,77 @@
+/// The programs that a project writes for the whole picture, on the real card.
+namespace pe.ffi.wgpu
+
+priv fn screen_graph() -> world.ScreenGraph {
+    let pass = |id: str, stage: world.GraphStage, inputs: str, output: str, params: [f32; 4], source: str| -> world.GraphPass {
+        world.GraphPass { id: id.clone(), stage, inputs: std.text.split(inputs, " "), output: output.clone(), params, source: source.clone() }
+    }
+    world.ScreenGraph {
+        version: 1u32, budget: world.GraphBudget { width: 64u32, height: 64u32, bytes: 65536u64, operations_per_pixel: 1024u32 }
+        materials: [world.GraphMaterial { id: "pulse", entities: ["hero"], terrain: true, source: "return SurfaceOutput(p.base * p.params.rgb, p.roughness, p.metallic, vec3f(p.wetness));" }]
+        passes: [
+            pass("soft", .Compute, "scene", "blurred", [0.0f32; 4], "return (p.left + p.right) * 0.5;")
+            pass("mix", .Post, "scene blurred", "mixed", [0.25f32, 0.0f32, 0.0f32, 0.0f32], "return mix(p.color, p.layer, p.params.x);")
+            pass("grade", .Compute, "mixed", "graded", [2.0f32, 0.5f32, 1.0f32, 0.0f32], "return p.color * p.params.rgb + vec3f(p.uv.x, 0.0, 0.0);")
+        ]
+    }
+}
+
+test "a project's programs run one after another over the picture" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let k = pe_render.Keeper.new(16u32, 8u32, 1u64 << 28u64)
+        let g = screen_graph()
+        g.check()?
+        let desc = pe_gpu_abi.ImageDesc { width: 16u32, height: 8u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST }
+        let (image, picture) = k.seen(.Rest, "picture", desc, pe_gpu_abi.VIEW_2D)?
+        let texels = Vec.new<u8>()
+        for y in 0u32..8u32 { for x in 0u32..16u32 { for v in [x.to_f32() / 16.0f32, y.to_f32() / 8.0f32, 0.5f32, 10.0f32 + x.to_f32()] { texels.push_u16_le(pe_math.f16_from_f32(v)) } } }
+        k.dev.write_image(image, 0u32, [0u32, 0u32, 0u32], [16u32, 8u32, 1u32], 128u32, 8u32, texels.view_of())?
+        let frame = Vec.filled<u8>(pe_render.GLOBAL_FRAME_BYTES, 0u8)
+        pe_render.write_graph_targets(mut frame, g, [], pe_render.GraphMoves {})
+        let block = k.filled(.Rest, "frame", gpu.BUF_UNIFORM, frame.view_of())?
+
+        let s = pe_render.ScreenPrograms.new(mut k, g.clone())?
+        s.fit(mut k, [16u32, 8u32], block, picture)?
+        // Three outputs in two images
+        let .Some(plan) = s.plan else { assert false; return }
+        assert plan.physical_count == 2u32
+        let e = pe_gpu_abi.CommandEncoder.new()
+        s.record(mut e)
+        // The last image cannot be copied, so a program of the test reads it.
+        let code = "@group(0) @binding(0) var seen:texture_2d<f32>;@group(0) @binding(1) var<storage,read_write> out:array<vec4f>;@compute @workgroup_size(1) fn look(@builtin(global_invocation_id) id:vec3u){out[id.y*16u+id.x]=textureLoad(seen,vec2i(id.xy),0);}"
+        let look = k.dev.create_compute_pipeline(0u32, k.dev.create_shader_module("look", code)?, "look", false)?
+        let out = k.buffer(.Rest, "seen", 2048u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+        let seen = pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: s.result(picture).id, offset: 0u32, size: 0u32 }
+        let group = k.dev.create_bind_group(look.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [seen, whole(1u32, out)])?
+        e.begin_compute_pass("look")
+        e.set_compute_pipeline(look)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, [])
+        e.dispatch_workgroups(16u32, 8u32, 1u32)
+        e.end_compute_pass()
+        let copy = k.buffer(.Rest, "answer", 2048u64, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
+        e.copy_buffer_to_buffer(out, 0u32, copy, 0u32, 2048u32)
+        e.request_readback(7u32, copy, 0u32, 2048u32)
+
+        // The code for surfaces compiles in the programs of a game's material, with light and without.
+        let masters = pe_codec.SortedMap.new<str>()
+        let _ = masters.insert("plain", "{\"surface\": \"var o = oe_surface(p); o.base = vec3f(0.5); return o;\"}")
+        let issues: Vec<world.Issue> = []
+        let l = world.MaterialLibrary.from_texts(pe_codec.SortedMap.new<str>(), masters, pe_codec.SortedMap.new<str>(), mut issues)
+        let programs = pe_render.MaterialPrograms.new(mut k, pe_render.MaterialEnv {}, pe_render.plan_materials(l, "", ["plain"], ["plain"])?, .Some(move g))?
+        assert issues.is_empty() && programs.misses == 1u64
+        let _ = k.submit(e)?
+        send(ctx, mut k.dev)
+        let words = answer(ctx, 7u32, 512u64)
+        for y in 0u32..8u32 {
+            for x in 0u32..16u32 {
+                let i = ((y * 16u32 + x) * 4u32).to_u64()
+                let (left, right) = (if x == 0u32 { 0u32 } else { x - 1u32 }, std.num.min(x + 1u32, 15u32))
+                let mixed = x.to_f32() / 16.0f32 * 0.75f32 + (left + right).to_f32() / 32.0f32 * 0.25f32
+                let want = [mixed * 2.0f32 + (x.to_f32() + 0.5f32) / 16.0f32, y.to_f32() / 16.0f32, 0.5f32, 10.0f32 + x.to_f32()]
+                for c in 0u64..4u64 { assert std.f32.abs(std.f32.from_bits(words[i + c]) - want[c]) < 0.003f32 }
+            }
+        }
+    }
+}

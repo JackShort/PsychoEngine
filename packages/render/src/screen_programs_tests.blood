@@ -1,0 +1,76 @@
+/// Tests of the programs that a project writes for the whole picture. The report comes from
+/// `Scratch::report` of `crates/render/src/graphics.rs` at 01d63e8e.
+namespace pe_render
+
+priv fn painted_graph() -> world.ScreenGraph {
+    let surface = "return SurfaceOutput(p.params.rgb, p.params.w, p.metallic, vec3f(0.));"
+    world.ScreenGraph {
+        version: 1u32, budget: world.GraphBudget { width: 512u32, height: 512u32, bytes: 16777216u64, operations_per_pixel: 256u32 }
+        materials: [world.GraphMaterial { id: "pulse", entities: ["hero"], params: [0.1f32, 0.2f32, 0.3f32, 0.4f32], source: surface }]
+        passes: [world.GraphPass { id: "grade", stage: .Post, inputs: ["scene"], output: "graded", params: [1.0f32, 1.0f32, 1.0f32, 0.0f32], source: "return p.color * p.params.rgb;" }]
+    }
+}
+
+priv fn four_at(frame: Vec<u8>, at: u64) -> [f32; 4] {
+    let out = [0.0f32; 4]
+    for i in 0u64..4u64 { out[i] = std.f32.from_bits(frame[at + i * 4u64].to_u32() | (frame[at + i * 4u64 + 1u64].to_u32() << 8u32) | (frame[at + i * 4u64 + 2u64].to_u32() << 16u32) | (frame[at + i * 4u64 + 3u64].to_u32() << 24u32)) }
+    out
+}
+
+test "parameters that a game sets go from one tick to the next" {
+    let g = painted_graph()
+    let frame = Vec.filled<u8>(GLOBAL_FRAME_BYTES, 0u8)
+    let moves = GraphMoves {}
+    write_graph_targets(mut frame, g, ["camera", "hero"], moves)
+    assert std.f32.to_bits(four_at(frame, OFF_FRAME_MATERIAL_IDS)[0u64]) == 2001u32 && std.f32.to_bits(four_at(frame, OFF_FRAME_MATERIAL_IDS)[1u64]) == 0xffff_ffffu32
+    assert std.f32.to_bits(four_at(frame, OFF_FRAME_MATERIAL_IDS + 16u64)[0u64]) == 0xffff_ffffu32
+    assert four_at(frame, OFF_FRAME_MATERIAL_PARAMS) == [0.1f32, 0.2f32, 0.3f32, 0.4f32] && four_at(frame, OFF_FRAME_PASS_PARAMS) == [1.0f32, 1.0f32, 1.0f32, 0.0f32]
+    assert four_at(frame, OFF_FRAME_MATERIAL_PARAMS + 16u64) == [0.0f32; 4] && four_at(frame, OFF_FRAME_PASS_PARAMS + 63u64 * 16u64) == [0.0f32; 4]
+
+    let _ = moves.materials_before.insert("pulse", [1.0f32, 2.0f32, 3.0f32, 4.0f32])
+    let _ = moves.materials.insert("pulse", [3.0f32, 4.0f32, 5.0f32, 6.0f32])
+    let _ = moves.passes_before.insert("grade", [0.5f32, 0.5f32, 0.5f32, 1.0f32])
+    let _ = moves.passes.insert("grade", [1.5f32, 1.5f32, 1.5f32, 3.0f32])
+    moves.alpha = 0.5f32
+    write_graph_targets(mut frame, g, ["camera", "hero"], moves)
+    assert four_at(frame, OFF_FRAME_MATERIAL_PARAMS) == [2.0f32, 3.0f32, 4.0f32, 5.0f32] && four_at(frame, OFF_FRAME_PASS_PARAMS) == [1.0f32, 1.0f32, 1.0f32, 2.0f32]
+    // Beyond its ends the way stands still.
+    moves.alpha = 7.0f32
+    write_graph_targets(mut frame, g, [], moves)
+    assert four_at(frame, OFF_FRAME_MATERIAL_PARAMS) == [3.0f32, 4.0f32, 5.0f32, 6.0f32]
+    assert std.f32.to_bits(four_at(frame, OFF_FRAME_MATERIAL_IDS)[0u64]) == 0xffff_ffffu32
+}
+
+test "a frame has room for as many materials and passes as a project may write" {
+    let g = painted_graph()
+    g.materials.clear()
+    g.passes.clear()
+    for i in 0u32..64u32 {
+        g.materials.push(world.GraphMaterial { id: "m${i}", terrain: true, params: [i.to_f32(), 0.0f32, 0.0f32, 1.0f32], source: "return SurfaceOutput(p.base, p.roughness, p.metallic, vec3f(0.));" })
+        g.passes.push(world.GraphPass {
+            id: "p${i}", stage: .Compute, inputs: [if i == 0u32 { "scene" } else { "o${i - 1u32}" }], output: "o${i}", params: [0.0f32, 0.0f32, 0.0f32, i.to_f32()], source: "return p.color;"
+        })
+    }
+    g.check()?
+    let frame = Vec.filled<u8>(GLOBAL_FRAME_BYTES, 0u8)
+    write_graph_targets(mut frame, g, [], GraphMoves {})
+    assert four_at(frame, OFF_FRAME_MATERIAL_PARAMS + 63u64 * 16u64) == [63.0f32, 0.0f32, 0.0f32, 1.0f32] && four_at(frame, OFF_FRAME_PASS_PARAMS + 63u64 * 16u64) == [0.0f32, 0.0f32, 0.0f32, 63.0f32]
+    let text = with_graph_surfaces(forward_text(ForwardText {})?, .Some(move g))?
+    assert std.text.contains(text, "f.material_params[63]") && count_marks(text, "/*OE_CUSTOM_MATERIAL_SURFACE*/") == 1u64
+}
+
+test "a picture beyond the graph's budget goes on without its passes" {
+    let k = Keeper.new(64u32, 32u32, 1u64 << 24u64)
+    let s = ScreenPrograms.new(mut k, painted_graph())?
+    let (_, picture) = k.seen(.Rest, "picture", pe_gpu_abi.ImageDesc { width: 64u32, height: 32u32, format: HDR, usage: DRAWN }, pe_gpu_abi.VIEW_2D)?
+    let frame = k.buffer(.Rest, "frame", GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+    s.fit(mut k, [64u32, 32u32], frame, picture)?
+    assert !s.over_budget() && s.result(picture).id != picture.id && s.images.len() == 1u64
+    std.test.assert_eq("report", s.report(), "{\"enabled\":true,\"budget\":{\"width\":512,\"height\":512,\"bytes\":16777216,\"operationsPerPixel\":256},\"stages\":[{\"id\":\"pulse\",\"stage\":\"material\",\"targets\":[\"hero\"],\"terrain\":false,\"timing\":{\"gpuMs\":null,\"reason\":\"Included in forward lighting\"}},{\"id\":\"grade\",\"stage\":\"post\",\"inputs\":[\"scene\"],\"output\":\"graded\",\"timing\":{\"gpuMs\":null,\"reason\":\"Timestamp query unavailable, below resolution, or awaiting a completed batch\"},\"executing\":true}],\"allocationPlan\":{\"resources\":[{\"logical\":\"graded\",\"physical\":0,\"writer\":0,\"readers\":[],\"lastUse\":1,\"extent\":[64,32],\"bytes\":16384,\"format\":\"rgba16float\",\"samples\":1}],\"order\":[\"grade\"],\"physicalCount\":1,\"logicalBytes\":16384,\"physicalBytes\":16384,\"savedBytes\":0,\"dedicated\":false},\"overBudget\":false,\"scratchBytes\":16384}")
+    let held = k.total()
+    s.fit(mut k, [1024u32, 32u32], frame, picture)?
+    assert s.over_budget() && s.result(picture).id == picture.id && s.images.is_empty()
+    assert std.text.contains(s.report(), "Screen pass exceeds declared dimensions")
+    s.fit(mut k, [64u32, 32u32], frame, picture)?
+    assert !s.over_budget() && k.total() == held + 16384u64
+}

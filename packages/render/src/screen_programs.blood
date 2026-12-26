@@ -1,0 +1,227 @@
+/// The programs that a project writes for the whole picture. They run one after another once the
+/// picture is put together, each from one or two images into another one. What the last one writes
+/// takes the place of the picture for all that follows: anti-aliasing, bloom and the screen.
+///
+/// Port of `crates/render/src/graphics.rs`. The times of the passes are left out of the report,
+/// because this renderer measures none.
+namespace pe_render
+
+/// The code of a project's surfaces in a shader that draws them, before anything else is linked in.
+pub fn with_graph_surfaces(source: str, g: Option<world.ScreenGraph>) -> str fails { ShaderError } {
+    let .Some(own) = g else { return source.clone() }
+    if own.materials.is_empty() { return source.clone() }
+    let at = "/*OE_CUSTOM_MATERIAL_SURFACE*/"
+    let text = put_code(source, at, "${own.surface_calls()}\n   ${at}", 1u64)?
+    "${own.surface_functions()}${text}"
+}
+
+/// One pass of a project, ready to run.
+priv enum ScreenProgram {
+    Kernel(pe_gpu_abi.ComputePipeline)
+    Pixel(pe_gpu_abi.RenderPipeline)
+}
+
+/// Parameters that a game sets by the ID of a material or pass, those of this tick and of the one before.
+pub struct GraphMoves {
+    pub materials: pe_codec.SortedMap<[f32; 4]> = pe_codec.SortedMap.new<[f32; 4]>()
+    pub materials_before: pe_codec.SortedMap<[f32; 4]> = pe_codec.SortedMap.new<[f32; 4]>()
+    pub passes: pe_codec.SortedMap<[f32; 4]> = pe_codec.SortedMap.new<[f32; 4]>()
+    pub passes_before: pe_codec.SortedMap<[f32; 4]> = pe_codec.SortedMap.new<[f32; 4]>()
+    /// How far the picture is from the tick before to this one
+    pub alpha: f32 = 1.0f32
+}
+
+priv fn moved_four(now: pe_codec.SortedMap<[f32; 4]>, before: pe_codec.SortedMap<[f32; 4]>, id: str, own: [f32; 4], alpha: f32) -> [f32; 4] {
+    let a = std.f32.min(std.f32.max(alpha, 0.0f32), 1.0f32)
+    let to = now.get_cloned(id) ?? own
+    if a >= 1.0f32 { return to }
+    let start = before.get_cloned(id) ?? own
+    let out = [0.0f32; 4]
+    for i in 0u64..4u64 { out[i] = start[i] + (to[i] - start[i]) * a }
+    out
+}
+
+/// The words of the frame that a graph fills: who its materials are for, and all parameters.
+/// `entities` are the IDs of the scene in order. The draw of entity `i` has the tag `2000 + i`.
+pub fn write_graph_targets(mut frame: Vec<u8>, g: world.ScreenGraph, entities: [str], moves: GraphMoves) {
+    for i in 0u64..world.MAX_GRAPH_MATERIALS {
+        let (tags, params) = ([0xffff_ffffu32; 4], [0.0f32; 4])
+        if i < g.materials.len() {
+            for k in 0u64..std.num.min(g.materials[i].entities.len(), 4u64) {
+                for j in 0u64..entities.len() { if entities[j] == g.materials[i].entities[k] { tags[k] = 2000u32 + j.to_u32(); break } }
+            }
+            params = moved_four(moves.materials, moves.materials_before, g.materials[i].id, g.materials[i].params, moves.alpha)
+        }
+        write_u4_at(mut frame, OFF_FRAME_MATERIAL_IDS + i * 16u64, std.simd.u32x4.from_array(tags))
+        write_f4_at(mut frame, OFF_FRAME_MATERIAL_PARAMS + i * 16u64, std.simd.f32x4.from_array(params))
+    }
+    for i in 0u64..world.MAX_SCREEN_PASSES {
+        let params = if i < g.passes.len() { moved_four(moves.passes, moves.passes_before, g.passes[i].id, g.passes[i].params, moves.alpha) } else { [0.0f32; 4] }
+        write_f4_at(mut frame, OFF_FRAME_PASS_PARAMS + i * 16u64, std.simd.f32x4.from_array(params))
+    }
+}
+
+/// The programs, and at one size of the picture their images.
+pub struct ScreenPrograms {
+    pub graph: world.ScreenGraph
+    /// None where the picture is larger than the graph's budget. Then nothing of it runs.
+    pub plan: Option<world.GraphPlan>
+    items: Vec<ScreenProgram>
+    images: Vec<pe_gpu_abi.Image>
+    views: Vec<pe_gpu_abi.ImageView>
+    groups: Vec<pe_gpu_abi.BindGroup>
+}
+
+pub fn ScreenPrograms.new(mut k: Keeper, move graph: world.ScreenGraph) -> ScreenPrograms fails { ShaderError, pe_gpu_abi.AbiError } {
+    let items: Vec<ScreenProgram> = []
+    for i in 0u64..graph.passes.len() {
+        let module = k.dev.create_shader_module(graph.passes[i].id, linked_text(graph.passes[i].wgsl(i), TextOptions {})?)?
+        items.push(if graph.passes[i].stage == .Compute { .Kernel(k.dev.create_compute_pipeline(0u32, module, "invoke", false)?) } else { .Pixel(covering(mut k.dev, module, "post", HDR)?) })
+    }
+    ScreenPrograms { graph: move graph, plan: .None, items: move items, images: [], views: [], groups: [] }
+}
+
+/// Makes the images for a picture of this size. `frame` is the frame block that the passes of the
+/// screen read, and `picture` what they start from.
+pub fn ScreenPrograms.fit(mut s: ScreenPrograms, mut k: Keeper, size: [u32; 2], frame: pe_gpu_abi.Buffer, picture: pe_gpu_abi.ImageView) fails { KeepError, pe_gpu_abi.AbiError } {
+    for i in 0u64..s.images.len() { k.release(.Rest, s.images[i]) }
+    k.let_go([g.lease for g in s.groups])
+    s.images.clear()
+    s.views.clear()
+    s.groups.clear()
+    s.plan = .None
+    if !s.graph.within_profile(size[0u64], size[1u64]) { return }
+    let plan = s.graph.schedule(size[0u64], size[1u64])
+    for i in 0u32..plan.physical_count {
+        let (image, seen) = k.seen(.Rest, "scratch ${i}", pe_gpu_abi.ImageDesc { width: size[0u64], height: size[1u64], format: HDR, usage: DRAWN | gpu.TEX_STORAGE }, pe_gpu_abi.VIEW_2D)?
+        s.images.push(image)
+        s.views.push(seen)
+    }
+    for i in 0u64..s.items.len() {
+        let inputs: Vec<pe_gpu_abi.ImageView> = []
+        for name in s.graph.passes[i].inputs {
+            let from_image = picture
+            for r in 0u64..i { if name != "scene" && plan.resources[r].logical == name { from_image = s.views[plan.resources[r].physical.to_u64()] } }
+            inputs.push(from_image)
+        }
+        let entries = [whole(0u32, frame), view(1u32, inputs[0u64]), view(2u32, inputs[inputs.len() - 1u64]), view(3u32, s.views[plan.resources[i].physical.to_u64()])]
+        s.groups.push(match s.items[i] {
+            .Kernel(p) => k.dev.create_bind_group(p.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries)?
+            .Pixel(p) => k.dev.create_bind_group(p.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries[0u64..3u64])?
+        })
+    }
+    s.plan = .Some(move plan)
+}
+
+/// Whether the picture is too large for the graph's budget.
+pub fn ScreenPrograms.over_budget(s: ScreenPrograms) -> bool { s.plan is .None && !s.graph.passes.is_empty() }
+
+/// What the passes leave: the image of the last one, or `picture` where none runs.
+pub fn ScreenPrograms.result(s: ScreenPrograms, picture: pe_gpu_abi.ImageView) -> pe_gpu_abi.ImageView {
+    let .Some(plan) = s.plan else { return picture }
+    if plan.resources.is_empty() { return picture }
+    s.views[plan.resources[plan.resources.len() - 1u64].physical.to_u64()]
+}
+
+pub fn ScreenPrograms.record(s: ScreenPrograms, mut e: pe_gpu_abi.CommandEncoder) {
+    let .Some(plan) = s.plan else { return }
+    for i in 0u64..s.items.len() {
+        match s.items[i] {
+            .Kernel(p) => run_over(mut e, s.graph.passes[i].id, p, s.groups[i], (plan.width + 7u32) / 8u32, (plan.height + 7u32) / 8u32)
+            .Pixel(p) => cover(mut e, s.graph.passes[i].id, p, [s.groups[i]], s.views[plan.resources[i].physical.to_u64()])
+        }
+    }
+}
+
+/// The graph for the report of the renderer, as JSON.
+pub fn ScreenPrograms.report(s: ScreenPrograms) -> str { graph_report(s.graph, s.plan) }
+
+priv fn untimed(mut w: std.json.Writer, reason: str) {
+    w.key("timing")
+    w.begin_object()
+    w.field_null("gpuMs")
+    w.field_str("reason", reason)
+    w.end_object()
+}
+
+priv fn text_list(mut w: std.json.Writer, name: str, texts: [str]) {
+    w.key(name)
+    w.begin_array()
+    for i in 0u64..texts.len() { w.str(texts[i]) }
+    w.end_array()
+}
+
+/// The same from the graph and the plan that runs, or none if the picture is too large.
+fn graph_report(g: world.ScreenGraph, plan: Option<world.GraphPlan>) -> str {
+    let over = plan is .None && !g.passes.is_empty()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("enabled", true)
+    w.key("budget")
+    w.begin_object()
+    w.field_u64("width", g.budget.width.to_u64())
+    w.field_u64("height", g.budget.height.to_u64())
+    w.field_u64("bytes", g.budget.bytes)
+    w.field_u64("operationsPerPixel", g.budget.operations_per_pixel.to_u64())
+    w.end_object()
+    w.key("stages")
+    w.begin_array()
+    for m in g.materials {
+        w.begin_object()
+        w.field_str("id", m.id)
+        w.field_str("stage", "material")
+        text_list(mut w, "targets", m.entities.view_of())
+        w.field_bool("terrain", m.terrain)
+        untimed(mut w, "Included in forward lighting")
+        w.end_object()
+    }
+    for p in g.passes {
+        w.begin_object()
+        w.field_str("id", p.id)
+        w.field_str("stage", p.stage.name())
+        text_list(mut w, "inputs", p.inputs.view_of())
+        w.field_str("output", p.output)
+        untimed(mut w, if over { "Screen pass exceeds declared dimensions" } else { "Timestamp query unavailable, below resolution, or awaiting a completed batch" })
+        w.field_bool("executing", !over)
+        w.end_object()
+    }
+    w.end_array()
+    if plan is .Some(p) {
+        w.key("allocationPlan")
+        w.begin_object()
+        w.key("resources")
+        w.begin_array()
+        for r in p.resources {
+            w.begin_object()
+            w.field_str("logical", r.logical)
+            w.field_u64("physical", r.physical.to_u64())
+            w.field_u64("writer", r.writer.to_u64())
+            w.key("readers")
+            w.begin_array()
+            for x in r.readers { w.u64(x.to_u64()) }
+            w.end_array()
+            w.field_u64("lastUse", r.last_use.to_u64())
+            w.key("extent")
+            w.begin_array()
+            w.u64(p.width.to_u64())
+            w.u64(p.height.to_u64())
+            w.end_array()
+            w.field_u64("bytes", p.bytes)
+            w.field_str("format", "rgba16float")
+            w.field_u64("samples", 1u64)
+            w.end_object()
+        }
+        w.end_array()
+        text_list(mut w, "order", [x.id.clone() for x in g.passes].view_of())
+        w.field_u64("physicalCount", p.physical_count.to_u64())
+        w.field_u64("logicalBytes", p.logical_bytes)
+        w.field_u64("physicalBytes", p.physical_bytes)
+        w.field_u64("savedBytes", p.logical_bytes - p.physical_bytes)
+        w.field_bool("dedicated", g.dedicated)
+        w.end_object()
+    } else { w.field_null("allocationPlan") }
+    w.field_bool("overBudget", over)
+    w.field_u64("scratchBytes", match plan { .Some(p) => p.physical_bytes, .None => 0u64 })
+    w.end_object()
+    w.finish()
+}

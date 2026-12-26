@@ -110,9 +110,10 @@ pub struct MaterialEnv {
     pub detail: bool = false
     /// Materials may show pictures of other cameras.
     pub pictures: bool = false
-    /// Lit programs trace rays through the card's own tree.
+    /// Lit programs trace rays through the card's own tree. If the card then refuses one of them,
+    /// `change` to the same without.
     pub rays: bool = false
-    /// Of the code that a project adds to the shaders
+    /// Of the code that a project adds to all surfaces. `MaterialPrograms` sets it from its graph.
     pub graph: [u8; 32] = [0u8; 32]
     /// Solid materials may draw their geometry once. It changes no program, only which are made.
     pub notes: bool = false
@@ -375,7 +376,7 @@ priv fn MaterialPass.depth(p: MaterialPass) -> Option<pe_gpu_abi.DepthState> {
 }
 
 /// The vertex and fragment stage. An empty one stands for none.
-priv fn MaterialPass.stages(p: MaterialPass, s: Signals) -> (str, str) {
+fn MaterialPass.stages(p: MaterialPass, s: Signals) -> (str, str) {
     let tags = s.ids || s.material_ids || s.feedback
     match p {
         .Model => ("visual", "custom_gbuf_model")
@@ -537,6 +538,8 @@ pub struct MaterialChange {
 
 pub struct MaterialPrograms {
     pub env: MaterialEnv
+    /// Whose code for surfaces is in all these programs
+    graph: Option<world.ScreenGraph>
     /// By the number of the master less one
     pub active: Vec<ActiveMaterial>
     /// Goes up with every change of a program in use. Groups made for older ones no longer fit.
@@ -552,9 +555,11 @@ pub struct MaterialPrograms {
     hosts: MaterialHosts
 }
 
-pub fn MaterialPrograms.new(mut k: Keeper, env: MaterialEnv, move plan: Vec<MaterialPlan>) -> MaterialPrograms fails { ShaderError, pe_gpu_abi.AbiError } {
+pub fn MaterialPrograms.new(mut k: Keeper, env: MaterialEnv, move plan: Vec<MaterialPlan>, move graph: Option<world.ScreenGraph> = .None) -> MaterialPrograms fails { ShaderError, pe_gpu_abi.AbiError } {
+    let own = env
+    own.graph = world.graph_materials_digest(graph)
     let p = MaterialPrograms {
-        env, active: [], generation: 0u64, hits: 0u64, misses: 0u64, thin: MaterialShelf { stock: [], free: [] }, lit: MaterialShelf { stock: [], free: [] }
+        env: own, graph: move graph, active: [], generation: 0u64, hits: 0u64, misses: 0u64, thin: MaterialShelf { stock: [], free: [] }, lit: MaterialShelf { stock: [], free: [] }
         clock: 0u64, batch: 0u64, hosts: MaterialHosts { thin: "", lit: "" }
     }
     let _ = p.take(mut k, env, move plan)?
@@ -573,13 +578,13 @@ priv fn MaterialPrograms.supply(mut p: MaterialPrograms, mut k: Keeper, env: Mat
         let of = ForwardText { detail: env.detail, tiles: env.signals.feedback, pictures: env.pictures }
         let text = ""
         if lit {
-            if p.hosts.lit.is_empty() { p.hosts.lit = lit_host(of, env.signals)? }
-            text = p.hosts.lit_text(shader)?
+            if p.hosts.lit.is_empty() { p.hosts.lit = lit_host(of, env.signals, p.graph)? }
+            text = p.hosts.lit_text(shader, env.rays)?
         } else {
-            if p.hosts.thin.is_empty() { p.hosts.thin = thin_host(of, env.signals.thin())? }
+            if p.hosts.thin.is_empty() { p.hosts.thin = thin_host(of, env.signals.thin(), p.graph)? }
             text = p.hosts.thin_text(shader)?
         }
-        let module = k.dev.create_shader_module(shader.id, text)?
+        let module = k.dev.create_shader_module(if lit { "custom material ${shader.id}" } else { "custom gbuf ${shader.id}" }, text)?
         p.clock += 1u64
         let one = MaterialStock {
             key, module, text: if lit { "" } else { move text }, noting: .None, refused: .None
@@ -652,8 +657,14 @@ pub fn MaterialPrograms.prepare(mut p: MaterialPrograms, mut k: Keeper, env: Mat
     p.clock != before
 }
 
-/// Takes over the masters of a project, or the same ones for another environment.
-pub fn MaterialPrograms.take(mut p: MaterialPrograms, mut k: Keeper, env: MaterialEnv, move plan: Vec<MaterialPlan>) -> MaterialChange fails { ShaderError, pe_gpu_abi.AbiError } {
+/// Takes over the masters of a project.
+pub fn MaterialPrograms.take(mut p: MaterialPrograms, mut k: Keeper, wanted: MaterialEnv, move plan: Vec<MaterialPlan>) -> MaterialChange fails { ShaderError, pe_gpu_abi.AbiError } {
+    let env = wanted
+    env.graph = p.env.graph
+    p.put(mut k, env, move plan)?
+}
+
+priv fn MaterialPrograms.put(mut p: MaterialPrograms, mut k: Keeper, env: MaterialEnv, move plan: Vec<MaterialPlan>) -> MaterialChange fails { ShaderError, pe_gpu_abi.AbiError } {
     p.batch += 1u64
     p.hosts = MaterialHosts { thin: "", lit: "" }
     let before = p.clock
@@ -695,15 +706,31 @@ pub fn MaterialPrograms.take(mut p: MaterialPrograms, mut k: Keeper, env: Materi
 }
 
 /// The same masters for another environment. Programs without light stay, unless a tag changed them.
-pub fn MaterialPrograms.change(mut p: MaterialPrograms, mut k: Keeper, env: MaterialEnv) -> MaterialChange fails { ShaderError, pe_gpu_abi.AbiError } {
+pub fn MaterialPrograms.change(mut p: MaterialPrograms, mut k: Keeper, wanted: MaterialEnv) -> MaterialChange fails { ShaderError, pe_gpu_abi.AbiError } {
+    let env = wanted
+    env.graph = p.env.graph
     if p.env == env { return MaterialChange { cached: p.active.len().to_u32() } }
+    p.renew(mut k, env)?
+}
+
+/// The same masters in other surroundings, with what they serve at present.
+priv fn MaterialPrograms.renew(mut p: MaterialPrograms, mut k: Keeper, env: MaterialEnv) -> MaterialChange fails { ShaderError, pe_gpu_abi.AbiError } {
     let plan: Vec<MaterialPlan> = []
     for i in 0u64..p.active.len() {
         let old = p.active[i].plan.clone()
         old.need = p.needs_of(i)
         plan.push(move old)
     }
-    p.take(mut k, env, move plan)?
+    p.put(mut k, env, move plan)?
+}
+
+/// Another graph of the project. Only one whose code for surfaces differs needs new programs.
+pub fn MaterialPrograms.change_graph(mut p: MaterialPrograms, mut k: Keeper, move graph: Option<world.ScreenGraph>) -> MaterialChange fails { ShaderError, pe_gpu_abi.AbiError } {
+    let env = p.env
+    env.graph = world.graph_materials_digest(graph)
+    if env == p.env { return MaterialChange { cached: p.active.len().to_u32() } }
+    p.graph = move graph
+    p.renew(mut k, env)?
 }
 
 /// What the programs of a master serve at present.
