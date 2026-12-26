@@ -1,0 +1,178 @@
+/// Models that a painter draws as clusters, and pieces that it leaves out behind others, on the real card.
+namespace pe.ffi.wgpu
+
+/// The page that holds the detail of every box.
+const BOX_PAGE: u32 = 32u32
+
+/// `count` pictures of `p`, the last of which it returns. The painter hears what the card counted.
+fn drawn_heard(ctx: u64, mut k: pe_render.Keeper, mut painter: pe_render.Painter, p: pe_render.Picture, count: u32) -> Vec<u32> needs { WgpuRaw, std.test.Asserts } {
+    let out: Vec<u32> = []
+    for i in 0u32..count {
+        let pixels = drawn(ctx, mut k, mut painter, p, 1u32, false)
+        if i + 1u32 == count { out = move pixels }
+        for (request, size) in painter.awaits() {
+            let bytes = Vec.filled<u8>(size, 0u8)
+            for _ in 0..5000 {
+                let n = WgpuRaw.take_readback(ctx, request, mut bytes.items.slice_mut(0u64, size))
+                if n != -3i64 {
+                    std.test.assert_eq("bytes that the card counted", n, size.to_i64())
+                    break
+                }
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+            }
+            painter.hear(request, bytes)
+        }
+    }
+    out
+}
+
+/// Draws every model of `painter` as clusters: a box without its last two sides, half a metre off, until the
+/// page with all of it is there. Returns where the triangles of the page begin.
+fn cut_boxes(mut k: pe_render.Keeper, mut painter: pe_render.Painter, mesh: art.PrimitiveMesh) -> u32 needs { std.test.Asserts } fails { pe_render.CutRefused, pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let groups: Vec<art.ClusterGroup> = []
+    let end = 0u32
+    for i in 0u64..painter.scene[0u64].lists.models.len() {
+        let piece = painter.scene[0u64].lists.models[i].pieces[0u64]
+        std.test.assert_eq("indices of a box", piece.count, mesh.indices.len().to_u32())
+        let (lo, hi) = (piece.rest.lo.to_array(), piece.rest.hi.to_array())
+        groups.push(art.ClusterGroup {
+            slot: i.to_u32(), piece: 0u32, materials: [], roots: 1u32, pixels: 1.0f32
+            nodes: [plain_node(lo, hi, 0.5f32, [0u32, piece.first, piece.count - 12u32], [1u32, 1u32]), plain_node(lo, hi, 0.0f32, [BOX_PAGE, 0u32, piece.count], [0u32, 0u32])]
+        })
+        end = std.num.max(end, piece.first + piece.count)
+    }
+    // The same indices, then the page: the group of its corners, and a word for each triangle.
+    let words = Vec.filled<u32>(end.to_u64(), 0u32)
+    for i in 0u64..painter.scene[0u64].lists.models.len() {
+        let first = painter.scene[0u64].lists.models[i].pieces[0u64].first.to_u64()
+        for j in 0u64..mesh.indices.len() { words[first + j] = mesh.indices[j] }
+    }
+    words.push(0u32)
+    for t in 0u64..mesh.indices.len() / 3u64 { words.push(mesh.indices[t * 3u64] | mesh.indices[t * 3u64 + 1u64] << 10u32 | mesh.indices[t * 3u64 + 2u64] << 20u32) }
+    let bytes = Vec.with_capacity<u8>(words.len() * 4u64)
+    for w in words { bytes.push_u32_le(w) }
+    let geometry = painter.scene[0u64].geometry
+    geometry.indices = k.filled(.Geometry, "boxes and their page", gpu.BUF_INDEX | gpu.BUF_STORAGE, bytes.view_of())?
+    painter.find_models(mut k, geometry)
+    assert painter.cut_models(mut k, move groups, pe_render.CutSetup { budget: 60_000u64, binding: 1u64 << 27u64 })?
+    end + 1u32
+}
+
+/// Boxes with a lamp above them that throws shadows of its own.
+fn lit_boxes_at(places: [pe_math.Vec3]) -> pe_render.Picture fails { art.ArtError } {
+    let p = boxes_at(places)?
+    let row = art.RadianceLight.point(pe_math.vec3(2.0f32, 7.0f32, 3.0f32), 30.0f32, pe_math.vec3(1.0f32, 0.8f32, 0.6f32), 900.0f32, 0.0f32)
+    p.lamps.push(pe_render.Lamp { id: "lamp", light: row, shadow: .Map })
+    p
+}
+
+fn heard_still(ctx: u64, places: [pe_math.Vec3], tier: pe_render.QualityTier) -> Vec<u32> needs { WgpuRaw, std.test.Asserts } fails { art.ArtError } {
+    let p = lit_boxes_at(places)?
+    p.tier = tier
+    let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
+    let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return [] } }
+    let seen = drawn_heard(ctx, mut k, mut painter, p, 40u32)
+    WgpuRaw.clear_resources(ctx)
+    seen
+}
+
+test "a model drawn as clusters looks as it does drawn whole" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let rest = [pe_math.Vec3.new(0.5f32, 1.0f32, -4.0f32), pe_math.Vec3.new(0.0f32, 1.0f32, 70.0f32)]
+        let (from, to) = (pe_math.Vec3.new(-5.0f32, 1.0f32, 0.0f32), pe_math.Vec3.new(4.0f32, 1.0f32, -2.0f32))
+        for tier in [pe_render.QualityTier.Compact, pe_render.QualityTier.Standard] {
+            let before = heard_still(ctx, [from, rest[0u64], rest[1u64]], tier)?
+            let after = heard_still(ctx, [to, rest[0u64], rest[1u64]], tier)?
+            let none = heard_still(ctx, rest, tier)?
+            assert unlike(before, after, 12u32) > 3000u64
+
+            let p = lit_boxes_at([from, rest[0u64], rest[1u64]])?
+            p.tier = tier
+            let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
+            let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return } }
+            painter.let_models_move(mut k, p.models) catch { _ => { assert false; return } }
+            let page = cut_boxes(mut k, mut painter, p.models.meshes[0u64])?
+            painter.scene[0u64].cuts[0u64].cut.install(mut k, BOX_PAGE, page, 12u32)?
+            std.test.assert_eq("as drawn whole", unlike(before, drawn_heard(ctx, mut k, mut painter, p, 40u32), 1u32), 0u64)
+            assert painter.scene[0u64].cuts[0u64].cut.demand().is_empty()
+            std.test.assert_eq("whole pieces drawn", painter.scene[0u64].lists.solid.draws.len(), 0u64)
+            // Without the page it draws what there is, and asks.
+            painter.scene[0u64].cuts[0u64].cut.evict(mut k, BOX_PAGE)?
+            assert unlike(before, drawn_heard(ctx, mut k, mut painter, p, 30u32), 12u32) > 200u64
+            let asked = [d.1 for d in painter.scene[0u64].cuts[0u64].cut.demand()]
+            std.test.assert_eq("pages that it asks for", asked, [BOX_PAGE])
+            painter.scene[0u64].cuts[0u64].cut.install(mut k, BOX_PAGE, page, 12u32)?
+            for i in 1u32..=30u32 {
+                painter.scene[0u64].states[0u64] = state_at(from.add(to.sub(from).scale(i.to_f32() / 30.0f32)))
+                let _ = drawn_heard(ctx, mut k, mut painter, p, 1u32)
+            }
+            std.test.assert_eq("where it went", unlike(after, drawn_heard(ctx, mut k, mut painter, p, 40u32), 12u32), 0u64)
+            painter.scene[0u64].states[0u64].visible = false
+            std.test.assert_eq("nothing left", unlike(drawn_heard(ctx, mut k, mut painter, p, 40u32), none, 12u32), 0u64)
+            WgpuRaw.clear_resources(ctx)
+        }
+    }
+}
+
+/// A square of 32,000 triangles that lies across the view, `half` metres to each side.
+fn fine_square(half: f32) -> art.PrimitiveMesh {
+    let vertices: Vec<art.ModelVertex> = []
+    let indices: Vec<u32> = []
+    for y in 0u32..=80u32 {
+        for x in 0u32..=200u32 {
+            let at = pe_math.vec3((x.to_f32() / 100.0f32 - 1.0f32) * half, (y.to_f32() / 40.0f32 - 1.0f32) * half, 0.0f32)
+            vertices.push(art.ModelVertex.new(at, pe_math.Vec3.unit_z(), pe_math.Vec2.new(at.x, at.y)))
+        }
+    }
+    for y in 0u32..80u32 {
+        for x in 0u32..200u32 {
+            let a = y * 201u32 + x
+            for i in ([a, a + 1u32, a + 202u32, a, a + 202u32, a + 201u32]) { indices.push(i) }
+        }
+    }
+    art.PrimitiveMesh { source: "", vertices: move vertices, indices: move indices }
+}
+
+/// Pixels that are plainly bluer than red, as nothing but the squares is.
+fn blue_ones(pixels: Vec<u32>) -> u64 {
+    let n = 0u64
+    for px in pixels { if (px >> 16u32 & 255u32) > (px & 255u32) + 12u32 { n += 1u64 } }
+    n
+}
+
+test "what stands behind others is left out, and shows once the way is free" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        // Forty squares behind a wall, which a second one can take the place of.
+        let p = boxes_at([])?
+        p.models.meshes.push(fine_square(1.0f32))
+        p.models.placed.push(pe_render.Placed { mesh: 0u32, tag: 2000u32, look: pe_render.Look { color: pe_math.Vec3.new(0.7f32, 0.3f32, 0.2f32), roughness: 0.8f32 }, place: pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.new(14.0f32, 12.0f32, 1.0f32), pe_math.Quat.identity(), pe_math.Vec3.new(0.0f32, 6.0f32, 0.0f32)) })
+        for i in 0u32..40u32 {
+            let at = pe_math.Vec3.new((i % 8u32).to_f32() * 1.5f32 - 5.0f32, 1.0f32, -4.0f32 - (i / 8u32).to_f32())
+            p.models.placed.push(pe_render.Placed { mesh: 1u32, tag: 2001u32 + i, look: pe_render.Look { color: pe_math.Vec3.new(0.2f32, 0.4f32, 0.8f32), roughness: 0.6f32 }, place: pe_math.Mat4.from_translation(at) })
+        }
+        let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
+        let whole = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return } }
+        let before = drawn_heard(ctx, mut k, mut whole, p, 60u32)
+        WgpuRaw.clear_resources(ctx)
+
+        let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
+        let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return } }
+        painter.let_models_move(mut k, p.models) catch { _ => { assert false; return } }
+        std.test.assert_eq("as if all were drawn", unlike(before, drawn_heard(ctx, mut k, mut painter, p, 60u32), 1u32), 0u64)
+        let told = painter.scene[0u64].hides()
+        std.test.assert_eq("squares left out", [told.pieces, told.triangles, told.late], [40u32, 1_280_000u32, 0u32])
+        // The wall goes. No picture may lack what stood behind it.
+        painter.scene[0u64].states[0u64] = pe_render.ActorState { visible: false }
+        let first = drawn_heard(ctx, mut k, mut painter, p, 1u32)
+        std.test.assert_eq("squares that came late", painter.scene[0u64].hides().late, 40u32)
+        let shown = blue_ones(first)
+        assert shown > 3000u64
+        let rest = blue_ones(drawn_heard(ctx, mut k, mut painter, p, 30u32))
+        std.test.assert_eq("squares missing at first", rest > shown + shown / 50u64, false)
+        WgpuRaw.clear_resources(ctx)
+    }
+}

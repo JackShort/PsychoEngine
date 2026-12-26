@@ -1,0 +1,196 @@
+/// The pieces of a running scene that are drawn as clusters: which rows of the cut they hold, and what a
+/// picture tells the cut about them.
+///
+/// Port of `crates/render/src/visual_rows.rs` and of what `visual.rs` does with `Cuts`, for scenes that are
+/// not streamed.
+namespace pe_render
+
+/// The numbers from which on the cut, and what looks for pieces behind others, ask the card for what they
+/// counted. Each has three.
+pub const CUT_READBACK: u32 = 16u32
+pub const BEHIND_READBACK: u32 = 20u32
+
+/// An actor with a part that shows the pieces of a broken model.
+@derive(Copy)
+priv struct Breakable { actor: u64, broken: bool = false }
+
+/// A piece of a broken model that should be drawn as clusters.
+@derive(Copy)
+priv struct Shard { away: f32, actor: u64, part: u64, piece: u64, group: u64, held: bool }
+
+pub struct SceneCuts {
+    /// Whoever loads the pages of the models tells it about them.
+    pub cut: Cuts
+    jobs: CutJobs
+    groups: Vec<art.ClusterGroup>
+    ledger: CutLedger
+    breaks: Vec<Breakable>
+    /// Some pieces still wait for rows, or a model broke or was put together again.
+    unsettled: bool = false
+}
+
+/// Numbers of the groups by model and piece.
+priv fn groups_by_piece(groups: [art.ClusterGroup]) -> std.Map<u64, u64> {
+    let out = std.Map.new<u64, u64>()
+    for i in 0u64..groups.len() { let _ = out.insert((groups[i].slot.to_u64() << 32u64) | groups[i].piece.to_u64(), i) }
+    out
+}
+
+/// Puts another row in the place of the one that a piece holds, and returns that.
+priv fn InstanceLists.trade(mut l: InstanceLists, at: Shard, row: Option<u32>) -> Option<u32> {
+    let (g, i) = (at.actor / ACTORS_PER_GROUP, at.actor % ACTORS_PER_GROUP)
+    let before = l.groups[g].actors[i].parts[at.part].jobs[at.piece]
+    l.groups[g].actors[i].parts[at.part].jobs[at.piece] = row
+    before
+}
+
+/// Gives a row to every piece in the lists that has a group. `slot` of a group is the place of its model in
+/// the lists. Nothing if no piece has one.
+pub fn SceneCuts.new(mut k: Keeper, mut lists: InstanceLists, move groups: Vec<art.ClusterGroup>, setup: CutSetup) -> Option<SceneCuts> fails { CutRefused, ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    let lookup = groups_by_piece(groups)
+    let jobs = CutJobs {}
+    let breaks: Vec<Breakable> = []
+    let broken = Vec.filled<bool>(lists.models.len(), false)
+    let clustered = Vec.filled<bool>(lists.models.len(), false)
+    for i in 0u64..groups.len() { if groups[i].slot.to_u64() < clustered.len() { clustered[groups[i].slot.to_u64()] = true } }
+    for g in 0u64..lists.groups.len() {
+        for i in 0u64..lists.groups[g].actors.len() {
+            let tag = lists.groups[g].actors[i].tag
+            let shatters = false
+            for p in 0u64..lists.groups[g].actors[i].parts.len() {
+                let part: view ActorPart = lists.groups[g].actors[i].parts[p]
+                let model = part.model.to_u64()
+                if part.held || !clustered[model] { continue }
+                if part.broken == .Some(true) {
+                    // Pieces take rows once their model breaks.
+                    broken[model] = true
+                    shatters = true
+                    continue
+                }
+                let own: Vec<Option<u32>> = []
+                for n in 0u64..lists.models[model].pieces.len() {
+                    own.push(match lookup.get_cloned((model << 32u64) | n) { .Some(at) => .Some(jobs.add(at, tag).to_u32()), .None => .None })
+                }
+                lists.groups[g].actors[i].parts[p].jobs = move own
+            }
+            if shatters { breaks.push(Breakable { actor: g * ACTORS_PER_GROUP + i }) }
+        }
+    }
+    let reserved: Vec<u64> = [i for i in 0u64..groups.len() if groups[i].slot.to_u64() < broken.len() && broken[groups[i].slot.to_u64()]]
+    let .Some(cut) = Cuts.new(mut k, groups, jobs, reserved, setup)? else { return .None }
+    let ledger = CutLedger.new(groups, move reserved, jobs)
+    .Some(SceneCuts { cut: move cut, jobs: move jobs, groups: move groups, ledger: move ledger, breaks: move breaks })
+}
+
+pub fn SceneCuts.give_back(mut c: SceneCuts, mut k: Keeper) { c.cut.give_back(mut k) }
+
+/// Looks which models broke since the last picture. Their pieces need rows, or give theirs back.
+priv fn SceneCuts.watch(mut c: SceneCuts, lists: InstanceLists, states: [ActorState]) {
+    for i in 0u64..c.breaks.len() {
+        let at = c.breaks[i].actor
+        let now = match lists.groups[at / ACTORS_PER_GROUP].actors[at % ACTORS_PER_GROUP].state { .Some(s) => s.to_u64() < states.len() && states[s.to_u64()].pieces is .Some(_), .None => false }
+        if now != c.breaks[i].broken { c.unsettled = true }
+        c.breaks[i].broken = now
+    }
+}
+
+/// Gives rows to pieces that lack them, the nearest to `focus` first. One that finds none draws its coarsest
+/// mesh until there is room.
+priv fn SceneCuts.lend(mut c: SceneCuts, mut lists: InstanceLists, focus: pe_math.Vec3, at_once: bool) {
+    if !c.unsettled { return }
+    let shards: Vec<Shard> = []
+    let wanted = c.ledger.shared()
+    for one in c.breaks {
+        let (g, i) = (one.actor / ACTORS_PER_GROUP, one.actor % ACTORS_PER_GROUP)
+        let away = lists.groups[g].actors[i].fallback.w_axis.truncate().distance_squared(focus)
+        for p in 0u64..lists.groups[g].actors[i].parts.len() {
+            let part: view ActorPart = lists.groups[g].actors[i].parts[p]
+            if part.held || part.broken != .Some(true) { continue }
+            let model = part.model.to_u64()
+            if !one.broken {
+                for row in std.mem.take(mut lists.groups[g].actors[i].parts[p].jobs) { if row is .Some(own) { c.ledger.release(own.to_u64()) } }
+                continue
+            }
+            let count = lists.models[model].pieces.len()
+            while lists.groups[g].actors[i].parts[p].jobs.len() < count { lists.groups[g].actors[i].parts[p].jobs.push(.None) }
+            for n in 0u64..count {
+                let .Some(group) = c.ledger.group(model, n) else { continue }
+                wanted = wanted.add(c.ledger.load(group))
+                shards.push(Shard { away, actor: one.actor, part: p, piece: n, group, held: lists.groups[g].actors[i].parts[p].jobs[n] is .Some(_) })
+            }
+        }
+    }
+    c.ledger.expect(wanted, at_once)
+    let crowded = !c.ledger.possible(wanted)
+    // Those at the same distance keep the order of the scene.
+    shards.sort_by({ a: Shard, b: Shard => ordered_bits(a.away).cmp(ordered_bits(b.away)) })
+    if crowded {
+        // Far ones make way for near ones.
+        let sum = c.ledger.shared()
+        let stay: Vec<Shard> = []
+        for one in shards {
+            let next = sum.add(c.ledger.load(one.group))
+            if c.ledger.possible(next) {
+                sum = next
+                stay.push(one)
+            } else if one.held {
+                if lists.trade(one, .None) is .Some(row) { c.ledger.release(row.to_u64()) }
+            }
+        }
+        shards = move stay
+        c.ledger.expect(sum, at_once)
+    }
+    let waiting = false
+    for one in shards {
+        if one.held { continue }
+        let row = c.ledger.claim(one.group)
+        if row is .None { waiting = true }
+        let _ = lists.trade(one, match row { .Some(at) => .Some(at.to_u32()), .None => .None })
+    }
+    while c.jobs.rows.len() < c.ledger.len() { let _ = c.jobs.add(0u64, 0u32) }
+    c.unsettled = waiting
+}
+
+/// Follows what broke, before the lists of a picture are made. `at_once` leaves nothing to later pictures,
+/// for one that stands alone.
+fn SceneCuts.follow(mut c: SceneCuts, mut k: Keeper, mut lists: InstanceLists, states: [ActorState], focus: pe_math.Vec3, at_once: bool) fails { KeepError, pe_gpu_abi.AbiError } {
+    if c.ledger.reserved.is_empty() { return }
+    c.watch(lists, states)
+    let whole = c.ledger.open(c.cut.room, c.cut.bounds) || at_once
+    // Each turn makes the room larger, up to its limit.
+    for _ in 0u32..8u32 {
+        c.lend(mut lists, focus, whole)
+        if !c.cut.follow(mut k, c.groups, mut c.ledger, whole)? { break }
+    }
+}
+
+/// Hands over the pieces that the lists of this picture have, of which `pixels` are drawn.
+fn SceneCuts.take(mut c: SceneCuts, mut k: Keeper, placed: [CutPlaced], pixels: f32) fails { pe_gpu_abi.AbiError } {
+    c.jobs.reset()
+    for one in placed {
+        let row = one.job.to_u64()
+        if one.row is .Some(instance) {
+            let style = CutStyle { program: one.program, master: one.master, masked: one.masked, deferred: one.deferred }
+            c.jobs.submit(row, instance, one.place, CutLooks { style, joint_base: one.joints, vis_eligible: one.plain, foliage: one.foliage })
+            c.jobs.set_wind(row, one.wind)
+        } else {
+            c.jobs.pose(row, one.joints)
+        }
+    }
+    c.cut.sight(pixels)
+    c.cut.prepare(mut k, c.jobs, -1.0f32, false, 1.0f32)?
+}
+
+/// Draws those of `casters` that wear no program of their own: all of them, or those near one face of a
+/// lamp that move or do not. The caller has set pipeline and group.
+fn SceneCuts.cast(c: SceneCuts, mut e: pe_gpu_abi.CommandEncoder, numbers: pe_gpu_abi.Buffer, casters: [CutDraw], near: Option<(LampVolume, bool)>) {
+    let draws: Vec<CastDraw> = []
+    for d in casters {
+        if d.master != 0u32 { continue }
+        if near is .Some((volume, moving)) {
+            if moves_apart(d.reach) != moving || !volume.touches(d.reach.truncate(), d.half.add(pe_math.Vec3.splat(0.01f32))) { continue }
+        }
+        draws.push(CastDraw { job: d.job.to_u64(), instance: d.row })
+    }
+    if !draws.is_empty() { c.cut.draw_casters(mut e, numbers, draws) }
+}

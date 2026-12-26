@@ -295,7 +295,10 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
     views.bind(mut f, t.light.sun.side)
     let moves = !t.scene.is_empty()
     // Before the lamps, whose maps depend on what of the models has moved.
-    if moves { t.scene[0u64].look(p, p.lens.sight_beside(aside), views.frustums, t.light.lamps.shadows.plan, t.count, fresh) }
+    if moves {
+        t.light.lamps.shadows.plan.detail = t.scene[0u64].turn(mut k, p, p.lens.sight().clip, !t.smooth.is_temporal())?
+        t.scene[0u64].look(mut k, p, p.lens.sight_beside(aside), views.frustums, t.light.lamps.shadows.plan, t.count, fresh)?
+    }
     let e = pe_gpu_abi.CommandEncoder.new()
     t.air.enter(mut k, mut e, mut f, p, t.light.lamps.cells, t.samplers.smooth, t.count, fresh)?
     if moves {
@@ -324,8 +327,17 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
     k.dev.queue_write_buffer(t.frame, 0u32, f.bytes.view_of())?
 
     t.air.record_sky(mut e, f)
+    // The depth of the last picture tells what probably shows, and that of what was drawn then what else
+    // does. The maps of shadows fit between the two.
+    if moves { t.scene[0u64].cull(mut k, mut e, t.frame, t.air.hidden(), false)? }
     t.draw_depth(mut e)
     draw_shadows(mut t.light, t.casters, t.scenery, t.crowd, t.scene.view_of(), mut e)
+    t.air.record_hidden(mut e)
+    if moves {
+        t.scene[0u64].cull(mut k, mut e, t.frame, t.air.hidden(), true)?
+        t.scene[0u64].ask(mut e)
+        t.draw_late(mut e)
+    }
     t.light.bounced.record(mut k.dev, mut e, t.bounce)?
     t.air.record_air(mut e, f, turn)
     t.forward(mut e)
@@ -421,7 +433,15 @@ priv fn Painter.draw_depth(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
     t.scenery.draw(mut e, coverage, coverage_group, t.scenery.runs.view_of())
     t.crowd.draw(mut e, solid, solid_group, t.crowd.draws.view_of(), |r: Run| !r.holes)
     if t.pierced is .Some((pierced, pierced_group)) { t.crowd.draw(mut e, pierced, pierced_group, t.crowd.draws.view_of(), |r: Run| r.holes) }
-    if !t.scene.is_empty() { t.scene[0u64].draw_depth(mut e, solid) }
+    if !t.scene.is_empty() { t.scene[0u64].draw_depth(mut e, solid, .First) }
+    e.end_render_pass()
+}
+
+/// The depth of pieces that came into sight since the last picture. Without it their surfaces draw nothing.
+priv fn Painter.draw_late(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
+    if !t.scene[0u64].has_late() { return }
+    e.begin_wide_pass("depth of late pieces", [], .Some(pe_gpu_abi.PassDepth { view: t.canvas.depth.id, load: pe_gpu_abi.LOAD_KEEP }), pe_gpu_abi.PassExtra {})
+    t.scene[0u64].draw_depth(mut e, t.solid.0, .Late)
     e.end_render_pass()
 }
 
