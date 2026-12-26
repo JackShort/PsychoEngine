@@ -31,9 +31,52 @@ priv fn ridden_states(bodies: [Rigid]) -> Vec<FrameState> {
     out
 }
 
+/// A body that the water of a plugin follows, because it carries a dry room.
+priv enum Deck {
+    /// Its index among the bodies of this tick
+    Moves { at: u64 }
+    /// This tick left it out, so it stays where it is.
+    Rests { place: pe_plugin.DeckPlace }
+    /// It is not there, or not enabled.
+    Gone
+}
+
+/// Where the origin of a body is, from its centre of mass `p`.
+priv fn deck_place(p: pe_math.DVec3, q: pe_math.DQuat, com: pe_math.DVec3) -> pe_plugin.DeckPlace {
+    let origin = if dvec3_is_zero(com) { p } else { p.sub(q.mul_vec3(com)) }
+    pe_plugin.DeckPlace { at: origin.as_vec3(), turn: q.as_quat() }
+}
+
+/// The bodies that the water of a plugin follows, in its order.
+priv fn find_decks<W: pe_plugin.WaterField>(w: Physics, field: W, is_partial: bool) -> Vec<Deck> {
+    let out = Vec.new<Deck>()
+    let ids = pe_plugin.WaterField.decks(field)
+    for i in 0u64..ids.len() {
+        let (known, place) = w.find_body(ids[i])
+        if !known || !w.entries[place].pose.enabled {
+            out.push(.Gone)
+            continue
+        }
+        if !is_partial {
+            out.push(.Moves { at: place })
+            continue
+        }
+        let (here, at) = find_u32_sorted(w.sleep_groups.active_bodies.view_of(), place.to_u32())
+        if here {
+            out.push(.Moves { at: at })
+        } else {
+            let e = w.entries[place]
+            let q = quat_d(e.pose.rotation)
+            let com = vec3_d(e.body.center_of_mass)
+            out.push(.Rests { place: deck_place(vec3_d(e.pose.translation).add(q.mul_vec3(com)), q, com) })
+        }
+    }
+    out
+}
+
 /// Gravity, forces and water for the length of substep `s`.
 priv fn kick_substep<W: pe_plugin.WaterField>(
-    entries: [BodyEntry], rules: TickRules, terrain: Terrain, field: W, s: u64, mut bodies: [Rigid],
+    entries: [BodyEntry], rules: TickRules, terrain: Terrain, field: W, decks: [Deck], s: u64, mut bodies: [Rigid],
 ) -> Result<(), str> {
     // In the water of a plugin, the time in the middle of the substep
     let seconds: Option<f32> = match rules.water_tick {
@@ -41,6 +84,14 @@ priv fn kick_substep<W: pe_plugin.WaterField>(
         .None => .None
     }
     let frames = ridden_states(bodies)
+    let places = Vec.with_capacity<Option<pe_plugin.DeckPlace>>(decks.len())
+    for i in 0u64..decks.len() {
+        places.push(match decks[i] {
+            .Moves { at } => .Some(deck_place(bodies[at].p, bodies[at].q, bodies[at].com))
+            .Rests { place } => .Some(place)
+            .Gone => .None
+        })
+    }
     for i in 0u64..bodies.len() {
         if bodies[i].frame is .Some(fi) {
             bodies[i].kick_in_frame(entries, frames[fi], rules.gravity, rules.h)?
@@ -48,7 +99,7 @@ priv fn kick_substep<W: pe_plugin.WaterField>(
         }
         let floats = bodies[i].enabled && bodies[i].is_dynamic() && bodies[i].buoyancy > 0.0f32
         if floats && seconds is .Some(at) {
-            bodies[i].kick_in_water(entries, rules.gravity, terrain, field, at, rules.h)?
+            bodies[i].kick_in_water(entries, rules.gravity, terrain, field, places.view_of(), at, rules.h)?
         } else {
             bodies[i].kick_free_in(entries, rules.gravity, terrain, rules.water_y, rules.h)?
         }
@@ -203,9 +254,10 @@ fn solve_substeps<W: pe_plugin.WaterField>(
         for k in 0u64..w.contact_impulses.len() { cache.push(w.contact_impulses[k].clone_manifold()) }
     }
     let nothing: [u32; 0] = []
+    let decks = if rules.water_tick is .Some(_) { find_decks(w, field, is_partial) } else { Vec.new<Deck>() }
 
     for s in 0u64..rules.substeps {
-        kick_substep(w.entries.view_of(), rules, terrain, field, s, mut bodies.slice_mut(0u64, nb_all))?
+        kick_substep(w.entries.view_of(), rules, terrain, field, decks.view_of(), s, mut bodies.slice_mut(0u64, nb_all))?
         for i in 0u64..nb_all {
             bodies[i].has_support = false
             bodies[i].supported_up = false
