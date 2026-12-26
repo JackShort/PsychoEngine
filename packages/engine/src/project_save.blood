@@ -9,86 +9,118 @@ pub struct FilesSaved {
     pub removed: Vec<str>
 }
 
+/// The folder of the open project, and what has to be known to save into it.
+pub struct ProjectFolder {
+    pub root: str
+    /// The open database of the project.
+    pub handle: u64
+    /// What was found on opening.
+    pub notices: Vec<StoreNotice>
+    /// A save that did not end, of this run or an earlier one.
+    pub unfinished: Option<UnfinishedSave>
+}
+
+pub fn SqliteProjectStore.folder(db: SqliteProjectStore) -> ProjectFolder {
+    let notices = Vec.new<StoreNotice>()
+    for i in 0u64..db.notices.len() { notices.push(db.notices[i].clone_notice()) }
+    ProjectFolder {
+        root: db.root.clone()
+        handle: db.handle
+        notices: move notices
+        unfinished: match db.unfinished {
+            .Some(save) => .Some(UnfinishedSave { revision: save.revision.clone(), files: save.files.clone_map() })
+            .None => .None
+        }
+    }
+}
+
+/// `[{"code":...,"message":...,"paths":[...]}]`
+pub fn ProjectFolder.notices_json(to: ProjectFolder) -> str { store_notices_json(to.notices) }
+
 /// Writes what is different in `revision` into the project's folder. Without a change nothing is
-/// written. A file that somebody else has changed stops it before the first one. If it stops later,
+/// written. The revision must be in the database already. A file that somebody else has changed stops it before the first one. If it stops later,
 /// for one that another program holds, saving again goes on, also with a newer revision and after a
 /// restart.
-pub fn save_revision_files(
-    mut db: SqliteProjectStore,
+pub fn save_into_folder(
+    mut st: ProjectStore,
+    mut to: ProjectFolder,
     revision: str,
 ) -> Result<FilesSaved, EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
-    let texts = db.revision_texts(revision)?
-    let plan = match texts.plan_save(db.root) { .Ok(plan) => move plan, .Err(faults) => return .Err(files_fault(faults)) }
+    let texts = revision_texts(st, to, revision)?
+    let plan = match texts.plan_save(to.root) { .Ok(plan) => move plan, .Err(faults) => return .Err(files_fault(faults)) }
 
     // The digests of the last save are what the next start compares with
-    let differing = changed_files(db.store.checkout_files, plan.before)
+    let differing = changed_files(st.checkout_files, plan.before)
     let foreign = plan.unknown.clone()
     let half_saved = false
     for i in 0u64..differing.len() {
         let path = differing[i].clone()
         if plan.unknown.contains(path) { continue }
         let have = plan.before.get_cloned(path)
-        if db.unfinished is .Some(save) && save.files.get_cloned(path) == have {
+        if to.unfinished is .Some(save) && save.files.get_cloned(path) == have {
             if have != plan.after.get_cloned(path) { half_saved = true }
         } else {
             foreign.push(move path)
         }
     }
-    if !foreign.is_empty() { return .Err(conflict(foreign)) }
-    if plan.is_empty() && differing.is_empty() && db.unfinished is .None && db.store.checkout_revision == revision {
+    if !foreign.is_empty() { return .Err(conflict(foreign, plan.before)) }
+    place_asset_files(to.root, st.read_revision(revision)?, plan.write)?
+    if plan.is_empty() && differing.is_empty() && to.unfinished is .None && st.checkout_revision == revision {
         return .Ok(FilesSaved { written: Vec.new<str>(), removed: Vec.new<str>() })
     }
     if half_saved {
         // One file is as an earlier save left it, and this one changes it again. So the save starts from
         // what is there, or a crash would make that file look like somebody else's
-        db.begin_checkout_over(revision, plan.after, plan.before)?
+        begin_save_over(to.handle, mut st, revision, plan.after, plan.before)?
     } else {
-        db.begin_checkout(revision, plan.after)?
+        begin_save(to.handle, revision, plan.after)?
     }
-    db.unfinished = .Some(UnfinishedSave { revision: revision.clone(), files: plan.after.clone_map() })
-    write_and_finish(mut db, mut texts, move plan)
+    to.unfinished = .Some(UnfinishedSave { revision: revision.clone(), files: plan.after.clone_map() })
+    write_and_finish(mut st, mut to, mut texts, move plan)
 }
 
-/// Goes on with `db.unfinished`, which an earlier run of the program left. A new file of somebody else
+/// Goes on with `to.unfinished`, which an earlier run of the program left. A new file of somebody else
 /// stays, and the next start takes it.
-pub fn finish_unfinished_save(
-    mut db: SqliteProjectStore,
+pub fn finish_in_folder(
+    mut st: ProjectStore,
+    mut to: ProjectFolder,
 ) -> Result<FilesSaved, EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
-    let revision = match db.unfinished {
+    let revision = match to.unfinished {
         .Some(save) => save.revision.clone()
         .None => return .Ok(FilesSaved { written: Vec.new<str>(), removed: Vec.new<str>() })
     }
-    let texts = db.revision_texts(revision)?
-    let plan = match texts.plan_save(db.root) { .Ok(plan) => move plan, .Err(faults) => return .Err(files_fault(faults)) }
-    let same = match db.unfinished { .Some(save) => changed_files(save.files, plan.after).is_empty(), .None => false }
+    let texts = revision_texts(st, to, revision)?
+    let plan = match texts.plan_save(to.root) { .Ok(plan) => move plan, .Err(faults) => return .Err(files_fault(faults)) }
+    let same = match to.unfinished { .Some(save) => changed_files(save.files, plan.after).is_empty(), .None => false }
     // Another version of the engine writes another `game.lock`, so its save begins anew
-    if !same { return save_revision_files(mut db, revision) }
-    write_and_finish(mut db, mut texts, move plan)
+    if !same { return save_into_folder(mut st, mut to, revision) }
+    write_and_finish(mut st, mut to, mut texts, move plan)
 }
 
 /// The texts of a revision, which may replace the files that the last save left, or one that did not
 /// end.
-fn SqliteProjectStore.revision_texts(
-    db: SqliteProjectStore,
+fn revision_texts(
+    st: ProjectStore,
+    to: ProjectFolder,
     revision: str,
 ) -> Result<pe_project.ProjectFiles, EngineFault> needs { std.sys.Fs } {
-    let on_disk = match pe_project.digests_on_disk(db.root) { .Ok(found) => move found, .Err(faults) => return .Err(files_fault(faults)) }
+    let on_disk = match pe_project.digests_on_disk(to.root) { .Ok(found) => move found, .Err(faults) => return .Err(files_fault(faults)) }
     let ours = pe_codec.SortedMap.new<str>()
     for i in 0u64..on_disk.len() {
         let .Some(key) = on_disk.key_at(i) else { continue }
         let path = key.to_owned()
         let have = on_disk.get_cloned(path)
-        let half = match db.unfinished { .Some(save) => save.files.get_cloned(path) == have, .None => false }
-        if !half && db.store.checkout_files.get_cloned(path) != have { continue }
+        let half = match to.unfinished { .Some(save) => save.files.get_cloned(path) == have, .None => false }
+        if !half && st.checkout_files.get_cloned(path) != have { continue }
         if have is .Some(digest) { let _ = ours.insert(move path, digest.clone()) }
     }
-    let saved = db.store.read_revision(revision)?
+    let saved = st.read_revision(revision)?
     let texts = saved.files.clone()
     texts.replaces(ours)
     // The history leaves `game.lock` out. The one in the folder stays as long as no other file changes.
     // A save that did not end may have changed all the others already, and its lock comes last
-    if db.unfinished is .None && ours.contains("game.lock") {
-        let lock = std.sys.Fs.read_text("${db.root}/game.lock") catch {
+    if to.unfinished is .None && ours.contains("game.lock") {
+        let lock = std.sys.Fs.read_text("${to.root}/game.lock") catch {
             _ => return .Err(EngineFault.new("io_error", "game.lock cannot be read"))
         }
         if texts.set_text("game.lock", move lock) is .Err(f) { return .Err(file_fault(f)) }
@@ -98,7 +130,8 @@ fn SqliteProjectStore.revision_texts(
 }
 
 priv fn write_and_finish(
-    mut db: SqliteProjectStore,
+    mut st: ProjectStore,
+    mut to: ProjectFolder,
     mut texts: pe_project.ProjectFiles,
     move plan: pe_project.SavePlan,
 ) -> Result<FilesSaved, EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
@@ -112,15 +145,59 @@ priv fn write_and_finish(
     for i in 0u64..progress.waiting.len() {
         if !plan.unknown.contains(progress.waiting[i]) { others.push(progress.waiting[i].clone()) }
     }
-    if !others.is_empty() { return .Err(conflict(others)) }
-    db.finish_checkout(plan.after)?
+    if !others.is_empty() { return .Err(conflict(others, now)) }
+    end_save(to.handle, mut st, plan.after)?
+    to.unfinished = .None
+    let left = other_notices(to.notices)
+    to.notices = move left
     .Ok(FilesSaved { written: plan.write.clone(), removed: plan.remove.clone() })
 }
 
-priv fn conflict(paths: Vec<str>) -> EngineFault {
+/// What a folder holds, as one digest of its files.
+fn folder_digest(files: pe_codec.SortedMap<str>) -> str { pe_codec.digest_str(digests_to_json(files)) }
+
+priv fn conflict(paths: Vec<str>, on_disk: pe_codec.SortedMap<str>) -> EngineFault {
     let faults = Vec.new<pe_project.Fault>()
     for i in 0u64..paths.len() {
         faults.push(pe_project.Fault.new("disk_conflict", paths[i], "has changed outside, and nothing was written over it"))
     }
-    files_fault(faults)
+    let told = files_fault(faults)
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"paths\":")
+    jb.push_str_list(paths.view_of())
+    jb.push_raw(",\"disk\":")
+    jb.push_str(folder_digest(on_disk))
+    jb.push_byte(125u8)
+    EngineFault.with_detail("disk_conflict", told.message, jb.into_str())
+}
+
+/// Puts the files that assets name by their digest into the folder. Whoever imported them kept them
+/// beside the history. One that is there stays, as its name says what it holds. One that is nowhere
+/// stops the save only if its asset is among the changes.
+priv fn place_asset_files(root: str, p: Project, changes: Vec<str>) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    for i in 0u64..p.assets.len() {
+        let .Some(key) = p.assets.key_at(i) else { continue }
+        let .Some(asset) = p.assets.val_at_view(i) else { continue }
+        let id = key.to_owned()
+        let changed = changes.contains("assets/${id}.asset.json")
+        match place_stored(root, asset.digest, asset.format) {
+            .Ok(there) => {
+                if !there && changed {
+                    return .Err(EngineFault.with_detail(
+                        "missing_file",
+                        "The file of asset '${id}' is neither in the project nor beside its history. Import it again.",
+                        "{\"asset\":\"${id}\"}",
+                    ))
+                }
+            }
+            .Err(f) => { if changed { return .Err(f) } }
+        }
+        // Without an attached file the asset itself still works
+        let more = match parse_json_obj(asset.settings_json) { .Ok(v) => j_opt_str_list(v, "files"), .Err(_) => Vec.new<str>() }
+        for j in 0u64..more.len() {
+            let parts = more[j].split(".")
+            if parts.len() == 2u64 { let _ = place_stored(root, parts[0u64], parts[1u64]) }
+        }
+    }
+    .Ok(())
 }
