@@ -242,3 +242,31 @@ test "a lens blurs what is out of focus and what moves, and brightness glows and
         assert mean_green(drawn(ctx, mut k, mut painter, p, 24u32, true)) > low * 1.2f32
     }
 }
+
+test "the filter for edges smooths outlines and leaves the rest" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (ground, scenery) = (art.Mesh.new(), art.Geometry.new())
+        ground.cuboid(pe_math.Vec3.new(0.0f32, -0.5f32, 0.0f32), pe_math.Vec3.new(80.0f32, 1.0f32, 80.0f32), art.surface_mat(0x202020u32, art.MAT_ROCK))
+        // Seen from a corner, so that few outlines are level or upright.
+        ground.cuboid(pe_math.Vec3.new(0.0f32, 1.5f32, 0.0f32), pe_math.Vec3.new(3.0f32, 3.0f32, 3.0f32), art.surface_mat(0xf0f0f0u32, art.MAT_ROCK))
+        scenery.add(ground, 1000u32, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+        let gray = pe_math.vec4(0.1f32, 0.1f32, 0.1f32, 0.0f32)
+        let p = pe_render.Picture {
+            lens: pe_render.Lens { eye: pe_math.Vec3.new(6.0f32, 7.0f32, 9.0f32), target: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 200.0f32, width: 256u32, height: 144u32 }
+            sky: plain_sky(pe_math.Vec3.new(0.0f32, 0.6f32, 0.8f32)), scenery: move scenery, models: pe_render.Models.none(), absent: pe_render.FWD_ABSENT_ALL,
+            now: pe_render.Conditions { exposure: 1.0f32, display: world.Grade { bloom: 0.0f32, grain: 0.0f32, ..world.Grade.default() }.compile().params, weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -9.0f32), fog: 0.0f32, land: gray, trail: gray, lake: gray },
+            bounce: 3u32,
+        }
+        let seen = Vec.new<Vec<u32>>()
+        for smooth in [pe_render.AntiAliasing.Off, pe_render.AntiAliasing.Fxaa] {
+            let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
+            let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions { smooth }) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return } }
+            seen.push(drawn(ctx, mut k, mut painter, p, 1u32, true))
+        }
+        let changed = unlike(seen[0u64], seen[1u64], 6u32)
+        assert changed > 60u64 && changed < 3000u64
+        assert edges(seen[1u64], 256u64, 60u32) < edges(seen[0u64], 256u64, 60u32)
+    }
+}
