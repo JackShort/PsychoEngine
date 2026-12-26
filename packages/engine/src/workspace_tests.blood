@@ -129,6 +129,32 @@ priv fn folder_asks(mut svc: EngineService, op: str, args: str) -> str needs { E
     match svc.run(op, "{${args}}") { .Ok(answer) => answer, .Err(f) => "${f.code}\n${f.message}\n${f.detail_json}" }
 }
 
+test "a session is opened on the project that was asked for, or not at all" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(asked_project_or_none())
+    }
+}
+
+/// Which project the new session is on, or the code of the error.
+priv fn opened_on(mut svc: EngineService, project: str) -> str needs { Errands } {
+    match svc.run("session.open", "{\"branch\":\"main\",\"project\":\"$project\"}") { .Ok(told) => value_in(told, "project"), .Err(f) => f.code.clone() }
+}
+
+fn asked_project_or_none() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, _) = service_with_folder("asked")?
+    let root = db.root.clone()
+    let whole = Errands.whole_path(root)?
+    assert opened_on(mut svc, root) == whole && opened_on(mut svc, "$root/scenes/..") == whole
+    let before = svc.store.sessions.len()
+    assert opened_on(mut svc, "target") == "other_project"
+    assert opened_on(mut svc, "$root/never-there") == "no_such_folder"
+    assert svc.store.sessions.len() == before
+    assert value_in(svc.run("session.open", "{}")?, "project") == whole
+    svc.folder = .None
+    assert opened_on(mut svc, root) == "no_folder"
+    end_service(mut svc, db)
+}
+
 test "what somebody changed in the files comes into `main` beside its own changes" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
         ended_well(takes_outside_edits())
