@@ -303,13 +303,7 @@ pub fn cook_lit(project:&Project,meshes:&BTreeMap<String,Mesh>,models:BTreeMap<S
  for (id,g) in [(0,base)].into_iter().chain(details){
     let (page,bytes)=if id>0{g.encode(id,names[id as usize],id)}else{
         let visuals=&index.visuals;
-        // The triangles for rays were made last, in the order of the models.
-        let shares=visuals.shares.iter().scan(0,|end,share|{
-            let runs=index.traced.coarse.iter().filter(|c|c.slot==share.slot).flat_map(|c|&c.pieces).filter(|p|p[1]>0);
-            let (from,to)=runs.fold((u32::MAX,*end),|r,p|(r.0.min(p[0]),r.1.max(p[0]+p[1])));
-            let mut share=*share;(share.from[5],share.to[5])=(from.min(to),to);*end=to;
-            Some(share)
-        }).collect::<Vec<_>>();
+        let shares=foundation::with_rays(&visuals.shares,&index.traced.coarse);
         let (page,bytes,files)=g.encode_foundation(&shares,|slot|visuals.models[slot as usize].source.clone());
         parts=files;(page,bytes)
     };

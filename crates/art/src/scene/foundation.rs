@@ -9,6 +9,7 @@
 //! A large model begins and ends on a border of a vertex group. Its packed groups are then the same
 //! wherever it lies among the others, apart from the number of their first vertex.
 use super::{Geometry, Page};
+use crate::trace::Coarse;
 use crate::visual::{Key, ModelVertex, MorphDelta, Stream, pack};
 use bytemuck::Zeroable;
 use pack::{BLOCK, GROUP};
@@ -49,6 +50,25 @@ impl Share {
     }
 }
 
+/// The shares with their triangles for rays. The cook makes those last, for all models in the order
+/// of their slots, which both lists here have. A model can have none, as rays then see it as it is
+/// drawn. Its place is still behind those of all models before it. Any further to the front, and a
+/// reader takes the triangles of these for ones that come after it, and moves their numbers too far.
+pub fn with_rays(shares: &[Share], coarse: &[Coarse]) -> Vec<Share> {
+    let (mut end, mut models) = (0, coarse.iter().peekable());
+    let mut before = |slot: u32| {
+        while let Some(c) = models.next_if(|c| c.slot < slot) {
+            end = c.pieces.iter().filter(|p| p[1] > 0).map(|p| p[0] + p[1]).max().unwrap_or(end);
+        }
+        end
+    };
+    let place = |share: &Share| {
+        let mut share = *share;
+        (share.from[5], share.to[5]) = (before(share.slot), before(share.slot + 1));
+        share
+    };
+    shares.iter().map(place).collect()
+}
 /// Bytes of packed geometry, about.
 pub fn weight(stream: &Stream) -> usize {
     stream.vertices.len() * 16 + stream.indices.len() * 4

@@ -1,7 +1,7 @@
 use super::*;
 use crate::visual::{Key, ModelVertex, MorphDelta};
 
-/// A model of `n` vertices, which differ by `seed`.
+/// A model of `n` vertices, which differ by `seed`. Number 7 has no triangles of its own for rays.
 fn model(n: u32, seed: u32) -> Stream {
     let vertex = |i: u32| {
         let mut v = ModelVertex::new(crate::vec3(i as f32 * 0.25, seed as f32, (i % 7) as f32), crate::Vec3::Y, crate::vec2(0.5, 0.25));
@@ -14,21 +14,24 @@ fn model(n: u32, seed: u32) -> Stream {
         keys: vec![Key { time: seed as f32, ..Default::default() }; seed as usize % 3],
         packed: vec![seed; seed as usize % 4],
         deltas: vec![MorphDelta { position: [seed as i16; 3], ..Default::default() }; seed as usize % 5],
-        traced: (0..n / 6 * 3).collect(),
+        traced: (0..if seed == 7 { 0 } else { n / 6 * 3 }).collect(),
         ..Default::default()
     }
 }
 /// All of them one after the other, as the cook puts them, the large ones in shares.
 fn scene(models: &[(u32, u32, bool)]) -> (Stream, Vec<Share>) {
     let mut all = Stream::default();
-    let mut shares = vec![];
+    let (mut shares, mut coarse) = (vec![], vec![]);
     for (slot, &(n, seed, large)) in models.iter().enumerate() {
         let mut m = model(n, seed);
         if large {
             pad(&mut all);
         }
-        let ends = |s: &Stream| [s.vertices.len(), s.indices.len(), s.keys.len(), s.packed.len(), s.deltas.len(), s.traced.len()].map(|n| n as u32);
+        let ends = |s: &Stream| [s.vertices.len(), s.indices.len(), s.keys.len(), s.packed.len(), s.deltas.len(), 0].map(|n| n as u32);
         let from = ends(&all);
+        if !m.traced.is_empty() {
+            coarse.push(Coarse { slot: slot as u32, error: 0., pieces: vec![[0; 3], [all.traced.len() as u32, m.traced.len() as u32, 1]] });
+        }
         all.indices.extend(m.indices.iter().map(|i| i + from[0]));
         all.traced.extend(m.traced.iter().map(|i| i + from[0]));
         all.vertices.append(&mut m.vertices);
@@ -41,7 +44,7 @@ fn scene(models: &[(u32, u32, bool)]) -> (Stream, Vec<Share>) {
         }
     }
     all.pack();
-    (all, shares)
+    (all, with_rays(&shares, &coarse))
 }
 fn raw(s: &Stream) -> &[u8] {
     bytemuck::cast_slice(&s.vertices)
