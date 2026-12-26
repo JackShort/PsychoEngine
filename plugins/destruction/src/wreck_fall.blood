@@ -13,7 +13,8 @@ pub const WRECK_CALM_TICKS: u32    = 30u32
 pub const WRECK_LONGEST_TICKS: u32 = 1800u32
 pub const WRECK_CRACKS_SPEED: f32  = 3.0f32
 pub const WRECK_CRUSHES_SPEED: f32 = 6.0f32
-pub const WRECK_MOST_POINTS: u64   = 50000u64
+/// Most corners of the body of what is left of a building
+priv const WRECK_MOST_CORNERS: u64 = 65535u64
 pub const MAX_WRECK_FIELDS: u64    = 64u64
 
 // ============================================================================
@@ -2076,119 +2077,64 @@ priv fn wreck_wake<G: WreckLand>(
     w.change()
 }
 
-pub fn wreck_solid_body(w: Wreck, def: WreckDef) -> Option<BodyDef> {
+/// The body of what stands and lies still, one solid for each piece and each heap, or `.None` if only air
+/// is left. The physics keeps the solids that are the same as before.
+pub fn wreck_solid_body(w: Wreck, def: WreckDef) -> Option<world.Body> {
     let t = def.table
-    let total_pts: u64 = 0u64
-    for i in 0u64..t.parts.len() { total_pts += t.parts[i].points.len() }
-    let use_boxes = total_pts > WRECK_MOST_POINTS
-    let vertices = Vec.new<[f32; 3]>()
-    let triangles = Vec.new<[u16; 3]>()
-    let sections = Vec.new<u16>()
-    let quads: [[u64; 4]; 6] = [
-        [0u64, 4u64, 6u64, 2u64], [1u64, 3u64, 7u64, 5u64], [0u64, 1u64, 5u64, 4u64],
-        [2u64, 6u64, 7u64, 3u64], [0u64, 2u64, 3u64, 1u64], [4u64, 5u64, 7u64, 6u64],
-    ]
+    let out = world.Body.default()
+    let used = 0u64
     for i in 0u64..t.parts.len() {
-        let at_opt: Option<Motion> = match w.place[i] {
-            .Stands => .Some(Motion.still())
+        let .Some(own) = t.parts[i].solid else { continue }
+        let at: Option<Motion> = match w.place[i] {
             .Rests => motion_map_get(w.lies.view_of(), i.to_u32())
             _ => .None
         }
-        let .Some(at) = at_opt else { continue }
-        let p = t.parts[i]
-        let first = vertices.len()
-        let need = if p.points.len() > 8u64 { p.points.len() } else { 8u64 }
-        if first + need > 65535u64 { break }
-        if use_boxes {
-            for k in 0u64..8u64 {
-                let sx = if (k & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
-                let sy = if ((k >> 1u64) & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
-                let sz = if (k >> 2u64) == 0u64 { -1.0f32 } else { 1.0f32 }
-                vertices.push(at.at([
-                    p.center[0u64] + p.half[0u64] * sx,
-                    p.center[1u64] + p.half[1u64] * sy,
-                    p.center[2u64] + p.half[2u64] * sz,
-                ]))
-            }
-            for qi in 0u64..6u64 {
-                let q = quads[qi]
-                let a = (first + q[0u64]).to_u16()
-                let b = (first + q[1u64]).to_u16()
-                let c = (first + q[2u64]).to_u16()
-                let d = (first + q[3u64]).to_u16()
-                triangles.push([a, b, c])
-                triangles.push([a, c, d])
-                sections.push(i.to_u16())
-                sections.push(i.to_u16())
-            }
-        } else {
-            for pi in 0u64..p.points.len() { vertices.push(at.at(p.points[pi])) }
-            let f16 = first.to_u16()
-            for ti in 0u64..p.triangles.len() {
-                let tr = p.triangles[ti]
-                triangles.push([tr[0u64] + f16, tr[1u64] + f16, tr[2u64] + f16])
-                sections.push(i.to_u16())
-            }
+        if !w.stands(i) && at is .None { continue }
+        let corners = own.corners.clone()
+        if at is .Some(m) { for k in 0u64..corners.len() { corners[k] = m.at(own.corners[k]) } }
+        if used + corners.len() > WRECK_MOST_CORNERS {
+            // The first one that has no room ends it, unless it is none where it lies.
+            let alone = world.Body.default()
+            if alone.add_solid(0u16, corners.view_of(), own.faces.view_of()) is .Ok(_) { break }
+            continue
         }
+        if out.add_solid(i.to_u16(), corners.view_of(), own.faces.view_of()) is .Ok(_) { used += corners.len() }
     }
+    for i in 0u64..w.heaps.len() {
+        let holds = w.heaps[i].holds
+        if holds < 0.1f32 || used + 9u64 > WRECK_MOST_CORNERS { continue }
+        let corners = heap_corners(t.mounds[i], holds)
+        let faces = Vec.with_capacity<[u16; 3]>(8u64)
+        for k in 0u16..8u16 { faces.push([0u16, 1u16 + (k + 1u16) % 8u16, 1u16 + k]) }
+        if out.add_solid((t.parts.len() + i).to_u16(), corners.view_of(), faces.view_of()) is .Ok(_) { used += 9u64 }
+    }
+    if used == 0u64 { return .None }
+
+    if def.body is .Some(own) {
+        out.layer = own.layer
+        out.mask = own.mask
+        out.surface = match own.surface { .Some(name) => .Some(name.clone()), .None => .None }
+    }
+    out.kind = .Static
+    out.group = def.seed | 1u32
+    out.friction = t.matter.friction
+    out.restitution = t.matter.restitution * 0.5f32
+    .Some(move out)
+}
+
+/// Its top and eight corners around it. Flatter than the heap looks, since its rim is only a scatter of bits.
+priv fn heap_corners(m: WreckMound, holds: f32) -> Vec<[f32; 3]> {
     let ring: [[f32; 2]; 8] = [
         [1.0f32, 0.0f32], [0.7071f32, 0.7071f32], [0.0f32, 1.0f32], [-0.7071f32, 0.7071f32],
         [-1.0f32, 0.0f32], [-0.7071f32, -0.7071f32], [0.0f32, -1.0f32], [0.7071f32, -0.7071f32],
     ]
-    for i in 0u64..w.heaps.len() {
-        let h = w.heaps[i]
-        let m = t.mounds[i]
-        let first = vertices.len()
-        if h.holds < 0.1f32 || first + 9u64 > 65535u64 { continue }
-        let wide = m.radius * (0.4f32 + 0.6f32 * std.f32.sqrt(h.holds)) * 0.8f32
-        vertices.push([m.at[0u64], m.at[1u64] + m.radius * 0.34f32 * h.holds, m.at[2u64]])
-        for r in 0u64..8u64 {
-            vertices.push([m.at[0u64] + ring[r][0u64] * wide, m.at[1u64] - 0.05f32, m.at[2u64] + ring[r][1u64] * wide])
-        }
-        let sec = (t.parts.len() + i).to_u16()
-        for k in 0u64..8u64 {
-            triangles.push([first.to_u16(), (first + 1u64 + (k + 1u64) % 8u64).to_u16(), (first + 1u64 + k).to_u16()])
-            sections.push(sec)
-        }
+    let wide = m.radius * (0.4f32 + 0.6f32 * std.f32.sqrt(holds)) * 0.8f32
+    let out = Vec.with_capacity<[f32; 3]>(9u64)
+    out.push([m.at[0u64], m.at[1u64] + m.radius * 0.34f32 * holds, m.at[2u64]])
+    for r in 0u64..8u64 {
+        out.push([m.at[0u64] + ring[r][0u64] * wide, m.at[1u64] - 0.05f32, m.at[2u64] + ring[r][1u64] * wide])
     }
-    // Filter degenerate slivers
-    let kept_tris = Vec.with_capacity<[u16; 3]>(triangles.len())
-    let kept_secs = Vec.with_capacity<u16>(sections.len())
-    for ti in 0u64..triangles.len() {
-        let c = triangles[ti]
-        let p0 = vertices[c[0u64].to_u64()]
-        let p1 = vertices[c[1u64].to_u64()]
-        let p2 = vertices[c[2u64].to_u64()]
-        let e1x = p1[0u64].to_f64() - p0[0u64].to_f64()
-        let e1y = p1[1u64].to_f64() - p0[1u64].to_f64()
-        let e1z = p1[2u64].to_f64() - p0[2u64].to_f64()
-        let e2x = p2[0u64].to_f64() - p0[0u64].to_f64()
-        let e2y = p2[1u64].to_f64() - p0[1u64].to_f64()
-        let e2z = p2[2u64].to_f64() - p0[2u64].to_f64()
-        let cx = e1y * e2z - e1z * e2y
-        let cy = e1z * e2x - e1x * e2z
-        let cz = e1x * e2y - e1y * e2x
-        if cx * cx + cy * cy + cz * cz > 1.0e-10f64 {
-            kept_tris.push(c)
-            kept_secs.push(sections[ti])
-        }
-    }
-    if kept_tris.len() == 0u64 { return .None }
-    let bd = BodyDef.default()
-    if def.body is .Some(own) {
-        bd.layer = own.layer
-        bd.mask = own.mask
-        bd.surface = match own.surface { .Some(name) => .Some(name.clone()), .None => .None }
-    }
-    bd.kind = .Static
-    bd.shape = .Mesh { vertices: move vertices, triangles: move kept_tris }
-    bd.triangle_sections = move kept_secs
-    bd.group = def.seed | 1u32
-    bd.linear_damping = 0.0f32
-    bd.angular_damping = 0.0f32
-    bd.friction = t.matter.friction
-    bd.restitution = t.matter.restitution * 0.5f32
-    .Some(move bd)
+    out
 }
 
 pub fn wreck_lump_shape(def: WreckDef, g: LumpGroup) -> PhysShape {
@@ -2849,14 +2795,16 @@ pub fn Wrecks.before<B: WreckBodies, P: WreckStands, G: WreckLand>(
         let _ = w.live.insert(id, move wk)
     }
     WreckBodies.put_lumps(mut bodies, move fresh)?
+    if changed.is_empty() { return .Ok(()) }
+    let left = Vec.with_capacity<world.Remains>(changed.len())
     for i in 0u64..changed.len() {
         let id = changed[i].clone()
         let .Some(def) = models.defs.get_view(id) else { continue }
         let .Some(base) = WreckStands.stand(stands, id) else { continue }
         let .Some(wk) = w.live.get_view(id) else { continue }
-        WreckBodies.leave_remains(mut bodies, id, wreck_solid_body(wk, def), base)?
+        left.push(world.Remains { entity: move id, body: wreck_solid_body(wk, def), translation: base.t, rotation: base.q })
     }
-    .Ok(())
+    WreckBodies.leave_remains(mut bodies, move left)
 }
 
 priv struct StrongExtHit {

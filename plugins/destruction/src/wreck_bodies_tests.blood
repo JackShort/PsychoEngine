@@ -1,5 +1,5 @@
-/// Buildings whose pieces are bodies in the physics of a game. The first test compares with digests of
-/// `main`, the others are its own tests (`wreck/tests.rs`) with the same limits.
+/// Buildings whose pieces are bodies in the physics of a game: the tests of `main` (`wreck/tests.rs`) with
+/// the same limits. `wreck_solids_tests.blood` compares whole falls with it.
 namespace pe_destruction
 
 /// Cubes of `side` metres with walls that make up a tenth of them, as a model that was cut
@@ -76,7 +76,7 @@ priv fn town_tower(traits: str) -> Ruin fails { pe_plugin.PluginError } {
 }
 
 /// Whole ticks, with the physics between the two halves of the plugin's
-priv fn Ruin.live(mut r: Ruin, ticks: u32) fails { pe_plugin.PluginError } {
+fn Ruin.live(mut r: Ruin, ticks: u32) fails { pe_plugin.PluginError } {
     for _ in 0u32..ticks {
         let tick = r.state.tick + 1u32
         r.begin(tick)?
@@ -86,7 +86,7 @@ priv fn Ruin.live(mut r: Ruin, ticks: u32) fails { pe_plugin.PluginError } {
 }
 
 /// How many entities a blow struck
-priv fn Ruin.blow(mut r: Ruin, target: Option<str>, point: [f32; 3], radius: f32, damage: f32) -> u64 {
+fn Ruin.blow(mut r: Ruin, target: Option<str>, point: [f32; 3], radius: f32, damage: f32) -> u64 {
     let blow = Strike { from: point, to: point, radius, damage, impulse: .None, cause: 9u32 }
     r.state.wrecks.strike(r.state.models, r.poses, r.ground, r.state.tick, target, blow).len()
 }
@@ -100,81 +100,6 @@ priv fn Ruin.told(r: Ruin, kind: BreakKind) -> u64 {
     let n = 0u64
     for i in 0u64..r.state.wrecks.log.rows.len() { if r.state.wrecks.log.rows[i].kind == kind { n += 1u64 } }
     n
-}
-
-priv fn fnv_on(h: u64, bytes: [u8]) -> u64 {
-    let out = h
-    for i in 0u64..bytes.len() { out = (out ^ bytes[i].to_u64()).wrapping_mul(0x100_0000_01b3u64) }
-    out
-}
-
-/// FNV-1a over the names, places and speeds of all bodies, as `fall_compare.rs` makes it
-priv fn hash_of_bodies(w: world.Physics) -> str {
-    let h = 0xcbf2_9ce4_8422_2325u64
-    for i in 0u64..w.entries.len() {
-        h = fnv_on(h, std.bytes.of_str(w.entries[i].id))
-        let p = w.entries[i].pose
-        let numbers = Vec.with_capacity<f32>(13u64)
-        for k in 0u64..3u64 { numbers.push(p.translation[k]) }
-        for k in 0u64..4u64 { numbers.push(p.rotation[k]) }
-        for k in 0u64..3u64 { numbers.push(p.velocity[k]) }
-        for k in 0u64..3u64 { numbers.push(p.angular_velocity[k]) }
-        for k in 0u64..numbers.len() {
-            let bits = std.f32.to_bits(numbers[k])
-            h = fnv_on(h, [(bits & 255u32).to_u8(), ((bits >> 8u32) & 255u32).to_u8(), ((bits >> 16u32) & 255u32).to_u8(), (bits >> 24u32).to_u8()])
-        }
-        h = fnv_on(h, [if p.sleeping { 1u8 } else { 0u8 }])
-    }
-    "${u32_hex8((h >> 32u64).to_u32())}${u32_hex8((h & 0xffff_ffffu64).to_u32())}"
-}
-
-/// Bodies, places and state of the plugin in every tenth tick, from `venom-scenes/fall/one.txt`. From tick
-/// 140 on `main` goes another way, because what is left of a building has a body of many solids there and
-/// one mesh here.
-priv const FALL_WITH_BODIES: [(u32, u64, str, str); 13] = [
-    (10u32, 28u64, "bc775b11696eab42", "7a7efd392a7792db"),
-    (20u32, 28u64, "465ae625941d2573", "12e5acfd2580ecb1"),
-    (30u32, 29u64, "ba4194817f536c5e", "dcd5e4a5a8bb52e3"),
-    (40u32, 29u64, "6fcd463d19e95f7d", "f544530835058834"),
-    (50u32, 27u64, "abcfc9d5472cab80", "3ba7f670ea4d8ef8"),
-    (60u32, 28u64, "2faac88917401430", "385a1432d83a0656"),
-    (70u32, 28u64, "d4149eaa303ddaf5", "7bff0ba862f9e64d"),
-    (80u32, 28u64, "38ff380e717b3b1a", "dd2e11fa752473dd"),
-    (90u32, 106u64, "cee70958a96bb16f", "7b7a7cc05021ea2a"),
-    (100u32, 103u64, "d2cb7079f6dc29b5", "9cbd366c2902523d"),
-    (110u32, 103u64, "bf164d3f59a47b0b", "97e1a6a26961ae9a"),
-    (120u32, 103u64, "8043230f0182d20b", "29d014ae661ba4fa"),
-    (130u32, 100u64, "5f6d8139c83bf3f3", "df183a4f038e8f89"),
-]
-
-test "pieces with bodies fall between crates as on main" {
-    let e = ruin_entity("house0", RUIN_PLACE, RUIN_PART)
-    e.body = .Some(town_wall([8.0f32, 13.0f32, 9.0f32]))
-    let r = Ruin.of(ruin_project("{}", [move e]), DRY)?
-    let loose = world.Body.default()
-    loose.shape = .Box { half_extents: [0.6f32, 0.5f32, 0.7f32] }
-    loose.mass = 300.0f32
-    for k in 0u32..24u32 {
-        let angle = k.to_f32() * 0.2618f32
-        let far = 13.0f32 + (k % 3u32).to_f32() * 2.5f32
-        let at = [97.3f32 + pe_math.libm_cos_f32(angle) * far, 0.5f32, 51.9f32 + pe_math.libm_sin_f32(angle) * far]
-        let id = if k < 10u32 { "crate0$k" } else { "crate$k" }
-        assert r.physics.insert(id, loose, at, [0.0f32, 0.0f32, 0.0f32, 1.0f32]) is .Ok(_)
-    }
-    let next = 0u64
-    for tick in 1u32..=130u32 {
-        if tower_blow(tick) is .Some(args) {
-            assert r.tell(tick, "strike", args)? == "{\"accepted\":true,\"code\":0,\"affected\":1,\"effective\":$tick}"
-        }
-        r.live(1u32)?
-        let wanted = FALL_WITH_BODIES[next].clone()
-        if wanted.0 != tick { continue }
-        // The bodies first: if there are more or fewer, nothing else can be equal
-        assert "$tick ${r.physics.entries.len()}" == "$tick ${wanted.1}"
-        assert "$tick places ${hash_of_bodies(r.physics)}" == "$tick places ${wanted.2}"
-        assert "$tick state ${ruin_mark(r.state)}" == "$tick state ${wanted.3}"
-        if tick < 130u32 { next += 1u64 }
-    }
 }
 
 test "a piece flies off, lands and then costs nothing" {

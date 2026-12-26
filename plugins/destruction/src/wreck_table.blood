@@ -227,6 +227,51 @@ pub struct WreckPart {
     pub cluster: Vec<u32>
     pub points: Vec<[f32; 3]>
     pub triangles: Vec<[u16; 3]>
+    /// What others collide with while it stands or lies. `.None` if it is as good as flat.
+    pub solid: Option<WreckSolid>
+}
+
+/// The shape of a piece as the physics takes it: that of the model without its thinnest faces, or a box
+/// in a model of very many points
+pub struct WreckSolid {
+    pub corners: Vec<[f32; 3]>
+    pub faces: Vec<[u16; 3]>
+}
+
+/// Most points of the shells that stand for a model. Beyond that they are boxes.
+priv const MOST_SHELL_POINTS: u64 = 50000u64
+priv const BOX_FACES: [[u16; 3]; 12] = [
+    [0u16, 4u16, 6u16], [0u16, 6u16, 2u16], [1u16, 3u16, 7u16], [1u16, 7u16, 5u16], [0u16, 1u16, 5u16], [0u16, 5u16, 4u16],
+    [2u16, 6u16, 7u16], [2u16, 7u16, 3u16], [0u16, 2u16, 3u16], [0u16, 3u16, 1u16], [4u16, 5u16, 7u16], [4u16, 7u16, 6u16],
+]
+
+/// The solid of a piece where the model has it. One that the physics does not take there has none, also
+/// when it lies elsewhere later.
+priv fn solid_of_piece(points: [[f32; 3]], faces: [[u16; 3]]) -> Option<WreckSolid> {
+    let kept = Vec.with_capacity<[u16; 3]>(faces.len())
+    for i in 0u64..faces.len() {
+        let a = pe_math.Vec3.from_array(points[faces[i][0u64].to_u64()]).as_dvec3()
+        let b = pe_math.Vec3.from_array(points[faces[i][1u64].to_u64()]).as_dvec3()
+        let c = pe_math.Vec3.from_array(points[faces[i][2u64].to_u64()]).as_dvec3()
+        // A flat sliver is no triangle for the solver.
+        if b.sub(a).cross(c.sub(a)).length_squared() > 1.0e-10 { kept.push(faces[i]) }
+    }
+    let alone = world.Body.default()
+    if alone.add_solid(0u16, points, kept.view_of()) is .Err(_) { return .None }
+    let shape = std.mem.replace(mut alone.shape, world.Shape.Sphere { radius: 0.5f32 })
+    if move shape is .Mesh { vertices, triangles } { return .Some(WreckSolid { corners: move vertices, faces: move triangles }) }
+    .None
+}
+
+priv fn WreckPart.box_corners(p: WreckPart) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(8u64)
+    for k in 0u64..8u64 {
+        let sx = if (k & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+        let sy = if ((k >> 1u64) & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+        let sz = if (k >> 2u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+        out.push([p.center[0u64] + p.half[0u64] * sx, p.center[1u64] + p.half[1u64] * sy, p.center[2u64] + p.half[2u64] * sz])
+    }
+    out
 }
 
 pub fn WreckPart.duplicate(p: WreckPart) -> WreckPart {
@@ -247,6 +292,10 @@ pub fn WreckPart.duplicate(p: WreckPart) -> WreckPart {
         cluster: move cl
         points: move pts
         triangles: move tris
+        solid: match p.solid {
+            .Some(own) => .Some(WreckSolid { corners: own.corners.clone(), faces: own.faces.clone() })
+            .None => .None
+        }
     }
 }
 
@@ -718,7 +767,17 @@ pub fn WreckTable.read(v: std.json.Value, place_in: pe_math.Mat4) -> WreckTable 
             cluster: move cluster
             points: move points
             triangles: move triangles
+            solid: .None
         })
+    }
+    let shell_points = 0u64
+    for i in 0u64..parts.len() { shell_points += parts[i].points.len() }
+    for i in 0u64..parts.len() {
+        parts[i].solid = if shell_points > MOST_SHELL_POINTS {
+            solid_of_piece(parts[i].box_corners().view_of(), BOX_FACES)
+        } else {
+            solid_of_piece(parts[i].points.view_of(), parts[i].triangles.view_of())
+        }
     }
 
     let .Some(joins_v) = jget(v, "joins") else { fail destr_err("the pieces have no joins") }
