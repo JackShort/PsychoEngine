@@ -1,0 +1,39 @@
+/// When a game goes on after its card was lost, and when it does not.
+namespace pe_player_desktop
+
+test "the third loss in a short while ends the game, and rare ones never add up" {
+    let second: u64 = 1_000_000_000u64
+    let l = CardLosses.none()
+    assert l.may_go_on(5u64 * second) && l.may_go_on(64u64 * second)
+    assert !l.may_go_on(123u64 * second)
+    // The first loss of a program can come at any time, and a minute later everything counts anew.
+    assert l.may_go_on(124u64 * second) && l.may_go_on(125u64 * second) && !l.may_go_on(126u64 * second)
+    let rare = CardLosses.none()
+    for i in 0u64..9u64 { assert rare.may_go_on(i * 60u64 * second) }
+}
+
+test "without a card there is no reason why it is gone" {
+    provide { pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let b = NativeGpuBackend.open_headless(64u32, 64u32, .None)
+        assert b.why_gone() is .None
+        // The window can go without the card, for example while its system changes the screen.
+        if b.wgpu_ctx != 0u64 {
+            b.window_gone = true
+            assert b.why_gone() is .Some(_)
+        }
+        b.close()
+        assert b.why_gone() is .None
+    }
+}
+
+test "the title comes back after a loss" {
+    provide { std.sys.SystemFs } {
+        let p = first_played()
+        let count = PlayCount { turns: 0u32, pictures: 0u32, times: FrameTimesTracker.new(), fault: "" }
+        std.test.assert_eq("while it plays", count.title(p), p.name)
+        p.paused = true
+        assert count.title(p).contains("paused")
+        count.fault = "stopped at tick 4: an error"
+        std.test.assert_eq("after a fault", count.title(p), "${p.name} - stopped at tick 4: an error")
+    }
+}

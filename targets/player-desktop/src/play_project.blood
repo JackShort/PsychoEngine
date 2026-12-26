@@ -178,13 +178,10 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.sys.Clock, 
     let window = GameWindow.open(play_title(name, stops.view_of()), cli.window_size)?
     defer { window.close() }
     window.request(cli.window_mode, std.perf.now_ns())
-    let backend = NativeGpuBackend.open_surface(window.surface, cli.graphics_memory_mib)?
+    let (backend, shown, lacks) = open_card(root, read.project, window, cli.graphics_memory_mib, true)?
+    // Another one may have taken its place by then, see `lost_card.blood`.
     defer { backend.close() }
-
-    let size = picture_size(window.seen)
-    let (picture, limits, lacks) = opening_picture(root, read.project, backend, size[0u64], size[1u64])
     if lacks.len() > 0u64 { std.sys.Stdio.eprintln("player-desktop: missing in the picture:\n${std.text.join(lacks, "\n")}") }
-    let shown = GamePicture.open(backend, move picture, limits)?
 
     let ver = pe.ffi.sdl3.linked_version()
     let _ = try std.sys.Stdio.write_out(
@@ -219,7 +216,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.sys.Clock, 
     let hold = MouseHold.new(controls_of(read.project).cursor)
     let speaker = SoundOutput.open(.Device, sounds_of_game(read.project), sound.SoundPrefs.new())
     played.begin(mut speaker)
-    let done = play_until_closed(cli.max_frames, mut window, mut backend, mut shown, mut devices, mut hold, mut played, mut kept, mut speaker)
+    let done = play_over_losses(root, read.project, cli, mut window, mut backend, mut shown, mut devices, mut hold, mut played, mut kept, mut speaker)
     if done is .Err(why) { tell_fault(kept.fail(played.game, why)) }
     // The system may give the player only a few seconds, so this comes first.
     kept.close(mut played.game, false, std.perf.now_ns() / 1000000u64)
@@ -232,9 +229,29 @@ priv fn tell_fault(why: Option<str>) needs { std.sys.Stdio } {
     if why is .Some(reason) { std.sys.Stdio.eprintln("player-desktop: the game cannot go on from here at the next start: ${reason}") }
 }
 
-/// The loop itself
-priv fn play_until_closed(
-    max_frames: u32,
+/// What a game with its window has come to, over all the cards that it is drawn with
+struct PlayCount {
+    turns: u32
+    pictures: u32
+    times: FrameTimesTracker
+    /// Why the game stands still, once that was told
+    fault: str
+}
+
+/// What the window is called now
+fn PlayCount.title(c: PlayCount, played: PlayedGame) -> str { if c.fault.is_empty() { played.title() } else { "${played.name} - ${c.fault}" } }
+
+enum PlayEnd {
+    Closed
+    /// The card is gone, and the game stands at its last tick.
+    CardGone { why: str }
+}
+
+/// Plays until the window is closed. A card that is lost is opened again.
+priv fn play_over_losses(
+    root: str,
+    p: world.Project,
+    cli: DesktopCli,
     mut window: GameWindow,
     mut backend: NativeGpuBackend,
     mut shown: GamePicture,
@@ -243,32 +260,79 @@ priv fn play_until_closed(
     mut played: PlayedGame,
     mut kept: KeptGame,
     mut speaker: SoundOutput,
-) -> Result<u32, str> needs { std.sys.Fs, std.sys.Stdio, pe.ffi.sdl3.Sdl3Raw, pe.ffi.wgpu.WgpuRaw } {
+) -> Result<u32, str> needs { std.sys.Fs, std.sys.Stdio, pe.ffi.sdl3.Sdl3Raw, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let count = PlayCount { turns: 0u32, pictures: 0u32, times: FrameTimesTracker.new(), fault: "" }
+    let losses = CardLosses.none()
+    while true {
+        let end = play_until_closed(cli.max_frames, mut count, mut window, mut backend, mut shown, mut devices, mut hold, mut played, mut kept, mut speaker)?
+        let _ = hold.sync(window.id, false)
+        let .CardGone { why } = end else { break }
+        std.sys.Stdio.eprintln("player-desktop: the graphics card was lost at tick ${played.game.tick()}: ${why}")
+        if !losses.may_go_on(std.perf.now_ns()) { return .Err("the game lost the graphics card three times in a short while: ${why}") }
+        window.set_title("${played.name} - the graphics card was lost and is opened again")
+        speaker.pause()
+        let imitated = backend.is_imitated()
+        shown.forget()
+        backend.close()
+        match move open_card_again(root, p, cli.graphics_memory_mib, imitated, mut window, mut devices, mut played, mut speaker) {
+            .Ok(.Open { backend: next, shown: picture }) => {
+                backend = move next
+                shown = move picture
+            }
+            .Ok(.Leaves) => break
+            .Err(said) => return .Err("the game lost the graphics card and could not open it again: ${why}. ${said}")
+        }
+        // Whatever was held or pressed meanwhile was not for the game.
+        devices.let_go()
+        window.set_title(count.title(played))
+        let _ = try std.sys.Stdio.write_out("player-desktop: '${played.name}' goes on at tick ${played.game.tick()} with ${backend.gpu_backend} (\"${backend.gpu_adapter}\")\n")
+    }
+    let _ = try std.sys.Stdio.write_out(
+        "windowed_frames=${count.pictures} tick=${played.game.tick()} digest=${played.game.digest()} sound=${speaker.state} frame_times=${count.times.report_json()}\n",
+    )
+    .Ok(count.pictures)
+}
+
+/// Takes what came from the window, or waits up to `wait_ms` for something. False if the player is to end.
+fn hear_window(wait_ms: i32, locked: bool, mut window: GameWindow, mut devices: DeviceInput, mut played: PlayedGame, mut speaker: SoundOutput) -> bool needs { pe.ffi.sdl3.Sdl3Raw } {
     let events: [pe.ffi.sdl3.PeSdlEvent; 64] = [zero_sdl_event(); 64]
-    let times = FrameTimesTracker.new()
+    let count = pe.ffi.sdl3.Sdl3Raw.poll_events(mut events, wait_ms)
+    let now = std.perf.now_ns()
+    let stays = true
+    for i in 0u64..count.to_u64() {
+        let ev = events[i]
+        speaker.hear(ev)
+        if closes_player(ev) { stays = false }
+        if !played.owns(ev, devices) && window.takes(ev, now) { continue }
+        if played.hear(ev, mut devices, window.seen, locked) { stays = false }
+    }
+    stays && pe.ffi.sdl3.Sdl3Raw.is_system_ending() == 0u32
+}
+
+/// The loop itself, with one card
+priv fn play_until_closed(
+    max_frames: u32,
+    mut count: PlayCount,
+    mut window: GameWindow,
+    mut backend: NativeGpuBackend,
+    mut shown: GamePicture,
+    mut devices: DeviceInput,
+    mut hold: MouseHold,
+    mut played: PlayedGame,
+    mut kept: KeptGame,
+    mut speaker: SoundOutput,
+) -> Result<PlayEnd, str> needs { std.sys.Fs, std.sys.Stdio, pe.ffi.sdl3.Sdl3Raw, pe.ffi.wgpu.WgpuRaw } {
     let clock = FrameClock.start(std.perf.now_ns())
     let last = std.perf.now_ns()
     let drawn = true
-    let turns: u32 = 0u32
-    let pictures: u32 = 0u32
-    let running = true
     let mode_error = ""
-    let fault_told = false
-    let pause_told = false
-    while running {
-        turns += 1u32
+    let pause_told = played.paused
+    while true {
+        count.turns += 1u32
         // The screen sets the pace of a frame that is drawn. Without one nobody would.
-        let count = pe.ffi.sdl3.Sdl3Raw.poll_events(mut events, if drawn { 0i32 } else { WINDOW_HIDDEN_WAIT_MS })
+        if !hear_window(if drawn { 0i32 } else { WINDOW_HIDDEN_WAIT_MS }, hold.locked, mut window, mut devices, mut played, mut speaker) { break }
         let now = std.perf.now_ns()
         clock.mark(CPU_EVENT_WAIT, now)
-        for i in 0u64..count.to_u64() {
-            let ev = events[i]
-            speaker.hear(ev)
-            if closes_player(ev) { running = false }
-            if !played.owns(ev, devices) && window.takes(ev, now) { continue }
-            if played.hear(ev, mut devices, window.seen, hold.locked) { running = false }
-        }
-        if !running || pe.ffi.sdl3.Sdl3Raw.is_system_ending() != 0u32 { break }
         if kept.only.asked(now) { pe.ffi.sdl3.Sdl3Raw.window_front(window.id) }
         window.look(now)
         if window.modes.error != mode_error {
@@ -286,7 +350,7 @@ priv fn play_until_closed(
         if hold.sync(window.id, has_mouse) is .Some(why) { std.sys.Stdio.eprintln("player-desktop: ${why}") }
         if played.paused != pause_told {
             pause_told = played.paused
-            window.set_title(played.title())
+            window.set_title(count.title(played))
         }
         clock.mark(CPU_EVENTS, std.perf.now_ns())
 
@@ -297,27 +361,31 @@ priv fn play_until_closed(
         played.end_turn(turn, mut devices, mut speaker)
         last = now
         if kept.turn(mut played.game, now / 1000000u64) is .Some(why) { std.sys.Stdio.eprintln("player-desktop: ${why}") }
-        if !fault_told && !played.game.why_stopped().is_empty() {
-            fault_told = true
-            let why = "stopped at tick ${played.game.tick()}: ${played.game.why_stopped()}"
-            std.sys.Stdio.eprintln("player-desktop: '${played.name}' ${why}")
-            window.set_title("${played.name} - ${why}")
-            tell_fault(kept.fail(played.game, why))
+        if count.fault.is_empty() && !played.game.why_stopped().is_empty() {
+            count.fault = "stopped at tick ${played.game.tick()}: ${played.game.why_stopped()}"
+            std.sys.Stdio.eprintln("player-desktop: '${played.name}' ${count.fault}")
+            window.set_title(count.title(played))
+            tell_fault(kept.fail(played.game, count.fault))
         }
         clock.mark(CPU_UPDATE, std.perf.now_ns())
 
-        drawn = if window.is_hidden() { false } else { shown.show(mut backend, window.seen, played.game, mut clock)? }
+        drawn = false
+        if !window.is_hidden() {
+            match shown.show(mut backend, window.seen, played.game, mut clock) {
+                .Ok(yes) => drawn = yes
+                .Err(why) => {
+                    if backend.why_gone() is .Some(reason) { return .Ok(.CardGone { why: reason.clone() }) }
+                    return .Err(why.clone())
+                }
+            }
+        }
         if drawn {
-            pictures += 1u32
-            times.record_measured(pictures, frame_target_ms(window.seen.refresh_hz), clock)
+            count.pictures += 1u32
+            count.times.record_measured(count.pictures, frame_target_ms(window.seen.refresh_hz), clock)
         }
         // A turn without a picture is no frame, and a pause no long one.
         clock = FrameClock.start(std.perf.now_ns())
-        if max_frames > 0u32 && turns >= max_frames { break }
+        if max_frames > 0u32 && count.turns >= max_frames { break }
     }
-    let _ = hold.sync(window.id, false)
-    let _ = try std.sys.Stdio.write_out(
-        "windowed_frames=${pictures} tick=${played.game.tick()} digest=${played.game.digest()} sound=${speaker.state} frame_times=${times.report_json()}\n",
-    )
-    .Ok(pictures)
+    .Ok(.Closed)
 }

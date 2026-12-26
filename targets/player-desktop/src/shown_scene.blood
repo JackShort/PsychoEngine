@@ -15,15 +15,28 @@ namespace pe_player_desktop
 struct ShownScene {
     picture: pe_render.Picture
     painter: pe_render.Painter
+    /// Finer textures and the finer sky come with the first pictures.
+    finer: bool
+    finer_sky: bool
+}
+
+priv fn painter_of(mut k: pe_render.Keeper, p: pe_render.Picture) -> Result<pe_render.Painter, str> {
+    let painter = match move pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) {
+        .Ok(one) => move one
+        .Err(why) => return .Err("the picture could not be prepared: ${why}")
+    }
+    if !p.air.sky.base.is_empty() { painter.hang_sky(mut k, p.air.sky, p.tier.is_compact())? }
+    .Ok(move painter)
 }
 
 /// The size of the picture is the one of its lens.
 fn ShownScene.open(mut k: pe_render.Keeper, move picture: pe_render.Picture) -> Result<ShownScene, str> {
-    match move pe_render.Painter.open(mut k, picture, pe_render.PainterOptions {}) {
-        .Ok(painter) => .Ok(ShownScene { picture: move picture, painter: move painter })
-        .Err(why) => .Err("the picture could not be prepared: ${why}")
-    }
+    let painter = painter_of(mut k, picture)?
+    .Ok(ShownScene { picture: move picture, painter: move painter, finer: true, finer_sky: true })
 }
+
+/// The card is gone, and the next one gets a scene of its own. What takes much memory goes now.
+fn ShownScene.forget(mut s: ShownScene) { s.picture.textures = pe_render.Textures.none() }
 
 /// The world has gone on by a tick.
 fn ShownScene.tick(mut _s: ShownScene, _a: world.Arcade) {}
@@ -35,7 +48,11 @@ fn ShownScene.awaits(_s: ShownScene) -> Vec<(u32, u64)> { Vec.new<(u32, u64)>() 
 fn ShownScene.hear(mut _s: ShownScene, _request: u32, _answer: [u8]) {}
 
 /// Brings what the next pictures need and do not have yet, such as finer textures.
-fn ShownScene.stream(mut _s: ShownScene, mut _k: pe_render.Keeper) -> Result<(), str> { .Ok(()) }
+fn ShownScene.stream(mut s: ShownScene, mut k: pe_render.Keeper) -> Result<(), str> {
+    if s.finer { s.finer = s.painter.load_finest(mut k, s.picture)? }
+    if s.finer_sky { s.finer_sky = s.painter.refine_sky(mut k)? }
+    .Ok(())
+}
 
 /// The next picture of a game. `alpha` is the part of a tick that has passed since the last one.
 fn ShownScene.draw(mut s: ShownScene, mut k: pe_render.Keeper, _a: world.Arcade, _alpha: f32) -> Result<(), str> { s.still(mut k) }
@@ -53,10 +70,9 @@ fn ShownScene.still(mut s: ShownScene, mut k: pe_render.Keeper) -> Result<(), st
 fn ShownScene.resize(mut s: ShownScene, mut k: pe_render.Keeper, _drawn: [u32; 2], shown: [u32; 2]) -> Result<(), str> {
     s.picture.lens.width = shown[0u64]
     s.picture.lens.height = shown[1u64]
-    s.painter = match move pe_render.Painter.open(mut k, s.picture, pe_render.PainterOptions {}) {
-        .Ok(painter) => move painter
-        .Err(why) => return .Err("the picture could not be prepared: ${why}")
-    }
+    s.painter = painter_of(mut k, s.picture)?
+    s.finer = true
+    s.finer_sky = true
     .Ok(())
 }
 
