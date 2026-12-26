@@ -34,7 +34,7 @@ pub struct DestructionState {
     /// Embedded deterministic physics & terrain world for standalone / Wasm32 simulation.
     pub physics: PhysicsWorld
     /// Optional external ocean water height sample (zero coupling to `pe-ocean`).
-    pub water_sample: WaterHeightSample
+    pub water_sample: WaterHeightOverride
     /// Optional external atmosphere wind sample (zero coupling to `pe-atmosphere`).
     pub atmo_sample: WindSampleOverride
 }
@@ -50,7 +50,7 @@ pub fn DestructionState.default() -> DestructionState {
         wrecks: Wrecks.new()
         debris_packets: Vec.new<DebrisPacket>()
         physics: PhysicsWorld.new()
-        water_sample: WaterHeightSample.none()
+        water_sample: WaterHeightOverride.none()
         atmo_sample: WindSampleOverride.none()
     }
 }
@@ -97,6 +97,12 @@ pub fn DestructionState.duplicate(s: DestructionState) -> DestructionState {
         water_sample: s.water_sample
         atmo_sample: s.atmo_sample
     }
+}
+
+/// A blow from outside of a script. Answers which models it struck.
+pub fn DestructionState.strike(mut s: DestructionState, tick: u32, target: Option<str>, blow: Strike) -> Vec<str> {
+    let scene = s.physics.scene()
+    s.wrecks.strike(s.models, scene, scene, tick, target, blow)
 }
 
 pub fn DestructionState.is_dormant(s: DestructionState) -> bool {
@@ -1357,7 +1363,7 @@ pub fn DestructionState.script_query(s: DestructionState, method: str, args: std
     if method == "emission" { return query_emission_json(rt_opt, args) }
     if method == "bursts" { return query_bursts_json(rt_opt) }
     if method == "landings" { return query_landings_json(rt_opt, args) }
-    match wreck_query(s.wrecks, s.models, method, args, s.physics) {
+    match wreck_query(s.wrecks, s.models, method, args, s.physics.scene()) {
         .Some(v) => v
         .None => fail destr_err("unknown destruction query destruction.$method")
     }
@@ -1392,9 +1398,11 @@ pub fn DestructionState.script_command(mut s: DestructionState, method: str, arg
         }
         return reply.to_json()
     }
-    match wreck_command(mut s.wrecks, s.models, method, args, mut s.physics, tick) {
-        .Some(v) => v
-        .None => fail destr_err("unknown destruction command destruction.$method")
+    let scene = s.physics.scene()
+    match wreck_command(mut s.wrecks, s.models, method, args, mut s.physics, scene, scene, tick) {
+        .Ok(.Some(answer)) => answer
+        .Ok(.None) => fail destr_err("unknown destruction command destruction.$method")
+        .Err(why) => fail destr_err(why)
     }
 }
 
@@ -1494,7 +1502,11 @@ pub impl pe_plugin.SimPlugin<DestructionState> for DestructionSimPlugin {
                 let _ = state.collections.insert(id, move rt)
             }
         }
-        state.wrecks.before(state.models, mut state.physics, ctx.tick, state.config.loose_bodies.to_u64())
+        let scene = state.physics.scene()
+        let most = state.config.loose_bodies.to_u64()
+        if state.wrecks.before(state.models, mut state.physics, scene, scene, ctx.tick, most) is .Err(why) {
+            fail pe_plugin.PluginError.ValidationFailed { reason: why }
+        }
     }
 
     fn post_physics(_p: DestructionSimPlugin, mut state: DestructionState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
@@ -1511,7 +1523,7 @@ pub impl pe_plugin.SimPlugin<DestructionState> for DestructionSimPlugin {
             if rt.has_collection() {
                 let res = dispatch_after(
                     mut rt, ctx.tick, state.physics, contacts,
-                    WaterHeightOverride { active: state.water_sample.active, surface_y: state.water_sample.height },
+                    state.water_sample,
                     couple_ocean,
                     min_floor,
                 )
@@ -1524,8 +1536,12 @@ pub impl pe_plugin.SimPlugin<DestructionState> for DestructionSimPlugin {
             }
         }
 
-        let water = if couple_ocean { state.water_sample } else { WaterHeightSample.none() }
-        state.wrecks.after_with_config(state.models, mut state.physics, ctx.tick, ctx.dt, min_floor, water)
+        let sea = state.water_sample
+        let water = |_point: pe_math.Vec3| -> Option<f32> { if couple_ocean && sea.active { .Some(sea.surface_y) } else { .None } }
+        let scene = state.physics.scene()
+        if state.wrecks.after_with_config(state.models, mut state.physics, scene, scene, ctx.tick, ctx.dt, min_floor, water) is .Err(why) {
+            fail pe_plugin.PluginError.ValidationFailed { reason: why }
+        }
 
         let cap0 = state.config.max_debris_packets.to_u64()
         let max_packets = if cap0 < MAX_DEBRIS_PACKETS { cap0 } else { MAX_DEBRIS_PACKETS }
