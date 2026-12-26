@@ -16,6 +16,8 @@ pub struct ScenePack {
     /// The geometry that is always there
     pub base: art.Geometry
     pub textures: pe_render.Textures
+    /// Its sky as a picture, empty without one
+    pub sky: art.SkyPackage
     /// What stands before the names of its files
     pub prefix: str
     /// Whether it may be larger than what a browser holds
@@ -25,7 +27,13 @@ pub struct ScenePack {
 /// Reads the scene of a list of files. `prefix` names the level, and is empty for the first one. `format` is
 /// the one that the card reads its maps in.
 pub fn ScenePack.read(m: art.PackManifest, prefix: str, format: art.BlockFormat) -> Result<ScenePack, str> needs { std.sys.Fs } {
-    read_pack(m, prefix, format) catch {
+    let words = m.load("${prefix}world.json") catch { why => return .Err("${why}") }
+    ScenePack.of(world.read_world(std.text.from_utf8_lossy(words)), m, prefix, format)
+}
+
+/// The same for a project that is known already, as one whose scene was cooked just now.
+pub fn ScenePack.of(move reading: world.Reading, m: art.PackManifest, prefix: str, format: art.BlockFormat) -> Result<ScenePack, str> needs { std.sys.Fs } {
+    read_pack(move reading, m, prefix, format) catch {
         art.ArtError.InvalidData(why) => .Err(why.clone())
         art.ArtError.InvalidFormat(why) => .Err(why.clone())
         art.ArtError.InvalidDimensions(why) => .Err(why.clone())
@@ -35,10 +43,8 @@ pub fn ScenePack.read(m: art.PackManifest, prefix: str, format: art.BlockFormat)
     }
 }
 
-priv fn read_pack(m: art.PackManifest, prefix: str, format: art.BlockFormat) -> Result<ScenePack, str> needs { std.sys.Fs } fails { art.ArtError } {
-    let words = m.load("${prefix}world.json")?
-    let world.Reading { project, issues, library, .. } = world.read_world(std.text.from_utf8_lossy(words))
-    words = []
+priv fn read_pack(move reading: world.Reading, m: art.PackManifest, prefix: str, format: art.BlockFormat) -> Result<ScenePack, str> needs { std.sys.Fs } fails { art.ArtError } {
+    let world.Reading { project, issues, library, .. } = move reading
     let catalogue = art.Catalogue.read(m.load("${prefix}scenery.json")?)?
     let native = project.budgets().target != .Web
     catalogue.scene.check_pages(native)?
@@ -48,8 +54,12 @@ priv fn read_pack(m: art.PackManifest, prefix: str, format: art.BlockFormat) -> 
     catalogue.check_trees(base.visuals)?
     let textures = first_textures(m, prefix, catalogue.scene.materials, format)?
     issues.append_move(pe_render.undrawn_places(project.game.terrain_or_default(), project.game.environment))
-    if project.game.environment.sky is .Some(s) { if s.asset is .Some(_) { issues.push(world.Issue { path: "game.environment.sky.asset", message: "is not drawn yet" }) } }
-    .Ok(ScenePack { project: move project, issues: move issues, library: move library, catalogue: move catalogue, base: move base, textures: move textures, prefix: prefix.clone(), native })
+    let sky = art.SkyPackage {}
+    if m.has("${prefix}world.sky") {
+        sky.base = m.load("${prefix}world.sky")?
+        if m.has("${prefix}background.sky") { sky.finer = m.load("${prefix}background.sky")? }
+    }
+    .Ok(ScenePack { project: move project, issues: move issues, library: move library, catalogue: move catalogue, base: move base, textures: move textures, sky: move sky, prefix: prefix.clone(), native })
 }
 
 priv struct FirstMap { file: Vec<u8>, made: Result<Vec<u8>, str> }

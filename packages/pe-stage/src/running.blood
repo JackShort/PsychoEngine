@@ -39,6 +39,8 @@ pub struct RunningScene {
     pub painter: pe_render.Painter
     pub picture: pe_render.Picture
     pub options: SceneOptions
+    /// Brings the finer maps of its surfaces
+    pub feed: pe_render.TextureFeed
     sky: SceneSky
     lamps: pe_render.SceneLamps
     book: world.EmitterBook
@@ -50,6 +52,10 @@ pub struct RunningScene {
     pub ticks: u32 = 0u32
     /// Nothing was drawn yet, or what was no longer holds
     fresh: bool = true
+    /// Light has bounced in it
+    lit: bool = false
+    /// Rows of a finer sky are still missing
+    clearing: bool = true
     /// The tick whose jump of the camera was already shown
     jumped: Option<u32> = .None
 }
@@ -90,10 +96,11 @@ priv fn mount_of(p: world.Poses, id: str) -> world.EmitterMount {
     world.EmitterMount { pose: .Some(emitter_pose(now, p.is_off(place))), before: .Some(emitter_pose(old, false)) }
 }
 
-/// Before each of its pictures: puts finer triangles in place that were read, and asks for more. `files` are
-/// those of the export.
+/// Before each of its pictures: puts finer triangles, maps and rows of the sky in place that were read, and
+/// asks for more. `files` are those of the export.
 pub fn RunningScene.stream(mut s: RunningScene, mut k: pe_render.Keeper, mut files: art.PackFiles) -> Result<(), str> {
-    s.painter.stream_models(mut k, mut files, s.picture, s.options.pages) catch {
+    if s.clearing { s.clearing = s.painter.refine_sky(mut k)? }
+    stream_files(mut s, mut k, mut files) catch {
         pe_render.KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
         pe_render.KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
         pe_render.ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
@@ -101,6 +108,14 @@ pub fn RunningScene.stream(mut s: RunningScene, mut k: pe_render.Keeper, mut fil
     }
     .Ok(())
 }
+
+priv fn stream_files(mut s: RunningScene, mut k: pe_render.Keeper, mut files: art.PackFiles) fails { pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError } {
+    s.painter.stream_models(mut k, mut files, s.picture, s.options.pages)?
+    s.painter.load_textures(mut k, mut s.feed, mut files, files.pages_waiting())?
+}
+
+/// Whether the next pictures may get finer triangles, maps or a finer sky without anything moving in them.
+pub fn RunningScene.is_loading(s: RunningScene, files: art.PackFiles) -> bool { s.clearing || !s.feed.idle() || files.pages_waiting() > 0u64 }
 
 /// The world has taken a tick.
 pub fn RunningScene.tick(mut s: RunningScene, a: world.Arcade) {
@@ -113,6 +128,22 @@ pub fn RunningScene.tick(mut s: RunningScene, a: world.Arcade) {
 /// Draws what lies the part `alpha` of the way from the tick before to the last one. `into` is the image of
 /// the window, if the picture has to go there.
 pub fn RunningScene.draw(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32) -> Result<gpu.Fence, str> {
+    let sent = s.drawn(mut k, a, alpha, false)?
+    s.fresh = false
+    s.lit = true
+    .Ok(sent)
+}
+
+/// Lets light bounce as in a picture that nobody sees, for one that waits until it has come to rest. The
+/// next picture begins like the first one. `Painter.light_settling` says whether more of this would help.
+pub fn RunningScene.settle(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade) -> Result<gpu.Fence, str> {
+    let sent = s.drawn(mut k, a, 1.0f32, true)?
+    s.fresh = true
+    s.lit = true
+    .Ok(sent)
+}
+
+priv fn RunningScene.drawn(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32, unseen: bool) -> Result<gpu.Fence, str> {
     let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
     let seen = seen_between(a.previous_camera, a.camera, t)
     let whole = std.u32.saturating_sub(s.ticks, 1u32)
@@ -126,7 +157,7 @@ pub fn RunningScene.draw(mut s: RunningScene, mut k: pe_render.Keeper, a: world.
     s.picture.sky.exposure_gain = gain
     s.light_lamps(a, seen.eye, t)
     // A jump is one for the first picture after its tick, and not for others that follow before the next.
-    let cut = s.fresh || (seen.cut && s.jumped != .Some(s.ticks))
+    let cut = (if unseen { !s.lit } else { s.fresh }) || (seen.cut && s.jumped != .Some(s.ticks))
     if seen.cut { s.jumped = .Some(s.ticks) }
     if !s.painter.scene.is_empty() { s.painter.scene[0u64].living[0u64].step(a.poses, t, seconds, cut) }
     let poses: Vec<Option<pe_render.FlightPose>> = []
@@ -138,9 +169,7 @@ pub fn RunningScene.draw(mut s: RunningScene, mut k: pe_render.Keeper, a: world.
     }
     let tops = [carried_pose(a, id, t) for id in s.tops]
     s.painter.fly(s.picture, s.book, poses, tops, pe_render.Airborne { tick: s.ticks, alpha: t, fresh: s.fresh, shown: s.options.effects })
-    let sent = s.painter.next(mut k, s.picture, pe_render.Onset { cut, jitter: s.options.jitter, read: s.options.read })?
-    s.fresh = false
-    .Ok(sent)
+    s.painter.next(mut k, s.picture, pe_render.Onset { cut, jitter: s.options.jitter, read: s.options.read && !unseen, unseen })
 }
 
 /// Brings the lamps to where they are now, and lets them flicker.

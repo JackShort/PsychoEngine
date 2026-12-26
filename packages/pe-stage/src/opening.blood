@@ -80,7 +80,7 @@ pub fn RunningScene.open(mut k: pe_render.Keeper, move pack: ScenePack, a: world
 priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcade, move options: SceneOptions) -> Result<RunningScene, str> fails {
     pe_render.CutRefused, pe_render.PagesRefused, world.MaterialError, pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError
 } {
-    let ScenePack { project, library, catalogue, base, textures, prefix, native, .. } = move pack
+    let ScenePack { project, library, catalogue, base, textures, sky: backdrop, prefix, native, .. } = move pack
     let env = project.game.environment
     let pe_render.OpeningView { lens, now, .. } = pe_render.OpeningView.of(project, options.drawn[0u64], options.drawn[1u64])
     now.exposure = env.weather().exposure
@@ -117,6 +117,7 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
     let layers = std.Map.new<str, u32>()
     for m in catalogue.scene.materials { if layers.lookup(m.id) is .None { let _ = layers.insert(m.id.clone(), m.slot) } }
     let layer_of = |id: str| layers.lookup(id) ?? world.NO_SURFACE_LAYER
+    let maps = [l.clone() for l in catalogue.scene.materials]
     let art.Geometry { mesh, clusters, visuals } = move base
     let ground = art.Geometry { mesh: move mesh, clusters: move clusters, visuals: art.VisualStream.new() }
     let traces = options.traces && !options.tier.is_compact()
@@ -128,7 +129,7 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
     let picture = pe_render.Picture {
         lens, sky: move light, now, scenery: move ground, models: pe_render.Models.none(), lamps: move shining, profiles: move shapes, textures: move textures
         absent: pe_render.FWD_ABSENT_ALL, terrain: move terrain, still: [b for b in catalogue.scene.proxies], bounce: options.bounce, traces: options.traces
-        tier: options.tier, air: move air
+        tier: options.tier, air: move air, volumes: env.reflection_probes.clone()
     }
     let how = pe_render.PainterOptions { smooth: options.smooth, shown: .Some(options.shown) }
     let painter = if catalogue.models.is_empty() {
@@ -146,7 +147,7 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
         let setup = pe_render.CutSetup { budget: options.tier.cut_indices(), native, binding: options.binding }
         if pe_render.SceneCuts.new(mut k, mut lists, move groups, setup)? is .Some(made) { cuts.push(move made) }
         let geometry = project.budgets().geometry
-        let pages = pe_render.ScenePages.new(mut k, move catalogue, prefix, visuals, mut cuts, pe_render.ModelPagesSetup {
+        let pages = pe_render.ScenePages.new(mut k, move catalogue, prefix.clone(), visuals, mut cuts, pe_render.ModelPagesSetup {
             native, budget: options.pages ?? options.tier.geometry_budget(), vertices: geometry.vertices, indices: geometry.indices, binding: options.binding
         })?
         visuals = art.VisualStream.new()
@@ -160,5 +161,7 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
         move t
     }
     if !flights.is_empty() || !tops.is_empty() { painter.brought(mut k, move aloft, book, |id: str| layers.lookup(id))? }
-    .Ok(RunningScene { painter: move painter, picture: move picture, options: move options, sky: move sky, lamps: move lamps, book: move book, mounts: move mounts, flights: move flights, tops: move tops })
+    if !backdrop.base.is_empty() { if painter.hang_sky(mut k, backdrop, options.tier.is_compact()) is .Err(why) { return .Err(why) } }
+    let feed = pe_render.TextureFeed.new(maps, prefix, painter.wear, [])
+    .Ok(RunningScene { painter: move painter, picture: move picture, options: move options, feed: move feed, sky: move sky, lamps: move lamps, book: move book, mounts: move mounts, flights: move flights, tops: move tops })
 }
