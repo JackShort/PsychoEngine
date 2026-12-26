@@ -1,0 +1,179 @@
+/// What becomes of a job when its process has ended, and what stays of it on the disk. No process
+/// is started here.
+namespace engine
+
+const JOB_END_DIR: str = "/tmp/pe-engine-test-job-end"
+
+priv fn log_of(text: str) -> LogTail {
+    let t = LogTail.new()
+    let bytes: [u8] = text
+    t.feed(bytes)
+    t
+}
+
+/// The end of a job whose process wrote `out` and `err`.
+priv fn ended(attempts: u32, out: str, exit: std.sys.Exit, err: str) -> JobEnd {
+    let l = JobLines.new()
+    let bytes: [u8] = out
+    l.feed(bytes)
+    l.finish()
+    job_end_of("job_a", attempts, l, exit, log_of(err))
+}
+
+/// `done JSON`, `again` or `CODE|MESSAGE|DETAIL|RECOVERY`.
+priv fn told(end: JobEnd) -> str {
+    match end {
+        .Done { result_json } => "done ${result_json}"
+        .Again => "again"
+        .Failed { fault, recovery } => "${fault.code}|${fault.message}|${fault.detail_json}|${recovery}"
+    }
+}
+
+test "a result counts only from a process that ended well" {
+    let out = "{\"progress\":{}}\n{\"result\":{\"build\":\"b1\"}}\n"
+    assert told(ended(1u32, out, .Code { code: 0u8 }, "a warning")) == "done {\"build\":\"b1\"}"
+    assert told(ended(1u32, out, .Code { code: 3u8 }, "")) == "again"
+    assert told(ended(1u32, out, .Signal { number: 11u8 }, "")) == "again"
+    assert told(ended(1u32, out, .Unknown, "")) == "again"
+    assert told(ended(2u32, out, .Code { code: 3u8 }, "")).starts_with("worker_crashed|")
+}
+
+test "what a process says is wrong is not tried again" {
+    let out = "{\"error\":{\"code\":\"rights\",\"message\":\"Not allowed\",\"recovery\":\"Take it out\"}}\n"
+    let exits: [std.sys.Exit; 3] = [.Code { code: 0u8 }, .Code { code: 1u8 }, .Signal { number: 9u8 }]
+    for i in 0u64..3u64 {
+        assert told(ended(1u32, out, exits[i], "")) == "rights|Not allowed|{}|Take it out"
+    }
+}
+
+test "a wrong line fails at once, half a line counts as a crash" {
+    let wrong = told(ended(1u32, "hello\n", .Signal { number: 9u8 }, ""))
+    assert wrong.starts_with("worker_output|The process of this job wrote a line that says neither progress, result nor error: hello|")
+    assert wrong.contains("{\"exit\":\"signal 9\",\"log\":\".engine/work/job_a.log\"}")
+    assert told(ended(1u32, "{\"result\":{}}\n{\"result\":{}}\n", .Code { code: 0u8 }, "")).starts_with("worker_output|")
+    assert told(ended(1u32, "{\"progress\":{}}\n{\"resu", .Signal { number: 11u8 }, "")) == "again"
+}
+
+test "a job whose worker crashes twice fails with the reason" {
+    let q = JobQueue.new("a")
+    let id = match q.enqueue("ada", "s_1", "r_0", "build.create", "{}") {
+        .Ok(j) => j.id.clone()
+        .Err(_) => { assert false; return }
+    }
+    for attempt in 1u32..3u32 {
+        assert q.next_queued() == .Some(id.clone())
+        let attempts = match q.begin_job(id) { .Ok(j) => j.attempts, .Err(_) => 0u32 }
+        assert attempts == attempt
+        let l = JobLines.new()
+        l.finish()
+        let end = job_end_of(id, attempts, l, .Code { code: 101u8 }, log_of("reading\nindex out of bounds: the len is 1 but the index is 1\n"))
+        assert q.end_job(id, end) is .Ok(_)
+    }
+    assert q.next_queued() is .None
+    let .Some(j) = q.jobs.get_view(id) else { assert false; return }
+    assert j.state is .Failed
+    let json = j.to_json()
+    assert json.contains("\"attempts\":2") && json.contains("\"code\":\"worker_crashed\"")
+    assert json.contains("2 times, the last time with exit code 101") && json.contains("the index is 1")
+    assert json.contains("\"log\":\".engine/work/${id}.log\"")
+}
+
+test "a crash without a word says so" {
+    assert told(ended(2u32, "", .Signal { number: 11u8 }, " \n")).contains("signal 11. It wrote nothing about the reason.|")
+}
+
+test "of the error stream the end is kept" {
+    let t = LogTail.new()
+    // In pieces of every kind, also one that is longer than what is kept
+    let whole = std.bytes.Bytes.with_capacity(600000u64)
+    let number: u64 = 0u64
+    let sizes: [u64; 6] = [1u64, 900u64, 65536u64, 7u64, 200000u64, 130000u64]
+    for i in 0u64..6u64 {
+        let piece = std.bytes.Bytes.with_capacity(sizes[i] + 16u64)
+        while piece.len() < sizes[i] {
+            piece.push_u64(number)
+            piece.push_byte(10u8)
+            number += 1u64
+        }
+        whole.push_bytes(piece.view_of())
+        t.feed(piece.view_of())
+        assert t.kept.len() < JOB_LOG_LIMIT * 2u64
+        let from = if whole.len() > JOB_LOG_LIMIT { whole.len() - JOB_LOG_LIMIT } else { 0u64 }
+        assert std.bytes.eq(t.view(), whole.view_range(from, whole.len()))
+    }
+}
+
+test "an error quotes at most twenty lines and two thousand bytes" {
+    let many = std.bytes.Bytes.new()
+    for i in 0u64..50u64 { many.push_str("line ${i}\n") }
+    let last = log_of(many.into_str_lossy()).last_lines()
+    assert last.starts_with("line 30\n") && last.ends_with("line 49")
+    assert log_of("one\ntwo\n").last_lines() == "one\ntwo"
+    assert log_of("").last_lines() == ""
+
+    // One line without an end, cut between two letters
+    let long = std.bytes.Bytes.new()
+    let letter: [u8] = "ä"
+    for _ in 0u64..3000u64 { long.push_bytes(letter) }
+    long.push_byte(33u8)
+    let end = log_of(long.into_str_lossy()).last_lines()
+    assert end.len() <= 2000u64 && end.len() > 1990u64
+    assert end.starts_with("ä") && end.ends_with("ä!")
+}
+
+test "the log stays after a failure and goes after a success" {
+    provide { std.sys.SystemFs } {
+        let root = "${JOB_END_DIR}/log"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let path = "${root}/${job_log_path("job_a")}"
+        let log = log_of("it broke\n")
+        assert keep_job_log(root, "job_a", .Done { result_json: "{}" }, log) is .Ok(_)
+        assert !(std.sys.Fs.exists(path) catch { _ => true })
+        assert keep_job_log(root, "job_a", .Again, log) is .Ok(_)
+        assert (std.sys.Fs.read_text(path) catch { _ => "" }) == "it broke\n"
+        assert keep_job_log(root, "job_a", .Failed { fault: EngineFault.new("a", "b"), recovery: "" }, log_of("again\n")) is .Ok(_)
+        assert (std.sys.Fs.read_text(path) catch { _ => "" }) == "again\n"
+        assert keep_job_log(root, "job_a", .Done { result_json: "{}" }, log) is .Ok(_)
+        assert !(std.sys.Fs.exists(path) catch { _ => true })
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+/// When the folder was changed last, in seconds since 1970.
+priv fn changed_at(path: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return 0u64 }
+    st.modified.ns.to_u64() / 1000000000u64
+}
+
+test "a work folder goes only when nothing in it has changed for a day" {
+    provide { std.sys.SystemFs } {
+        let root = "${JOB_END_DIR}/sweep"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let name = "cinema_00112233445566778899aabbccddeeff"
+        let folder = "${root}/.engine/work/${name}"
+        let deep = "${folder}/states/late"
+        assert (try std.sys.Fs.make_dir_all(deep)).is_ok()
+        assert (try std.sys.Fs.write("${deep}/half.bin", std.bytes.of_str("half"))).is_ok()
+        let made = changed_at(folder)
+        assert made > 0u64
+        let nobody: [str; 0] = []
+        let mine: [str; 1] = [name]
+        let day_later = made + FORGOTTEN_AFTER_SECONDS + 60u64
+
+        // A second service may be at work in it right now.
+        assert sweep_forgotten_work_dirs(root, nobody, made + 3600u64) == .Ok(Vec.new<str>())
+        assert sweep_forgotten_work_dirs(root, mine, day_later) == .Ok(Vec.new<str>())
+        // Only a file deep inside has changed since.
+        let later = std.time.Timestamp { ns: (made + 7200u64).to_i64() * 1000000000i64 }
+        assert (try std.sys.Fs.set_times("${deep}/half.bin", .Omit, .At { value: later })).is_ok()
+        assert sweep_forgotten_work_dirs(root, nobody, day_later) == .Ok(Vec.new<str>())
+        assert (std.sys.Fs.exists("${deep}/half.bin") catch { _ => false })
+
+        match sweep_forgotten_work_dirs(root, nobody, day_later + 7200u64) {
+            .Ok(gone) => assert gone.len() == 1u64 && gone[0u64] == name
+            .Err(_) => assert false
+        }
+        assert !(std.sys.Fs.exists(folder) catch { _ => true })
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
