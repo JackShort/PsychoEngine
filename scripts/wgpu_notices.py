@@ -59,9 +59,9 @@ def main():
             sys.exit(f"licenses/{NAME} is out of date: run scripts/wgpu_notices.py --write")
         return
     path.write_bytes(made)
-    catalog = json.loads(CATALOG.read_text())
+    catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
     catalog["files"][NAME] = {"bytes": len(made), "sha256": hashlib.sha256(made).hexdigest()}
-    CATALOG.write_text(json.dumps(catalog, indent=2, ensure_ascii=False) + "\n")
+    CATALOG.write_text(json.dumps(catalog, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":
