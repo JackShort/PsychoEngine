@@ -4,7 +4,7 @@ namespace pe
 
 priv const UNITS: str = "tests/fixtures/stand-in-units"
 
-priv fn request(output: str, project: str) -> CustomBuildRequest {
+priv fn player_request(output: str, project: str) -> CustomBuildRequest {
     let third_party = Vec.new<ThirdPartyPlugin>()
     third_party.push(ThirdPartyPlugin { package_name: "stand-in-units", path: UNITS })
     CustomBuildRequest {
@@ -20,12 +20,12 @@ priv fn request(output: str, project: str) -> CustomBuildRequest {
     }
 }
 
-priv fn refusal(req: CustomBuildRequest) -> str needs { std.sys.Fs } {
+priv fn player_refusal(req: CustomBuildRequest) -> str needs { std.sys.Fs } {
     match execute_custom_build(req) { .Ok(_) => "written", .Err(e) => "${e.code}: ${e.message}" }
 }
 
 /// A file of the written player, or an empty text
-priv fn text_in(output: str, path: str) -> str needs { std.sys.Fs } {
+priv fn player_text(output: str, path: str) -> str needs { std.sys.Fs } {
     std.sys.Fs.read_text("${output}/${path}") catch { _ => "" }
 }
 
@@ -39,7 +39,7 @@ test "a player holds the plugin of a game and all that it needs" {
         assert (try std.sys.Fs.write("${tmp}/game/game.json", std.bytes.of_str(game))).is_ok()
 
         let out = "${tmp}/out"
-        let receipt = match execute_custom_build(request(out, "${tmp}/game")) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let receipt = match execute_custom_build(player_request(out, "${tmp}/game")) { .Ok(r) => r, .Err(_) => { assert false; return } }
         assert receipt.contains("\"inWorld\":[\"stand-in-units\"]")
         // The engine's own plugins have the older contract, and nobody has the last one
         assert receipt.contains("\"notInWorld\":[\"ocean\"]")
@@ -47,22 +47,22 @@ test "a player holds the plugin of a game and all that it needs" {
         assert receipt.contains("\"plays\":false")
 
         for path in ["packages/world/package.blood", "packages/pe-project/src/play.blood", "pkg/abi/package.blood", "linked/stand-in-units/src/units.blood"] {
-            assert !text_in(out, path).is_empty()
+            assert !player_text(out, path).is_empty()
         }
-        let members = text_in(out, "workspace.blood")
+        let members = player_text(out, "workspace.blood")
         assert members.contains("\"program\"") && members.contains("\"packages/world\"") && members.contains("\"linked/stand-in-units\"")
         // The copy takes the engine from the workspace that it is in
-        let manifest = text_in(out, "linked/stand-in-units/package.blood")
+        let manifest = player_text(out, "linked/stand-in-units/package.blood")
         assert manifest.contains("Dep { name: \"world\", caps: [] }") && !manifest.contains("source")
-        assert text_in(out, "program/src/linked.blood").contains("p0: Option<stand_in_units.SimState>")
+        assert player_text(out, "program/src/linked.blood").contains("p0: Option<stand_in_units.SimState>")
 
         // Nothing is replaced without a word, and with it nothing old stays
-        assert refusal(request(out, "${tmp}/game")).starts_with("output_exists: ")
+        assert player_refusal(player_request(out, "${tmp}/game")).starts_with("output_exists: ")
         assert (try std.sys.Fs.write("${out}/packages/world/src/old.blood", std.bytes.of_str("old"))).is_ok()
-        let again = request(out, "${tmp}/game")
+        let again = player_request(out, "${tmp}/game")
         again.force = true
-        assert refusal(again) == "written"
-        assert text_in(out, "packages/world/src/old.blood").is_empty() && !text_in(out, "packages/world/package.blood").is_empty()
+        assert player_refusal(again) == "written"
+        assert player_text(out, "packages/world/src/old.blood").is_empty() && !player_text(out, "packages/world/package.blood").is_empty()
     }
 }
 
@@ -74,9 +74,9 @@ test "a player never replaces what is no player" {
         assert (try std.sys.Fs.make_dir_all("${tmp}/packages")).is_ok()
         assert (try std.sys.Fs.write("${tmp}/packages/mine.txt", std.bytes.of_str("mine"))).is_ok()
         for place in [tmp.clone(), ".", "packages/world/player", UNITS] {
-            let req = request(place, "tests/fixtures/first-game")
+            let req = player_request(place, "tests/fixtures/first-game")
             req.force = true
-            assert refusal(req) != "written"
+            assert player_refusal(req) != "written"
         }
         assert (std.sys.Fs.read_text("${tmp}/packages/mine.txt") catch { _ => "" }) == "mine"
     }
@@ -86,19 +86,19 @@ test "a plugin that cannot be linked is an error, never left out" {
     provide { std.sys.SystemFs } {
         let out = "target/pe-test-custom-player-refused"
         let with = |name: str, path: str| -> CustomBuildRequest {
-            let req = request(out, "tests/fixtures/first-game")
+            let req = player_request(out, "tests/fixtures/first-game")
             req.third_party = Vec.new<ThirdPartyPlugin>()
             req.third_party.push(ThirdPartyPlugin { package_name: name.clone(), path: path.clone() })
             req
         }
-        assert refusal(with("stand-in-units", "tests/fixtures/no-such-folder")).contains("cannot be opened")
-        assert refusal(with("stand-in-units", "tests/fixtures/first-game")).contains("has no package.blood")
-        assert refusal(with("stand-in-units", "tests/../${UNITS}")).contains("'..'")
-        assert refusal(with("units", UNITS)).contains("is called 'stand-in-units'")
-        assert refusal(with("world", "packages/world")).contains("already")
-        let web = request(out, "tests/fixtures/first-game")
+        assert player_refusal(with("stand-in-units", "tests/fixtures/no-such-folder")).contains("cannot be opened")
+        assert player_refusal(with("stand-in-units", "tests/fixtures/first-game")).contains("has no package.blood")
+        assert player_refusal(with("stand-in-units", "tests/../${UNITS}")).contains("'..'")
+        assert player_refusal(with("units", UNITS)).contains("is called 'stand-in-units'")
+        assert player_refusal(with("world", "packages/world")).contains("already")
+        let web = player_request(out, "tests/fixtures/first-game")
         web.target = .Web
-        assert refusal(web).starts_with("not_supported: ")
+        assert player_refusal(web).starts_with("not_supported: ")
         assert !(std.sys.Fs.exists(out) catch { _ => true })
     }
 }
