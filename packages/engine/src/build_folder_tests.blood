@@ -31,3 +31,97 @@ test "every file of a build is in its folder as it was packed" {
         let _ = try std.sys.Fs.remove_tree(dir)
     }
 }
+
+/// What the process of a job says about the build `b`.
+priv fn said_of(b: PackedBundle) -> str {
+    "{\"build\":\"${b.build_id}\",\"manifestSha256\":\"${b.manifest_sha256}\"}"
+}
+
+test "a finished build moves to its place once, and a different one never replaces it" {
+    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let root = "${BUILD_FOLDER_DIR}/publish"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let .Some(b) = packed_project("Publish") else { assert false; return }
+        let job = "${root}/.engine/work/job_a"
+        assert b.write_dir("${job}/out") is .Ok(_)
+        let q = JobQueue.new("a")
+        let .Ok(made) = MadeBuild.read(job, "r_0", said_of(b)) else { assert false; return }
+        assert made.publish(root, mut q) == .Ok(true)
+        let manifest = "${build_place(root, b.build_id)}/manifest.json"
+        assert (std.sys.Fs.read_text(manifest) catch { _ => "" }) == b.manifest_json
+        assert !(std.sys.Fs.exists("${job}/out") catch { _ => true })
+        assert q.seals.contains(b.build_id) && q.unsaved_builds.len() == 1u64
+
+        // Built again, also for a service that does not know it: the first one stays.
+        assert b.write_dir("${job}/out") is .Ok(_)
+        let .Ok(again) = MadeBuild.read(job, "r_1", said_of(b)) else { assert false; return }
+        assert again.publish(root, mut q) == .Ok(true)
+        let other = JobQueue.new("b")
+        assert again.publish(root, mut other) == .Ok(true) && other.seals.contains(b.build_id)
+
+        // Somebody has changed the one that is there.
+        assert (try std.sys.Fs.write(manifest, std.bytes.of_str("{}"))).is_ok()
+        let third = JobQueue.new("c")
+        assert again.publish(root, mut third) is .Err(EngineFault { code: "seal_conflict", .. })
+        assert third.seals.is_empty()
+        assert (std.sys.Fs.read_text(manifest) catch { _ => "" }) == "{}"
+
+        // What the process says has to be what it wrote.
+        let wrong = said_of(b).replace(b.build_id, "0123456789abcdef0123")
+        assert MadeBuild.read(job, "r_1", wrong) is .Err(EngineFault { code: "build_damaged", .. })
+        assert MadeBuild.read("${root}/nothing", "r_1", said_of(b)) is .Err(EngineFault { code: "build_damaged", .. })
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "a build that a program holds open is published later" {
+    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let root = "${BUILD_FOLDER_DIR}/held"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let .Some(b) = packed_project("Held") else { assert false; return }
+        let job = "${root}/.engine/work/job_a"
+        assert b.write_dir("${job}/out") is .Ok(_)
+        let .Ok(made) = MadeBuild.read(job, "r_0", said_of(b)) else { assert false; return }
+        let q = JobQueue.new("a")
+        let fd = std.sys.Fs.open("${job}/out/index.html", std.sys.OpenHow.Read) catch { _ => { assert false; return } }
+        if std.os.target() is .Windows {
+            assert made.publish(root, mut q) == .Ok(false) && q.seals.is_empty()
+        }
+        let _ = try std.sys.Fs.close(move fd)
+        assert made.publish(root, mut q) == .Ok(true)
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "a draft can start from a build that was made before a restart" {
+    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let root = "${BUILD_FOLDER_DIR}/draft"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let svc = EngineService.local(root, Project.blank("folder", "Draft"))
+        let sid = match svc.call("session.open", "{}") {
+            .Ok(t) => match parse_json_obj(t) { .Ok(v) => match j_opt_str(v, "session") { .Some(s) => s, .None => "" }, .Err(_) => "" }
+            .Err(_) => ""
+        }
+        let .Ok(head) = svc.store.branch_head("main") else { assert false; return }
+        let .Ok(project) = svc.store.read_revision(head) else { assert false; return }
+        let .Ok(b) = pack_project_bundle(project, pe_codec.SortedMap.new<Vec<u8>>(), ExportOptions.default()) else { assert false; return }
+        let job = "${root}/.engine/work/job_a"
+        assert b.write_dir("${job}/out") is .Ok(_) && b.parts.write_dir("${job}/out") is .Ok(_)
+        let .Ok(made) = MadeBuild.read(job, head, said_of(b)) else { assert false; return }
+        assert made.publish(root, mut svc.jobs) == .Ok(true)
+
+        // As after a restart: the pin is there, what the folder holds is not.
+        let ask = "{\"session\":\"${sid}\",\"fromBuild\":\"${b.build_id}\",\"revision\":\"${head}\"}"
+        assert svc.call("runtime.draft", ask) is .Err(EngineFault { code: "build_damaged", .. })
+        assert svc.jobs.read_sealed_build(svc.store, root, b.build_id) is .Ok(_)
+        if svc.jobs.sealed_builds.get_view(b.build_id) is .Some(read) {
+            assert read.manifest_json == b.manifest_json && read.template == b.template
+            assert read.parts is .Some(_) && !read.originals_only
+        } else {
+            assert false
+        }
+        assert svc.call("runtime.draft", ask) is .Ok(_)
+        assert svc.jobs.read_sealed_build(svc.store, root, "0123456789abcdef0123") is .Err(EngineFault { code: "unknown_build", .. })
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
