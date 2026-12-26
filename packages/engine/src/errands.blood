@@ -19,6 +19,12 @@ pub service Errands {
     fn note_files(mut st: ProjectStore, mut to: ProjectFolder, revision: str) -> Result<bool, EngineFault>
     /// Give space of the history back that it does not need. The bytes that it had and has now.
     fn compact(to: ProjectFolder) -> Result<(u64, u64), EngineFault>
+    /// The items of the library in the folder `shelf`, by their names.
+    fn library_items(shelf: str) -> Result<Vec<str>, EngineFault>
+    /// Something of the library, if it is there.
+    fn library_read(shelf: str, name: str) -> Result<Option<Vec<u8>>, EngineFault>
+    /// Put something into the library. What is there already stays.
+    fn library_keep(shelf: str, name: str, bytes: Vec<u8>) -> Result<(), EngineFault>
     /// Make a new project in a folder of its own, and answer `project.create`.
     fn create(what: NewProject) -> Result<str, EngineFault>
 }
@@ -33,10 +39,15 @@ pub layer Errands.Folderless: Errands {
     fn read_files(_root: str, _found: pe_codec.SortedMap<str>) -> Result<Project, EngineFault> { .Err(no_folder()) }
     fn note_files(mut _st: ProjectStore, mut _to: ProjectFolder, _revision: str) -> Result<bool, EngineFault> { .Err(no_folder()) }
     fn compact(_to: ProjectFolder) -> Result<(u64, u64), EngineFault> { .Err(no_folder()) }
+    fn library_items(_shelf: str) -> Result<Vec<str>, EngineFault> { .Err(no_library()) }
+    fn library_read(_shelf: str, _name: str) -> Result<Option<Vec<u8>>, EngineFault> { .Err(no_library()) }
+    fn library_keep(_shelf: str, _name: str, _bytes: Vec<u8>) -> Result<(), EngineFault> { .Err(no_library()) }
     fn create(_what: NewProject) -> Result<str, EngineFault> { .Err(EngineFault.new("no_folder", "This host has no files, so it cannot create a project.")) }
 }
 
 fn no_folder() -> EngineFault { EngineFault.new("no_folder", "This service has no folder of a project. Start it with `--project DIR`.") }
+
+fn no_library() -> EngineFault { EngineFault.new("no_library", "This host has no files, so it keeps no library.") }
 
 pub fn refusal(f: EngineFault) -> pe_plugin.Answer { .Refused { code: f.code.clone(), message: f.message.clone(), details: f.detail_json.clone() } }
 
@@ -122,6 +133,55 @@ pub fn place_stored(root: str, digest: str, format: str) -> Result<bool, EngineF
     .Ok(true)
 }
 
+priv fn library_failed(shelf: str) -> EngineFault { EngineFault.new("io_error", "The library in '$shelf' cannot be read or written.") }
+
+/// The digests that name the items, in their order.
+fn list_library(shelf: str) -> Result<Vec<str>, EngineFault> needs { std.sys.Fs } {
+    let folder = "$shelf/items"
+    let out = Vec.new<str>()
+    if !(std.sys.Fs.exists(folder) catch { std.sys.IoError { .. } => return .Err(library_failed(shelf)) }) { return .Ok(move out) }
+    let all = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return .Err(library_failed(shelf)) }
+    for i in 0u64..all.len() {
+        // One that is being written has another ending
+        if all[i].kind is std.sys.FileKind.File && rsplit_once_byte(all[i].name, 46u8) is .Some((key, ending)) && ending == "json" && is_hex_64(key) { out.push(key) }
+    }
+    pe_codec.sort_strings(mut out)
+    .Ok(move out)
+}
+
+fn read_library(shelf: str, name: str) -> Result<Option<Vec<u8>>, EngineFault> needs { std.sys.Fs } {
+    let path = resolve_project_path(shelf, name)?
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return .Err(library_failed(shelf)) }) { return .Ok(.None) }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .Err(library_failed(shelf)) }
+    .Ok(.Some(move bytes))
+}
+
+/// Several services may put the same thing in at once. Each writes it beside its place first, and what is
+/// moved there last is the same.
+fn keep_in_library(shelf: str, name: str, bytes: Vec<u8>) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    if read_library(shelf, name)? is .Some(old) {
+        if pe_codec.digest(old.view_of()) == pe_codec.digest(bytes.view_of()) { return .Ok(()) }
+        return .Err(EngineFault.new("damaged_file", "'$name' in the library does not hold what its name says."))
+    }
+    if !own_library_folder(shelf) { return .Err(library_failed(shelf)) }
+    let path = resolve_project_path(shelf, name)?
+    // Written whole or not at all
+    if (try std.sys.Fs.write(path, bytes)).is_err() { return .Err(library_failed(shelf)) }
+    .Ok(())
+}
+
+/// Makes the folders of a library, which nobody but its owner can look into. Whether they are there.
+priv fn own_library_folder(shelf: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(shelf) catch { std.sys.IoError { .. } => return false }) {
+        let .Some((above, _)) = rsplit_once_byte(shelf, 47u8) else { return false }
+        if (try std.sys.Fs.make_dir_all(above)).is_err() { return false }
+        // Another service may have been faster
+        let made = (try std.sys.Fs.create_dir_mode(shelf, 448u32)).is_ok()
+        if !made && !(std.sys.Fs.exists(shelf) catch { std.sys.IoError { .. } => return false }) { return false }
+    }
+    (try std.sys.Fs.make_dir_all("$shelf/items")).is_ok() && (try std.sys.Fs.make_dir_all("$shelf/content")).is_ok()
+}
+
 /// A host with the folder of its project, and with the words for the scripts of `libraries`.
 pub layer Errands.Folder(libraries: Vec<pe_script.ScriptLibrary>): Errands needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe_script.LibraryScripts } {
     fn run(root: str, ask: pe_plugin.Ask) -> pe_plugin.Answer {
@@ -150,6 +210,9 @@ pub layer Errands.Folder(libraries: Vec<pe_script.ScriptLibrary>): Errands needs
     fn read_files(root: str, found: pe_codec.SortedMap<str>) -> Result<Project, EngineFault> { read_unchanged(root, found) }
     fn note_files(mut st: ProjectStore, mut to: ProjectFolder, revision: str) -> Result<bool, EngineFault> { note_files_read(mut st, mut to, revision) }
     fn compact(to: ProjectFolder) -> Result<(u64, u64), EngineFault> { compact_history(to) }
+    fn library_items(shelf: str) -> Result<Vec<str>, EngineFault> { list_library(shelf) }
+    fn library_read(shelf: str, name: str) -> Result<Option<Vec<u8>>, EngineFault> { read_library(shelf, name) }
+    fn library_keep(shelf: str, name: str, bytes: Vec<u8>) -> Result<(), EngineFault> { keep_in_library(shelf, name, bytes) }
     fn create(what: NewProject) -> Result<str, EngineFault> { create_in_folder(what) }
 }
 

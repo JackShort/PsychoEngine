@@ -1,0 +1,109 @@
+/// The library: assets that somebody keeps for later, between projects.
+namespace engine
+
+test "an asset is kept, found and used in another project of its owner" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(keeps_and_uses())
+    }
+}
+
+/// Puts an asset `bell` with the bytes `a sound` into `main`, with one more file and `settings`.
+priv fn put_bell(mut svc: EngineService, root: str, sid: str, settings: str) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    let (digest, note) = (pe_codec.digest_str("a sound"), pe_codec.digest_str("a note"))
+    let head = head_of(svc)
+    let p = svc.store.read_revision(head)?
+    p.put_record("assets/bell.asset.json", .Some("{\"digest\":\"${digest}\",\"format\":\"wav\",\"source\":\"assets/data/${digest}.wav\",\"license\":\"CC-BY-4.0\",\"author\":\"Somebody\",\"distribute\":true,\"bytes\":7,\"settings\":{\"cue\":\"ring\",\"files\":[\"${note}.txt\"]${settings}}}"))?
+    let sess = svc.store.get_session("local", sid)?
+    let made = svc.store.commit_tree(sess, head, .None, p, "a bell")?.id.clone()
+    keep_stored(root, pe_plugin.KeptFile { digest, format: "wav", bytes: std.bytes.of_str("a sound") })?
+    keep_stored(root, pe_plugin.KeptFile { digest: note, format: "txt", bytes: std.bytes.of_str("a note") })?
+    .Ok(made)
+}
+
+fn keeps_and_uses() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("keeps")?
+    let ask = "\"session\":\"${sid}\""
+    assert folder_asks(mut svc, "library.search", ask).starts_with("no_library\n")
+    let home = "${db.root}/state"
+    svc.library.home = home.clone()
+    assert folder_asks(mut svc, "library.search", ask).contains("\"total\":0")
+
+    let made = put_bell(mut svc, db.root, sid, "")?
+    assert folder_asks(mut svc, "library.add", "${ask},\"id\":\"horn\",\"requestKey\":\"a\"").contains("unknown asset")
+    assert folder_asks(mut svc, "library.add", "${ask},\"id\":\"bell\",\"scope\":\"all\",\"requestKey\":\"a\"").contains("project or actor")
+    assert folder_asks(mut svc, "library.add", "${ask},\"id\":\"bell\",\"tags\":[\"\"],\"requestKey\":\"a\"").contains("32 tags")
+    let own_ask = "${ask},\"id\":\"bell\",\"requestKey\":\"b\""
+    let own = folder_asks(mut svc, "library.add", own_ask)
+    let everywhere = folder_asks(mut svc, "library.add", "${ask},\"id\":\"bell\",\"scope\":\"actor\",\"tags\":[\"Harbour\"],\"requestKey\":\"c\"")
+    let (own_key, key) = (value_in(own, "item"), value_in(everywhere, "item"))
+    assert is_hex_64(own_key) && is_hex_64(key) && own_key != key
+    assert value_in(own, "scope") == "project" && value_in(own, "revision") == made && own.contains("\"eligible\":true,\"unavailable\":null")
+    assert folder_asks(mut svc, "library.add", own_ask) == own
+
+    // The words may stand anywhere, in any case
+    assert folder_asks(mut svc, "library.search", "${ask},\"query\":\"harbour SOMEBODY\"").contains("\"total\":1")
+    assert folder_asks(mut svc, "library.search", "${ask},\"format\":\"wav\"").contains("\"total\":2")
+    assert folder_asks(mut svc, "library.search", "${ask},\"format\":\"png\"").contains("\"total\":0")
+    assert folder_asks(mut svc, "library.inspect", "${ask},\"item\":\"${key}\"") == everywhere
+    assert folder_asks(mut svc, "library.inspect", "${ask},\"item\":\"${made}\"").contains("\n")
+    end_service(mut svc, db)?
+
+    // Another project of the same person
+    let (other, other_db, other_sid) = service_with_folder("uses")?
+    other.library.home = home.clone()
+    let there = "\"session\":\"${other_sid}\""
+    let found = folder_asks(mut other, "library.search", there)
+    assert found.contains("\"total\":2") && found.contains("\"code\":\"library_scope\"")
+    assert folder_asks(mut other, "library.search", "${there},\"eligible\":true").contains("\"total\":1")
+    let head = head_of(other)
+    let take = "${there},\"base\":\"${head}\",\"id\":\"chime\""
+    assert folder_asks(mut other, "library.use", "${take},\"item\":\"${own_key}\",\"requestKey\":\"a\"").starts_with("library_scope\n")
+    let shown = folder_asks(mut other, "library.use", "${take},\"item\":\"${key}\",\"dryRun\":true")
+    assert shown.contains("\"dryRun\":true") && head_of(other) == head
+    let digest = pe_codec.digest_str("a sound")
+    let note = pe_codec.digest_str("a note")
+    assert text_on_disk(other_db.root, ".engine/blobs/${digest}") == "(none)"
+    let done = folder_asks(mut other, "library.use", "${take},\"item\":\"${key}\",\"requestKey\":\"b\"")
+    let now = head_of(other)
+    assert value_in(done, "revision") == now && now != head
+    let p = other.store.read_revision(now)?
+    assert p.assets.get_view("chime") is .Some(a) && a.digest == digest && a.license == "CC-BY-4.0" && a.distribute
+    assert text_on_disk(other_db.root, ".engine/blobs/${digest}") == "a sound" && text_on_disk(other_db.root, ".engine/blobs/${note}") == "a note"
+    assert folder_asks(mut other, "library.use", "${there},\"base\":\"${now}\",\"id\":\"chime\",\"item\":\"${key}\",\"requestKey\":\"c\"").starts_with("asset_exists\n")
+
+    // Nobody gets a file that is not what it was
+    let shelf = "${home}/library/${pe_codec.digest_str(other.actor)}"
+    write_text(shelf, "content/${digest}", "a noise")
+    assert folder_asks(mut other, "library.use", "${there},\"base\":\"${now}\",\"id\":\"gong\",\"item\":\"${key}\",\"requestKey\":\"d\"").starts_with("digest_mismatch\n")
+    write_text(shelf, "items/${key}.json", "{}")
+    assert folder_asks(mut other, "library.inspect", "${there},\"item\":\"${key}\"").starts_with("damaged_file\n")
+    assert head_of(other) == now
+    end_service(mut other, other_db)
+}
+
+test "an asset of a marketplace is kept and used only under its terms" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(keeps_the_terms())
+    }
+}
+
+fn keeps_the_terms() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("terms")?
+    svc.library.home = "${db.root}/state"
+    let from = pe_codec.digest_str("an original")
+    let made = put_bell(mut svc, db.root, sid, ",\"provenance\":{\"uid\":\"u-1\",\"provider\":\"Fab\",\"digest\":\"${from}\",\"title\":\"Bells\",\"seller\":\"Somebody\"}")?
+    let add = "\"session\":\"${sid}\",\"id\":\"bell\",\"requestKey\":\"a\""
+    assert folder_asks(mut svc, "library.add", add).starts_with("fab_consent_required\n")
+    let p = svc.store.read_revision(made)?
+    svc.fab_consent = .Some(record_fab_consent(p.game.id, db.root, "local", FAB_EULA_ACCEPT, 10u64)?)
+    assert folder_asks(mut svc, "library.add", "${add},\"includeSources\":true").starts_with("not_ported\n")
+    let kept = folder_asks(mut svc, "library.add", add)
+    assert kept.contains("\"title\":\"Bells\"") && kept.contains("\"eligible\":true")
+    // It is found by its original, too
+    assert folder_asks(mut svc, "library.search", "\"session\":\"${sid}\",\"digest\":\"${from}\"").contains("\"total\":1")
+    svc.fab_consent = .None
+    let item = value_in(kept, "item")
+    let take = "\"session\":\"${sid}\",\"base\":\"${made}\",\"id\":\"second\",\"item\":\"${item}\",\"requestKey\":\"b\""
+    assert folder_asks(mut svc, "library.use", take).starts_with("fab_consent_required\n") && head_of(svc) == made
+    end_service(mut svc, db)
+}
