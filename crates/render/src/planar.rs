@@ -190,13 +190,13 @@ impl PlanarRenderer {
             &self.depth.view,
             [0.; 16],
             args.alpha,
-            self.clock.as_ref().filter(|c| c.measures()).map(|c| c.render(10)),
+            self.clock.as_ref().filter(|c| c.timed()).map(|c| c.render(10)),
         )?;
         let sample = self
             .clock
             .as_mut()
-            .filter(|c| c.measures())
-            .and_then(|c| c.resolve(&mut commands, &self.device, self.frames + 1, 1 << 10));
+            .filter(|c| c.timed())
+            .and_then(|c| c.resolve(&mut commands, &self.device, self.frames + 1, 1 << 10, None));
         let submission = self.presentation.submit(|| self.queue.submit([commands.finish()]));
         #[cfg(not(target_arch = "wasm32"))]
         self.record_capture(tex.texture());

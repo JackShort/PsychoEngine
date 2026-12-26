@@ -30,7 +30,7 @@ const OTHERS: [&str; 19] = [
 ];
 const CASTERS: &str = "sunCasters";
 /// Names of the parts in the order of a [`Row`].
-pub const NAMES: [&str; COUNT] = {
+const NAMES: [&str; COUNT] = {
     let mut names = [CASTERS; COUNT];
     let mut i = 0;
     while i < PASS_NAMES.len() {
@@ -45,19 +45,51 @@ pub const NAMES: [&str; COUNT] = {
 };
 const COUNT: usize = PASS_NAMES.len() + OTHERS.len() + 1;
 
-/// One frame, all times in milliseconds.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Row {
-    pub frame: u32,
-    pub span: f32,
-    /// What no named pass covers.
-    pub unnamed: f32,
-    /// `None` for a pass that did not run.
-    pub parts: [Option<f32>; COUNT],
+/// Who took the time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Name {
+    Pass(&'static str),
+    /// A plugin and the stage it recorded in.
+    Plugin(&'static str, &'static str),
+}
+impl std::fmt::Display for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pass(name) => f.write_str(name),
+            Self::Plugin(id, stage) => write!(f, "plugin.{id}.{stage}"),
+        }
+    }
 }
 
-/// The place in [`NAMES`] of a pair of timestamps. The marks at the start and the end of a frame have none.
-pub(crate) fn part(pair: usize) -> Option<usize> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Part {
+    pub name: Name,
+    /// From the start of the frame. Below zero for work ahead of it.
+    pub at: f32,
+    pub ms: f32,
+}
+/// One frame, all times in milliseconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub frame: u32,
+    /// When it began, by the clock of the graphics card.
+    pub start: f64,
+    pub span: f32,
+    /// What was submitted on its own before the frame, and is not in `span`.
+    pub ahead: f32,
+    /// What no part covers.
+    pub unnamed: f32,
+    /// Those that ran, in the order they began. They and `unnamed` come to `span` and `ahead`.
+    pub parts: Vec<Part>,
+    /// Whether the parts go around all work, and not only around passes with a timer.
+    pub whole: bool,
+}
+
+/// The name of a pair of timestamps. The marks at the start and the end of a frame have none.
+pub(crate) fn name(pair: usize) -> Option<Name> {
+    Some(Name::Pass(NAMES[part(pair)?]))
+}
+fn part(pair: usize) -> Option<usize> {
     let core = PASS_NAMES.len();
     let lighting = Timer::lighting_pair(0) as usize;
     let screen = |i: usize| Timer::screen_pass_pair(i).map(|p| p as usize);
@@ -71,19 +103,28 @@ pub(crate) fn part(pair: usize) -> Option<usize> {
     })
 }
 
-/// Split a frame between `start` and `end`, in device ticks, among the passes that ran in it.
-pub(crate) fn split(frame: u32, [start, end]: [u64; 2], passes: &mut [(u64, u64, usize)], ms: f32) -> Row {
+/// Split a frame between `start` and `end`, in device ticks, among the parts that ran in it.
+pub(crate) fn split(frame: u32, [start, end]: [u64; 2], passes: &mut [(u64, u64, Name)], ms: f32) -> Row {
     passes.sort_unstable();
-    let mut row = Row { frame, span: end.saturating_sub(start) as f32 * ms, unnamed: 0., parts: [None; COUNT] };
+    let mut row = Row { frame, start: start as f64 * ms as f64, span: end.saturating_sub(start) as f32 * ms, ahead: 0., unnamed: 0., parts: vec![], whole: false };
     let (mut done, mut unnamed) = (start, 0);
-    for &mut (from, to, part) in passes {
+    for &mut (from, to, name) in passes {
         let (from, to) = (from.clamp(start, end.max(start)), to.min(end));
         unnamed += from.saturating_sub(done);
-        *row.parts[part].get_or_insert(0.) += to.saturating_sub(from.max(done)) as f32 * ms;
+        let from = from.max(done);
+        row.parts.push(Part { name, at: (from - start) as f32 * ms, ms: to.saturating_sub(from) as f32 * ms });
         done = done.max(to);
     }
     row.unnamed = (unnamed + end.saturating_sub(done)) as f32 * ms;
     row
+}
+
+impl Row {
+    /// Work that was submitted before the frame.
+    pub(crate) fn before(&mut self, part: Part) {
+        self.ahead += part.ms;
+        self.parts.insert(0, part);
+    }
 }
 
 #[cfg(test)]
@@ -110,21 +151,28 @@ mod tests {
 
     #[test]
     fn parts_and_the_rest_come_to_the_whole_frame() {
-        let sum = |r: &Row| r.parts.iter().flatten().sum::<f32>() + r.unnamed;
+        let [a, b, c] = ["a", "b", "c"].map(Name::Pass);
+        let list = |r: &Row| r.parts.iter().map(|p| (p.name, p.at, p.ms)).collect::<Vec<_>>();
+        let sum = |r: &Row| r.parts.iter().map(|p| p.ms).sum::<f32>() + r.unnamed;
         // A gap at the start, one between passes, one at the end.
-        let row = split(7, [100, 200], &mut [(150, 180, 4), (110, 140, 0)], 1.);
-        assert_eq!((row.frame, row.span, row.unnamed, row.parts[0], row.parts[4], row.parts[1]), (7, 100., 40., Some(30.), Some(30.), None));
+        let row = split(7, [100, 200], &mut [(150, 180, b), (110, 140, a)], 1.);
+        assert_eq!((row.frame, row.start, row.span, row.unnamed, list(&row)), (7, 100., 100., 40., vec![(a, 10., 30.), (b, 50., 30.)]));
         // One that begins inside another pays from the end of that, and one wholly inside pays nothing.
-        let row = split(1, [0, 100], &mut [(0, 60, 0), (20, 40, 1), (50, 100, 2)], 1.);
-        assert_eq!((row.unnamed, row.parts[0], row.parts[1], row.parts[2]), (0., Some(60.), Some(0.), Some(40.)));
-        // Passes of one name add up. What the frame before still drew is not of this one.
-        let row = split(1, [10, 100], &mut [(0, 30, 5), (40, 50, 5), (120, 130, 6)], 0.5);
-        assert_eq!((row.span, row.unnamed, row.parts[5], row.parts[6]), (45., 30., Some(15.), Some(0.)));
-        for passes in [&mut [(5, 9, 1), (7, 30, 2), (29, 31, 3)][..], &mut [], &mut [(0, 500, 1)], &mut [(90, 95, 1), (0, 3, 2)]] {
+        let row = split(1, [0, 100], &mut [(0, 60, a), (20, 40, b), (50, 100, c)], 1.);
+        assert_eq!((row.unnamed, list(&row)), (0., vec![(a, 0., 60.), (b, 60., 0.), (c, 60., 40.)]));
+        // What the frame before still drew is not of this one.
+        let mut row = split(1, [10, 100], &mut [(0, 30, a), (40, 50, a), (120, 130, b)], 0.5);
+        assert_eq!((row.span, row.unnamed, list(&row)), (45., 30., vec![(a, 0., 10.), (a, 15., 5.), (b, 45., 0.)]));
+        // Work before the frame is on top.
+        row.before(Part { name: c, at: -4., ms: 2. });
+        row.before(Part { name: a, at: -9., ms: 1. });
+        assert_eq!((row.span, row.ahead, sum(&row)), (45., 3., 48.));
+        for passes in [&mut [(5, 9, a), (7, 30, b), (29, 31, c)][..], &mut [], &mut [(0, 500, a)], &mut [(90, 95, a), (0, 3, b)]] {
             let row = split(1, [4, 100], passes, 1.);
             assert_eq!((sum(&row), row.span), (96., 96.));
         }
         // A frame that the one before covers wholly.
-        assert_eq!(sum(&split(1, [50, 40], &mut [(20, 40, 1)], 1.)), 0.);
+        assert_eq!(sum(&split(1, [50, 40], &mut [(20, 40, a)], 1.)), 0.);
+        assert_eq!([a, Name::Plugin("ocean", "water")].map(|n| n.to_string()), ["a", "plugin.ocean.water"]);
     }
 }

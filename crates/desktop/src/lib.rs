@@ -582,6 +582,9 @@ impl Host {
                 let report = serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?;
                 std::fs::write(&path, report).map_err(|e| format!("{}: {e}", path.display()))?;
             }
+            if let Some(path) = file(&step["trace"]) {
+                std::fs::write(&path, live.shell.runtime.times.trace().to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
             if let Some(path) = file(&step["record"]) {
                 // The inputs so far and the digest they led to, taken between
                 // the same two ticks. A headless run of the recording must

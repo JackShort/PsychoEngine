@@ -559,6 +559,7 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 | `{"rollback": true}` | Roll back the most recent desktop live swap to its previous sealed build and parameter values. |
 | `{"redo": true}` | Apply the swap again that was rolled back last, with its parameter values. A new `swap` forgets the ones rolled back before it. |
 | `{"inspect": "state.json"}` | Write the shell's state: phase, tick, digest, HUD, interface nodes, input, audio, persistence, timings. |
+| `{"trace": "frames.json"}` | Write the last 1,024 frames, main thread and graphics card, as a trace that `ui.perfetto.dev` or `chrome://tracing` opens. See [profiling](profiling.md#times-by-name-on-the-graphics-card). |
 | `{"record": "played.json"}` | Write `{tick, digest, recording}`. |
 | `{"loseAudio": true}` | Drop the sound device, as unplugging it does. The player opens the default device again. |
 | `{"loseDevice": true}` | Destroy the graphics device, as a driver reset does. The player must make a new one and go on. |

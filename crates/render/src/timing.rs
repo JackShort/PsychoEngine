@@ -1,6 +1,6 @@
 //! Non-blocking optional pass timestamps. Query results are drained in short batches.
 //! Every resolve slot has a 256-byte aligned offset. No image copy or CPU wait is required.
-use crate::{gpu::empty, gpu_parts::{self, Row}, shared::Shared};
+use crate::{gpu::empty, gpu_parts::{self, Row}, marks::{self, Marks, Part}, shared::Shared};
 use serde_json::{Value, json};
 use wgpu::{self as w, Buffer, BufferUsages as B, Device, QuerySet};
 /// Pictures in a batch while every one of them is measured, see `Timer::next`.
@@ -271,10 +271,15 @@ pub struct Timer {
     marker: w::ComputePipeline,
     range: Buffer,
     count: u32,
-    /// Pictures so far, and whether this one is measured.
+    /// Pictures so far, and whether this one is timed.
     pictures: u32,
+    timed: bool,
+    /// Its number, the core passes it recorded, and its parts if somebody measures.
+    frames: Vec<(u32, u32, Option<Vec<Part>>)>,
+    /// `None` while nobody measures, and while a frame has them.
+    marks: Option<Marks>,
+    marked: Option<Buffer>,
     measures: bool,
-    frames: Vec<(u32, u32)>,
     period: f32,
     overlay: Shared<Option<(u32, f32)>>,
     extensions: Shared<[Option<(u32, f32)>; 6 + crate::shadows::UPDATES]>,
@@ -322,8 +327,11 @@ impl Timer {
             range,
             count: 0,
             pictures: 0,
-            measures: true,
+            timed: true,
             frames: vec![],
+            marks: None,
+            marked: None,
+            measures: false,
             period: q.get_timestamp_period(),
             ready: Shared::default(),
             parts: Shared::default(),
@@ -339,14 +347,14 @@ impl Timer {
         })
     }
     /// Start a picture. While somebody looks at the single passes, each is
-    /// measured, otherwise one in `EVERY`.
+    /// timed, otherwise one in `EVERY`.
     pub fn next(&mut self) {
-        self.measures = self.detail.is_some() || self.pictures.is_multiple_of(EVERY);
+        self.timed = self.detail.is_some() || self.measures || self.pictures.is_multiple_of(EVERY);
         self.pictures = self.pictures.wrapping_add(1);
     }
     /// Whether the passes of this picture should note their times.
-    pub fn measures(&self) -> bool {
-        self.measures
+    pub fn timed(&self) -> bool {
+        self.timed
     }
     /// Note when a frame begins, ahead of its first pass. Passes without timestamps, such as the
     /// compute work of plugins, then count in the frame's time wherever they stand. The pass
@@ -360,11 +368,11 @@ impl Timer {
         pass.dispatch_workgroups(1, 1, 1);
     }
     /// For the last passes of a picture, `0` its grading and `1` its interface: note when they end
-    /// if the next picture is measured and this one is not. The next one begins while this one is
+    /// if the next picture is timed and this one is not. The next one begins while this one is
     /// still being graded, and without this that time would count as its own. It costs nothing, as
     /// the note is read out with the next picture.
     pub fn closing(&self, i: u32) -> Option<w::RenderPassTimestampWrites<'_>> {
-        (!self.measures && self.pictures.is_multiple_of(EVERY)).then(|| w::RenderPassTimestampWrites {
+        (!self.timed && self.pictures.is_multiple_of(EVERY)).then(|| w::RenderPassTimestampWrites {
             query_set: &self.set,
             beginning_of_pass_write_index: None,
             end_of_pass_write_index: Some(CLOSE_PAIR * 2 + i),
@@ -390,14 +398,20 @@ impl Timer {
     pub fn try_render(&self, i: u32) -> Option<w::RenderPassTimestampWrites<'_>> {
         (u64::from(i) * 2 + 1 < u64::from(QUERIES)).then(|| self.render(i))
     }
-    pub fn resolve(
+    pub(crate) fn resolve(
         &mut self,
         cmd: &mut w::CommandEncoder,
         d: &Device,
         frame: u32,
         encoded: u32,
+        marks: Option<Marks>,
     ) -> Option<Buffer> {
-        self.frames.push((frame, encoded));
+        let parts = marks.zip(self.marked.as_ref()).map(|(mut marks, rows)| {
+            let parts = marks.resolve(cmd, rows, self.count);
+            self.marks = Some(marks);
+            parts
+        });
+        self.frames.push((frame, encoded, parts));
         cmd.resolve_query_set(
             &self.set,
             0..QUERIES,
@@ -405,7 +419,7 @@ impl Timer {
             u64::from(self.count) * STRIDE,
         );
         self.count += 1;
-        if self.count < if self.detail.is_some() { BATCH } else { SPARSE } {
+        if self.count < if self.detail.is_some() || self.measures { BATCH } else { SPARSE } {
             return None;
         }
         self.count = 0;
@@ -413,10 +427,32 @@ impl Timer {
             d,
             "GPU time samples",
             B::MAP_READ | B::COPY_DST,
-            self.range.size() as usize,
+            (self.range.size() + self.marked.as_ref().map_or(0, Buffer::size)) as usize,
         );
         cmd.copy_buffer_to_buffer(&self.range, 0, &data, 0, self.range.size());
+        if let Some(rows) = &self.marked {
+            cmd.copy_buffer_to_buffer(rows, 0, &data, self.range.size(), rows.size());
+        }
+        if !self.measures {
+            self.marked = None;
+        }
         Some(data)
+    }
+    /// Whether to time all work of a frame, and not only the passes with a timer. Costs a few
+    /// timestamps a frame. Answers whether this card can.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn measure(&mut self, d: &Device, on: bool) -> bool {
+        self.marks = on.then(|| Marks::new(d)).flatten();
+        self.measures = self.marks.is_some();
+        if self.measures && self.marked.is_none() {
+            self.marked = Some(Marks::rows(d, BATCH));
+        }
+        self.measures
+    }
+    /// The marks for a frame, which come back with `resolve`.
+    pub(crate) fn marks(&mut self, d: &Device) -> Option<Marks> {
+        // A frame that failed did not bring them back.
+        self.marks.take().or_else(|| self.measures.then(|| Marks::new(d)).flatten())
     }
     pub fn collect(&mut self, buf: Buffer) {
         let overlay = self.overlay.clone();
@@ -425,7 +461,7 @@ impl Timer {
         let lighting = self.lighting.clone();
         let core_latest = self.core_latest.clone();
         let result = self.ready.clone();
-        let parts = self.parts.clone();
+        let split = self.parts.clone();
         let summary = self.summary.clone();
         let detail = self.detail.clone();
         let prev_begin = self.prev_begin.clone();
@@ -433,6 +469,7 @@ impl Timer {
         let self_period = f64::from(self.period);
         let scale = self.period / 1_000_000.;
         let frames = std::mem::take(&mut self.frames);
+        let marked = self.range.size() as usize;
         let reader = buf.clone();
         buf.map_async(w::MapMode::Read, .., move |out| {
             if out.is_err() {
@@ -449,7 +486,8 @@ impl Timer {
             let mut batch_ext = [None; 6 + crate::shadows::UPDATES];
             let mut batch_light = [None; LIGHTING_PAIRS];
             let mut batch_core = [None; PAIRS as usize];
-            for (row, (n, encoded)) in view.chunks_exact(STRIDE as usize).zip(frames) {
+            for (at, (n, encoded, parts)) in frames.into_iter().enumerate() {
+                let row = &view[at * STRIDE as usize..][..STRIDE as usize];
                 let t = |i: usize| u64::from_le_bytes(row[8 * i..8 * i + 8].try_into().unwrap());
                 // A backend may omit the timestamps of an empty compute pass
                 // (for example a scene with no occlusion clusters) or execute
@@ -569,16 +607,30 @@ impl Timer {
                     let total_ms = frame_span(start, end, before) as f32 * scale;
                     // Nobody asks for them in a browser.
                     if cfg!(not(target_arch = "wasm32")) {
-                        let mut passes = (0..QUERIES as usize / 2)
-                            .filter(|&i| ran(i))
-                            .filter_map(|i| Some((fresh(i, &prev).filter(|&(a, b)| a >= start && b <= end)?, gpu_parts::part(i)?)))
-                            .map(|((a, b), part)| (a, b, part))
-                            .collect::<Vec<_>>();
-                        let mut parts = parts.borrow_mut();
-                        if parts.len() >= 2 * BATCH as usize {
-                            parts.drain(..BATCH as usize);
+                        let frame = [start.max(before), end];
+                        let row = if let Some(parts) = &parts {
+                            let at = marked + at * marks::STRIDE as usize;
+                            let t = |i: u32| u64::from_le_bytes(view[at + 8 * i as usize..][..8].try_into().unwrap());
+                            let mut inside = parts.iter().filter(|p| !p.ahead).map(|p| (t(p.from), t(p.to), p.name)).collect::<Vec<_>>();
+                            let mut row = gpu_parts::split(n, frame, &mut inside, scale);
+                            for p in parts.iter().filter(|p| p.ahead) {
+                                let (from, to) = (t(p.from), t(p.to));
+                                row.before(gpu_parts::Part { name: p.name, at: (from as f64 - frame[0] as f64) as f32 * scale, ms: to.saturating_sub(from) as f32 * scale });
+                            }
+                            Row { whole: true, ..row }
+                        } else {
+                            let mut passes = (0..QUERIES as usize / 2)
+                                .filter(|&i| ran(i))
+                                .filter_map(|i| Some((fresh(i, &prev).filter(|&(a, b)| a >= start && b <= end)?, gpu_parts::name(i)?)))
+                                .map(|((a, b), name)| (a, b, name))
+                                .collect::<Vec<_>>();
+                            gpu_parts::split(n, frame, &mut passes, scale)
+                        };
+                        let mut split = split.borrow_mut();
+                        if split.len() >= 2 * BATCH as usize {
+                            split.drain(..BATCH as usize);
                         }
-                        parts.push(gpu_parts::split(n, [start.max(before), end], &mut passes, scale));
+                        split.push(row);
                     }
                     list.push(n as f32);
                     list.push(total_ms);

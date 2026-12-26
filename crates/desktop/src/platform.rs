@@ -970,6 +970,13 @@ impl Platform {
                     self.note(error);
                 }
             }
+            // For whoever looks into the speed of a game. `metrics.frameTime` has the result.
+            "measureGpu" => {
+                let on = d["on"].as_bool().unwrap_or(true);
+                if !self.runtime.measure_gpu(on) && on {
+                    self.note("This graphics card cannot time work between passes");
+                }
+            }
             // A test control: the pools follow as if the system had lowered
             // this program's budget. Null returns to the real card.
             "graphicsMemory" => self.runtime.pretend_memory(d["mib"].as_u64().map(|v| v.min(1 << 20) as u32)),

@@ -75,6 +75,20 @@ A measured `gpu` also has `partsMs`, which splits the same span by pass. It name
 
 These are wall-clock times. A part also grows when the system runs other programs instead of the player, and nothing here names the program responsible. On macOS, a player that crawls while its GPU spans stay normal may be napping. `log show` lists each change under the `runningboardd` process as `Set AppNap state`. GPU and CPU clocks are not aligned, so a GPU span cannot be placed inside a part.
 
+### Times by name on the graphics card
+
+The passes with a timer leave out copies, compute work between them and all plugins. To name those as well, a script turns on more timers with `{"command": {"kind": "platform", "name": "measureGpu", "data": {"on": true}}}`. They are off otherwise and then cost nothing.
+
+- `timed` in `frameTime.gpu` is `allWork` for frames measured this way and `timedPasses` for the others. The totals hold only the first kind as soon as one such frame has arrived.
+- A plugin appears as `plugin.<id>.<stage>`.
+- `aheadMs` is work submitted before the frame, such as `rayStructures`. It is not in `spanMs`, but the parts include it.
+- Uploads and copies for streaming go to the card on their own and are in neither.
+- Not every graphics card can time work between passes. Apple cards cannot. The player then writes a note and keeps to the timed passes.
+
+The script step `{"trace": "frames.json"}` writes the kept frames as a trace for `ui.perfetto.dev` or `chrome://tracing`. The main thread and the graphics card have a lane each. Their clocks are not aligned, so compare lengths and `frame` numbers between the lanes, not places. On the graphics card each part lies where it ran. On the main thread the parts of a frame are totals, laid end to end.
+
+`python3 tests/e2e/scene_speed.py desktop SCENE --parts` prints an average frame by name, the dearest part first, and the path of its trace. A card that is mostly idle lowers its clock and every part then takes longer, so compare scenes only at the same clock.
+
 ## Reading a result
 
 A first response contains the metrics, checks and `evidence` ID. Use `artifact.read` with `offset` and `bytes` to retrieve full records in chunks. `scripts/artifact.py` is a command-line reader. For the frame, CPU and GPU sample arrays see the matching `columns` array. Rows have distinct IDs. A GPU timestamp belongs to the matching submitted frame, even if received later. Missing measurements are unavailable. GPU timers can overlap, so summing individual pass times does not measure the frame. The temporal upscaler has four programs, with and without a finer picture to make and with and without something held before the eye. A frame runs one of them, always under the name `temporal`. Worker encoding, simulation, callback intervals, GPU execution and display scanout are distinct. The browser does not establish physical display scanout. Memory totals are engine estimates.

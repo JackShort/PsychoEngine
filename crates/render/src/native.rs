@@ -985,6 +985,76 @@ mod headless_tests {
         assert_eq!(after_commit.rgba.len(), 192 * 128 * 4);
     }
 
+    /// Timestamps between the passes change nothing in the picture, and name what has no timer.
+    #[test]
+    fn measuring_all_work_keeps_the_picture() {
+        let (game, manifest, base) = test_scene();
+        let [plain, measured] = [false, true].map(|on| {
+            let level = Level { base: base.clone(), coarse: None };
+            let mut r = Renderer::open_headless(&game, &manifest, false, 128, 96, 1.0, false, None, None, None, level).unwrap();
+            let able = r.device.features().contains(w::Features::TIMESTAMP_QUERY | w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+            assert_eq!(on && r.measure_gpu(on), on && able);
+            // Times arrive after 32 frames.
+            for n in 0..40 {
+                if n == 39 {
+                    r.request_capture();
+                }
+                assert!(r.draw(&game, r#"{"eye":[0,2,6],"target":[0,1,0],"fov":50}"#).unwrap());
+            }
+            let image = r.take_capture().unwrap().unwrap().rgba;
+            r.device.poll(w::PollType::wait_indefinitely()).unwrap();
+            (image, r.gpu_parts(), on && able)
+        });
+        assert!(plain.0 == measured.0, "the picture changed");
+        assert!(plain.1.iter().all(|row| !row.whole));
+        let (_, rows, true) = measured else { return };
+        assert_eq!(rows.len(), 32);
+        for row in rows {
+            let has = |name| row.parts.iter().any(|p| p.name.to_string() == name);
+            assert!(row.whole && ["culling", "giUpdate", "forward", "atmosphere", "transfer"].into_iter().all(has), "{row:?}");
+            let sum = row.parts.iter().map(|p| p.ms).sum::<f32>() + row.unnamed;
+            assert!((sum - row.span - row.ahead).abs() < 0.01 && row.unnamed < row.span * 0.5, "{row:?}");
+        }
+    }
+
+    /// A screen that shows a camera is drawn on its own in the middle of the frame, and the
+    /// structures for rays are built before it. Both have to appear, each on its side of the start.
+    #[test]
+    fn screens_and_ray_structures_have_their_own_time() {
+        let (game, manifest, base) = test_scene();
+        let mut project = game.project.clone();
+        project.scene.entities.push(serde_json::from_value(json!({
+            "id": "screen", "name": "Screen", "components": {
+                "Transform": {"translation": [0, 3, 6]}, "RenderTarget": {"target": [0, 0, 0], "fov": 50, "size": [256, 256]}
+            }
+        })).unwrap());
+        let code = world::cook_rules(&project.scripts[&project.game.rules]).unwrap();
+        let game = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let mut r = Renderer::open_headless(&game, &manifest, false, 128, 96, 1.0, false, None, None, None, Level { base, coarse: None }).unwrap();
+        if !r.measure_gpu(true) {
+            println!("this graphics card cannot time work between passes");
+            return;
+        }
+        for _ in 0..32 {
+            assert!(r.draw(&game, r#"{"eye":[0,2,6],"target":[0,1,0],"fov":50}"#).unwrap());
+        }
+        r.device.poll(w::PollType::wait_indefinitely()).unwrap();
+        let rows = r.gpu_parts();
+        assert_eq!(rows.len(), 32);
+        let time = |row: &crate::gpu_parts::Row, name: &str| row.parts.iter().filter(|p| p.name.to_string() == name).map(|p| p.ms).sum::<f32>();
+        let sums = ["sceneViews", "rayStructures", "forward"].map(|name| rows.iter().map(|row| time(row, name)).sum::<f32>());
+        println!("ms in 32 frames: views in the scene {:.2}, structures for rays {:.2}, forward {:.2}", sums[0], sums[1], sums[2]);
+        assert!(rows.iter().any(|row| time(row, "sceneViews") > 0.01), "{:?}", rows.last());
+        if crate::ray_query::enabled(&r.device) {
+            assert!(rows.iter().any(|row| time(row, "rayStructures") > 0.), "{:?}", rows[0]);
+        }
+        for row in &rows {
+            let sum = |ahead: bool| row.parts.iter().filter(|p| (p.name.to_string() == "rayStructures") == ahead).map(|p| p.ms).sum::<f32>();
+            assert!((sum(true) - row.ahead).abs() < 0.001 && (sum(false) + row.unnamed - row.span).abs() < 0.01, "{row:?}");
+            assert!(row.parts.iter().all(|p| p.name.to_string() == "rayStructures" || p.at >= 0. && p.at + p.ms < row.span + 0.01), "{row:?}");
+        }
+    }
+
     /// The mean light from the probes on the side of a closed hull.
     /// The hull is turned, so the box of its only bone reaches metres past it,
     /// and no probe near its middle can move out of that box. `lamp` puts a bright panel

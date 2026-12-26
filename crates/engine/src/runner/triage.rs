@@ -716,7 +716,8 @@ pub(super) fn load_from_chrome_trace(id: &str, doc: &Value) -> Result<ProfileSna
             _ => {
                 // CPU stages (both native `cpu.*` and live browser `Worker frame` / `Fixed step` / `physics` etc.).
                 let canonical = match name {
-                    "Worker frame" => {
+                    // The second is the main thread of the desktop player.
+                    "Worker frame" | "Frame" => {
                         snap.overall_by_step.insert(step_id, dur_ms);
                         "cpu.worker"
                     }

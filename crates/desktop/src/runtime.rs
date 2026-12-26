@@ -1928,6 +1928,8 @@ pub struct Runtime {
     sky: Option<Vec<u8>>,
     interface: Option<Vec<u8>>,
     pub planar: bool,
+    /// Time all GPU work by name, see [`Self::measure_gpu`].
+    measure_gpu: bool,
     /// What was asked for, the tier in use and whether it is a compact one.
     pub quality: Quality,
     pub tier: &'static str,
@@ -2146,6 +2148,7 @@ impl Runtime {
             rebuild_level: false,
             level_held: false,
             suspended: false,
+            measure_gpu: false,
             recoveries: 0,
             reopening: None,
             reopened: None,
@@ -2542,6 +2545,9 @@ impl Runtime {
         if let Some(r) = next.spatial() {
             r.set_anti_aliasing(self.size.anti_aliasing);
             let _ = r.set_vsync(self.size.vsync);
+            if self.measure_gpu {
+                r.measure_gpu(true);
+            }
             if let Some(sky) = &self.sky {
                 r.sky(sky)?;
             }
@@ -2703,6 +2709,12 @@ impl Runtime {
         if self.reopening.is_none() {
             self.reopened = Some(Ok(()));
         }
+    }
+    /// Time all work of a frame on the graphics card by name, or only the passes that always have a
+    /// timer. Whether the card can.
+    pub fn measure_gpu(&mut self, on: bool) -> bool {
+        self.measure_gpu = on;
+        self.view.as_mut().and_then(View::spatial).is_some_and(|r| r.measure_gpu(on))
     }
     pub fn pretend_memory(&mut self, mib: Option<u32>) {
         self.quality.graphics_memory = mib;
@@ -3817,7 +3829,7 @@ impl Runtime {
             };
             let gpu = view.timings();
             self.times.gpu(&gpu, report["device"]["timestampsAvailable"] != false);
-            self.times.gpu_parts(&view.gpu_parts());
+            self.times.gpu_parts(view.gpu_parts());
             self.events.push(Event::Statistics {
                 gpu,
                 report,

@@ -92,6 +92,7 @@ pub mod post;
 #[doc(hidden)]
 pub mod timing;
 pub mod gpu_parts;
+mod marks;
 #[doc(hidden)]
 pub mod shared;
 pub use render::diagnostics::{DiagnosticOutput, ReferenceOutput};
