@@ -1,5 +1,6 @@
 /// The list of the files of an exported game: `manifest.json`, with the size and the digest of each.
-/// Nothing is read from the game that this list does not name.
+/// Nothing is read from the game that this list does not name. A scene that was cooked just now has
+/// its files in memory, see `PackManifest.of_files`.
 ///
 /// Port of `crates/desktop/src/bundle.rs`.
 namespace art
@@ -15,6 +16,8 @@ pub struct PackPin {
     shared: bool
     /// There is only a compressed copy of it
     only_packed: bool
+    /// It lies in memory, so nothing can have changed it
+    held: bool = false
 }
 
 pub struct PackManifest {
@@ -25,6 +28,24 @@ pub struct PackManifest {
     /// In the order of their bytes
     names: Vec<str>
     pins: Vec<PackPin>
+    /// The files that lie in memory, by their names
+    held: pe_codec.SortedMap<Vec<u8>> = pe_codec.SortedMap.new<Vec<u8>>()
+}
+
+/// Where the bytes of a file come from.
+struct PackSource {
+    path: str
+    held: Option<Vec<u8>>
+}
+
+/// The list of files in memory.
+pub fn PackManifest.of_files(move files: pe_codec.SortedMap<Vec<u8>>) -> PackManifest {
+    let (names, pins) = (files.keys_cloned(), Vec.with_capacity<PackPin>(files.len()))
+    for i in 0u64..files.len() {
+        let bytes = match files.val_at_view(i) { .Some(b) => b.len(), .None => 0u64 }
+        pins.push(PackPin { bytes, sha256: [0u8; 32], sound: false, shared: false, only_packed: false, held: true })
+    }
+    PackManifest { root: "", pages: .None, build: "", names, pins, held: move files }
 }
 
 @derive(std.Json)
@@ -203,9 +224,15 @@ priv fn pack_path(m: PackManifest, name: str, pin: PackPin) -> str {
     joined(m.root, name)
 }
 
+fn PackManifest.source(m: PackManifest, name: str, pin: PackPin) -> PackSource {
+    if pin.held { return PackSource { path: "", held: m.held.get_cloned(name) } }
+    PackSource { path: pack_path(m, name, pin), held: .None }
+}
+
 /// Whether these are the bytes that the list means. If not, says why.
 pub fn PackPin.fault(p: PackPin, name: str, data: [u8]) -> Option<str> {
     if data.len() != p.bytes { return .Some("Incomplete file • ${name}") }
+    if p.held { return .None }
     if !p.sound || pe_codec.sha256_bytes(data) != p.sha256 { return .Some("Content has changed • ${name}") }
     .None
 }

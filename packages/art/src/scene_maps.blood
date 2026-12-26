@@ -1,0 +1,177 @@
+/// The textures of a scene as its files: for each one a file per size, the smallest of all together,
+/// and the pages of large ones. The surfaces of the project keep their slots. What came with its
+/// models takes the free ones, and textures with the same bytes share one.
+///
+/// Port of `for_project` in `plugins/importers/src/model/bundle.rs` and `bake_with_models` in
+/// `crates/engine/src/surfaces.rs`.
+namespace art
+
+/// Writes the textures of the project and of the models, whose finishes name slots afterwards.
+fn scene_maps(
+    p: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8>, str>>, mut models: pe_codec.SortedMap<Result<SceneModel, str>>
+    mut files: pe_codec.SortedMap<Vec<u8>>, mut faults: Vec<world.Issue>
+) -> Vec<MaterialLayer> fails { ArtError } {
+    let (layers, coarse) = (Vec.new<MaterialLayer>(), Vec.new<u8>())
+    // Slots count as taken even if their texture could not be read.
+    let taken = Vec.filled<bool>(MAX_LAYERS, false)
+    for i in 0u64..p.assets.len() {
+        let .Some(a) = p.assets.val_at_view(i) else { continue }
+        if a.format != "surface" { continue }
+        let name = p.assets.keys_view()[i].clone()
+        let .Some(own) = a.surface else { faults.push(asset_issue(name, "names no slot for its texture")); continue }
+        if own.slot.to_u64() >= MAX_LAYERS || taken[own.slot.to_u64()] { faults.push(asset_issue(name, "another texture has its slot ${own.slot}, or there is no such slot")); continue }
+        taken[own.slot.to_u64()] = true
+        let bytes = match sources.get_view(name) {
+            .Some(.Ok(b)) => b.view_of()
+            .Some(.Err(why)) => { faults.push(asset_issue(name, why.clone())); continue }
+            .None => { faults.push(asset_issue(name, "its bytes are missing")); continue }
+        }
+        let layer = MaterialLayer.default_slot(own.slot, name, own.flags)
+        layer.digest = .Some(a.digest.clone())
+        let made = scene_map(bytes, mut layer, true, mut coarse, mut files) catch { why => .Err("${why}") }
+        match made {
+            .Ok(_) => layers.push(move layer)
+            .Err(why) => faults.push(asset_issue(name, "'${a.source}' is no texture that this version reads: ${why}"))
+        }
+    }
+    let shared = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..models.len() {
+        let name = (models.key_at(i) ?? "").to_owned()
+        // One that could not be read keeps the reason.
+        let m = match models.remove(name) {
+            .Some(.Ok(m)) => move m
+            .Some(.Err(why)) => { let _ = models.insert(name, .Err(why)); continue }
+            .None => { continue }
+        }
+        let slots = Vec.with_capacity<u32>(m.maps.len())
+        let fault: Option<str> = .None
+        for j in 0u64..m.maps.len() {
+            let digest = pe_codec.digest(m.maps[j].view_of())
+            if shared.get_cloned(digest) is .Some(slot) { slots.push(slot); continue }
+            let slot = 0u64
+            while slot < taken.len() && taken[slot] { slot += 1u64 }
+            if slot == taken.len() { fail .LimitExceeded("the project has more than ${MAX_LAYERS} different textures") }
+            let layer = MaterialLayer.default_slot(slot.to_u32(), "${name}/${j}", 0u32)
+            layer.digest = .Some(digest.clone())
+            match scene_map(m.maps[j].view_of(), mut layer, false, mut coarse, mut files) catch { why => .Err("${why}") } {
+                .Ok(_) => {}
+                .Err(why) => { fault = .Some("its texture ${j} cannot be read: ${why}"); break }
+            }
+            taken[slot] = true
+            layers.push(move layer)
+            let _ = shared.insert(digest, slot.to_u32())
+            slots.push(slot.to_u32())
+        }
+        m.maps = []
+        if fault is .None { fault = m.model.wear(slots.view_of(), mut layers) }
+        let _ = models.insert(name, match fault { .Some(why) => .Err(why), .None => .Ok(move m) })
+    }
+    if !coarse.is_empty() { let _ = files.insert("materials/coarse.mat", move coarse) }
+    layers.sort_by_key(|l| l.slot)
+    let _ = DetailLayout.new(layers.view_of())?
+    layers
+}
+
+/// Writes the files of one texture and enters in its layer what they hold. The bytes of a surface
+/// name its slot and flags. Those of a texture of a model get the slot of the layer.
+priv fn scene_map(bytes: [u8], mut layer: MaterialLayer, surface: bool, mut coarse: Vec<u8>, mut files: pe_codec.SortedMap<Vec<u8>>) -> Result<(), str> fails { ArtError } {
+    let tiles = parse_material_stream(bytes)?
+    if tiles.is_empty() { return .Err("it is empty") }
+    let flags = tiles[0u64].flags
+    for t in tiles {
+        if surface && (t.slot != layer.slot || t.flags != layer.flags) { return .Err("the slot or the flags are others than in its asset") }
+        if !surface && (t.flags != flags || (flags & MAT_FLAG_MODEL) == 0u32) { return .Err("it is not for a model") }
+    }
+    layer.flags = flags
+    layer.detail_edge = check_detail_stack(tiles.view_of())?
+    let small = decode_material_tile(bytes, tiles[0u64])?
+    if surface { layer.average = .Some(mean_color(small.color.view_of())) }
+    if (flags & MAT_FLAG_ALPHA) != 0u32 { layer.coverage = .Some(mean_coverage(small.color.view_of())) }
+    // Everything is checked before the first file is written.
+    let pages = stream_virtual_pages(bytes)?
+    layer.virtual_edge = check_virtual_pages(pages.view_of(), flags)?
+    let first = if surface { initial_edge(layer.slot, flags) } else { 64u32 }
+    for t in tiles {
+        let tile = bytes[t.packet_start..t.packet_end].to_vec()
+        for k in 0u64..4u64 { tile[4u64 + k] = (layer.slot >> (8u32 * k.to_u32()) & 255u32).to_u8() }
+        if t.edge == first { push_slice(mut coarse, tile.view_of()) }
+        if t.edge != 64u32 { let _ = files.insert(material_file("", layer.slot, t.edge), move tile) }
+    }
+    for i in 0u64..pages.len() {
+        let v = pages[i]
+        let _ = files.insert(vt_page_file(layer.slot, v.level, v.x, v.y), bytes[v.packet_start..v.packet_end].to_vec())
+    }
+    .Ok(())
+}
+
+/// The mean of texels weighted by their opacity, linear with the square for the curve.
+pub fn mean_color(texels: [u8]) -> [f32; 3] {
+    let (sums, weight) = ([0u64; 3], 0u64)
+    for i in 0u64..(texels.len() / 4u64) {
+        let covers = texels[i * 4u64 + 3u64].to_u64()
+        for j in 0u64..3u64 {
+            let c = texels[i * 4u64 + j].to_u64()
+            sums[j] += c * c * covers
+        }
+        weight += covers
+    }
+    let whole = ((if weight == 0u64 { 1u64 } else { weight }) * 65025u64).to_f32()
+    [sums[0u64].to_f32() / whole, sums[1u64].to_f32() / whole, sums[2u64].to_f32() / whole]
+}
+
+/// Turns the numbers of a model's own textures into slots, and enters what lies over a texture in the
+/// layer of that. Gives what is wrong with them.
+fn Model.wear(mut m: Model, slots: [u32], mut layers: Vec<MaterialLayer>) -> Option<str> {
+    for i in 0u64..m.pieces.len() {
+        if m.pieces[i].material.wear(slots, mut layers) is .Some(why) { return .Some("piece ${i} ${why}") }
+        for j in 0u64..m.pieces[i].level_materials.len() {
+            if std.mem.take(mut m.pieces[i].level_materials[j]) is .Some(f) {
+                if f.wear(slots, mut layers) is .Some(why) { return .Some("piece ${i} ${why}") }
+                m.pieces[i].level_materials[j] = .Some(move f)
+            }
+        }
+    }
+    .None
+}
+
+priv fn Finish.wear(mut f: Finish, slots: [u32], mut layers: Vec<MaterialLayer>) -> Option<str> {
+    let fits = true
+    let at = |n: Option<u32>| -> Option<u32> { match n { .Some(k) => if k.to_u64() < slots.len() { .Some(slots[k.to_u64()]) } else { .None }, .None => .None } }
+    for own in [f.texture, f.emissive_map, f.relief_map, f.layer_map, f.stretched_map, f.compressed_map] { if own is .Some(k) { fits = fits && k.to_u64() < slots.len() } }
+    if !fits { return .Some("wears a texture that is not there") }
+    f.texture = at(f.texture)
+    f.emissive_map = at(f.emissive_map)
+    f.relief_map = at(f.relief_map)
+    f.layer_map = at(f.layer_map)
+    f.stretched_map = at(f.stretched_map)
+    f.compressed_map = at(f.compressed_map)
+    if std.mem.take(mut f.load_early) {
+        for own in [f.texture, f.emissive_map, f.relief_map, f.layer_map, f.stretched_map, f.compressed_map] {
+            if own is .Some(slot) { for i in 0u64..layers.len() { if layers[i].slot == slot { layers[i].load_early = true } } }
+        }
+    }
+    let (.Some(slot), .Some(relief)) = (f.texture, f.relief_map) else { return .None }
+    for i in 0u64..layers.len() {
+        if layers[i].slot != slot { continue }
+        let height: Option<f32> = if f.height > 0.0f32 { .Some(f.height) } else { .None }
+        let edge: Option<[f32; 2]> = if f.layer_map is .None { .None } else { .Some(f.layer_edge) }
+        if layers[i].clashes(relief, height, f.layer_map, edge, f.stretched_map, f.compressed_map) is .Some(what) {
+            return .Some("has ${what} than another that shares its colour map. Give it a colour map of its own")
+        }
+        layers[i].relief = .Some(relief)
+        layers[i].height = height
+        layers[i].layer = f.layer_map
+        layers[i].layer_edge = edge
+        layers[i].stretched = f.stretched_map
+        layers[i].compressed = f.compressed_map
+    }
+    .None
+}
+
+/// What a texture has over it already that another finish wants otherwise.
+priv fn MaterialLayer.clashes(l: MaterialLayer, relief: u32, height: Option<f32>, over: Option<u32>, edge: Option<[f32; 2]>, stretched: Option<u32>, compressed: Option<u32>) -> Option<str> {
+    if !(l.relief is .None) && (l.relief != .Some(relief) || l.height != height) { return .Some("another relief or height") }
+    if !(l.layer is .None) && (l.layer != over || l.layer_edge != edge) { return .Some("another second layer") }
+    if !(l.stretched is .None && l.compressed is .None) && (l.stretched != stretched || l.compressed != compressed) { return .Some("other wrinkles") }
+    .None
+}

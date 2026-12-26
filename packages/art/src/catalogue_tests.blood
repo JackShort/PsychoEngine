@@ -290,3 +290,91 @@ test "a catalogue has to account for every triangle" {
     c.models[0u64].pieces[1u64].first = 6u32
     assert refused(c, s).contains("overlapping visual geometry at first 6, expected 3")
 }
+
+// ---------------------------------------------------------------------------
+// Scenes that are cooked in memory
+// ---------------------------------------------------------------------------
+
+/// A model with a coarse and a fine mesh, which wears a texture.
+priv fn cooked_hut() -> Vec<u8> fails { ArtError } {
+    let square = |ys: [f32]| -> VisualStream {
+        let s = VisualStream.new()
+        for y in ys {
+            let first = s.vertices.len().to_u32()
+            for (x, z) in [(0.0f32, 0.0f32), (1.0f32, 0.0f32), (1.0f32, 1.0f32), (0.0f32, 1.0f32)] { s.vertices.push(ModelVertex.new(pe_math.vec3(x, y, z), pe_math.Vec3.unit_y(), pe_math.vec2(x, z))) }
+            for k in [0u32, 2u32, 1u32, 0u32, 3u32, 2u32] { s.indices.push(first + k) }
+        }
+        s
+    }
+    let m = Model.none()
+    m.source = "hut"
+    m.pieces.push(Piece { first: 0u32, count: 6u32, min: [0.0f32; 3], max: [1.0f32, 1.0f32, 1.0f32], material: Finish { texture: .Some(0u32) } })
+    m.detail = .Some(ModelDetail { page: 32u32, threshold: 50.0f32, ranges: [[0u32, 12u32]] })
+    let map: Vec<u8> = []
+    for edge in [64u32, 256u32, 512u32] {
+        let (color, response, rest): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+        for _ in 0u32..edge * edge { color.append_copy([200u8, 100u8, 50u8]); response.append_copy([128u8, 128u8, 200u8]); rest.append_copy([255u8, 16u8]) }
+        let color = jpeg_encode_baseline(color, edge, edge, 3u8, 92u32)?
+        let response = jpeg_encode_baseline(response, edge, edge, 3u8, 92u32)?
+        map.append_move(write_mat1_packet(7u32, edge, MAT_FLAG_MODEL, color, response, std.compress.deflate.deflate_level(rest, 1u8)))
+    }
+    let maps: Vec<Vec<u8>> = [move map]
+    ModelFile { model: move m, stream: square([0.0f32]), detail: square([0.0f32, 1.0f32]), maps }.write()
+}
+
+priv fn cooked_from(scene: str, assets: str) -> world.Project {
+    let texts = pe_codec.SortedMap.new<str>()
+    let _ = texts.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[${scene}],\"prefabs\":{}}")
+    let listed = pe_codec.SortedMap.new<str>()
+    let _ = listed.insert("hut", assets.clone())
+    let none = pe_codec.SortedMap.new<str>()
+    world.read_project(world.ProjectTexts { scripts: none.clone(), material_functions: none.clone(), materials: none.clone(), material_instances: move none, ui: "", game: "{\"schema\":1,\"id\":\"cooked\",\"name\":\"Cooked\",\"scene\":\"main\"}", scenes: move texts, assets: move listed }).project
+}
+
+priv fn cooked_entity(id: str, components: str) -> str {
+    "{\"id\":\"${id}\",\"name\":\"${id}\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,1,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},${components}}}"
+}
+
+test "a scene cooked in memory reads as one that was exported" {
+    let hut = cooked_hut()?
+    let project = cooked_from(std.text.join([
+        cooked_entity("one", "\"Visual\":{\"kind\":\"box\",\"size\":[1,2,3],\"color\":\"#ff0000\"}")
+        cooked_entity("home", "\"Visual\":{\"kind\":\"model\",\"asset\":\"hut\",\"size\":[1,1,1]}")
+        cooked_entity("two", "\"Visual\":{\"kind\":\"box\",\"size\":[9,9,9],\"color\":\"#00ff00\"}")
+        cooked_entity("lamp", "\"Light\":{\"kind\":\"point\",\"lumens\":800,\"range\":10}")
+    ], ","), "{\"schema\":1,\"id\":\"hut\",\"format\":\"model\",\"source\":\"hut.model\",\"digest\":\"${pe_codec.digest(hut.view_of())}\",\"bytes\":${hut.len()}}")
+    assert scene_assets(project) == ["hut"]
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let _ = sources.insert("hut", .Ok(move hut))
+    let CookedScene { files, faults, lacks } = cook_scene(project, sources)?
+    assert faults.is_empty() && lacks.is_empty()
+    let m = PackManifest.of_files(move files)
+    provide { std.sys.MemFs } {
+        let c = Catalogue.read(m.load("scenery.json")?)?
+        // Both boxes share one mesh, whatever their sizes are.
+        assert c.slots == [0u32, 1u32, 0u32] && c.models[0u64].source == "box" && c.models[1u64].source == "hut"
+        assert c.label(SCENE_FIRST_ENTITY + 1u32) == .Some("home") && c.scene.lights.len() == 1u64
+        c.scene.check_pages(true)?
+        let g = Geometry.decode_for_owned(c.scene.pages[0u64], m.load_foundation(c.scene, "")?, true)?
+        c.check_models(g.visuals, true)?
+        c.check_trees(g.visuals)?
+        // The finer mesh is a page of its own, whose digest names it.
+        assert c.scene.pages.len() == 2u64
+        let page = c.scene.pages[1u64].id
+        let .Some(name) = c.scene.page_file("", page) else { assert false; return }
+        let fine = Geometry.decode_for_owned(c.scene.pages[1u64], m.load(name)?, true)?
+        c.models[1u64].check_detail(fine.visuals, true)?
+        assert fine.visuals.indices.len() == 12u64
+        // Its texture took a free slot, and the file of that lies beside the others.
+        let .Some(slot) = c.models[1u64].pieces[0u64].material.texture else { assert false; return }
+        assert c.scene.materials.len() == 1u64 && c.scene.materials[0u64].slot == slot
+        assert m.has("materials/coarse.mat")
+        // What was written reads the same once more.
+        assert c.write() == m.load("scenery.json")?
+    }
+    // Without its bytes a triangle that nobody sees stands in for the model.
+    let gone = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let _ = gone.insert("hut", .Err("it is gone"))
+    let without = cook_scene(project, gone)?
+    assert without.faults.len() == 1u64 && without.faults[0u64].path == "assets/hut" && without.faults[0u64].message == "it is gone"
+}

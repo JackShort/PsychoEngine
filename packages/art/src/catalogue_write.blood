@@ -1,0 +1,94 @@
+/// Writes `scenery.json`, which `Catalogue.read` takes.
+namespace art
+
+priv fn jot(mut out: Vec<u8>, text: str) { push_slice(mut out, text) }
+
+priv fn jot_text(text: str) -> str { std.json.encode<std.json.Value>(std.json.Value.Str { value: text.clone() }) }
+
+/// Starts a field of the object that is being written.
+priv fn jot_field(mut out: Vec<u8>, name: str) {
+    if out[out.len() - 1u64] != '{' { out.push(',') }
+    jot(mut out, "\"${name}\":")
+}
+
+/// Items of a list with commas between them.
+priv fn jot_list<T>(mut out: Vec<u8>, items: [T], text: T -> str) {
+    out.push('[')
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push(',') }
+        jot(mut out, text(items[i]))
+    }
+    out.push(']')
+}
+
+/// The fields of an object of texts by number.
+priv fn jot_numbers(mut out: Vec<u8>, pairs: [(u32, str)]) {
+    out.push('{')
+    for i in 0u64..pairs.len() {
+        if i > 0u64 { out.push(',') }
+        jot(mut out, "\"${pairs[i].0}\":${jot_text(pairs[i].1)}")
+    }
+    out.push('}')
+}
+
+pub fn Catalogue.write(c: Catalogue) -> Vec<u8> {
+    let out: Vec<u8> = ['{']
+    jot_field(mut out, "version")
+    jot(mut out, "${c.scene.version}")
+    if c.scene.background_width != 0u32 { jot_field(mut out, "backgroundWidth"); jot(mut out, "${c.scene.background_width}") }
+    jot_field(mut out, "pages")
+    jot_list(mut out, c.scene.pages.view_of(), page_text)
+    jot_field(mut out, "visuals")
+    c.write_visuals(mut out)
+    if !c.scene.prototypes.is_empty() { jot_field(mut out, "prototypes"); jot_list(mut out, c.scene.prototypes.view_of(), prototype_text) }
+    if !c.scenery_groups.is_empty() { jot_field(mut out, "prototypeHierarchy"); jot_list(mut out, c.scenery_groups.view_of(), group_text) }
+    if !c.unclustered.is_empty() {
+        jot_field(mut out, "unclustered")
+        out.push('{')
+        for i in 0u64..c.unclustered.len() {
+            if i > 0u64 { out.push(',') }
+            jot(mut out, "${jot_text(c.unclustered[i].0)}:${jot_text(c.unclustered[i].1)}")
+        }
+        out.push('}')
+    }
+    jot_field(mut out, "materials")
+    jot_list(mut out, c.scene.materials.view_of(), layer_text)
+    jot_field(mut out, "proxies")
+    jot_list(mut out, c.scene.proxies.view_of(), box_text)
+    jot_field(mut out, "lights")
+    jot_list(mut out, c.scene.lights.view_of(), lamp_text)
+    jot_field(mut out, "labels")
+    jot_numbers(mut out, c.labels.view_of())
+    if !c.traced.is_empty() { jot_field(mut out, "traced"); jot(mut out, c.traced.to_json()) }
+    out.push('}')
+    out
+}
+
+priv fn Catalogue.write_visuals(c: Catalogue, mut out: Vec<u8>) {
+    out.push('{')
+    jot_field(mut out, "models")
+    // The texts of the models take the longest, so all threads write them.
+    let n = c.models.len()
+    let texts: Vec<str> = Vec.filled<str>(n, "")
+    if n > 0u64 {
+        std.sync.SimPool.par_chunks_mut<str>(mut texts.items.slice_mut(0u64, n), 1u64, |i: u64, mut slot: [str]| {
+            slot[0u64] = c.models[i].json_with({ k: u64 => c.one_joint(i.to_u32(), k.to_u32()) })
+        })
+    }
+    jot_list(mut out, texts.view_of(), { t: str => t.clone() })
+    jot_field(mut out, "slots")
+    jot_list(mut out, c.slots.view_of(), { s: u32 => "${s}" })
+    if !c.groups.is_empty() { jot_field(mut out, "hierarchy"); jot_list(mut out, c.groups.view_of(), group_text) }
+    if !c.conventional.is_empty() { jot_field(mut out, "conventional"); jot_numbers(mut out, c.conventional.view_of()) }
+    if !c.cells.is_empty() {
+        jot_field(mut out, "cells")
+        out.push('{')
+        for i in 0u64..c.cells.len() {
+            if i > 0u64 { out.push(',') }
+            jot(mut out, "${jot_text(c.cells[i].0)}:${std.json.encode<CellModel>(c.cells[i].1)}")
+        }
+        out.push('}')
+    }
+    if c.light is .Some(l) { jot_field(mut out, "light"); jot(mut out, light_text(l)) }
+    out.push('}')
+}

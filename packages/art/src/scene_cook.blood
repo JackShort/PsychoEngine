@@ -1,0 +1,439 @@
+/// Makes the files of a scene from its project: its models and shapes, its textures, its sky and
+/// the catalogue that lists them. They are those that an exported game holds, so a picture of a
+/// project that was never exported reads the same files, only from memory.
+///
+/// Port of `crates/art/src/visual/cook.rs`, of `cook_lit` in `crates/art/src/props.rs` and, with
+/// `scene_maps.blood`, of `bake_with_models` in `crates/engine/src/surfaces.rs`.
+namespace art
+
+/// The first page for the finer mesh of a model
+priv const SCENE_FIRST_DETAIL: u32 = CLUSTER_FIRST_PAGE
+/// What the first numbers of the scenery stand for, and the number of the first entity
+priv const SCENE_LABELS: [str; 4] = ["terrain", "highlands", "meadow", "forest"]
+priv const SCENE_FIRST_LABEL: u32 = 1000u32
+pub const SCENE_FIRST_ENTITY: u32 = 2000u32
+/// The colour of a prop names its lamp in eight bits, where 0 means none
+priv const SCENE_MOST_TORCHES: u64 = 255u64
+
+pub struct CookedScene {
+    /// The files by their names in the game, `scenery.json` among them
+    pub files: pe_codec.SortedMap<Vec<u8>>
+    /// What is wrong with the project. Something else stands in for it here, so nobody should export
+    /// a game with these.
+    pub faults: Vec<world.Issue>
+    /// What this version cannot cook yet
+    pub lacks: Vec<world.Issue>
+}
+
+/// The assets whose bytes `cook_scene` takes, in order.
+pub fn scene_assets(p: world.Project) -> Vec<str> {
+    let wanted = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..p.scene.entities.len() { if p.scene.entities[i].visual is .Some(v) { scene_assets_of(v, mut wanted) } }
+    for i in 0u64..p.assets.len() {
+        if p.assets.val_at_view(i) is .Some(a) { if a.format == "surface" { let _ = wanted.insert(p.assets.keys_view()[i].clone(), true) } }
+    }
+    if p.game.environment.sky is .Some(sky) { if sky.asset is .Some(name) { let _ = wanted.insert(name.clone(), true) } }
+    let out: Vec<str> = []
+    for name in wanted.keys_view() { if p.assets.contains(name) { out.push(name.clone()) } }
+    out
+}
+
+priv fn scene_assets_of(v: world.VisualSpec, mut wanted: pe_codec.SortedMap<bool>) {
+    if v.asset is .Some(name) { let _ = wanted.insert(name.clone(), true) }
+    for i in 0u64..v.parts.len() { scene_assets_of(v.parts[i], mut wanted) }
+}
+
+/// A model from its file, ready to join the scene.
+struct SceneModel {
+    model: Model
+    stream: VisualStream
+    detail: VisualStream
+    maps: Vec<Vec<u8>>
+    /// For each piece whether one joint alone carries each of its triangles
+    single: Vec<bool>
+}
+
+/// All that has been cooked so far.
+priv struct SceneKitchen {
+    models: pe_codec.SortedMap<Result<SceneModel, str>>
+    catalogue: Catalogue
+    base: VisualStream
+    details: Vec<VisualStream>
+    shares: Vec<FoundationShare>
+    sources: Vec<str>
+    /// The model of each mesh by `scene_mesh_key`
+    known: pe_codec.SortedMap<u32>
+    faults: Vec<world.Issue>
+}
+
+/// Cooks a scene. `sources` has the bytes of what `scene_assets` names, or why there are none.
+/// Fails if the scene as a whole is more than the graphics can address or than its budget allows.
+pub fn cook_scene(p: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8>, str>>) -> CookedScene fails { ArtError } {
+    let native = p.budgets().target != .Web
+    let (files, faults) = (pe_codec.SortedMap.new<Vec<u8>>(), Vec.new<world.Issue>())
+    let models = scene_models(p, sources, native)
+    let layers = scene_maps(p, sources, mut models, mut files, mut faults)?
+    let k = SceneKitchen { models: move models, catalogue: Catalogue.new(), base: VisualStream.new(), details: [], shares: [], sources: [], known: pe_codec.SortedMap.new<u32>(), faults: move faults }
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        if e.visual is .Some(v) { k.part(v, "entities.${e.id}.Visual")? }
+    }
+    let SceneKitchen { catalogue, base, details, shares, sources: names, faults: found, .. } = move k
+    scene_budget(p, base, details.view_of(), native)?
+    let runs: [(u32, [u32; 2]); 0] = []
+    let own = foundation_attach_traced_runs(shares.view_of(), runs)
+    base.validate_for(native)?
+    base.pack()
+    let g = Geometry.new()
+    g.visuals = move base
+    let (page, first, parts) = g.encode_foundation(own.view_of(), names.view_of())
+    let _ = files.insert("scenery/${page.name}.mesh", move first)
+    for i in 0u64..parts.len() { let _ = files.insert("scenery/${page.parts[i].name}.mesh", std.mem.take(mut parts[i])) }
+    catalogue.scene.version = 1u32
+    catalogue.scene.pages.push(move page)
+    for i in 0u64..details.len() {
+        let d = Geometry.new()
+        d.visuals = std.mem.replace(mut details[i], VisualStream.new())
+        d.visuals.pack()
+        let (made, bytes) = d.encode(SCENE_FIRST_DETAIL + i.to_u32(), "", SCENE_FIRST_DETAIL + i.to_u32())
+        let fine = ScenePage.by_contents(move made)
+        let _ = files.insert("scenery/${fine.name}.mesh", move bytes)
+        catalogue.scene.pages.push(move fine)
+    }
+    catalogue.scene.materials = move layers
+    catalogue.scene.lights = scene_lights(p)?
+    for i in 0u64..SCENE_LABELS.len() { catalogue.labels.push((SCENE_FIRST_LABEL + i.to_u32(), SCENE_LABELS[i].clone())) }
+    for i in 0u64..p.scene.entities.len() { catalogue.labels.push((SCENE_FIRST_ENTITY + i.to_u32(), p.scene.entities[i].id.clone())) }
+    scene_sky(p, sources, mut catalogue, mut files, mut found)
+    let _ = files.insert("scenery.json", catalogue.write())
+    CookedScene { files: move files, faults: move found, lacks: scene_lacks(p) }
+}
+
+/// What is wrong with an asset.
+fn asset_issue(name: str, message: str) -> world.Issue { world.Issue { path: "assets/${name}", message: message.clone() } }
+
+/// What the scene has that no file holds yet.
+priv fn scene_lacks(p: world.Project) -> Vec<world.Issue> {
+    let out: Vec<world.Issue> = []
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        if e.has_prop { out.push(world.Issue { path: "entities.${e.id}.Prop", message: "is not drawn yet" }) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Models
+// ---------------------------------------------------------------------------
+
+/// The models that the looks of the scene name. All threads read them, since the boxes of a large
+/// one take a while.
+priv fn scene_models(p: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8>, str>>, native: bool) -> pe_codec.SortedMap<Result<SceneModel, str>> {
+    let wanted = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..p.scene.entities.len() { if p.scene.entities[i].visual is .Some(v) { scene_assets_of(v, mut wanted) } }
+    let names = wanted.keys_cloned()
+    let made: Vec<Result<SceneModel, str>> = []
+    for _ in names { made.push(.Err("")) }
+    let n = made.len()
+    if n > 0u64 {
+        std.sync.SimPool.par_chunks_mut<Result<SceneModel, str>>(mut made.items.slice_mut(0u64, n), 1u64, |i: u64, mut slot: [Result<SceneModel, str>]| {
+            slot[0u64] = scene_model(p, sources, names[i], native)
+        })
+    }
+    pe_codec.SortedMap.from_sorted(move names, move made)
+}
+
+priv fn scene_model(p: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8>, str>>, name: str, native: bool) -> Result<SceneModel, str> {
+    let .Some(a) = p.assets.get_view(name) else { return .Err("there is no such asset") }
+    if a.format != "model" { return .Err("a model in the format '${a.format}' has to be imported first, which this version cannot do yet") }
+    match sources.get_view(name) {
+        .Some(.Ok(bytes)) => SceneModel.of(bytes.view_of(), native) catch { why => .Err("'${a.source}' is no model that this version reads: ${why}") }
+        .Some(.Err(why)) => .Err(why.clone())
+        .None => .Err("its bytes are missing")
+    }
+}
+
+/// Reads a model, names its mesh, puts its vertices on the grid of their groups and finds its boxes.
+priv fn SceneModel.of(bytes: [u8], native: bool) -> Result<SceneModel, str> fails { ArtError } {
+    let ModelFile { model, stream, detail, maps } = ModelFile.read(bytes)?
+    // The name counts before the vertices move, so that it means the same in every scene.
+    model.mesh_id = scene_mesh_id(model, stream, detail)
+    let most = pe_math.f32_max(pack_reach(stream.vertices.view_of()), pack_reach(detail.vertices.view_of()))
+    pack_snap_to(mut stream.vertices, most)
+    pack_snap_to(mut detail.vertices, most)
+    let single = Vec.with_capacity<bool>(model.pieces.len())
+    for i in 0u64..model.pieces.len() {
+        single.push(model.alone(stream, detail, i))
+        model.find_boxes(stream, detail, i)
+    }
+    .Ok(SceneModel { model: move model, stream: move stream, detail: move detail, maps: move maps, single: move single })
+}
+
+/// Whether one joint alone carries each triangle of a piece, at all levels.
+priv fn Model.alone(m: Model, base: VisualStream, fine: VisualStream, piece: u64) -> bool {
+    if m.pieces[piece].skin is .None || !held_alone(base, m.range(.Base, piece)) { return false }
+    if m.detail is .None { return true }
+    for step in 0u64..m.steps.len() + 1u64 { if !held_alone(fine, m.range(.Fine { step }, piece)) { return false } }
+    true
+}
+
+priv fn held_alone(s: VisualStream, range: [u32; 2]) -> bool {
+    for i in 0u64..range[1u64].to_u64() / 3u64 {
+        let first = range[0u64].to_u64() + i * 3u64
+        let joint = s.vertices[s.indices[first].to_u64()].joints[0u64]
+        for k in 0u64..3u64 {
+            let v = s.vertices[s.indices[first + k].to_u64()]
+            if v.weights[0u64] != 255u8 || v.joints[0u64] != joint { return false }
+        }
+    }
+    true
+}
+
+/// Finds the boxes that stand for a piece in bounced light. Skin moves and one sees through glass,
+/// so neither has any.
+priv fn Model.find_boxes(mut m: Model, base: VisualStream, fine: VisualStream, piece: u64) {
+    let range = m.range(if m.detail is .None { .Base } else { .Fine { step: 0u64 } }, piece)
+    let p = m.pieces[piece]
+    let (boxes, slopes, slanted) = (Vec.new<[[f32; 3]; 2]>(), Vec.new<Option<[f32; 2]>>(), false)
+    if range[1u64] >= 6u32 && p.skin is .None && !p.material.blend {
+        let s = if m.detail is .None { base } else { fine }
+        let from = range[0u64].to_u64()
+        let found = solid_boxes(
+            s.vertices.view_of(), s.indices.view_of()[from..from + range[1u64].to_u64()]
+            pe_math.Vec3.from_array(p.min), pe_math.Vec3.from_array(p.max), !(p.material.vertex_layers is .None), !(p.morph is .None)
+        )
+        for b in found {
+            boxes.push([b.lo.to_array(), b.hi.to_array()])
+            slopes.push(b.slope)
+            if b.slope is .Some(_) { slanted = true }
+        }
+    }
+    m.pieces[piece].boxes = move boxes
+    m.pieces[piece].slopes = if slanted { move slopes } else { [] }
+}
+
+/// Names the mesh of a model with all that moves it. What it wears doesn't count.
+priv fn scene_mesh_id(m: Model, base: VisualStream, fine: VisualStream) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("scene-mesh-1")
+    h.update_str(m.rig.to_json())
+    if m.correction is .Some(c) { h.update_str(world.numbers_text(c.to_cols_array())) }
+    for i in 0u64..m.pieces.len() {
+        let p = m.pieces[i]
+        h.update_str("${p.first} ${p.count} ${p.node ?? world.MAX_RIG_NODES} ${p.skin ?? world.MAX_RIG_NODES}")
+        if p.morph is .Some(s) { h.update_str(s.to_json()) }
+        if p.detail_morph is .Some(s) { h.update_str(s.to_json()) }
+    }
+    if m.detail is .Some(d) { h.update_str("${d.ranges.len()}") }
+    for i in 0u64..m.steps.len() { for r in m.steps[i].ranges { h.update_str("${r[0u64]} ${r[1u64]}") } }
+    // As a file holds them, with their lengths.
+    let bytes = Vec.with_capacity<u8>(base.byte_len() + fine.byte_len())
+    base.write(mut bytes)
+    fine.write(mut bytes)
+    h.update(bytes.view_of())
+    h.finish_hex()
+}
+
+// ---------------------------------------------------------------------------
+// Shapes
+// ---------------------------------------------------------------------------
+
+/// Names the mesh of a part apart from its place and what it wears. Parts with the same name share
+/// one model.
+pub fn scene_mesh_key(v: world.VisualSpec) -> str {
+    if v.asset is .Some(name) { return "asset/${name}" }
+    let own = if v.kind == "mesh" {
+        "mesh/${pe_codec.digest(v.mesh.bytes())}"
+    } else if v.kind == "box" && v.bevel > 0.0f32 {
+        "bevel/${v.size[0u64]}/${v.size[1u64]}/${v.size[2u64]}/${v.bevel}/${v.segments}"
+    } else if v.kind == "box" || v.kind == "plane" {
+        v.kind.clone()
+    } else if v.kind == "capsule" {
+        "capsule/${v.segments}/${0.5f32 * pe_math.Vec3.from_array(v.size).min_element() / v.size[1u64]}"
+    } else if v.kind == "tube" || v.kind == "torus" {
+        "${v.kind}/${v.segments}/${v.tube}"
+    } else {
+        "${v.kind}/${v.segments}"
+    }
+    if v.uv_meters is .Some(m) { "${own}/metres/${v.size[0u64]}/${v.size[1u64]}/${v.size[2u64]}/${m[0u64]}/${m[1u64]}" } else { own }
+}
+
+/// The mesh of a shape as a model with one piece.
+priv fn scene_shape(v: world.VisualSpec) -> SceneModel fails { ArtError } {
+    let spec = VisualSpec.new(v.kind, v.size)
+    spec.segments = v.segments
+    spec.tube = v.tube
+    spec.bevel = v.bevel
+    spec.uv_meters = v.uv_meters
+    if v.kind == "mesh" {
+        spec.positions = v.mesh.positions.clone()
+        spec.indices = v.mesh.indices.clone()
+        spec.normals = v.mesh.normals.clone()
+        spec.uv = v.mesh.uv.clone()
+    }
+    let PrimitiveMesh { source, vertices, indices } = build_primitive(spec)?
+    if indices.is_empty() || indices.len() % 3u64 != 0u64 { fail .InvalidData("a mesh without whole triangles") }
+    scene_one_piece(source, move vertices, move indices, v.kind == "mesh" || v.kind == "torus" || v.kind == "tube")
+}
+
+priv fn scene_one_piece(source: str, move vertices: Vec<ModelVertex>, move indices: Vec<u32>, boxes: bool) -> SceneModel {
+    let first = vertices[indices[0u64].to_u64()].pos
+    let (lo, hi) = (first, first)
+    for i in indices {
+        let at = vertices[i.to_u64()].pos
+        for k in 0u64..3u64 { lo[k] = pe_math.f32_min(lo[k], at[k]); hi[k] = pe_math.f32_max(hi[k], at[k]) }
+    }
+    let model = Model.none()
+    model.source = source.clone()
+    model.pieces.push(Piece { first: 0u32, count: indices.len().to_u32(), min: lo, max: hi })
+    let stream = VisualStream.new()
+    stream.vertices = move vertices
+    stream.indices = move indices
+    let none = VisualStream.new()
+    model.mesh_id = scene_mesh_id(model, stream, none)
+    pack_snap(mut stream.vertices)
+    if boxes { model.find_boxes(stream, none, 0u64) }
+    SceneModel { model: move model, stream: move stream, detail: move none, maps: [], single: [false] }
+}
+
+/// What stands in for a mesh that could not be made: a triangle without a size, which nobody sees.
+priv fn scene_nothing(source: str) -> SceneModel {
+    let v = ModelVertex.new(pe_math.Vec3.zero(), pe_math.Vec3.unit_y(), pe_math.Vec2.zero())
+    scene_one_piece(source, [v, v, v], [0u32, 1u32, 2u32], false)
+}
+
+// ---------------------------------------------------------------------------
+// Parts
+// ---------------------------------------------------------------------------
+
+fn SceneKitchen.wrong(mut k: SceneKitchen, path: str, message: str) { k.faults.push(world.Issue { path: path.clone(), message: message.clone() }) }
+
+/// Finds or cooks the mesh of a part, and of those that belong to it. A hidden one counts too,
+/// since the game can show it.
+fn SceneKitchen.part(mut k: SceneKitchen, v: world.VisualSpec, path: str) fails { ArtError } {
+    if v.kind != "group" {
+        let key = scene_mesh_key(v)
+        let slot = match k.known.get_cloned(key) {
+            .Some(n) => n
+            .None => {
+                let made = match v.asset {
+                    .Some(name) => match k.models.remove(name) {
+                        .Some(.Ok(m)) => move m
+                        .Some(.Err(why)) => { k.wrong("assets/${name}", why); scene_nothing(name) }
+                        .None => { k.wrong("${path}.asset", "there is no such asset"); scene_nothing(name) }
+                    }
+                    .None => scene_shape(v) catch { why => { k.wrong("${path}.kind", "no shape could be built from it: ${why}"); scene_nothing(v.kind) } }
+                }
+                made.model.source = (v.asset ?? v.kind).clone()
+                k.add(move key, move made, !(v.asset is .None))
+            }
+        }
+        if v.clip is .Some(clip) { if !k.has_clip(slot, clip) { k.wrong("${path}.clip", "its model has no clip '${clip}'") } }
+        k.catalogue.slots.push(slot)
+    }
+    for i in 0u64..v.parts.len() { k.part(v.parts[i], "${path}.parts.${i}")? }
+}
+
+fn SceneKitchen.has_clip(k: SceneKitchen, slot: u32, clip: str) -> bool {
+    let m = k.catalogue.models[slot.to_u64()]
+    for i in 0u64..m.rig.clips.len() { if m.rig.clips[i].name == clip { return true } }
+    // Nothing is known of a model that could not be read.
+    m.rig.is_empty() && m.pieces[0u64].min == m.pieces[0u64].max
+}
+
+/// Appends a model to the geometry that is always there, and its finer mesh as a page of its own.
+fn SceneKitchen.add(mut k: SceneKitchen, move key: str, move made: SceneModel, from_file: bool) -> u32 {
+    let SceneModel { model, stream, detail, single, .. } = move made
+    let slot = k.catalogue.models.len().to_u32()
+    if from_file { k.catalogue.conventional.push((slot, "not clustered")) }
+    let (first_key, first_packed) = (k.base.keys.len(), k.base.packed.len().to_u32())
+    let (first_index, first_delta) = (k.base.indices.len().to_u32(), k.base.deltas.len().to_u32())
+    let (vertex_base, vertex_count) = foundation_cook_append(mut k.base, stream, slot, true, false, mut k.shares)
+    model.vertex_base = vertex_base
+    model.vertex_count = vertex_count
+    model.detail_vertex_count = detail.vertices.len().to_u32()
+    if std.mem.take(mut model.detail) is .Some(d) {
+        d.page = SCENE_FIRST_DETAIL + k.details.len().to_u32()
+        model.detail = .Some(move d)
+        k.details.push(move detail)
+    }
+    for i in 0u64..model.pieces.len() {
+        model.pieces[i].first += first_index
+        if std.mem.take(mut model.pieces[i].morph) is .Some(s) {
+            s.vertex += vertex_base
+            s.first += first_delta
+            model.pieces[i].morph = .Some(move s)
+        }
+        if single[i] { k.catalogue.single.push(slot.to_u64() << 32u64 | i) }
+    }
+    for i in 0u64..model.rig.clips.len() {
+        for j in 0u64..model.rig.clips[i].channels.len() { model.rig.clips[i].channels[j].first += first_key }
+    }
+    for i in 0u64..model.rig.packed.len() { if model.rig.packed[i][1u64] > 0u32 { model.rig.packed[i][0u64] += first_packed } }
+    k.sources.push(model.source.clone())
+    k.catalogue.models.push(move model)
+    let _ = k.known.insert(move key, slot)
+    slot
+}
+
+/// Whether the project may hold so much geometry.
+priv fn scene_budget(p: world.Project, base: VisualStream, details: [VisualStream], native: bool) fails { ArtError } {
+    let most = p.budgets().geometry
+    let (vertices, indices, deltas) = (base.vertices.len(), base.indices.len(), base.deltas.len())
+    for i in 0u64..details.len() {
+        vertices += details[i].vertices.len()
+        indices += details[i].indices.len()
+        deltas += details[i].deltas.len()
+    }
+    if vertices > most.vertices || indices > most.indices {
+        fail .LimitExceeded("the models have ${vertices} vertices and ${indices} indices, but game.budgets.geometry allows ${most.vertices} and ${most.indices}")
+    }
+    if deltas > visual_max_morph_deltas(native) || base.keys.len() > visual_max_keys(native) || base.packed.len() > visual_max_packed(native) {
+        fail .LimitExceeded("the models have more blend shapes or animation than fits")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lamps and sky
+// ---------------------------------------------------------------------------
+
+/// The lamps. Those that a torch glows with come first, since a mesh names its lamp in eight bits.
+priv fn scene_lights(p: world.Project) -> Vec<RadianceLight> fails { ArtError } {
+    let (out, rest) = (Vec.new<RadianceLight>(), Vec.new<RadianceLight>())
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        let .Some(light) = e.light else { continue }
+        let lamp = RadianceLight.of_light(light, world.entity_world_matrix(p, e))
+        if light.emissive is .Some(_) { out.push(lamp) } else { rest.push(lamp) }
+    }
+    if out.len() > SCENE_MOST_TORCHES { fail .LimitExceeded("a level holds at most ${SCENE_MOST_TORCHES} lights that a torch glows with") }
+    out.append_move(move rest)
+    out
+}
+
+/// The sky of a project that has one as a picture.
+priv fn scene_sky(p: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8>, str>>, mut c: Catalogue, mut files: pe_codec.SortedMap<Vec<u8>>, mut faults: Vec<world.Issue>) {
+    let .Some(sky) = p.game.environment.sky else { return }
+    let .Some(name) = sky.asset else { return }
+    let .Some(a) = p.assets.get_view(name) else { faults.push(asset_issue(name, "there is no such asset")); return }
+    let bytes = match sources.get_view(name) {
+        .Some(.Ok(b)) => b.view_of()
+        .Some(.Err(why)) => { faults.push(asset_issue(name, why.clone())); return }
+        .None => { faults.push(asset_issue(name, "its bytes are missing")); return }
+    }
+    let SkyPackage { base, finer } = package_sky(bytes, sky.filter is .Some(.Box)) catch {
+        why => { faults.push(asset_issue(name, "'${a.source}' is no sky that this version reads: ${why}")); return }
+    }
+    let _ = files.insert("world.sky", move base)
+    if finer.is_empty() { return }
+    c.scene.background_width = scene_sky_width(a.settings)
+    let _ = files.insert("background.sky", move finer)
+}
+
+/// How wide the finer picture of a sky is, which its import wrote down.
+priv fn scene_sky_width(settings: str) -> u32 {
+    let without = 2048u32
+    let .Ok(v) = (try std.json.decode<std.json.Value>(settings)) else { return without }
+    let .Some(n) = v.get_view("backgroundWidth") else { return without }
+    match n.as_u64() { .Some(w) => if w <= 8192u64 { w.to_u32() } else { without }, .None => without }
+}
