@@ -1,7 +1,5 @@
-/// Pure-Blood terrain surface and rigid-body hydrodynamic adapters for `pe-ocean`.
-/// Mirrors `world::Terrain`, `world::Water`, `world::Physics`, `world::Body`, and `world::Shape`
-/// so every algorithm in `shelf`, `hydrology`, `geometry`, `hydro`, `piece`, `compound`, and `sim`
-/// executes identically with zero cross-package dependency cycles.
+/// The ground and the bodies as the calculations of the ocean see them: in a game those of its world
+/// (`world_plugin.blood`), in the tests and in the players without a world simple ones of their own.
 namespace pe_ocean
 
 pub const SIM_HZ: f32 = 60.0f32
@@ -14,6 +12,8 @@ pub enum TerrainForm {
     Flat
     Slope
     Channel
+    /// The ground of a game's world
+    Land
 }
 
 @derive(Copy, Eq, Show)
@@ -24,7 +24,6 @@ pub enum LegacyWater {
 }
 
 /// Deterministic bathymetry / terrain heightfield query contract matching `world::Terrain`.
-@derive(Copy, Eq, Show)
 pub struct TerrainSurface {
     pub form: TerrainForm
     pub water: LegacyWater
@@ -35,6 +34,8 @@ pub struct TerrainSurface {
     pub has_holes_flag: bool
     pub channel_half_width: f32
     pub channel_depth: f32
+    /// Only with the form `Land`
+    pub land: Option<world.Terrain>
 }
 
 pub fn TerrainSurface.void_dry() -> TerrainSurface {
@@ -48,6 +49,33 @@ pub fn TerrainSurface.void_dry() -> TerrainSurface {
         has_holes_flag: false
         channel_half_width: 6.0f32
         channel_depth: 3.0f32
+        land: .None
+    }
+}
+
+/// A copy of the ground of a game's world
+pub fn TerrainSurface.of_land(t: world.Terrain) -> TerrainSurface {
+    let out = TerrainSurface.void_dry()
+    out.form = .Land
+    out.water = match t.water { .Dry => .Dry, .Sea => .Sea, .River => .River }
+    out.elevation = t.elevation
+    out.has_holes_flag = t.has_holes()
+    out.land = .Some(t.clone_terrain())
+    out
+}
+
+pub fn TerrainSurface.duplicate(t: TerrainSurface) -> TerrainSurface {
+    TerrainSurface {
+        form: t.form
+        water: t.water
+        elevation: t.elevation
+        slope_x: t.slope_x
+        slope_z: t.slope_z
+        water_y: t.water_y
+        has_holes_flag: t.has_holes_flag
+        channel_half_width: t.channel_half_width
+        channel_depth: t.channel_depth
+        land: match t.land { .Some(land) => .Some(land.clone_terrain()), .None => .None }
     }
 }
 
@@ -62,6 +90,7 @@ pub fn TerrainSurface.flat(elevation: f32, water: LegacyWater) -> TerrainSurface
         has_holes_flag: false
         channel_half_width: 6.0f32
         channel_depth: 3.0f32
+        land: .None
     }
 }
 
@@ -76,6 +105,7 @@ pub fn TerrainSurface.sloped_beach(elevation: f32, slope_x: f32, slope_z: f32) -
         has_holes_flag: false
         channel_half_width: 6.0f32
         channel_depth: 3.0f32
+        land: .None
     }
 }
 
@@ -106,7 +136,15 @@ pub fn TerrainSurface.ground(t: TerrainSurface, x: f32, z: f32) -> Option<f32> {
                 .Some(t.elevation)
             }
         }
+        .Land => match t.land { .Some(land) => land.ground(x, z), .None => .None }
     }
+}
+
+/// The same as a number, also where there is no ground
+@deterministic
+pub fn TerrainSurface.height(t: TerrainSurface, x: f32, z: f32) -> f32 {
+    if t.land is .Some(land) { return land.height(x, z) }
+    match t.ground(x, z) { .Some(y) => y, .None => t.elevation }
 }
 
 /// Legacy `Terrain.water` level matching `world::Terrain::water_level`.
@@ -125,6 +163,7 @@ pub fn TerrainSurface.digest(t: TerrainSurface) -> str {
         .Flat => 1u32
         .Slope => 2u32
         .Channel => 3u32
+        .Land => 4u32
     }
     let wtag: u32 = match t.water {
         .Dry => 0u32
@@ -141,8 +180,38 @@ pub fn TerrainSurface.digest(t: TerrainSurface) -> str {
     b.push_u32_le(if t.has_holes_flag { 1u32 } else { 0u32 })
     b.push_u32_le(std.f32.to_bits(canon_zero(t.channel_half_width)))
     b.push_u32_le(std.f32.to_bits(canon_zero(t.channel_depth)))
+    if t.land is .Some(land) { push_land(mut b, land) }
     let raw = std.bytes.Bytes.into_vec(move b)
     pe_codec.digest(raw.view_of())
+}
+
+priv fn push_land_f32(mut b: std.bytes.Bytes, v: f32) { b.push_u32_le(std.f32.to_bits(canon_zero(v))) }
+
+/// Everything that decides how high the ground is. What it looks like is not in it.
+priv fn push_land(mut b: std.bytes.Bytes, t: world.Terrain) {
+    b.push_u32_le(match t.form { .Flat => 0u32, .Hills => 1u32, .Island => 2u32, .Valley => 3u32, .Void => 4u32 })
+    b.push_u32_le(t.seed)
+    for v in [t.relief, t.wavelength, t.center[0u64], t.center[1u64], t.radius[0u64], t.radius[1u64], t.shore] {
+        push_land_f32(mut b, v)
+    }
+    b.push_u32_le(t.brushes.len().to_u32())
+    for i in 0u64..t.brushes.len() {
+        let br = t.brushes[i]
+        for v in [br.center[0u64], br.center[1u64], br.radius, br.core, br.add] { push_land_f32(mut b, v) }
+        match br.level {
+            .Some(level) => {
+                b.push_byte(1u8)
+                push_land_f32(mut b, level)
+            }
+            .None => b.push_byte(0u8)
+        }
+    }
+    if t.field is .Some(f) {
+        b.push_u32_le(f.columns.to_u32())
+        b.push_u32_le(f.rows.to_u32())
+        for v in [f.spacing, f.origin[0u64], f.origin[1u64]] { push_land_f32(mut b, v) }
+        for i in 0u64..f.cm.len() { b.push_u32_le((f.cm[i].to_i32() + 32768i32).to_u32()) }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -169,6 +238,8 @@ pub enum HydroShape {
     Capsule { radius: f32, half_height: f32 }
     Convex { part: ConvexPart }
     Compound { parts: Vec<ConvexPart> }
+    /// Triangles without an inside
+    Mesh { part: ConvexPart }
 }
 
 pub fn HydroShape.half_extents(s: HydroShape) -> [f32; 3] {
@@ -176,7 +247,7 @@ pub fn HydroShape.half_extents(s: HydroShape) -> [f32; 3] {
         .Box { half_extents } => half_extents
         .Sphere { radius } => [radius, radius, radius]
         .Capsule { radius, half_height } => [radius, half_height + radius, radius]
-        .Convex { part } => convex_part_half_extents(part)
+        .Convex { part } | .Mesh { part } => convex_part_half_extents(part)
         .Compound { parts } => {
             if parts.is_empty() { return [0.5f32, 0.5f32, 0.5f32] }
             let lo: [f32; 3] = [1.0e9f32, 1.0e9f32, 1.0e9f32]
@@ -232,6 +303,10 @@ pub struct HydroBody {
     pub rotation: [f32; 4] // xyzw quaternion
     pub linear_velocity: [f32; 3]
     pub angular_velocity: [f32; 3]
+    pub gravity_scale: f32
+    pub center_of_mass: [f32; 3]
+    /// The axes of `inertia_diag` in the body
+    pub inertia_orientation: [f32; 4]
     pub buoyancy: f32
     pub linear_damping: f32
     pub angular_damping: f32
@@ -283,6 +358,9 @@ pub fn HydroBody.new_dynamic(
         rotation
         linear_velocity: velocity
         angular_velocity: [0.0f32, 0.0f32, 0.0f32]
+        gravity_scale: 1.0f32
+        center_of_mass: [0.0f32, 0.0f32, 0.0f32]
+        inertia_orientation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
         buoyancy: 0.0f32
         linear_damping: 0.0f32
         angular_damping: 0.0f32
@@ -312,6 +390,9 @@ pub fn HydroBody.new_kinematic(
         rotation
         linear_velocity: velocity
         angular_velocity: [0.0f32, 0.0f32, 0.0f32]
+        gravity_scale: 1.0f32
+        center_of_mass: [0.0f32, 0.0f32, 0.0f32]
+        inertia_orientation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
         buoyancy: 0.0f32
         linear_damping: 0.0f32
         angular_damping: 0.0f32
@@ -411,6 +492,8 @@ pub fn HydroWorld.insert(mut w: HydroWorld, move body: HydroBody) {
     let key = body.id.clone()
     let _ = w.bodies.insert(move key, move body)
 }
+
+pub fn HydroWorld.has(w: HydroWorld, id: str) -> bool { w.bodies.contains(id) }
 
 pub fn HydroWorld.get_cloned(w: HydroWorld, id: str) -> Option<HydroBody> {
     w.bodies.get_cloned(id)

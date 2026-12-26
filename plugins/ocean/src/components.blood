@@ -1,0 +1,152 @@
+/// What a project writes at an entity for the ocean: `ocean.Hull`, `ocean.Piece`, `ocean.PieceParts`
+/// and `ocean.Rock`. A field that is not there has its usual value, one with another name is an error.
+namespace pe_ocean
+
+priv fn part_number(v: std.json.Value, of: str, name: str) -> f32 fails { OceanError } {
+    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid ${of}: ${name} needs a number") }
+    x
+}
+
+priv fn part_whole(v: std.json.Value, of: str, name: str) -> u32 fails { OceanError } {
+    let .Some(n) = v.as_u64() else { fail ocean_err("invalid ${of}: ${name} needs a whole number from 0") }
+    if n > 4294967295u64 { fail ocean_err("invalid ${of}: ${name} is too large") }
+    n.to_u32()
+}
+
+priv fn part_xy(v: std.json.Value, of: str, name: str) -> [f32; 2] fails { OceanError } {
+    let .Some(x) = json_as_f32_2(v) else { fail ocean_err("invalid ${of}: ${name} needs 2 numbers") }
+    x
+}
+
+priv fn part_xyz(v: std.json.Value, of: str, name: str) -> [f32; 3] fails { OceanError } {
+    let .Some(x) = json_as_f32_3(v) else { fail ocean_err("invalid ${of}: ${name} needs 3 numbers") }
+    x
+}
+
+priv fn part_row(v: std.json.Value, of: str, name: str) -> [f32; 4] fails { OceanError } {
+    let .Some(x) = json_as_f32_4(v) else { fail ocean_err("invalid ${of}: ${name} needs 4 numbers") }
+    x
+}
+
+priv fn part_rows(v: std.json.Value, of: str, name: str) -> Vec<[f32; 4]> fails { OceanError } {
+    let out = Vec.new<[f32; 4]>()
+    match v {
+        .List { items } => { for i in 0u64..items.len() { out.push(part_row(items[i], of, "${name}[${i}]")?) } }
+        _ => fail ocean_err("invalid ${of}: ${name} needs a list")
+    }
+    out
+}
+
+priv fn part_value(text: str, of: str) -> std.json.Value fails { OceanError } {
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail ocean_err("invalid ${of}: it is no JSON")
+    }
+}
+
+pub fn HullComponent.from_json(text: str) -> HullComponent fails { OceanError } {
+    let of = "ocean.Hull"
+    let c = HullComponent.default()
+    match part_value(text, of)? {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if k == "bowMinusZ" {
+                    match v { .Bool { value } => { c.bow_minus_z = value }, _ => fail ocean_err("invalid ${of}: ${k} needs true or false") }
+                } else if k == "columns" {
+                    let rows = part_rows(v, of, k)?
+                    if rows.len() != 12u64 { fail ocean_err("invalid ${of}: ${k} needs 12 rows") }
+                    for j in 0u64..12u64 { c.columns[j] = rows[j] }
+                } else if k == "heights" {
+                    match v {
+                        .List { items } => {
+                            if items.len() != 12u64 { fail ocean_err("invalid ${of}: ${k} needs 12 numbers") }
+                            for j in 0u64..12u64 { c.heights[j] = part_number(items[j], of, k)? }
+                        }
+                        _ => fail ocean_err("invalid ${of}: ${k} needs 12 numbers")
+                    }
+                } else if k == "density" { c.density = part_number(v, of, k)? }
+                else if k == "drag" { c.drag = part_xyz(v, of, k)? }
+                else if k == "lift" { c.lift = part_xy(v, of, k)? }
+                else if k == "damping" { c.damping = part_number(v, of, k)? }
+                else if k == "friction" { c.friction = part_number(v, of, k)? }
+                else if k == "spin" { c.spin = part_number(v, of, k)? }
+                else if k == "ballast" { c.ballast = part_number(v, of, k)? }
+                else if k == "wake" { c.wake = part_number(v, of, k)? }
+                else { fail ocean_err("invalid ${of}: unknown field ${k}") }
+            }
+        }
+        _ => fail ocean_err("invalid ${of}: needs an object")
+    }
+    c.validate()?
+    c
+}
+
+pub fn PieceComponent.from_json(text: str) -> PieceComponent fails { OceanError } {
+    let of = "ocean.Piece"
+    let c = PieceComponent.default()
+    match part_value(text, of)? {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if k == "model" { c.model = part_whole(v, of, k)? }
+                else if k == "column" { c.column = part_row(v, of, k)? }
+                else if k == "halfExtents" { c.half_extents = part_xyz(v, of, k)? }
+                else if k == "density" { c.density = part_number(v, of, k)? }
+                else if k == "drag" { c.drag = part_xyz(v, of, k)? }
+                else if k == "damping" { c.damping = part_number(v, of, k)? }
+                else if k == "spin" { c.spin = part_number(v, of, k)? }
+                else if k == "friction" { c.friction = part_number(v, of, k)? }
+                else { fail ocean_err("invalid ${of}: unknown field ${k}") }
+            }
+        }
+        _ => fail ocean_err("invalid ${of}: needs an object")
+    }
+    c.validate()?
+    c
+}
+
+pub fn PiecePartsComponent.from_json(text: str) -> PiecePartsComponent fails { OceanError } {
+    let of = "ocean.PieceParts"
+    let c = PiecePartsComponent.default()
+    match part_value(text, of)? {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if k == "count" { c.count = part_whole(v, of, k)? }
+                else if k == "orientations" { c.orientations = part_rows(v, of, k)? }
+                else if k == "columns" { c.columns = part_rows(v, of, k)? }
+                else if k == "halfExtents" {
+                    match v {
+                        .List { items } => { for j in 0u64..items.len() { c.half_extents.push(part_xyz(items[j], of, "${k}[${j}]")?) } }
+                        _ => fail ocean_err("invalid ${of}: ${k} needs a list")
+                    }
+                } else { fail ocean_err("invalid ${of}: unknown field ${k}") }
+            }
+        }
+        _ => fail ocean_err("invalid ${of}: needs an object")
+    }
+    c.validate()?
+    c
+}
+
+pub fn RockComponent.from_json(text: str) -> RockComponent fails { OceanError } {
+    let of = "ocean.Rock"
+    let c = RockComponent.default()
+    match part_value(text, of)? {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if k == "radius" { c.radius = part_number(v, of, k)? }
+                else if k == "top" { c.top = part_number(v, of, k)? }
+                else { fail ocean_err("invalid ${of}: unknown field ${k}") }
+            }
+        }
+        _ => fail ocean_err("invalid ${of}: needs an object")
+    }
+    c.validate()?
+    c
+}

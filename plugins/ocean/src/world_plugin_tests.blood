@@ -1,0 +1,599 @@
+/// Games with water, played in a world. The digests, the bytes and the answers are those of the same games
+/// on `main`.
+namespace pe_ocean
+
+/// The set that a build with only the ocean would write
+struct OneSea { sea: Option<SimState> }
+
+fn OneSea.new() -> OneSea { OneSea { sea: .None } }
+
+impl world.PluginServices for OneSea {
+    fn has_water(s: OneSea) -> bool { s.sea is .Some(_) }
+
+    fn water(s: OneSea, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        match s.sea { .Some(state) => world.PluginServices.water(state, point, seconds), .None => .None }
+    }
+}
+
+impl pe_plugin.WaterField for OneSea {
+    fn sample(s: OneSea, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.water(s, point, seconds)
+    }
+
+    fn decks(s: OneSea) -> Vec<str> { match s.sea { .Some(state) => world.PluginServices.water_decks(state), .None => Vec.new<str>() } }
+
+    fn sample_for_body(
+        s: OneSea, point: pe_math.Vec3, seconds: f32, body: str, places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        match s.sea { .Some(state) => world.PluginServices.water_for_body(state, point, seconds, body, places), .None => .None }
+    }
+
+    fn is_clipped_for_body(s: OneSea, point: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>]) -> bool {
+        match s.sea { .Some(state) => world.PluginServices.water_is_clipped(state, point, body, places), .None => false }
+    }
+
+    fn waterfall_for_body(
+        s: OneSea, point: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        match s.sea { .Some(state) => world.PluginServices.waterfall(state, point, body, places), .None => .None }
+    }
+}
+
+impl world.PluginSet for OneSea {
+    fn start(_like: OneSea, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<OneSea, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        roll.enter<SimState, OneSea, Sim<OneSea>>(Sim {}, project, mut issues)
+        let s = OneSea.new()
+        if !roll.order(project, mut issues).is_empty() {
+            s.sea = world.start_plugin<SimState, OneSea, Sim<OneSea>>(Sim {}, project, seed, terrain, mut issues)
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: OneSea) -> OneSea { OneSea { sea: s.sea.clone() } }
+
+    fn run(
+        mut s: OneSea, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        if std.mem.replace(mut s.sea, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneSea> = Sim {}
+            let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+            s.sea = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: OneSea, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        if std.mem.replace(mut s.sea, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneSea> = Sim {}
+            let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+            s.sea = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn step_physics(s: OneSea, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        if world.PluginServices.has_water(s) { return physics.step_at_with_water(terrain, water_y, tick, s) }
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: OneSea) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.sea is .Some(state) { out.put_state("ocean", state) }
+        out
+    }
+
+    fn query(
+        s: OneSea, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        let plugin: Sim<OneSea> = Sim {}
+        if s.sea is .Some(state) { return world.ask_plugin(plugin, state, method, args_json, at, terrain, s, physics, poses) }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: OneSea, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: OneSea, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if std.mem.replace(mut s.sea, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneSea> = Sim {}
+            let answer = world.tell_plugin(plugin, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.sea = .Some(move own)
+            return answer
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+// --- The games
+priv const SEA_GAME: str = r#"{"schema":1,"id":"wet","name":"Wet","scene":"main","seed":11,"tickLimit":6000,"rules":"game","environment":{"waterY":0},"terrain":{"form":"flat","elevation":-12},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"ocean":{"spectral":{"level":0,"wind":[6,2],"fetch":20000,"seed":7}}}}"#
+priv const SEA_SCENE: str = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}},
+{"id":"hull","name":"hull","components":{"Transform":{"translation":[1,0.4,0]},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[2.0,0.5,0.9]},"mass":2400,"velocity":[4,0,0.5]},"PluginData":{"ocean.Hull":{}}}},
+{"id":"ball","name":"ball","components":{"Transform":{"translation":[-6,0.6,3]},"Body":{"kind":"dynamic","shape":{"type":"sphere","radius":0.5},"mass":200},"PluginData":{"ocean.Piece":{"model":1,"column":[0,0,0,0.5],"halfExtents":[0.4,0.4,0.4]}}}},
+{"id":"piece","name":"piece","components":{"Transform":{"translation":[-6,0.6,-3]},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[0.6,0.3,0.5]},"mass":250},"PluginData":{"ocean.Piece":{}}}},
+{"id":"rock","name":"rock","components":{"Transform":{"translation":[8,-0.4,5]},"PluginData":{"ocean.Rock":{"radius":1.4,"top":0.7}}}}]}"#
+
+priv const WEATHER_GAME: str = r#"{"schema":1,"id":"wet","name":"Wet","scene":"main","seed":11,"tickLimit":6000,"rules":"game","environment":{"waterY":0,"wind":1.6,"rain":0.4},"terrain":{"form":"flat","elevation":-2.5},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"ocean":{"spectral":{"level":0,"wind":[6,2],"fetch":20000,"seed":7,"weather":0.7,"current":[0.4,-0.2],"swellA":[1,0.2,0.4,40]},"ripples":[{"tick":3,"point":[2,1],"amplitude":0.3,"radius":1.5}]}}}"#
+priv const WEATHER_SCENE: str = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}},
+{"id":"hull","name":"hull","components":{"Transform":{"translation":[1,0.4,0]},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[2.0,0.5,0.9]},"mass":2400,"velocity":[4,0,0.5]},"PluginData":{"ocean.Hull":{"bowMinusZ":true,"drag":[0.3,1.1,0.8],"ballast":0.3,"wake":1.5}}}},
+{"id":"rock","name":"rock","components":{"Transform":{"translation":[8,-0.4,5]},"PluginData":{"ocean.Rock":{"radius":1.4,"top":0.7}}}}]}"#
+
+priv const TALK_GAME: str = r#"{"schema":1,"id":"wet","name":"Wet","scene":"main","seed":11,"tickLimit":6000,"rules":"game","environment":{"waterY":0,"wind":1.6,"rain":0.4},"terrain":{"form":"flat","elevation":-12},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"ocean":{"spectral":{"level":0,"wind":[6,2],"fetch":20000,"seed":7}}}}"#
+priv const TALK_SCENE: str = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}},
+{"id":"rock","name":"rock","components":{"Transform":{"translation":[8,-0.4,5]},"PluginData":{"ocean.Rock":{"radius":1.4,"top":0.7}}}}]}"#
+
+priv const LAKE_GAME: str = r#"{"schema":1,"id":"wet","name":"Wet","scene":"main","seed":11,"tickLimit":6000,"rules":"game","environment":{"waterY":0},"terrain":{"form":"flat","elevation":-12},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"ocean":{"bodies":[{"id":"pond","kind":"lake","height":0.5,"center":[0,0],"radius":[12,9],"yaw":0.3,"waves":[{"amplitude":0.1,"direction":[1,0.5],"wavelength":6}]},{"id":"run","kind":"river","points":[[14,0.4,0],[24,0.2,3],[34,-0.6,2]],"width":3,"speed":1.5},{"id":"drop","kind":"waterfall","edge":[[34,1],[34,3]],"top":-0.6,"bottom":-4,"thickness":0.4}],"dry":[{"center":[0,0.4,0],"size":[2,2,2],"yaw":0.2,"follow":"raft"},{"center":[5,0,0],"size":[1,2,1]}]}}}"#
+priv const LAKE_SCENE: str = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}},
+{"id":"raft","name":"raft","components":{"Transform":{"translation":[-4,0.5,0]},"Body":{"kind":"kinematic","shape":{"type":"box","halfExtents":[1.5,0.2,1.5]},"velocity":[1,0,0]}}}]}"#
+
+priv const ISLAND_GAME: str = r#"{"schema":1,"id":"wet","name":"Wet","scene":"main","seed":11,"tickLimit":6000,"rules":"game","environment":{"waterY":0},"terrain":{"form":"island","elevation":-6,"water":"sea","seed":5,"relief":3},"play":{"state":{},"controls":{"move":false}}}"#
+priv const ISLAND_SCENE: str = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}},
+{"id":"raft","name":"raft","components":{"Transform":{"translation":[0,1,0]},"Body":{"kind":"dynamic","shape":{"type":"sphere","radius":0.5}}}}]}"#
+
+priv const STREAM_GAME: str = r#"{"schema":1,"id":"wet","name":"Wet","scene":"main","seed":11,"tickLimit":6000,"rules":"game","environment":{"waterY":-0.58},"terrain":{"form":"valley","water":"river"},"play":{"state":{},"controls":{"move":false}}}"#
+priv const STREAM_SCENE: str = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}}]}"#
+
+priv const WRONG_WATER_GAME: str = r#"{"schema":1,"id":"wet","name":"Wet","scene":"main","seed":11,"tickLimit":6000,"rules":"game","environment":{"waterY":0},"terrain":{"form":"flat","elevation":-12},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"ocean":{"spectral":{"level":0,"wind":[6,2],"nope":1}}}}"#
+priv const WRONG_WATER_SCENE: str = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}},
+{"id":"hull","name":"hull","components":{"Transform":{"translation":[0,0,0]},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[2.0,0.5,0.9]}},"PluginData":{"ocean.Hull":{"density":-4}}}},
+{"id":"x","name":"x","components":{"Transform":{"translation":[0,0,0]},"PluginData":{"ocean.Rock":{"radius":900}}}}]}"#
+
+priv const NO_WATER_GAME: str = r#"{"schema":1,"id":"wet","name":"Wet","scene":"main","seed":11,"tickLimit":6000,"rules":"game","environment":{"waterY":0},"terrain":{"form":"flat","elevation":-12},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"ocean":{"dry":[{"center":[0,0,0],"size":[1,1,1],"follow":"nobody"}]}}}"#
+priv const NO_WATER_SCENE: str = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}},
+{"id":"hull","name":"hull","components":{"Transform":{"translation":[0,0,0]},"PluginData":{"ocean.Hull":{}}}},
+{"id":"two","name":"two","components":{"Transform":{"translation":[0,3,0]},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[2.0,0.5,0.9]}},"PluginData":{"ocean.Hull":{},"ocean.Piece":{}}}}]}"#
+
+priv fn water_project(game: str, scene: str) -> world.Project needs { std.test.Asserts } {
+    let texts = world.ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene.clone())
+    let _ = texts.scripts.insert("game", "")
+    let reading = world.read_project(texts)
+    std.test.assert_eq("issues of the project", reading.issues.len(), 0u64)
+    reading.project.clone_project()
+}
+
+/// Whether the BLAKE3 of the saved state begins with these 32 characters. If not, it says so.
+priv fn sea_is(run: world.Run<world.StillModule, OneSea>, name: str, mark: str) needs { std.test.Asserts } {
+    let .Some(state) = run.plugins.sea else { assert false; return }
+    let found = pe_codec.digest(pe_plugin.PluginState.snapshot(state).view_of())
+    if !found.starts_with(mark) { std.test.assert_eq(name, found, mark) }
+}
+
+/// What a script asks in tick `tick`, before anything of that tick has happened. The numbers are as a
+/// script writes them, `6` and not `6.0`.
+priv fn asked(run: world.Run<world.StillModule, OneSea>, tick: u32, method: str, args: str) -> str {
+    let play = run.state.play
+    let at = world.PluginTick.at(tick, 11u32, play.water_y)
+    match world.PluginSet.query(run.plugins, "ocean", method, args, at, play.terrain, play.physics, play.poses) {
+        .Ok(answer) => answer.replace(".0,", ",").replace(".0]", "]").replace(".0}", "}")
+        .Err(why) => why
+    }
+}
+
+// --- A ship, a barrel, a crate and a rock at sea
+
+priv const SEA_DIGESTS: [str; 9] = [
+    "93e0070cf4b815f582b5e5863a543af129efa1bf325e9863084ab9fb79a13d7c",
+    "5ba7c54c510b51820c277f2797218ffd197e76ec10f53c646b0adfe063d602d5",
+    "f1ffb1d135e47731c691900a49dd841ffa074ca99aa54d7f4bdd36ece1f6d406",
+    "555c5dc6075de86bbc67b2d78638cec6fe20a8c293d2a4017973c76e312869e1",
+    "a0d9a96cc72272f42ae5653edad3bb4dbd057dfb2daa733f72e4a530e96c2909",
+    "95a47e267e28b06689ef64823c2ec1cbd457d3fda89885cf3eac7fad1c524db8",
+    "87bd7a1e4e7b399ddefc3db4be7faca5e94ef02526e8b158c9e7a78b7f47f37e",
+    "1cbedacb7db45290d8e489a87f03fc4057ee5c92098f84ccc343a77f5480cb52",
+    "2e2caa04744cd1a6399070e709bad66638a3b7c94f5bd42448f88ce391146111",
+]
+
+priv const SEA_MARKS: [str; 9] = [
+    "64f8d256253ebd88ae813b58fdae3891",
+    "40075d8855519cbbeda63b8a1fa22c3b",
+    "2cb532116997adf84989bcc8f67a6958",
+    "7ed1b6ef5f8ceefc5a7adc0a21624769",
+    "b55a98ff0e177378759d6374cabda44b",
+    "15b589ccdeec2dcc62571c5382bc7c16",
+    "2128ea99ee92d9b2f41aa1a814c5da7a",
+    "071a0f04b4a904f76bd54487bcc3964d",
+    "9ebafff817aa9b3cf7dcd722d713c113",
+]
+
+test "a ship, a barrel and a crate float as on main" {
+    let game = water_project(SEA_GAME, SEA_SCENE)
+    let .Ok(run) = world.Run.start_with(game, "", world.StillModule.new(), OneSea.new(), 11u32) else { assert false; return }
+    for tick in 0u32..9u32 {
+        if tick > 0u32 { assert run.step() is .Ok(_) }
+        // The sea first: if it differs, the bodies do too
+        sea_is(run, "sea of tick ${tick}", SEA_MARKS[tick.to_u64()])
+        std.test.assert_eq("tick ${tick}", run.digest(), SEA_DIGESTS[tick.to_u64()])
+    }
+    assert run.step_n(32u32) is .Ok(_)
+    sea_is(run, "sea of tick 40", "3538bf6dafc42c958bea76b77d8dc296")
+    std.test.assert_eq("tick 40", run.digest(), "1f9236996079c5334fce161be4d19490885f3c81d166bb7f8709e619fdb05382")
+    // Going back takes the sea along
+    assert run.seek(3u32) == .Ok(SEA_DIGESTS[3u64].clone())
+    assert run.seek(8u32) == .Ok(SEA_DIGESTS[8u64].clone())
+}
+
+test "a sea that is read from its bytes goes on as if nothing had happened" {
+    let game = water_project(SEA_GAME, SEA_SCENE)
+    let .Ok(run) = world.Run.start_with(game, "", world.StillModule.new(), OneSea.new(), 11u32) else { assert false; return }
+    assert run.step_n(5u32) is .Ok(_)
+    let .Some(before) = run.plugins.sea else { assert false; return }
+    let bytes = pe_plugin.PluginState.snapshot(before)
+    let .Ok(set) = world.PluginSet.start(OneSea.new(), game, 11u32, game.game.terrain_or_default()) else { assert false; return }
+    let .Some(sea) = std.mem.replace(mut set.sea, Option<SimState>.None) else { assert false; return }
+    let read = move sea
+    assert (try pe_plugin.PluginState.restore(mut read, bytes.view_of())).is_ok()
+    run.plugins.sea = .Some(move read)
+    assert world.PluginSet.refresh(mut run.plugins, run.state.play.terrain, run.state.play.physics, run.state.play.poses) is .Ok(())
+    std.test.assert_eq("tick 5", run.digest(), SEA_DIGESTS[5u64])
+    for tick in 6u32..9u32 {
+        assert run.step() is .Ok(_)
+        std.test.assert_eq("tick ${tick}", run.digest(), SEA_DIGESTS[tick.to_u64()])
+    }
+}
+
+// --- Wind and rain of the game, a current, a shallow ground, and a ripple in tick 3
+
+priv const WEATHER_DIGESTS: [str; 9] = [
+    "7651fa91b50e82fce30d6bab394840cac3c2f666ff6de52db1d0e6d89d8e28ad",
+    "79f508e535cf292526f167e0a3b3143ae11a69117ec27e0385ed87032ef78e5b",
+    "9c4df1163744819bdc2e25da92481167ca01ed39e7d86e9b5326dd3a92960d21",
+    "701788b5c20e48063be4bb175c8f42a2e3d30f991d8d9544c5133ba7cd9ce36c",
+    "0e899b0000e6a62b8279330fee03a0ca947ddc7f77f5d0154ef32db3f8f7eb5a",
+    "8af8696675716cf2e7d3c2fa0f30213eba7adc253e4fc789480c339006e46cc3",
+    "c658909dae8a50a25571246386923a1a0e7148df8425d80deefc94f5601fe0e2",
+    "aadc2993e7a07dc3b90cd116e887afe0f4f8ace97c3b10cd2b0733e71e2bae1c",
+    "773066e6727b25f6424997852cc7a4d9a0c6617f3c1c5a22378e35016f29e0e9",
+]
+
+priv const WEATHER_MARKS: [str; 9] = [
+    "4715585a6d44843b04beeac1d82e63fe",
+    "d7669b7a8307602f681c99e44cc30e76",
+    "d1e209d0e83e314631cb619d4da8ba32",
+    "895530ac8577de5abaed0af1bae3fef2",
+    "0d5b11a5f13ec59b42805a0ccd0df047",
+    "08e0699bfd69cc6b7d87a11c207d0d63",
+    "d4beff65284492af16544b4b72df786e",
+    "047dce582fc43f0910f8f9c57a4c7315",
+    "a1475ff9c7ae71d8db4d97d81ef5e313",
+]
+
+test "the weather of the game moves the sea as on main" {
+    let game = water_project(WEATHER_GAME, WEATHER_SCENE)
+    let .Ok(run) = world.Run.start_with(game, "", world.StillModule.new(), OneSea.new(), 11u32) else { assert false; return }
+    for tick in 0u32..9u32 {
+        if tick > 0u32 { assert run.step() is .Ok(_) }
+        sea_is(run, "sea of tick ${tick}", WEATHER_MARKS[tick.to_u64()])
+        std.test.assert_eq("tick ${tick}", run.digest(), WEATHER_DIGESTS[tick.to_u64()])
+    }
+    // The ripple is over by now
+    assert run.step_n(32u32) is .Ok(_)
+    std.test.assert_eq("tick 40", run.digest(), "6700be20386744ec9347c9174b2b8f427feb87009c170acc79da9df3e49e8f1c")
+}
+
+// --- What a script asks and tells. Its state is not in these games, so the bytes of the sea are compared.
+
+priv const TALK_MARKS: [str; 9] = [
+    "10efec57ef33d13a9b7b0a8e4b539209",
+    "808d5958ed7f4a9e337388c027ca699c",
+    "b879aa4aa104efe4600d5f00d13d9c4e",
+    "2619ff0df8e531e415457ef5ad98b65d",
+    "901ffe9bdc9dc8d6774509648715f08c",
+    "4e17daf66d9be31fe9eb5dbfc129b175",
+    "01bf0840235ed945b8d4cf42b0ec6b13",
+    "c390a68c4780b419c1e0ece7c3a85f5b",
+    "5171503430ed6329eb53e0c5b3252119",
+]
+
+priv const TALK_ASKED: [(u32, str, str, str); 9] = [
+    (1u32, "status", "{}", r#"{"tick":0,"level":0,"wind":[6,2],"fetch":20000,"current":[0,0],"swellA":[-0.9805806875228882,0.1961161494255066,0.75,38],"swellB":[-0.371390700340271,-0.9284767508506775,0.20000000298023224,16],"seed":7,"sources":511,"hulls":0,"impulses":0,"rocks":1,"rain":0,"bodies":0,"dry":0}"#),
+    (1u32, "sample", r#"{"point":[1,-0.5,2]}"#, r#"{"height":-0.5467899441719055,"normal":[-0.023365652188658714,0.9971773624420166,0.07135415077209473],"velocity":[1.1199568510055542,0.20732912421226501,0.24231839179992676],"foam":0,"wet":true,"depth":0,"waterDepth":11.45320987701416,"seconds":0}"#),
+    (1u32, "surface", r#"{"point":[4,0.5,-3]}"#, r#"{"height":0.15156760811805725,"normal":[-0.06168481707572937,0.9954764246940613,0.07226144522428513],"velocity":[0.621557354927063,0.9739757180213928,-0.3880550265312195],"foam":0,"wet":true}"#),
+    (1u32, "flow", "{}", r#"{"active":false,"tick":0,"sourceTick":0,"receivedTick":0,"responseTicks":0,"mean":[0,0,0],"gust":[0,0,0],"requested":[0,0,0],"wind":[6,0,2],"rain":0,"rainApplied":false,"clipped":false,"verticalApplied":false,"gustApplied":false}"#),
+    (3u32, "status", "{}", r#"{"tick":2,"level":0,"wind":[8.647366523742676,-2.882455587387085],"fetch":50000,"current":[0,0],"swellA":[-0.9805806875228882,0.1961161494255066,0.75,38],"swellB":[-0.371390700340271,-0.9284767508506775,0.20000000298023224,16],"seed":21,"sources":511,"hulls":0,"impulses":1,"rocks":1,"rain":0.4000000059604645,"bodies":0,"dry":0}"#),
+    (4u32, "flow", "{}", r#"{"active":true,"tick":3,"sourceTick":3,"receivedTick":3,"responseTicks":10,"mean":[12,1,4],"gust":[1,2,3],"requested":[12,0,4],"wind":[8.95215129852295,0,-2.256777763366699],"rain":0.6000000238418579,"rainApplied":true,"clipped":false,"verticalApplied":false,"gustApplied":false}"#),
+    (5u32, "sample", r#"{"point":[0.1,-2,0.3]}"#, r#"{"height":-0.8386282920837402,"normal":[0.09084029495716095,0.9938602447509766,0.06316602230072021],"velocity":[-0.03989114612340927,-1.614729881286621,-0.058507271111011505],"foam":0,"wet":true,"depth":1.1613717079162598,"waterDepth":11.161371231079102,"seconds":0.06666667014360428}"#),
+    (6u32, "status", "{}", r#"{"tick":5,"level":0,"wind":[9.48111629486084,-1.1708905696868896],"fetch":50000,"current":[0,0],"swellA":[-0.9805806875228882,0.1961161494255066,0.75,38],"swellB":[-0.371390700340271,-0.9284767508506775,0.20000000298023224,16],"seed":21,"sources":259,"hulls":0,"impulses":1,"rocks":1,"rain":0.6000000238418579,"bodies":0,"dry":0}"#),
+    (6u32, "sample", r#"{"point":[0.1,-2,0.3]}"#, r#"{"height":-0.8815979957580566,"normal":[0.09194166958332062,0.9943329095840454,0.05337465554475784],"velocity":[-0.04159555956721306,-1.5975887775421143,-0.07715672254562378],"foam":0,"wet":true,"depth":1.1184020042419434,"waterDepth":11.118402481079102,"seconds":0.0833333358168602}"#),
+]
+
+/// The tick, the key, the method, what it is given, and whether it is accepted
+priv const TALK_TOLD: [(u32, str, str, str, bool); 5] = [
+    (2u32, "cfg", "configure", r#"{"wind":[9,-3],"fetch":50000,"seed":21,"weather":0.25,"foamLife":2}"#, true),
+    (2u32, "rip", "ripple", r#"{"point":[3,3],"amplitude":0.4,"radius":1.2}"#, true),
+    (3u32, "air", "airflow", r#"{"enabled":true,"mean":[12,1,4],"gust":[1,2,3],"rain":0.6,"sourceTick":3,"responseTicks":10}"#, true),
+    (4u32, "late", "airflow", r#"{"enabled":true,"mean":[1,0,0],"gust":[0,0,0],"sourceTick":1,"responseTicks":0}"#, false),
+    (5u32, "src", "sources", r#"{"enabled":259}"#, true),
+]
+
+test "a script asks the sea and changes it as on main" {
+    let game = water_project(TALK_GAME, TALK_SCENE)
+    let .Ok(run) = world.Run.start_with(game, "", world.StillModule.new(), OneSea.new(), 11u32) else { assert false; return }
+    sea_is(run, "tick 0", TALK_MARKS[0u64])
+    for tick in 1u32..9u32 {
+        for (when, method, args, answer) in TALK_ASKED {
+            if when == tick { std.test.assert_eq("${method} in tick ${tick}", asked(run, tick, method, args), answer) }
+        }
+        for (when, key, method, args, _accepted) in TALK_TOLD {
+            if when == tick { assert run.state.play.wish_plugin("world", key, "ocean", method, args) is .Ok(_) }
+        }
+        assert run.step() is .Ok(_)
+        sea_is(run, "tick ${tick}", TALK_MARKS[tick.to_u64()])
+        for (when, key, _method, _args, accepted) in TALK_TOLD {
+            if when == tick {
+                std.test.assert_eq("answer to ${key}", run.state.play.plugin_answer("world", key) ?? "none", "{\"accepted\":${accepted}}")
+            }
+        }
+    }
+}
+
+test "what the ocean does not understand is refused with a reason" {
+    let game = water_project(TALK_GAME, TALK_SCENE)
+    let .Ok(start) = world.Run.start_with(game, "", world.StillModule.new(), OneSea.new(), 11u32) else { assert false; return }
+    assert asked(start, 1u32, "depth", "{}").contains("unknown ocean query ocean.depth")
+    assert asked(start, 1u32, "sample", "{}").contains("ocean query requires point: [x, y, z]")
+    for (method, args, why) in [
+        ("sing", "{}", "unknown ocean command ocean.sing"),
+        ("sources", "{\"enabled\":512}", "ocean.sources.enabled must be in 0..=511"),
+        ("ripple", "{\"point\":[0,0],\"radius\":1}", "ocean.ripple requires amplitude"),
+        ("ripple", "{\"point\":[0,0],\"amplitude\":1,\"radius\":17}", "radius [0.1, 16]"),
+        ("airflow", "{\"mean\":[1,0,0]}", "ocean.airflow requires boolean enabled"),
+        ("airflow", "{\"enabled\":true,\"mean\":[300,0,0]}", "must be within [-256, 256]"),
+        ("configure", "{\"weather\":2}", "ocean.spectral.weather must be within [0, 1]"),
+    ] {
+        let .Ok(run) = world.Run.start_with(game, "", world.StillModule.new(), OneSea.new(), 11u32) else { assert false; return }
+        assert run.state.play.wish_plugin("world", "one", "ocean", method, args) is .Ok(_)
+        assert run.step() is .Err(told_why) && told_why.contains(why)
+        // Nothing of the tick is left
+        sea_is(run, method, TALK_MARKS[0u64])
+    }
+}
+
+// --- A lake, a river and a waterfall, a dry box on a raft and one that stands
+
+priv const LAKE_MARKS: [str; 9] = [
+    "6da1d98e21f4319b4b9b3df11bd07f34",
+    "891a5bc03c5dcfbc9a57fc2377e840ac",
+    "5cd2ff2d2521fe4f9e7f8be08b2fa6c8",
+    "3802f55941e3e40de93dcba2f95be2bc",
+    "d59e20671b099488e25afdb2bd21bc04",
+    "8a9e3e73a495533b092ec61e32faf10d",
+    "d8dec410ec398850a7b423bc195a5eef",
+    "6d57cc80b9ebec777a56250a5763f9ec",
+    "ea9b628c7a49c30debf82049b1c1f015",
+]
+
+priv const LAKE_ASKED: [(str, str, str); 5] = [
+    ("sample", r#"{"point":[-3.5,0.3,0]}"#, r#"{"height":0.5292568802833557,"normal":[0.08912016451358795,0.9950236082077026,0.044560082256793976],"velocity":[0,0.30649101734161377,0],"foam":0,"wet":true,"depth":0.22925686836242676,"waterDepth":12.529256820678711,"seconds":0.05000000074505806,"id":"pond","kind":"lake","edge":8.112101554870605,"wake":0,"submerged":true}"#),
+    ("sample", r#"{"point":[24,-0.2,3]}"#, r#"{"height":0.20000001788139343,"normal":[0.01834525726735592,0.9998165965080261,0.005503577180206776],"velocity":[1.436739444732666,-0.028734786435961723,0.4310218095779419],"foam":0,"wet":true,"depth":0.40000003576278687,"waterDepth":12.199999809265137,"seconds":0.05000000074505806,"id":"run","kind":"river","edge":1.4999990463256836,"wake":0,"submerged":true}"#),
+    ("sample", r#"{"point":[34,-2,2]}"#, r#"{"height":-0.6000000238418579,"normal":[-1,0,0],"velocity":[0,-4,0],"foam":0.3499999940395355,"wet":true,"depth":0,"waterDepth":0,"seconds":0.05000000074505806,"id":"drop","kind":"waterfall","edge":1,"wake":0,"submerged":false}"#),
+    ("surface", r#"{"point":[5,0.2,0]}"#, r#"{"height":0,"normal":[0,1,0],"velocity":[0,0,0],"foam":0,"wet":false}"#),
+    ("sample", r#"{"point":[60,0,60]}"#, r#"{"height":0,"normal":[0,1,0],"velocity":[0,0,0],"foam":0,"wet":false,"depth":0,"waterDepth":12,"seconds":0.05000000074505806}"#),
+]
+
+test "a lake, a river, a waterfall and dry boxes are where they are on main" {
+    let game = water_project(LAKE_GAME, LAKE_SCENE)
+    let .Ok(run) = world.Run.start_with(game, "", world.StillModule.new(), OneSea.new(), 11u32) else { assert false; return }
+    for tick in 0u32..9u32 {
+        if tick == 3u32 {
+            for (method, args, answer) in LAKE_ASKED {
+                std.test.assert_eq(args, asked(run, tick, method, args), answer)
+            }
+        }
+        if tick > 0u32 { assert run.step() is .Ok(_) }
+        sea_is(run, "tick ${tick}", LAKE_MARKS[tick.to_u64()])
+    }
+}
+
+// --- The ground's own sea and river, without any settings
+
+priv const ISLAND_MARKS: [str; 9] = [
+    "0e11829db539caf1c203ea3ee9d29079",
+    "731f024cd115013cf081c23a8e705848",
+    "d67024837e9639c4e57e022a89e8e05b",
+    "78854fa8d5d8ee3181c24ad3d7705224",
+    "c6f8e07b51e9273121f74985252f4c05",
+    "88d26e8d0f5cca6f6d836f1e092a4fc8",
+    "1a88e2bba1bbf9cf0e2e2ca7b845b6cf",
+    "8c5d7fd131ed0c013a78826299af8a5c",
+    "d00192fd5eca9de4c68ec1e2574792d1",
+]
+
+priv const STREAM_MARKS: [str; 9] = [
+    "fc6c3255b3f4e6c951269bbf8184a1b9",
+    "4ccdf7d48b2c0bc8f37b0761a3d46018",
+    "ae82d91b069d57655fcc3dc1ad5689df",
+    "b2af32b696cf6562b2a696a9375eafde",
+    "90c8f55262e6cb8a25494b23881fd587",
+    "be49c5e7667c4e4a2f8ffd2f3fdaea81",
+    "3e5727a22c07ad4419836871241acf21",
+    "808b85ec195304d16b29096908b148a5",
+    "81a8084d8fd1e5325f819ce5d8336563",
+]
+
+priv const ISLAND_ASKED: [(str, str, str); 4] = [
+    ("sample", r#"{"point":[2,-0.5,2]}"#, r#"{"height":0,"normal":[0,1,0],"velocity":[0,0,0],"foam":0,"wet":true,"depth":0.5,"waterDepth":4.2822980880737305,"seconds":0.03333333507180214,"id":"sea","kind":"ocean","edge":1000000,"wake":0,"submerged":true}"#),
+    ("sample", r#"{"point":[80,1,3]}"#, r#"{"height":0,"normal":[0,1,0],"velocity":[0,0,0],"foam":0,"wet":true,"depth":0,"waterDepth":10,"seconds":0.03333333507180214,"id":"sea","kind":"ocean","edge":1000000,"wake":0,"submerged":false}"#),
+    ("surface", r#"{"point":[0,-3,0]}"#, r#"{"height":0,"normal":[0,1,0],"velocity":[0,0,0],"foam":0,"wet":true}"#),
+    ("status", r#"{}"#, r#"{"tick":1,"level":0,"wind":[0,0],"fetch":0,"current":[0,0],"swellA":[0,0,0,0],"swellB":[0,0,0,0],"seed":0,"sources":0,"hulls":0,"impulses":0,"rocks":0,"rain":0,"bodies":0,"dry":0}"#),
+]
+
+priv const STREAM_ASKED: [(str, str, str); 4] = [
+    ("sample", r#"{"point":[48,-1.0,10]}"#, r#"{"height":-0.5799999833106995,"normal":[0,1,0],"velocity":[0,0,0],"foam":0,"wet":true,"depth":0.42000001668930054,"waterDepth":0.3101866841316223,"seconds":0.03333333507180214,"id":"river","kind":"river","edge":1000000,"wake":0,"submerged":true}"#),
+    ("sample", r#"{"point":[80,1,3]}"#, r#"{"height":-0.5799999833106995,"normal":[0,1,0],"velocity":[0,0,0],"foam":0,"wet":false,"depth":0,"waterDepth":0,"seconds":0.03333333507180214}"#),
+    ("surface", r#"{"point":[0,-3,0]}"#, r#"{"height":-0.5799999833106995,"normal":[0,1,0],"velocity":[0,0,0],"foam":0,"wet":false}"#),
+    ("status", r#"{}"#, r#"{"tick":1,"level":-0.5799999833106995,"wind":[0,0],"fetch":0,"current":[0,0],"swellA":[0,0,0,0],"swellB":[0,0,0,0],"seed":0,"sources":0,"hulls":0,"impulses":0,"rocks":0,"rain":0,"bodies":0,"dry":0}"#),
+]
+
+priv fn own_water(game: str, scene: str, marks: [str], answers: [(str, str, str)]) needs { std.test.Asserts } {
+    let project = water_project(game, scene)
+    let .Ok(run) = world.Run.start_with(project, "", world.StillModule.new(), OneSea.new(), 11u32) else { assert false; return }
+    for tick in 0u32..9u32 {
+        if tick == 2u32 {
+            for (method, args, answer) in answers { std.test.assert_eq(args, asked(run, tick, method, args), answer) }
+        }
+        if tick > 0u32 { assert run.step() is .Ok(_) }
+        sea_is(run, "tick ${tick}", marks[tick.to_u64()])
+    }
+}
+
+test "the sea around an island needs no settings" { own_water(ISLAND_GAME, ISLAND_SCENE, ISLAND_MARKS, ISLAND_ASKED) }
+
+test "the river of a valley needs no settings" { own_water(STREAM_GAME, STREAM_SCENE, STREAM_MARKS, STREAM_ASKED) }
+
+// --- What keeps a game from starting
+
+/// The set adds that the plugin did not start, so there may be more issues than named here.
+priv fn is_refused(game: str, scene: str, wanted: [(str, str)]) needs { std.test.Asserts } {
+    let started = world.PluginSet.start(OneSea.new(), water_project(game, scene), 11u32, world.Terrain.flat(-12.0f32))
+    let .Err(issues) = move started else { assert false; return }
+    let i = 0u64
+    for (place, why) in wanted {
+        assert i < issues.len()
+        std.test.assert_eq("place", issues[i].path, place)
+        assert issues[i].message.contains(why)
+        i += 1u64
+    }
+}
+
+test "wrong settings and components are named with their places, as on main" {
+    is_refused(WRONG_WATER_GAME, WRONG_WATER_SCENE, [
+        ("game.pluginConfigs.ocean", "nope"),
+        ("scene.entities.hull.components.PluginData.ocean.Hull", "ocean.Hull parameter out of valid range"),
+        ("scene.entities.x.components.PluginData.ocean.Rock", "ocean.Rock.radius must be within [0.05, 32] m"),
+    ])
+    is_refused(NO_WATER_GAME, NO_WATER_SCENE, [
+        ("game.pluginConfigs.ocean", "hydrology requires at least 1 water body or spectral ocean alongside dry boxes"),
+        ("game.pluginConfigs.ocean.dry", "hydrology deck requires Body nobody"),
+        ("scene.entities.two.components", "entity two cannot have both ocean.Hull and ocean.Piece"),
+    ])
+}
+
+test "the settings are saved as in Rust, and read again" {
+    let config = OceanConfig.from_json_str(r#"{"spectral":{"level":0,"wind":[6,2],"fetch":20000,"seed":7}}"#) catch { _ => { assert false; return } }
+    let saved = config.to_saved_json()
+    std.test.assert_eq("the sea", saved, r#"{"spectral":{"level":0,"wind":[6.0,2.0],"fetch":20000.0,"current":[0,0],"swellA":[-1.0,0.20000000298023224,0.75,38.0],"swellB":[-0.4000000059604645,-1.0,0.20000000298023224,16.0],"seed":7,"sources":511,"weather":0.25,"foamLife":1.0,"density":1025.0}}"#)
+    let again = OceanConfig.from_json_str(saved) catch { _ => { assert false; return } }
+    assert again.to_saved_json() == saved
+    let lake = OceanConfig.from_json_str(r#"{"bodies":[{"id":"pond","kind":"lake","height":0.5,"center":[0,0],"radius":[12,9],"yaw":0.3,"waves":[{"amplitude":0.1,"direction":[1,0.5],"wavelength":6}]},{"id":"run","kind":"river","points":[[14,0.4,0],[24,0.2,3],[34,-0.6,2]],"width":3,"speed":1.5},{"id":"drop","kind":"waterfall","edge":[[34,1],[34,3]],"top":-0.6,"bottom":-4,"thickness":0.4}],"dry":[{"center":[0,0.4,0],"size":[2,2,2],"yaw":0.2,"follow":"raft"},{"center":[5,0,0],"size":[1,2,1]}]}"#) catch { _ => { assert false; return } }
+    std.test.assert_eq("the lake", lake.to_saved_json(), r#"{"bodies":[{"id":"pond","flow":[0,0],"density":1.0,"drag":2.5,"waves":[{"amplitude":0.10000000149011612,"direction":[1.0,0.5],"wavelength":6.0,"speed":null,"phase":0}],"kind":"lake","height":0.5,"center":[0,0],"radius":[12.0,9.0],"yaw":0.30000001192092896},{"id":"run","flow":[0,0],"density":1.0,"drag":2.5,"kind":"river","points":[[14.0,0.4000000059604645,0],[24.0,0.20000000298023224,3.0],[34.0,-0.6000000238418579,2.0]],"width":3.0,"speed":1.5},{"id":"drop","flow":[0,0],"density":1.0,"drag":2.5,"kind":"waterfall","edge":[[34.0,1.0],[34.0,3.0]],"top":-0.6000000238418579,"bottom":-4.0,"thickness":0.4000000059604645,"speed":4.0}],"dry":[{"center":[0,0.4000000059604645,0],"size":[2.0,2.0,2.0],"yaw":0.20000000298023224,"follow":"raft"},{"center":[5.0,0,0],"size":[1.0,2.0,1.0],"yaw":0,"follow":null}]}"#)
+    assert (try OceanConfig.from_json_str(lake.to_saved_json())).is_ok()
+    std.test.assert_eq("nothing", OceanConfig.default().to_saved_json(), "{}")
+}
+
+test "settings with a missing or a foreign field are refused, as on main" {
+    let wrong: [(str, str); 10] = [
+        (r#"{"bodies":[{"kind":"lake","id":"a","center":[0,0]}]}"#, "radius"),
+        (r#"{"bodies":[{"kind":"ocean","id":"a","radius":[1,1]}]}"#, "radius"),
+        (r#"{"bodies":[{"kind":"lake","id":"a","center":[0,0],"radius":[1,1],"width":2}]}"#, "width"),
+        (r#"{"bodies":[{"kind":"river","id":"a","points":[[0,0,0],[9,0,0]]}]}"#, "width"),
+        (r#"{"bodies":[{"kind":"waterfall","id":"a","edge":[[0,0],[1,0]],"top":2}]}"#, "bottom"),
+        (r#"{"bodies":[{"kind":"ocean"}]}"#, "id"),
+        (r#"{"bodies":[{"kind":"ocean","id":"a","waves":[{"amplitude":0.1,"direction":[1,0]}]}]}"#, "wavelength"),
+        (r#"{"bodies":[{"kind":"ocean","id":"a"}],"dry":[{"center":[0,0,0]}]}"#, "size"),
+        (r#"{"ripples":[{"tick":3,"point":[0,0],"amplitude":0.2}]}"#, "radius"),
+        (r#"{"ripples":[{"tick":2.5,"point":[0,0],"amplitude":0.2,"radius":1}]}"#, "tick"),
+    ]
+    for (text, why) in wrong {
+        match try OceanConfig.from_json_str(text) {
+            .Ok(_) => { std.test.assert_eq("refused", text, "") }
+            .Err(e) => { assert e.message.contains(why) }
+        }
+    }
+}
+
+test "a damaged state is refused and changes nothing" {
+    let game = water_project(SEA_GAME, SEA_SCENE)
+    let .Ok(run) = world.Run.start_with(game, "", world.StillModule.new(), OneSea.new(), 11u32) else { assert false; return }
+    assert run.step_n(3u32) is .Ok(_)
+    let .Some(before) = run.plugins.sea else { assert false; return }
+    let bytes = pe_plugin.PluginState.snapshot(before)
+    let state = before.clone()
+    // Cut off anywhere, or with something behind it
+    for part in 1u64..8u64 {
+        let all = bytes.view_of()
+        let short = all[0u64..(bytes.len() * part / 8u64)]
+        assert (try pe_plugin.PluginState.restore(mut state, short)).is_err()
+    }
+    let longer = bytes.clone()
+    longer.push(0u8)
+    assert (try pe_plugin.PluginState.restore(mut state, longer.view_of())).is_err()
+    // No number in it may ask for more than there is. Each of these can be a count.
+    for i in 0u64..(bytes.len() / 4u64) {
+        let wild = bytes.clone()
+        for k in 0u64..4u64 { wild[i * 4u64 + k] = if k == 3u64 { 127u8 } else { 255u8 } }
+        let other = before.clone()
+        let _ = try pe_plugin.PluginState.restore(mut other, wild.view_of())
+    }
+    assert pe_codec.digest(pe_plugin.PluginState.snapshot(state).view_of()) == pe_codec.digest(bytes.view_of())
+}
+
+test "scripts are told what the ocean can do, and every question of it has an answer" {
+    let methods = ocean_methods()
+    assert methods.len() == 8u64
+    let .Ok(run) = world.Run.start_with(water_project(TALK_GAME, TALK_SCENE), "", world.StillModule.new(), OneSea.new(), 11u32) else { assert false; return }
+    let .Some(sea) = run.plugins.sea else { assert false; return }
+    for i in 0u64..methods.len() {
+        let m = methods[i]
+        assert (try std.json.Value.parse(m.args_json)).is_ok() && (try std.json.Value.parse(m.result_json)).is_ok()
+        if m.command { continue }
+        assert (try sea.ocean.script_query(m.name, r#"{"point":[0,0,0]}"#, 1u32)).is_ok()
+    }
+}
+
+// --- Bodies of solids: a ship with a pointed bow, a crate of two parts and a wedge
+
+priv const SOLIDS_GAME: str = r#"{"schema":1,"id":"wet","name":"Wet","scene":"main","seed":11,"tickLimit":6000,"rules":"game","environment":{"waterY":0},"terrain":{"form":"flat","elevation":-12},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"ocean":{"spectral":{"level":0,"wind":[6,2],"fetch":20000,"seed":7}}}}"#
+priv const SOLIDS_SCENE: str = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}},
+{"id":"crate","name":"crate","components":{"Transform":{"translation":[-6,0.6,-3]},"Body":{"kind":"dynamic","shape":{"type":"compound","parts":[{"type":"convex","vertices":[[-0.75,-0.25,-0.5],[-0.25,-0.25,-0.5],[-0.25,-0.25,0.5],[-0.75,-0.25,0.5],[-0.75,0.25,-0.5],[-0.25,0.25,-0.5],[-0.25,0.25,0.5],[-0.75,0.25,0.5]],"triangles":[[0,1,2],[4,6,5],[0,2,3],[4,7,6],[0,5,1],[0,4,5],[1,6,2],[1,5,6],[2,7,3],[2,6,7],[3,4,0],[3,7,4]]},{"type":"convex","vertices":[[0.25,-0.125,-0.5],[0.75,-0.125,-0.5],[0.75,-0.125,0.5],[0.25,-0.125,0.5],[0.25,0.375,-0.5],[0.75,0.375,-0.5],[0.75,0.375,0.5],[0.25,0.375,0.5]],"triangles":[[0,1,2],[4,6,5],[0,2,3],[4,7,6],[0,5,1],[0,4,5],[1,6,2],[1,5,6],[2,7,3],[2,6,7],[3,4,0],[3,7,4]]}]},"mass":150},"PluginData":{"ocean.Piece":{}}}},
+{"id":"hull","name":"hull","components":{"Transform":{"translation":[1,0.4,0]},"Body":{"kind":"dynamic","shape":{"type":"convex","vertices":[[-2,-0.5,-0.75],[1,-0.5,-0.75],[2.25,-0.5,0],[1,-0.5,0.75],[-2,-0.5,0.75],[-2,0.5,-0.75],[1,0.5,-0.75],[2.25,0.5,0],[1,0.5,0.75],[-2,0.5,0.75]],"triangles":[[0,1,2],[5,7,6],[0,2,3],[5,8,7],[0,3,4],[5,9,8],[0,6,1],[0,5,6],[1,7,2],[1,6,7],[2,8,3],[2,7,8],[3,9,4],[3,8,9],[4,5,0],[4,9,5]]},"mass":2000,"velocity":[4,0,0.5]},"PluginData":{"ocean.Hull":{}}}},
+{"id":"wedge","name":"wedge","components":{"Transform":{"translation":[-6,0.6,3]},"Body":{"kind":"dynamic","shape":{"type":"convex","vertices":[[-0.5,-0.5,-0.5],[0.75,-0.5,0],[-0.5,-0.5,0.5],[-0.5,0.5,-0.5],[0.75,0.5,0],[-0.5,0.5,0.5]],"triangles":[[0,1,2],[3,5,4],[0,4,1],[0,3,4],[1,5,2],[1,4,5],[2,3,0],[2,5,3]]},"mass":250},"PluginData":{"ocean.Piece":{}}}}]}"#
+
+priv const SOLIDS_DIGESTS: [str; 9] = [
+    "ea7d61e316ad27759d462bac76402dc5151ae53b8be63c37c246e608123c0230",
+    "d5f40e693e45f02b90847480dbeefa76958db60d8596347f0e0be6b7dcc7e07e",
+    "db50fef962d9e9f4b8e4d624717c6c6d6f0dea5193b460fb3f79e1fa5316f9ff",
+    "5e841d707ac2d63ab4907d844f894b69950ff143681b36b2fa18c8f90641ea62",
+    "59bf3e3c70cd22ce8f5f172742d11bf9fd416e79163aef404babb51832c5903a",
+    "c0c2de6b0592441851a9241f43cdd177c987b85d55bdd24122b6addd1657f71e",
+    "d0e215e9c9ffc168772bda07e3987d6b752ba58e75d7b1586c0eed05932167ab",
+    "eb74d7acc1c2ad66dc4f2d05eedbe72cd25c9173393a074f9e394dc720528fa4",
+    "73a21d26c257c9cb97e48fc3145b0f07fc283341abca52aa46574175cd57389c",
+]
+
+priv const SOLIDS_MARKS: [str; 9] = [
+    "7992eaeffa36c35b6e9ff3673b520564",
+    "5d3e7538ddf9991e35f8429949ed6397",
+    "8ca5e2cebe21996a22b973613e1fdade",
+    "9b9e28676003972279f8aa5fe9530c5d",
+    "56f54c20a2c52df825c40bda279997fd",
+    "6633c87dfd6e7748dbfedea8cfef8b4a",
+    "2004ade35797e091973c1e40950144ac",
+    "301b661bde9f835f2c5939d6701e35d5",
+    "8f234903678daba478aaa4fc67850ef9",
+]
+
+test "ships and crates of convex solids float as on main" {
+    let .Ok(run) = world.Run.start_with(water_project(SOLIDS_GAME, SOLIDS_SCENE), "", world.StillModule.new(), OneSea.new(), 11u32) else { assert false; return }
+    for tick in 0u32..9u32 {
+        if tick > 0u32 { assert run.step() is .Ok(_) }
+        sea_is(run, "sea of tick ${tick}", SOLIDS_MARKS[tick.to_u64()])
+        std.test.assert_eq("tick ${tick}", run.digest(), SOLIDS_DIGESTS[tick.to_u64()])
+    }
+    assert run.step_n(32u32) is .Ok(_)
+    sea_is(run, "sea of tick 40", "14546f34dcc1550ee5f6755e81cfaa9a")
+    std.test.assert_eq("tick 40", run.digest(), "e80283cf57e61351f1e4d5244dfefe6862b988dbdf05c9f06ace575e273f19b9")
+}
