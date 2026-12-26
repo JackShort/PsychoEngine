@@ -1,0 +1,59 @@
+/// The recordings that a game plays, which its build brings along.
+namespace engine
+
+priv fn plays_file(v: std.json.Value, id: str) -> bool { match j_opt_str(v, "file") { .Some(file) => file == id, .None => false } }
+
+/// Where `play.audio` plays the recording `id`, as `audio:cues.gong`.
+fn sound_users(audio: std.json.Value, id: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if audio.get_view("music") is .Some(music) && plays_file(music, id) { out.push("audio:music") }
+    match audio.get_view("ambient") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() { if plays_file(items[i], id) { out.push("audio:ambient[${i}]") } }
+        }
+        .Some(one) => { if plays_file(one, id) { out.push("audio:ambient") } }
+        .None => {}
+    }
+    if audio.get_view("cues") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() { if plays_file(values[i], id) { out.push("audio:cues.${keys[i]}") } }
+    }
+    if audio.get_view("graphs") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let .Some(.List { items }) = values[i].get_view("nodes") else { continue }
+            for k in 0u64..items.len() {
+                let node = j_opt_str(items[k], "id") ?? "?"
+                let kind = j_opt_str(items[k], "type") ?? ""
+                if (kind == "sample" && plays_file(items[k], id)) || (kind == "reverb" && has_echo_of(items[k], id)) { out.push("audio:graphs.${keys[i]}.${node}") }
+            }
+        }
+    }
+    let mix = value_below(audio, ["graphMix"])
+    if mix.get_view("zones") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if !has_echo_of(items[i], id) { continue }
+            let zone = j_opt_str(items[i], "id") ?? "?"
+            out.push("audio:graphMix.zones.${zone}")
+        }
+    }
+    out
+}
+
+/// Whether something sounds as in the room of this recording.
+priv fn has_echo_of(v: std.json.Value, id: str) -> bool { match v.get_view("ir") { .Some(room) => plays_file(room, id), .None => false } }
+
+/// The recordings that the game of a project plays, by their path in a build. `root` is the folder of
+/// the project. Nothing is read if one of its files may not be given to others.
+pub fn read_build_sounds(root: str, p: Project) -> Result<pe_codec.SortedMap<Vec<u8>>, EngineFault> needs { std.sys.Fs } {
+    check_distribution_rights(p)?
+    let out = pe_codec.SortedMap.new<Vec<u8>>()
+    for i in 0u64..p.assets.len() {
+        let .Some(id) = p.assets.key_at(i) else { continue }
+        let .Some(asset) = p.assets.val_at_view(i) else { continue }
+        if asset.format != "wav" || asset_users(p, id).is_empty() { continue }
+        let .Some(bytes) = read_stored(root, asset.digest, asset.format)? else {
+            return .Err(EngineFault.new("missing_file", "The recording '${id}' is missing: there is no '${asset.source}' in the project's folder"))
+        }
+        let _ = out.insert("audio/${id}.wav", move bytes)
+    }
+    .Ok(move out)
+}
