@@ -330,13 +330,13 @@ priv fn Rigid.drift_in_frame(mut r: Rigid, entries: [BodyEntry], fm: FrameStep, 
 // ---------------------------------------------------------------------------
 
 @derive(Copy)
-priv struct WitnessedPatch {
+struct WitnessedPatch {
     pub pair: BodyPair
     pub patch: Patch
 }
 
 @derive(Copy)
-priv struct TouchItem {
+struct TouchItem {
     pub patch_idx: u32
     pub cached_idx: u32
     pub rows: u32
@@ -355,14 +355,14 @@ priv struct ObsRec {
 }
 
 @derive(Copy)
-priv struct LinkItem {
+struct LinkItem {
     pub a: u64
     pub b: u64
     pub joint_idx: u64
 }
 
 @derive(Copy)
-priv struct IslandRange {
+struct IslandRange {
     pub b_lo: u64, pub b_hi: u64
     pub t_lo: u64, pub t_hi: u64
     pub l_lo: u64, pub l_hi: u64
@@ -630,7 +630,7 @@ priv fn patch_tick_pair(entries: [BodyEntry], bodies: [Rigid], terrain: Terrain,
 // Assembly Subdivision (matching `constraints.rs::Assembly`)
 // ---------------------------------------------------------------------------
 
-priv struct JointAssembly {
+struct JointAssembly {
     pub states: Vec<JointState>
     pub ws: JointWorkspace
     pub bodies: Vec<SolverBody>
@@ -738,7 +738,7 @@ priv fn assembly_push_bodies(a: JointAssembly, mut moving: [SolverBody]) {
 // Zero-Alloc Reusable Small-Island Scratch & Batched Parallel Output
 // ---------------------------------------------------------------------------
 
-priv struct SmallIslandScratch {
+struct SmallIslandScratch {
     pub moving: Vec<SolverBody>
     pub contacts: Vec<ContactConstraint>
     pub joint_states: Vec<JointState>
@@ -894,13 +894,12 @@ priv fn small_local_of(bodies: [Rigid], slot: [u32], dc: u64, bi: u64, mut mov: 
     (mov.len() - 1u64).to_u32()
 }
 
+/// Copies a small group of bodies with its contacts and joints into `sc`.
 @deterministic
-priv fn prepare_and_solve_small_island(
+fn prepare_small_island(
     mut sc: SmallIslandScratch,
     isl: IslandRange,
-    entries: [BodyEntry],
     bodies: [Rigid],
-    joints: [Joint],
     links: [LinkItem],
     patches: [WitnessedPatch],
     touches: [TouchItem],
@@ -911,19 +910,11 @@ priv fn prepare_and_solve_small_island(
     island_links: [u32],
     impulses_push: [pe_math.DVec3],
     impulses_twist: [pe_math.DVec3],
-    frames: FramePaths,
     hertz: f64,
     damping_ratio: f64,
     contact_speed: f64,
-    substeps: u64,
-    bias_iters: u64,
-    joint_passes: JointPasses,
     h: f64,
-    tick_dt: f64,
-    gravity: pe_math.DVec3,
-    water_y: f64,
-    terrain: Terrain,
-) -> Result<(), str> {
+) {
     sc.moving.clear()
     sc.contacts.clear()
     sc.joint_states.clear()
@@ -966,21 +957,251 @@ priv fn prepare_and_solve_small_island(
         let lb = small_local_of(bodies, slot, dc, lk.b, mut sc.moving)
         sc.joint_states.push(JointState.from_impulses(LocalPair { a: la, b: lb }, l_idx, impulses_push[l_idx.to_u64()], impulses_twist[l_idx.to_u64()]))
     }
+}
 
+@deterministic
+fn divide_small_joints(sc: SmallIslandScratch) -> Vec<JointAssembly> {
+    if sc.joint_states.is_empty() { return Vec.new<JointAssembly>() }
+    match divide_assemblies(sc.joint_states.view_of(), sc.moving.view_of(), 1000000000u64) {
+        .Some(a) => move a
+        .None => Vec.new<JointAssembly>()
+    }
+}
+
+/// Builds the rows of the joints for a substep. Joints and contacts begin with their last forces.
+@deterministic
+fn start_small_solve(
+    mut sc: SmallIslandScratch,
+    mut assemblies: Vec<JointAssembly>,
+    joints: [Joint],
+    links: [LinkItem],
+    h: f64,
+    tick_dt: f64,
+    first: bool,
+) {
+    let nc = sc.contacts.len()
+    let nm = sc.moving.len()
+    let na = assemblies.len()
+    if na == 1u64 {
+        assemblies[0u64].ws.begin(sc.moving.view_of())
+        for si in 0u64..assemblies[0u64].states.len() {
+            let st = assemblies[0u64].states[si]
+            let a = sc.moving[st.pair.a.to_u64()]
+            let b = sc.moving[st.pair.b.to_u64()]
+            let j_idx = links[st.joint_index.to_u64()].joint_idx
+            build_substep_rows(joints[j_idx], mut st, a, b, h, tick_dt, first, mut assemblies[0u64].ws.rows)
+            assemblies[0u64].states[si] = st
+        }
+        warm_start_joint_rows(assemblies[0u64].ws.rows.view_of(), mut sc.moving.slice_mut(0u64, nm))
+    } else if na > 1u64 {
+        for ai in 0u64..na {
+            assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), true)
+            let nb_a = assemblies[ai].bodies.len()
+            assemblies[ai].ws.begin(assemblies[ai].bodies.view_of())
+            for si in 0u64..assemblies[ai].states.len() {
+                let st = assemblies[ai].states[si]
+                let a = assemblies[ai].bodies[st.pair.a.to_u64()]
+                let b = assemblies[ai].bodies[st.pair.b.to_u64()]
+                let j_idx = links[st.joint_index.to_u64()].joint_idx
+                build_substep_rows(joints[j_idx], mut st, a, b, h, tick_dt, first, mut assemblies[ai].ws.rows)
+                assemblies[ai].states[si] = st
+            }
+            warm_start_joint_rows(assemblies[ai].ws.rows.view_of(), mut assemblies[ai].bodies.slice_mut(0u64, nb_a))
+            assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
+        }
+    }
+    for c in 0u64..nc {
+        let p = sc.contacts[c].pair
+        sc.contacts[c].warm_start_at(mut sc.moving.slice_mut(0u64, nm), p.a.to_u64(), p.b.to_u64(), 1.0)
+    }
+}
+
+/// The passes before the bodies of a small group move.
+@deterministic
+fn solve_small_bias(mut sc: SmallIslandScratch, mut assemblies: Vec<JointAssembly>, inv_h: f64, bias_iters: u64, joint_passes: JointPasses) {
+    let nc = sc.contacts.len()
+    let nm = sc.moving.len()
+    let na = assemblies.len()
+    let free = nc == 0u64
+    for pass in 0u64..bias_iters {
+        if na == 1u64 {
+            assemblies[0u64].ws.solve_there(mut sc.moving.slice_mut(0u64, nm), inv_h, free)
+        } else if na > 1u64 {
+            for ai in 0u64..na {
+                assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), false)
+                let nb_a = assemblies[ai].bodies.len()
+                assemblies[ai].ws.solve_there(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, free)
+                assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
+            }
+        }
+        if nc > 0u64 {
+            solve_contacts_symm_bias(mut sc.contacts.slice_mut(0u64, nc), mut sc.moving.slice_mut(0u64, nm), inv_h)
+        }
+        if na == 1u64 {
+            let ch = assemblies[0u64].ws.solve_back(mut sc.moving.slice_mut(0u64, nm), inv_h, pass, joint_passes, free)
+            let settled = joint_passes.is_settled(ch)
+            assemblies[0u64].busy = !settled && joint_passes.bias > bias_iters
+            if assemblies[0u64].busy && pass + 1u64 == bias_iters {
+                if !assemblies[0u64].ws.settle(mut sc.moving.slice_mut(0u64, nm), inv_h, bias_iters, joint_passes) {
+                    assemblies[0u64].ws.solve_there(mut sc.moving.slice_mut(0u64, nm), inv_h, free)
+                } else if free {
+                    assemblies[0u64].busy = false
+                } else {
+                    assemblies[0u64].ws.guided = false
+                    assemblies[0u64].ws.gradient.interrupt()
+                }
+            }
+        } else if na > 1u64 {
+            for ai in 0u64..na {
+                assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), false)
+                let nb_a = assemblies[ai].bodies.len()
+                let ch = assemblies[ai].ws.solve_back(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, pass, joint_passes, free)
+                let settled = joint_passes.is_settled(ch)
+                assemblies[ai].busy = !settled && joint_passes.bias > bias_iters
+                if assemblies[ai].busy && pass + 1u64 == bias_iters {
+                    if !assemblies[ai].ws.settle(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, bias_iters, joint_passes) {
+                        assemblies[ai].ws.solve_there(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, free)
+                    } else if free {
+                        assemblies[ai].busy = false
+                    } else {
+                        assemblies[ai].ws.guided = false
+                        assemblies[ai].ws.gradient.interrupt()
+                    }
+                }
+                assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
+            }
+        }
+    }
+    let any_busy = false
+    for ai in 0u64..na { if assemblies[ai].busy { any_busy = true; break } }
+    if any_busy {
+        if nc > 0u64 {
+            solve_contacts_symm_bias(mut sc.contacts.slice_mut(0u64, nc), mut sc.moving.slice_mut(0u64, nm), inv_h)
+        }
+        if na == 1u64 {
+            if assemblies[0u64].busy {
+                let _ = assemblies[0u64].ws.solve_back(mut sc.moving.slice_mut(0u64, nm), inv_h, joint_passes.bias - 1u64, joint_passes, free)
+            } else {
+                let nr = assemblies[0u64].ws.rows.len()
+                let _ = solve_rows_dir(mut assemblies[0u64].ws.rows.slice_mut(0u64, nr), mut sc.moving.slice_mut(0u64, nm), inv_h, true, false, false)
+            }
+        } else {
+            for ai in 0u64..na {
+                assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), false)
+                let nb_a = assemblies[ai].bodies.len()
+                if assemblies[ai].busy {
+                    let _ = assemblies[ai].ws.solve_back(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, joint_passes.bias - 1u64, joint_passes, free)
+                } else {
+                    let nr = assemblies[ai].ws.rows.len()
+                    let _ = solve_rows_dir(mut assemblies[ai].ws.rows.slice_mut(0u64, nr), mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, true, false, false)
+                }
+                assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
+            }
+        }
+    }
+}
+
+/// The passes after they have moved. Adds up the forces of the substep.
+@deterministic
+fn relax_small_island(mut sc: SmallIslandScratch, mut assemblies: Vec<JointAssembly>, inv_h: f64, joint_passes: JointPasses) {
+    let nc = sc.contacts.len()
+    let nm = sc.moving.len()
+    let na = assemblies.len()
+    // Bias-free velocity relaxation
+    if na == 1u64 {
+        assemblies[0u64].ws.relax(mut sc.moving.slice_mut(0u64, nm), inv_h, joint_passes, true)
+    } else if na > 1u64 {
+        for ai in 0u64..na {
+            assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), true)
+            let nb_a = assemblies[ai].bodies.len()
+            assemblies[ai].ws.relax(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, joint_passes, true)
+            assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
+        }
+    }
+    if nc > 0u64 {
+        let mov_sl = sc.moving.slice_mut(0u64, nm)
+        let c = nc
+        while c > 0u64 {
+            c -= 1u64
+            let p = sc.contacts[c].pair
+            sc.contacts[c].solve_at(mut mov_sl, p.a.to_u64(), p.b.to_u64(), inv_h, false)
+        }
+        if nc > 1u64 {
+            for c2 in 0u64..nc {
+                let p = sc.contacts[c2].pair
+                sc.contacts[c2].solve_at(mut mov_sl, p.a.to_u64(), p.b.to_u64(), inv_h, false)
+            }
+        }
+    }
+
+    // Post-relaxation restitution
+    if nc > 0u64 {
+        let mov_sl = sc.moving.slice_mut(0u64, nm)
+        for c in 0u64..nc {
+            let p = sc.contacts[c].pair
+            sc.contacts[c].apply_restitution_at(mut mov_sl, p.a.to_u64(), p.b.to_u64())
+        }
+    }
+
+    // Commit substep impulses
+    for ai in 0u64..na {
+        let ns = assemblies[ai].states.len()
+        commit_all_substep_impulses(assemblies[ai].ws.rows.view_of(), mut assemblies[ai].states.slice_mut(0u64, ns))
+    }
+    for c in 0u64..nc {
+        sc.contacts[c].record_substep_impulse()
+    }
+}
+
+/// Notes the forces of the joints in `sc`, from where they are handed on.
+@deterministic
+fn keep_small_joints(mut sc: SmallIslandScratch, assemblies: Vec<JointAssembly>) {
+    if assemblies.is_empty() { return }
+    sc.joint_states.clear()
+    for ai in 0u64..assemblies.len() {
+        for si in 0u64..assemblies[ai].states.len() { sc.joint_states.push(assemblies[ai].states[si]) }
+    }
+}
+
+@deterministic
+priv fn prepare_and_solve_small_island(
+    mut sc: SmallIslandScratch,
+    isl: IslandRange,
+    entries: [BodyEntry],
+    bodies: [Rigid],
+    joints: [Joint],
+    links: [LinkItem],
+    patches: [WitnessedPatch],
+    touches: [TouchItem],
+    cached_manifolds: [CachedManifold],
+    slot: [u32],
+    island_bodies: [u32],
+    island_touches: [u32],
+    island_links: [u32],
+    impulses_push: [pe_math.DVec3],
+    impulses_twist: [pe_math.DVec3],
+    frames: FramePaths,
+    hertz: f64,
+    damping_ratio: f64,
+    contact_speed: f64,
+    substeps: u64,
+    bias_iters: u64,
+    joint_passes: JointPasses,
+    h: f64,
+    tick_dt: f64,
+    gravity: pe_math.DVec3,
+    water_y: f64,
+    terrain: Terrain,
+) -> Result<(), str> {
+    prepare_small_island(
+        mut sc, isl, bodies, links, patches, touches, cached_manifolds, slot, island_bodies, island_touches, island_links,
+        impulses_push, impulses_twist, hertz, damping_ratio, contact_speed, h,
+    )
+    let dc = isl.b_hi - isl.b_lo
     let inv_h = 1.0 / h
     let nc = sc.contacts.len()
     let nm = sc.moving.len()
-    let free = nc == 0u64
-
-    let assemblies = if sc.joint_states.is_empty() {
-        Vec.new<JointAssembly>()
-    } else {
-        match divide_assemblies(sc.joint_states.view_of(), sc.moving.view_of(), 1000000000u64) {
-            .Some(a) => move a
-            .None => Vec.new<JointAssembly>()
-        }
-    }
-    let na = assemblies.len()
+    let assemblies = divide_small_joints(sc)
 
     for s in 0u64..substeps {
         // 1. Velocity kick
@@ -997,117 +1218,9 @@ priv fn prepare_and_solve_small_island(
                 sc.contacts[c].refresh_jacobians_at(mov_v, p.a.to_u64(), p.b.to_u64())
             }
         }
-        // 3. Build joint rows & warm-start
-        if na == 1u64 {
-            assemblies[0u64].ws.begin(sc.moving.view_of())
-            for si in 0u64..assemblies[0u64].states.len() {
-                let st = assemblies[0u64].states[si]
-                let a = sc.moving[st.pair.a.to_u64()]
-                let b = sc.moving[st.pair.b.to_u64()]
-                let j_idx = links[st.joint_index.to_u64()].joint_idx
-                build_substep_rows(joints[j_idx], mut st, a, b, h, tick_dt, s == 0u64, mut assemblies[0u64].ws.rows)
-                assemblies[0u64].states[si] = st
-            }
-            warm_start_joint_rows(assemblies[0u64].ws.rows.view_of(), mut sc.moving.slice_mut(0u64, nm))
-        } else if na > 1u64 {
-            for ai in 0u64..na {
-                assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), true)
-                let nb_a = assemblies[ai].bodies.len()
-                assemblies[ai].ws.begin(assemblies[ai].bodies.view_of())
-                for si in 0u64..assemblies[ai].states.len() {
-                    let st = assemblies[ai].states[si]
-                    let a = assemblies[ai].bodies[st.pair.a.to_u64()]
-                    let b = assemblies[ai].bodies[st.pair.b.to_u64()]
-                    let j_idx = links[st.joint_index.to_u64()].joint_idx
-                    build_substep_rows(joints[j_idx], mut st, a, b, h, tick_dt, s == 0u64, mut assemblies[ai].ws.rows)
-                    assemblies[ai].states[si] = st
-                }
-                warm_start_joint_rows(assemblies[ai].ws.rows.view_of(), mut assemblies[ai].bodies.slice_mut(0u64, nb_a))
-                assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
-            }
-        }
-        for c in 0u64..nc {
-            let p = sc.contacts[c].pair
-            sc.contacts[c].warm_start_at(mut sc.moving.slice_mut(0u64, nm), p.a.to_u64(), p.b.to_u64(), 1.0)
-        }
-
-        // 4. Bias solve passes
-        for pass in 0u64..bias_iters {
-            if na == 1u64 {
-                assemblies[0u64].ws.solve_there(mut sc.moving.slice_mut(0u64, nm), inv_h, free)
-            } else if na > 1u64 {
-                for ai in 0u64..na {
-                    assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), false)
-                    let nb_a = assemblies[ai].bodies.len()
-                    assemblies[ai].ws.solve_there(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, free)
-                    assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
-                }
-            }
-            if nc > 0u64 {
-                solve_contacts_symm_bias(mut sc.contacts.slice_mut(0u64, nc), mut sc.moving.slice_mut(0u64, nm), inv_h)
-            }
-            if na == 1u64 {
-                let ch = assemblies[0u64].ws.solve_back(mut sc.moving.slice_mut(0u64, nm), inv_h, pass, joint_passes, free)
-                let settled = joint_passes.is_settled(ch)
-                assemblies[0u64].busy = !settled && joint_passes.bias > bias_iters
-                if assemblies[0u64].busy && pass + 1u64 == bias_iters {
-                    if !assemblies[0u64].ws.settle(mut sc.moving.slice_mut(0u64, nm), inv_h, bias_iters, joint_passes) {
-                        assemblies[0u64].ws.solve_there(mut sc.moving.slice_mut(0u64, nm), inv_h, free)
-                    } else if free {
-                        assemblies[0u64].busy = false
-                    } else {
-                        assemblies[0u64].ws.guided = false
-                        assemblies[0u64].ws.gradient.interrupt()
-                    }
-                }
-            } else if na > 1u64 {
-                for ai in 0u64..na {
-                    assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), false)
-                    let nb_a = assemblies[ai].bodies.len()
-                    let ch = assemblies[ai].ws.solve_back(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, pass, joint_passes, free)
-                    let settled = joint_passes.is_settled(ch)
-                    assemblies[ai].busy = !settled && joint_passes.bias > bias_iters
-                    if assemblies[ai].busy && pass + 1u64 == bias_iters {
-                        if !assemblies[ai].ws.settle(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, bias_iters, joint_passes) {
-                            assemblies[ai].ws.solve_there(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, free)
-                        } else if free {
-                            assemblies[ai].busy = false
-                        } else {
-                            assemblies[ai].ws.guided = false
-                            assemblies[ai].ws.gradient.interrupt()
-                        }
-                    }
-                    assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
-                }
-            }
-        }
-        let any_busy = false
-        for ai in 0u64..na { if assemblies[ai].busy { any_busy = true; break } }
-        if any_busy {
-            if nc > 0u64 {
-                solve_contacts_symm_bias(mut sc.contacts.slice_mut(0u64, nc), mut sc.moving.slice_mut(0u64, nm), inv_h)
-            }
-            if na == 1u64 {
-                if assemblies[0u64].busy {
-                    let _ = assemblies[0u64].ws.solve_back(mut sc.moving.slice_mut(0u64, nm), inv_h, joint_passes.bias - 1u64, joint_passes, free)
-                } else {
-                    let nr = assemblies[0u64].ws.rows.len()
-                    let _ = solve_rows_dir(mut assemblies[0u64].ws.rows.slice_mut(0u64, nr), mut sc.moving.slice_mut(0u64, nm), inv_h, true, false, false)
-                }
-            } else {
-                for ai in 0u64..na {
-                    assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), false)
-                    let nb_a = assemblies[ai].bodies.len()
-                    if assemblies[ai].busy {
-                        let _ = assemblies[ai].ws.solve_back(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, joint_passes.bias - 1u64, joint_passes, free)
-                    } else {
-                        let nr = assemblies[ai].ws.rows.len()
-                        let _ = solve_rows_dir(mut assemblies[ai].ws.rows.slice_mut(0u64, nr), mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, true, false, false)
-                    }
-                    assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
-                }
-            }
-        }
+        // 3 and 4. Joint rows, warm start and bias passes
+        start_small_solve(mut sc, mut assemblies, joints, links, h, tick_dt, s == 0u64)
+        solve_small_bias(mut sc, mut assemblies, inv_h, bias_iters, joint_passes)
 
         // 5. Integrate positions & orientations
         for i in dc..nm {
@@ -1136,60 +1249,11 @@ priv fn prepare_and_solve_small_island(
             }
         }
 
-        // 7. Bias-free velocity relaxation
-        if na == 1u64 {
-            assemblies[0u64].ws.relax(mut sc.moving.slice_mut(0u64, nm), inv_h, joint_passes, true)
-        } else if na > 1u64 {
-            for ai in 0u64..na {
-                assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), true)
-                let nb_a = assemblies[ai].bodies.len()
-                assemblies[ai].ws.relax(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, joint_passes, true)
-                assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
-            }
-        }
-        if nc > 0u64 {
-            let mov_sl = sc.moving.slice_mut(0u64, nm)
-            let c = nc
-            while c > 0u64 {
-                c -= 1u64
-                let p = sc.contacts[c].pair
-                sc.contacts[c].solve_at(mut mov_sl, p.a.to_u64(), p.b.to_u64(), inv_h, false)
-            }
-            if nc > 1u64 {
-                for c2 in 0u64..nc {
-                    let p = sc.contacts[c2].pair
-                    sc.contacts[c2].solve_at(mut mov_sl, p.a.to_u64(), p.b.to_u64(), inv_h, false)
-                }
-            }
-        }
-
-        // 8. Post-relaxation restitution
-        if nc > 0u64 {
-            let mov_sl = sc.moving.slice_mut(0u64, nm)
-            for c in 0u64..nc {
-                let p = sc.contacts[c].pair
-                sc.contacts[c].apply_restitution_at(mut mov_sl, p.a.to_u64(), p.b.to_u64())
-            }
-        }
-
-        // 9. Commit substep impulses
-        for ai in 0u64..na {
-            let ns = assemblies[ai].states.len()
-            commit_all_substep_impulses(assemblies[ai].ws.rows.view_of(), mut assemblies[ai].states.slice_mut(0u64, ns))
-        }
-        for c in 0u64..nc {
-            sc.contacts[c].record_substep_impulse()
-        }
+        // 7 to 9. Bias-free relaxation, restitution and the forces of the substep
+        relax_small_island(mut sc, mut assemblies, inv_h, joint_passes)
     }
 
-    if na > 0u64 {
-        sc.joint_states.clear()
-        for ai in 0u64..na {
-            for si in 0u64..assemblies[ai].states.len() {
-                sc.joint_states.push(assemblies[ai].states[si])
-            }
-        }
-    }
+    keep_small_joints(mut sc, assemblies)
     .Ok(())
 }
 
