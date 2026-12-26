@@ -1,0 +1,315 @@
+/// From an anchor to a frame.
+namespace kernel.place
+
+/// Words that always mean the bounds. A mark cannot take one of these names.
+pub const SIDES: [str; 7] = ["top", "bottom", "front", "back", "left", "right", "center"]
+
+/// `shape` is the anchor's own step, none for a free point.
+pub fn frame(anchor: recipe.Anchor, shape: Option<view kernel.Shape>) -> kernel.Frame fails { kernel.Fault } {
+    if anchor.normal is .Some(n) {
+        let v = DVec3.from_array(n)
+        if !kernel.is_finite(v) || DVec3.length_squared(v) < 1.0e-18 {
+            fail kernel.Fault.new("anchor_normal", "The anchor's normal ${kernel.shown(n)} has no direction.").with_fix("normal: [0, 1, 0]")
+        }
+    }
+    if anchor.point is .Some(p) {
+        if !kernel.is_finite(DVec3.from_array(p)) { fail kernel.Fault.new("anchor_point", "The anchor's point is not a finite position.") }
+    }
+    let out = if anchor.at.is_empty() {
+        let .Some(p) = anchor.point else {
+            fail kernel.Fault.new("anchor_missing", "An anchor needs a side, mark or surface name, or a point.")
+                .with_fix("`\"top\"`, or `{point: [0, 1, 0]}`")
+        }
+        if anchor.uv is .Some(_) {
+            fail kernel.Fault.new("anchor_uv", "`uv` slides across a named side or surface, but this anchor is a point.")
+                .with_fix("Add `at: \"top\"`, or remove `uv`.")
+        }
+        kernel.Frame.new(DVec3.from_array(p), DVec3.Y)
+    } else {
+        let .Some(own) = shape else {
+            fail kernel.Fault.new("anchor_shape", "The anchor `${anchor.at}` names a place on a shape, but no shape was given.")
+                .with_fix("Name the shape the anchor belongs to, or give a `point`.")
+        }
+        if anchor.uv is .Some(uv) {
+            if !(uv[0] >= 0.0 && uv[0] <= 1.0 && uv[1] >= 0.0 && uv[1] <= 1.0) {
+                fail kernel.Fault.new("anchor_uv", "`uv` ${kernel.shown(uv)} leaves `${anchor.at}`. Both numbers go from 0 to 1.")
+                    .with_fix("`uv: [0.5, 0.5]` is the middle. Use `offset` to go past an edge by metres.")
+            }
+        }
+        named(own, anchor.at, anchor.uv)?
+    }
+    if anchor.point is .Some(p) { out.point = DVec3.from_array(p) }
+    if anchor.normal is .Some(n) { out = kernel.Frame.new(out.point, DVec3.from_array(n)) }
+    out
+}
+
+/// An anchor on the shape being placed. An empty one means its middle.
+pub fn whole(a: recipe.Anchor) -> recipe.Anchor {
+    let out = a.clone()
+    if out.at.is_empty() && out.point is .None { out.at = "center" }
+    out
+}
+
+priv fn named(shape: kernel.Shape, at: str, uv: Option<[f64; 2]>) -> kernel.Frame fails { kernel.Fault } {
+    let .Some(bounds) = shape.solid.bounds() else {
+        fail kernel.Fault.new("anchor_empty", "The anchor `$at` is on an empty shape.").with_fix("Check that a cut did not remove the whole shape.")
+    }
+    if at.starts_with("surface:") { return surface(shape, bounds, at["surface:".len()..at.len()], uv)? }
+    if side(bounds, at, uv) is .Some(f) { return f }
+    // `pin.0` is the pin that `pin.1` was copied from.
+    let mark = shape.marks.get_cloned(at)
+    if mark is .None && at.ends_with(".0") {
+        let first = at[0..at.len() - 2]
+        if shape.marks.contains("$first.1") { mark = shape.marks.get_cloned(first) }
+    }
+    if mark is .Some(m) {
+        if uv is .Some(_) {
+            fail kernel.Fault.new("anchor_uv", "`$at` is a mark, which is a single point, so `uv` has no effect.")
+                .with_fix("Use `offset` to move away from a mark.")
+        }
+        return m
+    }
+    surface(shape, bounds, at, uv)?
+}
+
+@deterministic
+priv fn side_way(side: str) -> Option<DVec3> {
+    if side == "top" { return .Some(DVec3.Y) }
+    if side == "bottom" { return .Some(-DVec3.Y) }
+    if side == "front" { return .Some(-DVec3.Z) }
+    if side == "back" { return .Some(DVec3.Z) }
+    if side == "left" { return .Some(-DVec3.X) }
+    if side == "right" { return .Some(DVec3.X) }
+    .None
+}
+
+@deterministic
+priv fn side(b: kernel.Bounds, at: str, uv: Option<[f64; 2]>) -> Option<kernel.Frame> {
+    let way = side_way(at)
+    if way is .None && at != "center" { return .None }
+    let half = b.size() * 0.5
+    let f = match way {
+        .Some(n) => kernel.Frame.new(b.center() + n * half, n)
+        .None => kernel.Frame.new(b.center() + DVec3.ZERO * half, DVec3.Y)
+    }
+    if uv is .Some(at) {
+        f.point = f.point + (f.u * DVec3.dot(kernel.abs3(f.u), half) * (at[0] * 2.0 - 1.0) + f.v * DVec3.dot(kernel.abs3(f.v), half) * (at[1] * 2.0 - 1.0))
+    }
+    .Some(f)
+}
+
+/// Surfaces that answer to a name. An exact match hides looser ones.
+@deterministic
+pub fn find(solid: kernel.Solid, name: str) -> Vec<u32> {
+    let exact: Vec<u32> = []
+    let loose: Vec<u32> = []
+    for i in 0..solid.surfaces.len() {
+        if solid.surfaces[i].name == name { exact.push(i.to_u32()) }
+        if solid.surfaces[i].answers(name) { loose.push(i.to_u32()) }
+    }
+    if exact.is_empty() { loose } else { exact }
+}
+
+/// Surfaces that share one name because their shape was copied, copy by copy. `bore` may stand for a
+/// wall and a floor, so each name counts by itself.
+priv fn split(solid: kernel.Solid, found: [u32]) -> Vec<Vec<u32>> {
+    let seen: Map<str, u64> = Map.new()
+    let out: Vec<Vec<u32>> = []
+    for s in found {
+        let name = solid.surfaces[s.to_u64()].name.clone()
+        let k = seen.get_cloned(name) ?? 0
+        if out.len() <= k { out.push([]) }
+        out[k].push(s)
+        seen.insert(name, k + 1)
+    }
+    out
+}
+
+/// `bore.2` is the third of several surfaces called `bore`. A surface that is really called that has
+/// been looked for before.
+priv fn copy_of(solid: kernel.Solid, name: str) -> Vec<u32> fails { kernel.Fault } {
+    let .Some((stem, k)) = numbered(name) else { return [] }
+    let copies = split(solid, find(solid, stem).view_of())
+    let n = copies.len()
+    if n < 2 { return [] }
+    if k >= n {
+        fail kernel.Fault.new("unknown_anchor", "There are $n copies of `$stem`, from `$stem.0` to `$stem.${n - 1}`.").with_fix("`$stem.${n - 1}`")
+    }
+    copies[k].clone()
+}
+
+/// `pin.3` as `pin` and 3.
+@deterministic
+pub fn numbered(name: str) -> Option<(str, u64)> {
+    let parts = name.split(".")
+    if parts.len() < 2 { return .None }
+    let last = parts[parts.len() - 1].clone()
+    let k: Option<u64> = try std.num.parse_u64(last)
+    let .Some(number) = k else { return .None }
+    .Some((name[0..name.len() - last.len() - 1].clone(), number))
+}
+
+@deterministic
+priv fn rounded(x: f64) -> f64 { std.f64.round(x * 1.0e3) / 1.0e3 + 0.0 }
+/// Every copy of a name with the middle of its area.
+priv fn choices(solid: kernel.Solid, name: str, copies: [Vec<u32>]) -> str {
+    let list: Vec<str> = []
+    for k in 0..copies.len() {
+        if k == 8 { break }
+        let faces = patch(solid, copies[k].view_of())
+        let total = 0.0
+        let sum = DVec3.ZERO
+        for f in faces { total += DVec3.length(f.cross) }
+        for f in faces { sum = sum + middle_of(f) * DVec3.length(f.cross) }
+        let p = sum / kernel.max(total, 1.0e-300)
+        list.push("`$name.$k` at [${kernel.short(kernel.round(p.x))}, ${kernel.short(kernel.round(p.y))}, ${kernel.short(kernel.round(p.z))}]")
+    }
+    let out = std.text.join(list, ", ")
+    if copies.len() > 8 { "$out and so on to `$name.${copies.len() - 1}`" } else { out }
+}
+
+/// Each distinct surface name once, in order.
+@deterministic
+priv fn distinct(solid: kernel.Solid) -> Vec<str> {
+    let all: Vec<str> = [s.name.clone() for s in solid.surfaces]
+    all.sort()
+    all.dedup()
+    all
+}
+/// Each distinct surface name once, in order, shortened when there are many.
+pub fn names(solid: kernel.Solid) -> str { listed(distinct(solid).view_of()) }
+
+/// The side of the world that all of a surface looks to, if there is one.
+@deterministic
+priv fn facing(solid: kernel.Solid, name: str) -> Option<str> {
+    let sum = DVec3.ZERO
+    let area = 0.0
+    for t in 0..solid.triangles.len() {
+        if solid.surfaces[solid.owner[t].to_u64()].name != name { continue }
+        let c = solid.cross(t)
+        sum = sum + c
+        area += DVec3.length(c)
+    }
+    let way = sum / kernel.max(area, 1.0e-300)
+    for i in 0u64..6u64 {
+        if side_way(SIDES[i]) is .Some(n) { if DVec3.dot(way, n) > 0.97 { return .Some(SIDES[i].clone()) } }
+    }
+    .None
+}
+
+/// The surface names, each with the side it looks to where the name says another one: what is extruded
+/// along z has its `bottom` in front.
+pub fn names_facing(solid: kernel.Solid) -> str {
+    let all = distinct(solid)
+    let list: Vec<str> = []
+    for i in 0..all.len() {
+        if i == 16 { break }
+        let n = all[i].clone()
+        let side = facing(solid, n) ?? ""
+        let says = side == "" || (for w in n.split(".") { if w == side { break true } } else { false })
+        list.push(if says { "`$n`" } else { "`$n` (faces $side)" })
+    }
+    let out = std.text.join(list, ", ")
+    if all.len() > 16 { "$out and ${all.len() - 16} more" } else { out }
+}
+
+/// The one surface that looks to a side which no surface is named after.
+pub fn towards(solid: kernel.Solid, side: str) -> Option<str> {
+    let found: Vec<str> = []
+    for n in distinct(solid) { if (facing(solid, n) ?? "") == side { found.push(n.clone()) } }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+priv fn listed(all: [str]) -> str {
+    let shown: Vec<str> = []
+    for i in 0..all.len() { if i < 16 { shown.push("`${all[i]}`") } }
+    let out = std.text.join(shown, ", ")
+    if all.len() > 16 { "$out and ${all.len() - 16} more" } else { out }
+}
+
+/// The nearest whole name or last segment.
+pub fn suggest(solid: kernel.Solid, word: str, extra: [str]) -> Option<str> {
+    let options: Vec<str> = []
+    let add = |mut to: Vec<str>, s: str| -> () {
+        let digits = for b in std.bytes.of_str(s) { if b < 48u8 || b > 57u8 { break false } } else { true }
+        if !digits { to.push(s.clone()) }
+    }
+    for s in solid.surfaces {
+        for part in s.name.split(".") { add(mut options, part) }
+        add(mut options, s.name)
+    }
+    for e in extra { options.push(e.clone()) }
+    options.sort()
+    options.dedup()
+    kernel.nearest(word, options.view_of())
+}
+
+priv fn surface(shape: kernel.Shape, bounds: kernel.Bounds, name: str, uv: Option<[f64; 2]>) -> kernel.Frame fails { kernel.Fault } {
+    let solid = shape.solid
+    let found = find(solid, name)
+    if found.is_empty() { found = copy_of(solid, name)? }
+    if found.is_empty() {
+        let own: Vec<str> = []
+        for m in shape.marks.keys_cloned() { if !m.contains("#") { own.push(m.clone()) } }
+        let marks = if own.is_empty() { "" } else { " Marks: ${listed(own.view_of())}." }
+        let fault = kernel.Fault.new("unknown_anchor", "No side, mark or surface is called `$name`. Sides: ${listed(SIDES)}.$marks Surfaces: ${names(solid)}.")
+        for s in SIDES { own.push(s.clone()) }
+        fail fault.with_fix(match suggest(solid, name, own.view_of()) {
+            .Some(s) => "`$s`"
+            .None => "Use a name from the list, or `{point: [x, y, z]}`."
+        })
+    }
+    let scale = kernel.max(kernel.max_element(bounds.size()), 1.0e-9)
+    if flat(patch(solid, found.view_of()).view_of(), scale, uv) is .Some(f) { return f }
+    // `bore` names the wall and the floor of a blind hole. The wall decides.
+    let round: Vec<u32> = []
+    for s in found { if solid.surfaces[s.to_u64()].kind == unwrap.SurfaceKind.Curved { round.push(s) } }
+    if !round.is_empty() { found = move round }
+    let all_flat = for s in found { if solid.surfaces[s.to_u64()].kind != unwrap.SurfaceKind.Flat { break false } } else { true }
+    if found.len() > 1 && (all_flat || !coaxial(solid, found.view_of(), scale)) {
+        let copies = split(solid, found.view_of())
+        if copies.len() > 1 {
+            fail kernel.Fault.new("ambiguous_anchor", "There are ${copies.len()} copies of `$name`: ${choices(solid, name, copies.view_of())}.").with_fix("`$name.0`")
+        }
+        let own: Vec<str> = [solid.surfaces[s.to_u64()].name.clone() for s in found]
+        own.sort()
+        own.dedup()
+        fail kernel.Fault.new("ambiguous_anchor", "`$name` matches ${found.len()} surfaces that point different ways: ${listed(own.view_of())}.").with_fix("`${own[0]}`")
+    }
+    let .Some(out) = round_anchor(solid, patch(solid, found.view_of()).view_of(), uv) else {
+        fail kernel.Fault.new("anchor_flat", "`$name` has no area to anchor to.").with_fix("Use a side such as `top`.")
+    }
+    out
+}
+
+@deterministic
+priv fn flat(faces: [Face], scale: f64, uv: Option<[f64; 2]>) -> Option<kernel.Frame> {
+    let normal = DVec3.ZERO
+    let total = 0.0
+    let sum = DVec3.ZERO
+    for f in faces {
+        let size = DVec3.length(f.cross)
+        normal = normal + f.cross
+        total += size
+        sum = sum + middle_of(f) * size
+    }
+    if total <= 0.0 || DVec3.length(normal) < total * (1.0 - 1.0e-9) { return .None }
+    let centroid = sum / total
+    let out = kernel.Frame.new(centroid, normal)
+    for f in faces { for p in f.corners { if std.f64.abs(DVec3.dot(p - centroid, out.normal)) > scale * 1.0e-6 { return .None } } }
+    if uv is .Some(at) {
+        let span = |axis: DVec3, share: f64| -> DVec3 {
+            let (lo, hi) = (std.f64.MAX, -std.f64.MAX)
+            for f in faces {
+                for p in f.corners {
+                    let x = DVec3.dot(p - centroid, axis)
+                    lo = kernel.min(lo, x)
+                    hi = kernel.max(hi, x)
+                }
+            }
+            axis * (lo + (hi - lo) * share)
+        }
+        out.point = centroid + span(out.u, at[0]) + span(out.v, at[1])
+    }
+    .Some(out)
+}

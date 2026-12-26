@@ -1,0 +1,72 @@
+/// Each digest was made with the real `libm` 0.2.16. A line gives three: numbers of a game, numbers
+/// of sizes from 2^-31 to 2^32, and any numbers at all.
+namespace pe_math
+
+@deterministic
+@inline
+priv fn sized_number(r: u64) -> f64 { std.f64.from_bits(r & 0x800f_ffff_ffff_ffff | (992 + (r >> 52 & 63)) << 52) }
+@deterministic
+@inline
+priv fn around_number(r: u64, by: f64) -> f64 { (unit_number(r) * 2.0 - 1.0) * by }
+
+priv fn digests(f: |f64| -> f64, by: f64, ends: bool) -> [u64; 3] {
+    let r = 12345u64
+    let (a, b, c) = (DIGEST_START, DIGEST_START, DIGEST_START)
+    for _ in 0u32..1000000u32 {
+        r = next_number(r)
+        a = fold_f64(a, f(around_number(r, by)))
+        b = fold_f64(b, f(std.f64.max(std.f64.min(sized_number(r), 1600000.0), -1600000.0)))
+        let x = std.f64.from_bits(r)
+        if ends || std.f64.abs(x) < 1600000.0 { c = fold_f64(c, f(x)) }
+    }
+    [a, b, c]
+}
+
+priv fn digests_of_two(f: |f64, f64| -> f64) -> [u64; 4] {
+    let r = 12345u64
+    let (a, b, c, d) = (DIGEST_START, DIGEST_START, DIGEST_START, DIGEST_START)
+    for _ in 0u32..1000000u32 {
+        r = next_number(r)
+        let p = r
+        r = next_number(r)
+        a = fold_f64(a, f(unit_number(p) * 10.0, around_number(r, 10.0)))
+        b = fold_f64(b, f(sized_number(p), sized_number(r)))
+        c = fold_f64(c, f(std.f64.from_bits(p), std.f64.from_bits(r)))
+        d = fold_f64(d, f(around_number(p, 8.0), std.f64.round(around_number(r, 20.0))))
+    }
+    [a, b, c, d]
+}
+
+// Above 1,647,099 the tangent is the library's
+test "libm tan" { assert digests(|x| libm_tan(x), 10.0, false) == [0x2cee6af44bbaaf98, 0xae4b1abe9221e911, 0x9d019f6783aa5e44] }
+test "libm atan" { assert digests(|x| libm_atan(x), 4.0, true) == [0x5b5ea325ba17f78f, 0x3837534b769f6551, 0x6f4ea4a8471c56b8] }
+test "libm asin" { assert digests(|x| libm_asin(x), 1.001, true) == [0x0655bb836a0016d7, 0x61feef60a641b1ff, 0x49d8932cc49ce278] }
+test "libm acos" { assert digests(|x| libm_acos(x), 1.001, true) == [0x4e52d0e3bd375828, 0x5a2579fb98bc6efe, 0x02c660044d227244] }
+test "libm exp" { assert digests(|x| libm_exp(x), 800.0, true) == [0x243109ef76400389, 0x219977eb10e01a2b, 0x3223f2f2fc71c7e8] }
+test "libm log" { assert digests(|x| libm_log(x), 10.0, true) == [0x1e2bb8601945f43a, 0x62d2c2e9b8433c56, 0x06ab7f5ef69e708a] }
+test "libm log10" { assert digests(|x| libm_log10(x), 10.0, true) == [0xccb07187c1414948, 0xbd9a4452219cbb7c, 0x801ab8afde9fe476] }
+test "libm cbrt" { assert digests(|x| libm_cbrt(x), 10.0, true) == [0x11d5252f6a66f378, 0xa876d63a3c62a6d0, 0xfeba4928fc1e8234] }
+test "libm hypot" {
+    assert digests(|x| libm_hypot(x, 0.75), 10.0, true) == [0x73c5ce669d3d7023, 0xabf9d83b1afb3d6e, 0xe4a133c137274455]
+    assert digests_of_two(|x, y| libm_hypot(x, y)) == [0x109a8b4b701beea1, 0xc1b036834a646abe, 0xd8ccdf3f2dfd8052, 0xdfc48056cb0e71cf]
+}
+test "libm pow" {
+    assert digests_of_two(|x, y| libm_pow(x, y)) == [0xc2987bd545836ee2, 0xf99953110c1a16e1, 0xae6e86012cd88dbd, 0x65f42658e8c51846]
+}
+
+test "libm: zeros, ends and numbers where a branch begins" {
+    let odd: [f64; 18] = [
+        0.0, 1.0, 0.5, 2.0, 3.0, 1.5, 1.0e-310, 1.0e300, std.f64.from_bits(0x7ff0_0000_0000_0000), std.f64.from_bits(0x7ff8_0000_0000_0000),
+        709.8, 746.0, 0.9999999999, 1.0000001, 5.0e9, 3.0e19, 4.0, 1.0e-20,
+    ]
+    let h = DIGEST_START
+    for a in odd {
+        for x in [a, -a] {
+            if std.f64.abs(x) < 1600000.0 || !std.f64.is_finite(x) {
+                for y in [libm_tan(x), libm_atan(x), libm_asin(x), libm_acos(x), libm_exp(x), libm_log(x), libm_log10(x), libm_cbrt(x)] { h = fold_f64(h, y) }
+            }
+            for b in odd { for y in [b, -b] { h = fold_f64(fold_f64(h, libm_pow(x, y)), libm_hypot(x, y)) } }
+        }
+    }
+    assert h == 0xcc294c0e3867c3aa
+}

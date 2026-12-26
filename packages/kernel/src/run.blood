@@ -1,0 +1,300 @@
+/// Runs one operation on the shapes that it reads.
+namespace kernel
+
+/// What was done differently from what was asked. It comes beside the shape.
+@derive(Eq, Show)
+pub enum Remark {
+    /// The width of a bevel that was narrowed to fit.
+    Narrowed(f64)
+    /// How a shape ran into itself, before it was joined there.
+    Joined(str)
+    /// How far a wall may be off where its inside follows the distance to all faces, because they do
+    /// not meet when each one moves inward.
+    Rounded(f64)
+}
+
+pub struct Made {
+    pub shape: Shape
+    pub remark: Option<Remark>
+}
+
+priv fn Made.of(move shape: Shape) -> Made { Made { shape: move shape, remark: .None } }
+
+/// `pool` has the shape of every step so far, at the number of the step. Operations that read
+/// several take the pool and the numbers, so that no mesh is copied.
+pub fn run(op: recipe.Op, pool: [Shape]) -> Made fails { Fault } {
+    let made = make(op, pool)?
+    if !(op is .Paint { .. } | .Rename { .. } | .Mark { .. }) { trust(op, made.shape.solid)? }
+    made
+}
+
+priv fn make(op: recipe.Op, pool: [Shape]) -> Made fails { Fault } {
+    match op {
+        .Transform { of, move_by, rotate, scale, pivot } => {
+            let s = pool[of.to_u64()].clone()
+            s.transform(motion(move_by, rotate, scale, pivot)?)
+            Made.of(move s)
+        }
+        .Place { of, from, to, gap, offset, spin, face, contact, tilt } => {
+            let s = pool[of.to_u64()].clone()
+            let own = pool[(from.of ?? of).to_u64()]
+            let start = kernel.place.frame(kernel.place.whole(from), .Some(own))?
+            let there = kernel.place.frame(to, if to.of is .Some(t) { .Some(pool[t.to_u64()]) } else { .None })?
+            let m = kernel.place.snap(start, there, gap, offset, spin, face)
+            let .Some(t) = to.of else {
+                s.transform(m)
+                return Made.of(move s)
+            }
+            let target = pool[t.to_u64()]
+            if tilt ?? false {
+                let middle = kernel.place.whole(from)
+                middle.uv = .None
+                let (leaned, ground) = kernel.place.tilt(m, m.point(kernel.place.frame(middle, .Some(own))?.point), there, target.solid, gap)?
+                m = leaned
+                there = ground
+            }
+            s.transform(m)
+            if contact {
+                if kernel.place.travel(s.solid, target.solid, there.normal) is .Some(free) {
+                    s.transform(Affine.from_translation(there.normal * (gap - free)))
+                }
+            }
+            Made.of(move s)
+        }
+        .Mirror { of, axis, at, both } => {
+            let along = axis_vector(axis)
+            let m = Affine.from_translation(along * (2.0 * at)).mul(Affine.from_scale(DVec3.ONE - along * 2.0))
+            let copies: Vec<Affine> = [m]
+            if both { copies = [Affine.IDENTITY, m] }
+            Made.of(repeat(pool[of.to_u64()], copies.view_of())?)
+        }
+        .Array { of, layout } => Made.of(repeat(pool[of.to_u64()], kernel.place.copies(layout)?.view_of())?)
+        .Bend { of, axis, angle, toward, hold } => {
+            let s = pool[of.to_u64()].clone()
+            kernel.place.bend(mut s, axis, angle, toward, hold)?
+            Made.of(move s)
+        }
+        .Twist { of, axis, angle } => {
+            let s = pool[of.to_u64()].clone()
+            kernel.place.twist(mut s, axis, angle)?
+            Made.of(move s)
+        }
+        .Taper { of, axis, scale } => {
+            let s = pool[of.to_u64()].clone()
+            kernel.place.taper(mut s, axis, scale)?
+            Made.of(move s)
+        }
+        .Follow { of, to } => {
+            let s = pool[of.to_u64()].clone()
+            s.transform(kernel.place.since_home(pool[to.to_u64()])?)
+            Made.of(move s)
+        }
+        .Paint { of, material, surfaces, bare, grain } => {
+            let s = pool[of.to_u64()].clone()
+            for i in surfaces_named(s.solid, surfaces, "paint")? {
+                if (bare ?? false) && s.solid.surfaces[i].material is .Some(_) { continue }
+                s.solid.surfaces[i].material = .Some(material)
+                s.solid.surfaces[i].grain = match grain { .Some(a) => .Some(axis_vector(a)), .None => .None }
+            }
+            Made.of(move s)
+        }
+        .Rename { of, surfaces, name } => {
+            let s = pool[of.to_u64()].clone()
+            named(name)?
+            for i in surfaces_named(s.solid, surfaces, "rename")? {
+                let own = s.solid.surfaces[i].name.clone()
+                s.solid.surfaces[i].name = match surfaces { .Some(query) => renamed(own, query, name), .None => "$name.$own" }
+            }
+            Made.of(move s)
+        }
+        .Group { items } => {
+            some(items.view_of(), "group")?
+            let s = pool[items[0].to_u64()].clone()
+            for i in 1..items.len() { s.solid.append(pool[items[i].to_u64()].solid) }
+            Made.of(move s)
+        }
+        .Mark { of, name, point, normal } => {
+            named(name)?
+            for side in kernel.place.SIDES {
+                if name == side {
+                    fail Fault.new("mark_name", "`$name` always means a side of the bounds, so a mark cannot use it.").with_fix("`${name}_mark`")
+                }
+            }
+            let s = pool[of.to_u64()].clone()
+            s.marks.insert(name.clone(), Frame.new(DVec3.from_array(point), direction(normal, "The mark's normal")?))
+            Made.of(move s)
+        }
+        _ => fail Fault.new("not_ported", "`${op_name(op)}` is not ported yet.")
+    }
+}
+
+/// The word that a recipe's document has for an operation.
+pub fn op_name(op: recipe.Op) -> str {
+    let told = std.json.encode(op).split("\"op\":\"")
+    let word = told[1].split("\"")
+    word[0].clone()
+}
+
+/// Rejects a result that later steps could not trust.
+priv fn trust(op: recipe.Op, solid: Solid) fails { Fault } {
+    solid.validate()?
+    if solid.is_empty() {
+        fail Fault.new("empty_shape", "Nothing is left after `${op_name(op)}`.").with_fix(match op {
+            .Cut { .. } => "Make the tools smaller, or check that they are where you expect."
+            .Intersect { .. } => "Check that the shapes overlap."
+            .Slice { .. } => "Move the plane, or turn its normal around. The side it points to is kept."
+            _ => "Check the sizes."
+        })
+    }
+    let holes = solid.holes()
+    if holes > 0 {
+        fail Fault.new("not_closed", "`${op_name(op)}` left $holes open edges. This is a fault in the modeler, not in the recipe.")
+            .with_fix("Change a size or position slightly.")
+    }
+}
+
+/// Directed edges that no other triangle runs back along.
+@deterministic
+pub fn Solid.holes(s: Solid) -> u64 {
+    // The edge in the upper bits and its direction in the lowest.
+    let all: Vec<u64> = Vec.with_capacity(s.triangles.len() * 3)
+    for t in s.triangles {
+        for k in 0u64..3u64 {
+            let (a, b) = (t[k].to_u64(), t[(k + 1) % 3].to_u64())
+            all.push(if a < b { a << 32 | b << 1 | 1 } else { b << 32 | a << 1 })
+        }
+    }
+    all.sort_unstable()
+    let holes = 0u64
+    let i = 0u64
+    while i < all.len() {
+        let sum = 0i64
+        let edge = all[i] >> 1
+        while i < all.len() && all[i] >> 1 == edge {
+            sum += if all[i] & 1 == 1 { 1i64 } else { -1i64 }
+            i += 1
+        }
+        holes += std.i64.abs(sum).to_u64()
+    }
+    holes
+}
+
+priv fn some(items: [u32], name: str) fails { Fault } {
+    if items.is_empty() { fail Fault.new("no_shapes", "`$name` was given no shapes.").with_fix("Pass at least one shape.") }
+}
+
+priv fn direction(v: [f64; 3], what: str) -> DVec3 fails { Fault } {
+    let d = DVec3.from_array(v)
+    let by = 1.0 / DVec3.length(d)
+    if !is_finite(d) || !(std.f64.is_finite(by) && by > 0.0) {
+        fail Fault.new("no_direction", "$what [${v[0]}, ${v[1]}, ${v[2]}] has no direction.").with_fix("[0, 1, 0]")
+    }
+    d * by
+}
+
+priv fn named(name: str) fails { Fault } {
+    if name.trim().is_empty() { fail Fault.new("empty_name", "A name cannot be empty.").with_fix("\"handle\"") }
+}
+
+@inline @deterministic
+pub fn axis_vector(a: recipe.Axis) -> DVec3 { match a { .X => DVec3.X, .Y => DVec3.Y, .Z => DVec3.Z } }
+
+/// Scale and turn about `pivot`, then move.
+priv fn motion(move_by: [f64; 3], rotate: [f64; 3], scale: [f64; 3], pivot: [f64; 3]) -> Affine fails { Fault } {
+    let (by, turn, size, about) = (DVec3.from_array(move_by), DVec3.from_array(rotate), DVec3.from_array(scale), DVec3.from_array(pivot))
+    if !(is_finite(by) && is_finite(turn) && is_finite(about)) {
+        fail Fault.new("bad_transform", "A move, rotation or pivot is not a finite number.")
+    }
+    if !is_finite(size) || min_element(abs3(size)) < 1.0e-6 {
+        fail Fault.new("flat_scale", "The scale [${scale[0]}, ${scale[1]}, ${scale[2]}] would flatten the shape. Every number must differ from 0.")
+            .with_fix("Use 1 along directions that keep their size.")
+    }
+    let m = kernel.place.euler(rotate).mul(Mat3.from_diagonal(size))
+    Affine.new(m, by + about - m.vec(about))
+}
+
+/// Copies joined into one shape. Marks on the original keep their names and those on copies gain `.1`,
+/// `.2` and so on.
+priv fn repeat(shape: Shape, copies: [Affine]) -> Shape fails { Fault } {
+    let total = shape.solid.triangles.len() * copies.len()
+    if total > MAX_TRIANGLES {
+        fail Fault.new("too_many_triangles", "${copies.len()} copies of ${shape.solid.triangles.len()} triangles is over the limit of $MAX_TRIANGLES.")
+            .with_fix("Use fewer copies, or lower `segments` on the shape.")
+    }
+    let old = shape.marks.keys_cloned()
+    let families = [family(shape.marks, name) for name in old]
+    let marks = std.BTreeMap.new<str, Frame>()
+    let solids: Vec<Solid> = []
+    for i in 0..copies.len() {
+        let copy = shape.clone()
+        if copies[i] != Affine.IDENTITY { copy.transform(copies[i]) }
+        for k in 0..old.len() {
+            let .Some(f) = copy.marks.get_cloned(old[k]) else { continue }
+            let own = families[k]
+            marks.insert(if i == 0 { old[k].clone() } else { "${own.stem}.${i * own.count + own.number}" }, f)
+        }
+        solids.push(copy.solid.clone())
+    }
+    if !apart(solids.view_of()) { fail Fault.new("not_ported", "Copies that touch are not ported yet.") }
+    let solid = solids[0].clone()
+    for i in 1..solids.len() { solid.append(solids[i]) }
+    Shape { solid: move solid, marks: move marks }
+}
+
+/// Marks that an earlier pattern copied are `pin`, `pin.1` and so on. The first name, the number and
+/// the count, so that copies of copies keep counting.
+priv struct Family { stem: str, number: u64, count: u64 }
+priv fn family(marks: std.BTreeMap<str, Frame>, name: str) -> Family {
+    let count = |stem: str| -> u64 {
+        let k = 1u64
+        while marks.contains("$stem.$k") { k += 1 }
+        k
+    }
+    if kernel.place.numbered(name) is .Some((stem, k)) {
+        if k > 0 && marks.contains(stem) && k < count(stem) { return Family { stem: stem.clone(), number: k, count: count(stem) } }
+    }
+    Family { stem: name.clone(), number: 0, count: count(name) }
+}
+
+/// No two bounds touch, so there is nothing to join.
+@deterministic
+priv fn apart(solids: [Solid]) -> bool {
+    let all: Vec<Bounds> = []
+    for s in solids { if s.bounds() is .Some(b) { all.push(b) } }
+    all.sort_by(|a: Bounds, b: Bounds| -> Ordering { if a.min.x < b.min.x { .Less } else if a.min.x > b.min.x { .Greater } else { .Equal } })
+    let off = |a: Bounds, b: Bounds| -> bool { b.min.x - a.max.x > 1.0e-6 || b.min.y - a.max.y > 1.0e-6 || b.min.z - a.max.z > 1.0e-6 }
+    for i in 0..all.len() {
+        for j in i + 1..all.len() {
+            if all[j].min.x > all[i].max.x + 1.0e-6 { break }
+            if !off(all[i], all[j]) && !off(all[j], all[i]) { return false }
+        }
+    }
+    true
+}
+
+/// The surfaces that a paint or a new name is for.
+priv fn surfaces_named(solid: Solid, query: Option<str>, verb: str) -> Vec<u64> fails { Fault } {
+    let .Some(word) = query else { return [i for i in 0..solid.surfaces.len()] }
+    let found: Vec<u64> = []
+    for i in 0..solid.surfaces.len() { if solid.surfaces[i].answers(word) { found.push(i) } }
+    if found.is_empty() {
+        let near = kernel.place.towards(solid, word) ?? kernel.place.suggest(solid, word, []) ?? ""
+        fail Fault.new("unknown_surface", "Cannot $verb `$word`, because no surface has that name. Surfaces: ${kernel.place.names_facing(solid)}.")
+            .with_fix(if near == "" { "Use a name from the list." } else { "`$near`" })
+    }
+    found
+}
+
+/// Replaces the part of the name that was asked for: with `side` to `wall`, `side.2` becomes
+/// `wall.2`. This keeps several matches apart.
+priv fn renamed(own: str, query: str, name: str) -> str {
+    if own.starts_with(query) {
+        let tail = own[query.len()..own.len()]
+        if tail.is_empty() || tail.starts_with(".") { return "$name$tail" }
+    }
+    if own.ends_with(query) {
+        let head = own[0..own.len() - query.len()]
+        if head.ends_with(".") { return "$head$name" }
+    }
+    name.clone()
+}

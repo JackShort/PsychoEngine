@@ -1,0 +1,510 @@
+/// Tangent, arc sine, arc cosine, powers and logarithms with the same bits as Rust's `libm` 0.2.16.
+/// See `libm.blood` for why. The brackets decide the last bit here too.
+///
+/// Derived from FreeBSD's msun by way of `libm`:
+/// Copyright (C) 1993, 2004 by Sun Microsystems, Inc. All rights reserved.
+/// Developed at SunPro, a Sun Microsystems, Inc. business. Permission to use, copy, modify, and
+/// distribute this software is freely granted, provided that this notice is preserved.
+///
+/// The cube root is derived from CORE-MATH, `cbrt.c`:
+/// Copyright (c) 2021-2022 Alexei Sibidanov. MIT license.
+namespace pe_math
+
+@deterministic
+@inline
+priv fn is_below(x: f64) -> bool { std.f64.to_bits(x) >> 63 == 1 }
+@deterministic
+@inline
+priv fn with_high_bits(x: f64, high: u32) -> f64 {
+    std.f64.from_bits(high.to_u64() << 32 | std.f64.to_bits(x) & 0xffff_ffff)
+}
+@deterministic
+@inline
+priv fn without_low_bits(x: f64) -> f64 { std.f64.from_bits(std.f64.to_bits(x) & 0xffff_ffff_0000_0000) }
+
+// ---------------------------------------------------------------------------
+// Tangent, arc tangent, arc sine and arc cosine
+// ---------------------------------------------------------------------------
+
+/// Tangent of `x + y` up to an eighth of a turn, or -1 divided by it.
+@deterministic
+priv fn kernel_tan(x: f64, y: f64, odd: bool) -> f64 {
+    let (x, y) = (x, y)
+    let below = is_below(x)
+    let big = high_bits(x) >= 0x3fe5_9428
+    if big {
+        if below {
+            x = -x
+            y = -y
+        }
+        x = (ARC_ONE - x) + (ARC_ONE_REST - y)
+        y = 0.0
+    }
+    let z = x * x
+    let w = z * z
+    let r = std.f64.from_bits(0x3fc1_1111_1110_fe7a) + w * (std.f64.from_bits(0x3f96_64f4_8406_d637) + w * (std.f64.from_bits(0x3f6d_6d22_c956_0328)
+        + w * (std.f64.from_bits(0x3f43_44d8_f2f2_6501) + w * (std.f64.from_bits(0x3f14_7e88_a037_92a6) + w * std.f64.from_bits(0xbef3_75cb_db60_5373)))))
+    let v = z * (std.f64.from_bits(0x3fab_a1ba_1bb3_41fe) + w * (std.f64.from_bits(0x3f82_26e3_e96e_8493) + w * (std.f64.from_bits(0x3f57_dbc8_fee0_8315)
+        + w * (std.f64.from_bits(0x3f30_26f7_1a8d_1068) + w * (std.f64.from_bits(0x3f12_b80f_32f0_a7e9) + w * std.f64.from_bits(0x3efb_2a70_74bf_7ad4))))))
+    let s = z * x
+    let r = y + z * (s * (r + v) + y) + s * std.f64.from_bits(0x3fd5_5555_5555_5563)
+    let w = x + r
+    if big {
+        let s = if odd { -1.0 } else { 1.0 }
+        let v = s - 2.0 * (x + (r - w * w / (w + s)))
+        return if below { -v } else { v }
+    }
+    if !odd { return w }
+    // -1 / (x + r) alone is off by up to two last bits
+    let w0 = without_low_bits(w)
+    let v = r - (w0 - x)
+    let a = -1.0 / w
+    let a0 = without_low_bits(a)
+    a0 + a * (1.0 + a0 * w0 + a0 * v)
+}
+
+/// The tangent of `x` in radians, as `libm::tan` gives it below 1,647,099.
+@deterministic
+pub fn libm_tan(x: f64) -> f64 {
+    let h = high_bits(x)
+    if h <= 0x3fe9_21fb { return if h < 0x3e40_0000 { x } else { kernel_tan(x, 0.0, false) } }
+    if h >= 0x7ff0_0000 { return x - x }
+    if h >= 0x4139_21fb { return std.f64.tan(x) }
+    let (n, y, rest) = reduce_angle(x)
+    kernel_tan(y, rest, n & 1i32 == 1i32)
+}
+
+@deterministic
+pub fn libm_atan(x: f64) -> f64 {
+    let a = kernel_atan(std.f64.abs(x))
+    if is_below(x) { -a } else { a }
+}
+
+@deterministic
+@inline
+priv fn arc_ratio(z: f64) -> f64 {
+    let p = z * (std.f64.from_bits(0x3fc5_5555_5555_5555) + z * (std.f64.from_bits(0xbfd4_d612_03eb_6f7d) + z * (std.f64.from_bits(0x3fc9_c155_0e88_4455)
+        + z * (std.f64.from_bits(0xbfa4_8228_b568_8f3b) + z * (std.f64.from_bits(0x3f49_efe0_7501_b288) + z * std.f64.from_bits(0x3f02_3de1_0dfd_f709))))))
+    let q = 1.0 + z * (std.f64.from_bits(0xc003_3a27_1c8a_2d4b) + z * (std.f64.from_bits(0x4000_2ae5_9c59_8ac8) + z * (std.f64.from_bits(0xbfe6_066c_1b8d_0159)
+        + z * std.f64.from_bits(0x3fb3_b8c5_b12e_9282))))
+    p / q
+}
+
+@deterministic
+pub fn libm_acos(x: f64) -> f64 {
+    let h = high_bits(x)
+    if h >= 0x3ff0_0000 {
+        if std.f64.abs(x) == 1.0 { return if is_below(x) { 2.0 * ARC_END } else { 0.0 } }
+        return 0.0 / (x - x)
+    }
+    if h < 0x3fe0_0000 {
+        if h <= 0x3c60_0000 { return ARC_END }
+        return ARC_END - (x - (ARC_END_REST - x * arc_ratio(x * x)))
+    }
+    if is_below(x) {
+        let z = (1.0 + x) * 0.5
+        let s = std.f64.sqrt(z)
+        let w = arc_ratio(z) * s - ARC_END_REST
+        return 2.0 * (ARC_END - (s + w))
+    }
+    let z = (1.0 - x) * 0.5
+    let s = std.f64.sqrt(z)
+    let df = without_low_bits(s)
+    let c = (z - df * df) / (s + df)
+    let w = arc_ratio(z) * s + c
+    2.0 * (df + w)
+}
+
+@deterministic
+pub fn libm_asin(x: f64) -> f64 {
+    let h = high_bits(x)
+    if h >= 0x3ff0_0000 {
+        if std.f64.abs(x) == 1.0 { return x * ARC_END + std.f64.from_bits(0x3870_0000_0000_0000) }
+        return 0.0 / (x - x)
+    }
+    if h < 0x3fe0_0000 {
+        if h >= 0x0010_0000 && h < 0x3e50_0000 { return x }
+        return x + x * arc_ratio(x * x)
+    }
+    let z = (1.0 - std.f64.abs(x)) * 0.5
+    let s = std.f64.sqrt(z)
+    let r = arc_ratio(z)
+    let a = if h >= 0x3fef_3333 {
+        ARC_END - (2.0 * (s + s * r) - ARC_END_REST)
+    } else {
+        let f = without_low_bits(s)
+        let c = (z - f * f) / (s + f)
+        0.5 * ARC_END - (2.0 * s * r - (ARC_END_REST - 2.0 * c) - (0.5 * ARC_END - 2.0 * f))
+    }
+    if is_below(x) { -a } else { a }
+}
+
+// ---------------------------------------------------------------------------
+// Exponentials and logarithms
+// ---------------------------------------------------------------------------
+
+priv const LN2_HIGH: f64 = std.f64.from_bits(0x3fe6_2e42_fee0_0000)
+priv const LN2_REST: f64 = std.f64.from_bits(0x3dea_39ef_3579_3c76)
+priv const EXP_1: f64 = std.f64.from_bits(0x3fc5_5555_5555_553e)
+priv const EXP_2: f64 = std.f64.from_bits(0xbf66_c16c_16be_bd93)
+priv const EXP_3: f64 = std.f64.from_bits(0x3f11_566a_af25_de2c)
+priv const EXP_4: f64 = std.f64.from_bits(0xbebb_bd41_c5d2_6bf1)
+priv const EXP_5: f64 = std.f64.from_bits(0x3e66_3769_72be_a4d0)
+
+/// `x` times two to the `n`.
+@deterministic
+priv fn scaled(x: f64, n: i32) -> f64 {
+    let (x, n) = (x, n)
+    let most = std.f64.from_bits(0x7fe0_0000_0000_0000)
+    // Two to the -969: it never rounds twice on the way to the smallest numbers
+    let least = std.f64.from_bits(0x0360_0000_0000_0000)
+    if n > 1023i32 {
+        x *= most
+        n -= 1023i32
+        if n > 1023i32 {
+            x *= most
+            n = if n - 1023i32 > 1023i32 { 1023i32 } else { n - 1023i32 }
+        }
+    } else if n < -1022i32 {
+        x *= least
+        n += 969i32
+        if n < -1022i32 {
+            x *= least
+            n = if n + 969i32 < -1022i32 { -1022i32 } else { n + 969i32 }
+        }
+    }
+    x * std.f64.from_bits((n + 1023i32).to_u64() << 52)
+}
+
+@deterministic
+pub fn libm_exp(x: f64) -> f64 {
+    let x = x
+    let below = is_below(x)
+    let h = high_bits(x)
+    if h >= 0x4086_232b {
+        if x != x { return x }
+        if x > 709.782712893383973096 { return x * std.f64.from_bits(0x7fe0_0000_0000_0000) }
+        if x < -745.13321910194110842 { return 0.0 }
+    }
+    let k = 0i32
+    let hi = x
+    let lo = 0.0
+    if h > 0x3fd6_2e42 {
+        k = if h >= 0x3ff0_a2b2 { (std.f64.from_bits(0x3ff7_1547_652b_82fe) * x + (if below { -0.5 } else { 0.5 })).to_i32() }
+            else if below { -1i32 } else { 1i32 }
+        hi = x - k.to_f64() * LN2_HIGH
+        lo = k.to_f64() * LN2_REST
+        x = hi - lo
+    } else if h <= 0x3e30_0000 { return 1.0 + x }
+    let xx = x * x
+    let c = x - xx * (EXP_1 + xx * (EXP_2 + xx * (EXP_3 + xx * (EXP_4 + xx * EXP_5))))
+    let y = 1.0 + (x * c / (2.0 - c) - lo + hi)
+    if k == 0i32 { y } else { scaled(y, k) }
+}
+
+/// A positive number as `1 + f` times a power of two, `f * f / 2`, and what the logarithm of
+/// `1 + f` has besides.
+@deterministic
+priv fn log_parts(x: f64) -> (f64, f64, f64, f64) {
+    let x = x
+    let k = 0i32
+    if std.f64.to_bits(x) >> 32 < 0x0010_0000 {
+        k = -54i32
+        x *= std.f64.from_bits(0x4350_0000_0000_0000)
+    }
+    let bits = std.f64.to_bits(x)
+    let h = (bits >> 32) + (0x3ff0_0000 - 0x3fe6_a09e)
+    k += (h >> 20).to_i32() - 0x3ffi32
+    let f = std.f64.from_bits(((h & 0x000f_ffff) + 0x3fe6_a09e) << 32 | bits & 0xffff_ffff) - 1.0
+    let half = 0.5 * f * f
+    let s = f / (2.0 + f)
+    let z = s * s
+    let w = z * z
+    let t1 = w * (std.f64.from_bits(0x3fd9_9999_9997_fa04) + w * (std.f64.from_bits(0x3fcc_71c5_1d8e_78af) + w * std.f64.from_bits(0x3fc3_9a09_d078_c69f)))
+    let t2 = z * (std.f64.from_bits(0x3fe5_5555_5555_5593) + w * (std.f64.from_bits(0x3fd2_4924_9422_9359) + w * (std.f64.from_bits(0x3fc7_4664_96cb_03de) + w * std.f64.from_bits(0x3fc2_f112_df3e_5244))))
+    (f, half, s * (half + (t2 + t1)), k.to_f64())
+}
+
+/// What a logarithm gives without computing one.
+@deterministic
+priv fn log_edge(x: f64) -> Option<f64> {
+    if x == 0.0 { return .Some(-1.0 / (x * x)) }
+    if x != x { return .Some(x) }
+    if x < 0.0 { return .Some((x - x) / 0.0) }
+    if x == std.f64.from_bits(0x7ff0_0000_0000_0000) { return .Some(x) }
+    if x == 1.0 { return .Some(0.0) }
+    .None
+}
+
+@deterministic
+pub fn libm_log(x: f64) -> f64 {
+    if log_edge(x) is .Some(v) { return v }
+    let (f, half, r, k) = log_parts(x)
+    r + k * LN2_REST - half + f + k * LN2_HIGH
+}
+
+@deterministic
+pub fn libm_log10(x: f64) -> f64 {
+    if log_edge(x) is .Some(v) { return v }
+    let (f, half, r, k) = log_parts(x)
+    let hi = without_low_bits(f - half)
+    let lo = f - hi - half + r
+    let high = hi * std.f64.from_bits(0x3fdb_cb7b_1520_0000)
+    let y = k * std.f64.from_bits(0x3fd3_4413_509f_6000)
+    let low = k * std.f64.from_bits(0x3d59_fef3_11f1_2b36) + (lo + hi) * std.f64.from_bits(0x3dbb_9438_ca9a_add5) + lo * std.f64.from_bits(0x3fdb_cb7b_1520_0000)
+    let w = y + high
+    low += (y - w) + high
+    low + w
+}
+
+/// Whether a number is whole and even, whole and odd, or neither: 2, 1 or 0.
+@deterministic
+priv fn whole_kind(y: f64) -> u32 {
+    let a = std.f64.abs(y)
+    if a >= 9007199254740992.0 { return 2u32 }
+    if a < 1.0 { return 0u32 }
+    let whole = a.to_u64()
+    if whole.to_f64() != a { 0u32 } else { 2u32 - (whole & 1).to_u32() }
+}
+
+/// `x` to the power of `y`, as `libm::pow` gives it.
+@deterministic
+pub fn libm_pow(x: f64, y: f64) -> f64 {
+    let huge: f64 = 1.0e300
+    let tiny: f64 = 1.0e-300
+    if y == 0.0 || x == 1.0 { return 1.0 }
+    if x != x || y != y { return x + y }
+    let below = is_below(x)
+    let up = !is_below(y)
+    let ix = high_bits(x).to_i32()
+    let iy = high_bits(y)
+    let kind = if below { whole_kind(y) } else { 0u32 }
+    let ax = std.f64.abs(x)
+    if iy == 0x7ff0_0000 {
+        if ax == 1.0 { return 1.0 }
+        return if (ax > 1.0) == up { std.f64.abs(y) } else { 0.0 }
+    }
+    if std.f64.abs(y) == 1.0 { return if up { x } else { 1.0 / x } }
+    if y == 2.0 { return x * x }
+    if y == 0.5 && !below { return std.f64.sqrt(x) }
+    if ax == 0.0 || ax == 1.0 || ix == 0x7ff0_0000i32 {
+        let z = if up { ax } else { 1.0 / ax }
+        if !below { return z }
+        if ax == 1.0 && kind == 0u32 { return (z - z) / (z - z) }
+        return if kind == 1u32 { -z } else { z }
+    }
+    if below && kind == 0u32 { return (x - x) / (x - x) }
+    let s = if kind == 1u32 { -1.0 } else { 1.0 }
+    let (t1, t2) = if iy > 0x41e0_0000 {
+        if iy > 0x43f0_0000 {
+            if ix <= 0x3fef_ffffi32 { return if up { tiny * tiny } else { huge * huge } }
+            return if up { huge * huge } else { tiny * tiny }
+        }
+        if ix < 0x3fef_ffffi32 { return if up { s * tiny * tiny } else { s * huge * huge } }
+        if ix > 0x3ff0_0000i32 { return if up { s * huge * huge } else { s * tiny * tiny } }
+        // `x` is so close to 1 that four terms of the series will do
+        let t = ax - 1.0
+        let w = (t * t) * (0.5 - t * (0.3333333333333333333333 - t * 0.25))
+        let u = std.f64.from_bits(0x3ff7_1547_6000_0000) * t
+        let v = t * std.f64.from_bits(0x3e54_ae0b_f85d_df44) - w * std.f64.from_bits(0x3ff7_1547_652b_82fe)
+        let t1 = without_low_bits(u + v)
+        (t1, v - (t1 - u))
+    } else {
+        let n = 0i32
+        if ix < 0x0010_0000i32 {
+            ax *= 9007199254740992.0
+            n = -53i32
+            ix = high_bits(ax).to_i32()
+        }
+        n += (ix >> 20) - 0x3ffi32
+        let j = ix & 0x000f_ffffi32
+        ix = j | 0x3ff0_0000i32
+        let upper = j > 0x3988ei32 && j < 0xbb67ai32
+        if j >= 0xbb67ai32 {
+            n += 1i32
+            ix -= 0x0010_0000i32
+        }
+        let (base, dp_h, dp_l) = if upper { (1.5f64, std.f64.from_bits(0x3fe2_b803_4000_0000), std.f64.from_bits(0x3e4c_fdeb_43cf_d006)) } else { (1.0f64, 0.0f64, 0.0f64) }
+        ax = with_high_bits(ax, ix.to_u32())
+        let u = ax - base
+        let v = 1.0 / (ax + base)
+        let ss = u * v
+        let s_h = without_low_bits(ss)
+        let t_h = with_high_bits(0.0, (ix.to_u32() >> 1 | 0x2000_0000) + 0x0008_0000 + (if upper { 0x0004_0000 } else { 0 }))
+        let t_l = ax - (t_h - base)
+        let s_l = v * ((u - s_h * t_h) - s_h * t_l)
+        let s2 = ss * ss
+        let r = s2 * s2 * (std.f64.from_bits(0x3fe3_3333_3333_3303) + s2 * (std.f64.from_bits(0x3fdb_6db6_db6f_abff) + s2 * (std.f64.from_bits(0x3fd5_5555_518f_264d)
+            + s2 * (std.f64.from_bits(0x3fd1_7460_a91d_4101) + s2 * (std.f64.from_bits(0x3fcd_864a_93c9_db65) + s2 * std.f64.from_bits(0x3fca_7e28_4a45_4eef))))))
+        r += s_l * (s_h + ss)
+        let s2 = s_h * s_h
+        let t_h = without_low_bits(3.0 + s2 + r)
+        let t_l = r - ((t_h - 3.0) - s2)
+        let u = s_h * t_h
+        let v = s_l * t_h + t_l * ss
+        let p_h = without_low_bits(u + v)
+        let p_l = v - (p_h - u)
+        let z_h = std.f64.from_bits(0x3fee_c709_e000_0000) * p_h
+        let z_l = std.f64.from_bits(0xbe3e_2fe0_145b_01f5) * p_h + p_l * std.f64.from_bits(0x3fee_c709_dc3a_03fd) + dp_l
+        let t = n.to_f64()
+        let t1 = without_low_bits(((z_h + z_l) + dp_h) + t)
+        (t1, z_l - (((t1 - t) - dp_h) - z_h))
+    }
+    let y1 = without_low_bits(y)
+    let p_l = (y - y1) * t1 + y * t2
+    let p_h = y1 * t1
+    let z = p_l + p_h
+    if z >= 1024.0 {
+        if z > 1024.0 || p_l + std.f64.from_bits(0x3c97_1547_652b_82fe) > z - p_h { return s * huge * huge }
+    } else if z <= -1075.0 {
+        if z < -1075.0 || p_l <= z - p_h { return s * tiny * tiny }
+    }
+    // Two to the power of p_h + p_l
+    let size = high_bits(z).to_i32()
+    let n = 0i32
+    if size > 0x3fe0_0000i32 {
+        let high = (std.f64.to_bits(z) >> 32).to_u32()
+        let k = (size >> 20) - 0x3ffi32
+        let m = high + (0x0010_0000u32 >> (k + 1i32).to_u32())
+        k = ((m & 0x7fff_ffffu32) >> 20).to_i32() - 0x3ffi32
+        let t = with_high_bits(0.0, m & ~(0x000f_ffffu32 >> k.to_u32()))
+        n = ((m & 0x000f_ffffu32 | 0x0010_0000u32) >> (20i32 - k).to_u32()).to_i32()
+        if is_below(z) { n = -n }
+        p_h -= t
+    }
+    let t = without_low_bits(p_l + p_h)
+    let u = t * std.f64.from_bits(0x3fe6_2e43_0000_0000)
+    let v = (p_l - (t - p_h)) * std.f64.from_bits(0x3fe6_2e42_fefa_39ef) + t * std.f64.from_bits(0xbe20_5c61_0ca8_6c39)
+    let z = u + v
+    let w = v - (z - u)
+    let t = z * z
+    let t1 = z - t * (EXP_1 + t * (EXP_2 + t * (EXP_3 + t * (EXP_4 + t * EXP_5))))
+    let r = (z * t1) / (t1 - 2.0) - (w + z * w)
+    s * scaled(1.0 - (r - z), n)
+}
+
+// ---------------------------------------------------------------------------
+// Roots
+// ---------------------------------------------------------------------------
+
+/// What rounding took off a square, in two parts.
+@deterministic
+@inline
+priv fn square_parts(x: f64) -> (f64, f64) {
+    let c = x * 134217729.0
+    let h = x - c + c
+    let l = x - h
+    let hi = x * x
+    (hi, h * h - hi + 2.0 * h * l + l * l)
+}
+
+/// The length of (`x`, `y`), as `libm::hypot` gives it.
+@deterministic
+pub fn libm_hypot(x: f64, y: f64) -> f64 {
+    let a = std.f64.abs(x)
+    let b = std.f64.abs(y)
+    if std.f64.to_bits(a) < std.f64.to_bits(b) { let c = a; a = b; b = c }
+    let ea = std.f64.to_bits(a) >> 52
+    let eb = std.f64.to_bits(b) >> 52
+    if eb == 0x7ff { return b }
+    if ea == 0x7ff || b == 0.0 { return a }
+    if ea - eb > 64 { return a + b }
+    let z = 1.0
+    if ea > 0x3ff + 510 {
+        z = std.f64.from_bits(0x6bb0_0000_0000_0000)
+        a *= std.f64.from_bits(0x1430_0000_0000_0000)
+        b *= std.f64.from_bits(0x1430_0000_0000_0000)
+    } else if eb < 0x3ff - 450 {
+        z = std.f64.from_bits(0x1430_0000_0000_0000)
+        a *= std.f64.from_bits(0x6bb0_0000_0000_0000)
+        b *= std.f64.from_bits(0x6bb0_0000_0000_0000)
+    }
+    let (ha, la) = square_parts(a)
+    let (hb, lb) = square_parts(b)
+    z * std.f64.sqrt(lb + la + hb + ha)
+}
+
+/// `a * b - p` without rounding, for `p` the rounded product.
+@deterministic
+@inline
+priv fn product_rest(a: f64, b: f64, p: f64) -> f64 {
+    let ca = a * 134217729.0
+    let ah = ca - (ca - a)
+    let al = a - ah
+    let cb = b * 134217729.0
+    let bh = cb - (cb - b)
+    let bl = b - bh
+    ((ah * bh - p) + ah * bl + al * bh) + al * bl
+}
+
+/// The cube root, rounded right.
+@deterministic
+@overflow(wrap)
+pub fn libm_cbrt(x: f64) -> f64 {
+    let bits = std.f64.to_bits(x)
+    let below = bits >> 63
+    let mant = bits & 0x000f_ffff_ffff_ffff
+    let e = bits >> 52 & 0x7ff
+    if e == 0x7ff || x == 0.0 { return x + x }
+    if e == 0 {
+        let nz = std.u64.leading_zeros(mant) - 11
+        mant = mant << nz & 0x000f_ffff_ffff_ffff
+        // Wraps below zero, and the bias makes up for it
+        e = 0 - (nz - 1)
+    }
+    e += 3072
+    let z = std.f64.from_bits(mant | 0x3ff << 52)
+    let whole = e / 3
+    let part = e % 3
+    let zz = std.f64.from_bits(((mant | 0x3ff << 52) + (part << 52)) | below << 63)
+    let scale = if part == 0 { 1.0 } else if part == 1 { std.f64.from_bits(0x3ff4_28a2_f98d_728b) } else { std.f64.from_bits(0x3ff9_65fe_a53d_6e3d) }
+    if below == 1 { scale = -scale }
+    let r = 1.0 / z
+    let rr = r * (if part == 0 { 1.0 } else if part == 1 { 0.5 } else { 0.25 }) * (if below == 1 { -1.0 } else { 1.0 })
+    let z2 = z * z
+    let c0 = std.f64.from_bits(0x3fe1_b0ba_bccf_ef9c) + z * std.f64.from_bits(0x3fe2_c9a3_e94d_1da5)
+    let c2 = std.f64.from_bits(0xbfc4_dc30_b1a1_ddba) + z * std.f64.from_bits(0x3f97_a8d3_e4ec_9b07)
+    let third = std.f64.from_bits(0x3fd5_5555_5555_5555)
+    let y = c0 + z2 * c2
+    let y2 = y * y
+    let h = y2 * (y * r) - 1.0
+    y -= (h * y) * (third - std.f64.from_bits(0x3fcc_71c7_1c71_c71c) * h)
+    y *= scale
+    let y2 = y * y
+    let y2l = product_rest(y, y, y2)
+    let y3 = y2 * y
+    let y3l = product_rest(y, y2, y3) + y * y2l
+    let h = ((y3 - zz) + y3l) * rr
+    let dy = h * (y * third)
+    let y1 = y - dy
+    dy = (y - y1) - dy
+    let near = |dy: f64, slack: f64| -> bool {
+        let a = std.f64.abs(dy)
+        std.f64.abs(a - std.f64.from_bits(0x3ca0_0000_0000_0000)) < slack || std.f64.abs(a - (std.f64.from_bits(0x3cb0_0000_0000_0000) + std.f64.from_bits(0x3ca0_0000_0000_0000))) < slack
+    }
+    if near(dy, std.f64.from_bits(0x3b40_0000_0000_0000)) {
+        let y2 = y1 * y1
+        let y2l = product_rest(y1, y1, y2)
+        let y3 = y2 * y1
+        let y3l = product_rest(y1, y2, y3) + y1 * y2l
+        let h = ((y3 - zz) + y3l) * rr
+        dy = h * (y1 * third)
+        y = y1 - dy
+        dy = (y1 - y) - dy
+        y1 = y
+        if near(dy, std.f64.from_bits(0x39d0_0000_0000_0000)) {
+            let sign = if below == 1 { -1.0 } else { 1.0 }
+            if std.f64.abs(zz) == std.f64.from_bits(0x4009_b782_23aa_307c) { y1 = std.f64.from_bits(0x3ff7_9d15_d0e8_d59c) * sign }
+            if std.f64.abs(zz) == std.f64.from_bits(0x401a_202b_fc89_ddff) { y1 = std.f64.from_bits(0x3ffd_e87a_a837_820f) * sign }
+        }
+    }
+    let out = std.f64.to_bits(y1) + (whole - 342 - 1023 << 52)
+    let m0 = out << 30
+    if m0 ^ m0 >> 63 <= 1 << 30 {
+        let rounded = std.f64.to_bits(y1) + (164 << 15) & 0xffff_ffff_ffff_0000
+        if std.f64.abs((std.f64.from_bits(rounded) - y1) - dy) < std.f64.from_bits(0x3c30_0000_0000_0000) || std.f64.abs(zz) == 1.0 {
+            out = out + (1 << 15) & 0xffff_ffff_ffff_0000
+        }
+    }
+    std.f64.from_bits(out)
+}

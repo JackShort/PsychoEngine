@@ -1,0 +1,306 @@
+/// Vectors, turns and motions in double precision. Each formula keeps the order of operations that
+/// the Rust version has, because another order rounds differently and a cut may then choose another
+/// triangle. Vectors are the language's own `DVec2` and `DVec3`, whose `dot`, `cross`, `length` and
+/// `normalize` already agree. Its `lerp` does not: use `kernel.lerp`.
+namespace kernel
+
+pub const INFINITY: f64 = std.f64.from_bits(0x7ff0_0000_0000_0000)
+pub const PI: f64 = 3.141592653589793
+pub const TAU: f64 = 6.283185307179586
+
+@inline @deterministic
+pub fn radians(degrees: f64) -> f64 { degrees * 0.017453292519943295 }
+@inline @deterministic
+pub fn degrees(radians: f64) -> f64 { radians * 57.29577951308232 }
+/// 1 or -1, also for the two zeros.
+@inline @deterministic
+pub fn signum(x: f64) -> f64 { if std.f64.is_nan(x) { x } else if std.f64.to_bits(x) >> 63 == 1 { -1.0 } else { 1.0 } }
+/// The rest of a division that is never negative.
+@inline @deterministic
+pub fn rem_euclid(x: f64, by: f64) -> f64 {
+    let r = x % by
+    if r < 0.0 { r + std.f64.abs(by) } else { r }
+}
+/// Half away from zero.
+@inline @deterministic
+pub fn round(x: f64) -> f64 { std.f64.round(x) }
+@inline @deterministic
+pub fn min(a: f64, b: f64) -> f64 { if a < b || std.f64.is_nan(b) { a } else { b } }
+@inline @deterministic
+pub fn max(a: f64, b: f64) -> f64 { if a > b || std.f64.is_nan(b) { a } else { b } }
+@inline @deterministic
+pub fn clamp(x: f64, low: f64, high: f64) -> f64 { if x < low { low } else if x > high { high } else { x } }
+
+/// `x` multiplied by itself, in the order that Rust's `powi` multiplies.
+@inline @deterministic
+pub fn powi(x: f64, n: u32) -> f64 {
+    let (x, n) = (x, n)
+    let out = 1.0
+    while true {
+        if n & 1 == 1 { out *= x }
+        n = n >> 1
+        if n == 0 { break }
+        x *= x
+    }
+    out
+}
+/// The way Rust writes a number for a reader: `0.0`, `2.5`, `1e-7`.
+pub fn shown(v: [f64]) -> str { "[${std.text.join([told(x) for x in v], ", ")}]" }
+/// One number for a message, with a point even if it is whole.
+pub fn told(x: f64) -> str { "$x" }
+/// One number for a message, a whole one without a point.
+pub fn short(x: f64) -> str { "$x" }
+/// One number with as many digits after the point as are asked for.
+pub fn fixed(x: f64, digits: u64) -> str { std.text.fmt_f64_fixed(x, digits) }
+
+// Two dimensions.
+
+@inline @deterministic
+pub fn lerp2(a: DVec2, b: DVec2, t: f64) -> DVec2 { a * (1.0 - t) + b * t }
+/// Turned a quarter counter-clockwise.
+@inline @deterministic
+pub fn perp(v: DVec2) -> DVec2 { DVec2.new(-v.y, v.x) }
+@inline @deterministic
+pub fn perp_dot(a: DVec2, b: DVec2) -> f64 { (a.x * b.y) - (a.y * b.x) }
+@deterministic
+pub fn normalize_or2(v: DVec2, other: DVec2) -> DVec2 {
+    let by = 1.0 / DVec2.length(v)
+    if std.f64.is_finite(by) && by > 0.0 { v * by } else { other }
+}
+@inline @deterministic
+pub fn min2(a: DVec2, b: DVec2) -> DVec2 { DVec2.new(min(a.x, b.x), min(a.y, b.y)) }
+@inline @deterministic
+pub fn max2(a: DVec2, b: DVec2) -> DVec2 { DVec2.new(max(a.x, b.x), max(a.y, b.y)) }
+
+// Three dimensions.
+
+@inline @deterministic
+pub fn lerp(a: DVec3, b: DVec3, t: f64) -> DVec3 { a * (1.0 - t) + b * t }
+@deterministic
+pub fn normalize_or(v: DVec3, other: DVec3) -> DVec3 {
+    let by = 1.0 / DVec3.length(v)
+    if std.f64.is_finite(by) && by > 0.0 { v * by } else { other }
+}
+@inline @deterministic
+pub fn distance(a: DVec3, b: DVec3) -> f64 { DVec3.length(a - b) }
+@inline @deterministic
+pub fn distance_squared(a: DVec3, b: DVec3) -> f64 { DVec3.length_squared(a - b) }
+@inline @deterministic
+pub fn min3(a: DVec3, b: DVec3) -> DVec3 { DVec3.new(min(a.x, b.x), min(a.y, b.y), min(a.z, b.z)) }
+@inline @deterministic
+pub fn max3(a: DVec3, b: DVec3) -> DVec3 { DVec3.new(max(a.x, b.x), max(a.y, b.y), max(a.z, b.z)) }
+@inline @deterministic
+pub fn abs3(v: DVec3) -> DVec3 { DVec3.new(std.f64.abs(v.x), std.f64.abs(v.y), std.f64.abs(v.z)) }
+@inline @deterministic
+pub fn max_element(v: DVec3) -> f64 { max(v.x, max(v.y, v.z)) }
+@inline @deterministic
+pub fn min_element(v: DVec3) -> f64 { min(v.x, min(v.y, v.z)) }
+@inline @deterministic
+pub fn is_finite(v: DVec3) -> bool { std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z) }
+/// A unit vector at a right angle to a unit vector.
+@deterministic
+pub fn any_orthonormal_vector(n: DVec3) -> DVec3 {
+    let sign = signum(n.z)
+    let a = -1.0 / (sign + n.z)
+    let b = n.x * n.y * a
+    DVec3.new(b, sign + n.y * n.y * a, -n.y)
+}
+@deterministic
+pub fn any_orthonormal_pair(n: DVec3) -> (DVec3, DVec3) {
+    let sign = signum(n.z)
+    let a = -1.0 / (sign + n.z)
+    let b = n.x * n.y * a
+    (DVec3.new(1.0 + sign * n.x * n.x * a, sign * b, -sign * n.x), DVec3.new(b, sign + n.y * n.y * a, -n.y))
+}
+/// The part of `v` along `on`.
+@inline @deterministic
+pub fn project_onto(v: DVec3, on: DVec3) -> DVec3 { on * DVec3.dot(v, on) * (1.0 / DVec3.dot(on, on)) }
+/// The part of `v` across `from`.
+@inline @deterministic
+pub fn reject_from(v: DVec3, from: DVec3) -> DVec3 { v - project_onto(v, from) }
+
+/// Three columns.
+@derive(Copy, Eq, Show)
+pub struct Mat3 {
+    pub x_axis: DVec3
+    pub y_axis: DVec3
+    pub z_axis: DVec3
+}
+pub const Mat3.IDENTITY: Mat3 = Mat3 { x_axis: DVec3.X, y_axis: DVec3.Y, z_axis: DVec3.Z }
+pub const Mat3.ZERO: Mat3 = Mat3 { x_axis: DVec3.ZERO, y_axis: DVec3.ZERO, z_axis: DVec3.ZERO }
+
+@inline @deterministic
+pub fn Mat3.from_cols(x_axis: DVec3, y_axis: DVec3, z_axis: DVec3) -> Mat3 { Mat3 { x_axis, y_axis, z_axis } }
+@inline @deterministic
+pub fn Mat3.from_diagonal(d: DVec3) -> Mat3 {
+    Mat3 { x_axis: DVec3.new(d.x, 0.0, 0.0), y_axis: DVec3.new(0.0, d.y, 0.0), z_axis: DVec3.new(0.0, 0.0, d.z) }
+}
+@deterministic
+pub fn Mat3.from_quat(q: Quat) -> Mat3 {
+    let (x2, y2, z2) = (q.x + q.x, q.y + q.y, q.z + q.z)
+    let (xx, xy, xz) = (q.x * x2, q.x * y2, q.x * z2)
+    let (yy, yz, zz) = (q.y * y2, q.y * z2, q.z * z2)
+    let (wx, wy, wz) = (q.w * x2, q.w * y2, q.w * z2)
+    Mat3 {
+        x_axis: DVec3.new(1.0 - (yy + zz), xy + wz, xz - wy)
+        y_axis: DVec3.new(xy - wz, 1.0 - (xx + zz), yz + wx)
+        z_axis: DVec3.new(xz + wy, yz - wx, 1.0 - (xx + yy))
+    }
+}
+/// About a unit axis.
+@deterministic
+pub fn Mat3.from_axis_angle(axis: DVec3, angle: f64) -> Mat3 {
+    let (sin, cos) = pe_math.libm_sin_cos(angle)
+    let s = axis * sin
+    let two = axis * axis
+    let omc = 1.0 - cos
+    let (xy, xz, yz) = (axis.x * axis.y * omc, axis.x * axis.z * omc, axis.y * axis.z * omc)
+    Mat3 {
+        x_axis: DVec3.new(two.x * omc + cos, xy + s.z, xz - s.y)
+        y_axis: DVec3.new(xy - s.z, two.y * omc + cos, yz + s.x)
+        z_axis: DVec3.new(xz + s.y, yz - s.x, two.z * omc + cos)
+    }
+}
+@inline @deterministic
+pub fn Mat3.transpose(m: Mat3) -> Mat3 {
+    Mat3 {
+        x_axis: DVec3.new(m.x_axis.x, m.y_axis.x, m.z_axis.x)
+        y_axis: DVec3.new(m.x_axis.y, m.y_axis.y, m.z_axis.y)
+        z_axis: DVec3.new(m.x_axis.z, m.y_axis.z, m.z_axis.z)
+    }
+}
+@inline @deterministic
+pub fn Mat3.determinant(m: Mat3) -> f64 { DVec3.dot(m.z_axis, DVec3.cross(m.x_axis, m.y_axis)) }
+@deterministic
+pub fn Mat3.inverse(m: Mat3) -> Mat3 {
+    let a = DVec3.cross(m.y_axis, m.z_axis)
+    let b = DVec3.cross(m.z_axis, m.x_axis)
+    let c = DVec3.cross(m.x_axis, m.y_axis)
+    let by = 1.0 / DVec3.dot(m.z_axis, c)
+    Mat3 { x_axis: a * by, y_axis: b * by, z_axis: c * by }.transpose()
+}
+@inline @deterministic
+pub fn Mat3.vec(m: Mat3, v: DVec3) -> DVec3 { (m.x_axis * v.x + m.y_axis * v.y) + m.z_axis * v.z }
+@inline @deterministic
+pub fn Mat3.mul(a: Mat3, b: Mat3) -> Mat3 { Mat3 { x_axis: a.vec(b.x_axis), y_axis: a.vec(b.y_axis), z_axis: a.vec(b.z_axis) } }
+
+/// A turn.
+@derive(Copy, Eq, Show)
+pub struct Quat {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub w: f64
+}
+pub const Quat.IDENTITY: Quat = Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+
+@deterministic
+pub fn Quat.from_axis_angle(axis: DVec3, angle: f64) -> Quat {
+    let (s, c) = pe_math.libm_sin_cos(angle * 0.5)
+    let v = axis * s
+    Quat { x: v.x, y: v.y, z: v.z, w: c }
+}
+@deterministic
+pub fn Quat.from_mat3(m: Mat3) -> Quat {
+    let (x, y, z) = (m.x_axis, m.y_axis, m.z_axis)
+    if z.z <= 0.0 {
+        let dif = y.y - x.x
+        let one = 1.0 - z.z
+        if dif <= 0.0 {
+            let four = one - dif
+            let by = 0.5 / std.f64.sqrt(four)
+            Quat { x: four * by, y: (x.y + y.x) * by, z: (x.z + z.x) * by, w: (y.z - z.y) * by }
+        } else {
+            let four = one + dif
+            let by = 0.5 / std.f64.sqrt(four)
+            Quat { x: (x.y + y.x) * by, y: four * by, z: (y.z + z.y) * by, w: (z.x - x.z) * by }
+        }
+    } else {
+        let sum = y.y + x.x
+        let one = 1.0 + z.z
+        if sum <= 0.0 {
+            let four = one - sum
+            let by = 0.5 / std.f64.sqrt(four)
+            Quat { x: (x.z + z.x) * by, y: (y.z + z.y) * by, z: four * by, w: (x.y - y.x) * by }
+        } else {
+            let four = one + sum
+            let by = 0.5 / std.f64.sqrt(four)
+            Quat { x: (y.z - z.y) * by, y: (z.x - x.z) * by, z: (x.y - y.x) * by, w: four * by }
+        }
+    }
+}
+@inline @deterministic
+pub fn Quat.dot(a: Quat, b: Quat) -> f64 { (a.x * b.x) + (a.y * b.y) + (a.z * b.z) + (a.w * b.w) }
+@inline @deterministic
+pub fn Quat.scale(q: Quat, by: f64) -> Quat { Quat { x: q.x * by, y: q.y * by, z: q.z * by, w: q.w * by } }
+@inline @deterministic
+pub fn Quat.normalize(q: Quat) -> Quat { q.scale(1.0 / std.f64.sqrt(q.dot(q))) }
+@inline @deterministic
+pub fn Quat.inverse(q: Quat) -> Quat { Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+@deterministic
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }
+}
+@deterministic
+pub fn Quat.vec(q: Quat, v: DVec3) -> DVec3 {
+    let b = DVec3.new(q.x, q.y, q.z)
+    (v * (q.w * q.w - DVec3.dot(b, b)) + b * (DVec3.dot(v, b) * 2.0)) + DVec3.cross(b, v) * (q.w * 2.0)
+}
+/// The shortest turn from one unit vector to another.
+@deterministic
+pub fn Quat.from_rotation_arc(from: DVec3, to: DVec3) -> Quat {
+    let near = 1.0 - 2.0 * 2.220446049250313e-16
+    let dot = DVec3.dot(from, to)
+    if dot > near { Quat.IDENTITY }
+    else if dot < -near { Quat.from_axis_angle(any_orthonormal_vector(from), PI) }
+    else {
+        let c = DVec3.cross(from, to)
+        Quat { x: c.x, y: c.y, z: c.z, w: 1.0 + dot }.normalize()
+    }
+}
+
+/// A turn, stretch or mirror, and then a move.
+@derive(Copy, Eq, Show)
+pub struct Affine {
+    pub matrix: Mat3
+    pub translation: DVec3
+}
+pub const Affine.IDENTITY: Affine = Affine { matrix: Mat3.IDENTITY, translation: DVec3.ZERO }
+
+@inline @deterministic
+pub fn Affine.new(matrix: Mat3, translation: DVec3) -> Affine { Affine { matrix, translation } }
+@inline @deterministic
+pub fn Affine.from_translation(by: DVec3) -> Affine { Affine { matrix: Mat3.IDENTITY, translation: by } }
+@inline @deterministic
+pub fn Affine.from_scale(by: DVec3) -> Affine { Affine { matrix: Mat3.from_diagonal(by), translation: DVec3.ZERO } }
+@inline @deterministic
+pub fn Affine.from_mat3(matrix: Mat3) -> Affine { Affine { matrix, translation: DVec3.ZERO } }
+@deterministic
+pub fn Affine.from_scale_rotation_translation(scale: DVec3, turn: Quat, translation: DVec3) -> Affine {
+    let m = Mat3.from_quat(turn)
+    Affine { matrix: Mat3 { x_axis: m.x_axis * scale.x, y_axis: m.y_axis * scale.y, z_axis: m.z_axis * scale.z }, translation }
+}
+@deterministic
+pub fn Affine.to_scale_rotation_translation(a: Affine) -> (DVec3, Quat, DVec3) {
+    let m = a.matrix
+    let scale = DVec3.new(DVec3.length(m.x_axis) * signum(m.determinant()), DVec3.length(m.y_axis), DVec3.length(m.z_axis))
+    let by = DVec3.new(1.0 / scale.x, 1.0 / scale.y, 1.0 / scale.z)
+    (scale, Quat.from_mat3(Mat3 { x_axis: m.x_axis * by.x, y_axis: m.y_axis * by.y, z_axis: m.z_axis * by.z }), a.translation)
+}
+@inline @deterministic
+pub fn Affine.vector(a: Affine, v: DVec3) -> DVec3 { a.matrix.vec(v) }
+@inline @deterministic
+pub fn Affine.point(a: Affine, p: DVec3) -> DVec3 { a.matrix.vec(p) + a.translation }
+/// First `b`, then `a`.
+@inline @deterministic
+pub fn Affine.mul(a: Affine, b: Affine) -> Affine { Affine { matrix: a.matrix.mul(b.matrix), translation: a.point(b.translation) } }
+@deterministic
+pub fn Affine.inverse(a: Affine) -> Affine {
+    let matrix = a.matrix.inverse()
+    Affine { matrix, translation: -matrix.vec(a.translation) }
+}

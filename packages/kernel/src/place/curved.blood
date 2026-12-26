@@ -1,0 +1,367 @@
+/// Anchors on round surfaces. The axis comes from the area-weighted spread of normals: around an axis
+/// of revolution two of its three principal values are equal, and a cylinder's third is zero. Where
+/// the axis lies comes from the point nearest to every normal line.
+namespace kernel.place
+
+@derive(Copy)
+priv struct Face {
+    corners: [DVec3; 3]
+    ids: [u32; 3]
+    /// Twice the area along the outward normal.
+    cross: DVec3
+}
+@inline @deterministic
+priv fn middle_of(f: Face) -> DVec3 { (f.corners[0] + f.corners[1] + f.corners[2]) / 3.0 }
+
+@deterministic
+priv fn patch(solid: kernel.Solid, surfaces: [u32]) -> Vec<Face> {
+    let wanted = Vec.filled<bool>(solid.surfaces.len(), false)
+    for s in surfaces { wanted[s.to_u64()] = true }
+    let out: Vec<Face> = []
+    for t in 0..solid.triangles.len() {
+        if wanted[solid.owner[t].to_u64()] { out.push(Face { corners: solid.corners(t), ids: solid.triangles[t], cross: solid.cross(t) }) }
+    }
+    out
+}
+
+/// What a surface winds around. No axis for a ball or a blob.
+@derive(Copy)
+priv struct Fit {
+    axis: Option<DVec3>
+    center: DVec3
+}
+
+@deterministic
+priv fn unit(v: DVec3) -> Option<DVec3> {
+    let by = 1.0 / DVec3.length(v)
+    if std.f64.is_finite(by) && by > 0.0 { .Some(v * by) } else { .None }
+}
+@inline @deterministic
+priv fn plus(a: kernel.Mat3, b: kernel.Mat3) -> kernel.Mat3 { kernel.Mat3.from_cols(a.x_axis + b.x_axis, a.y_axis + b.y_axis, a.z_axis + b.z_axis) }
+@inline @deterministic
+priv fn minus(a: kernel.Mat3, b: kernel.Mat3) -> kernel.Mat3 { kernel.Mat3.from_cols(a.x_axis - b.x_axis, a.y_axis - b.y_axis, a.z_axis - b.z_axis) }
+@inline @deterministic
+priv fn times(a: kernel.Mat3, by: f64) -> kernel.Mat3 { kernel.Mat3.from_cols(a.x_axis * by, a.y_axis * by, a.z_axis * by) }
+@inline @deterministic
+priv fn outer(n: DVec3) -> kernel.Mat3 { kernel.Mat3.from_cols(n * n.x, n * n.y, n * n.z) }
+
+@deterministic
+priv fn fit(faces: [Face]) -> Option<Fit> {
+    let total = 0.0
+    for f in faces { total += DVec3.length(f.cross) }
+    if total <= 0.0 { return .None }
+    let spread = kernel.Mat3.ZERO
+    for f in faces { if unit(f.cross) is .Some(n) { spread = plus(spread, times(outer(n), DVec3.length(f.cross) / total)) } }
+    let (values, vectors) = principal(spread)
+    let same = |a: f64, b: f64| -> bool { std.f64.abs(a - b) < 0.02 }
+    let axis: Option<DVec3> = if values[0] < 1.0e-4 { .Some(vectors[0]) } else {
+        // The odd one out of three, unless all three agree.
+        let (low, high) = (same(values[0], values[1]), same(values[1], values[2]))
+        if low && !high { .Some(vectors[2]) } else if high && !low { .Some(vectors[0]) } else { .None }
+    }
+    if axis is .Some(a) { axis = .Some(canonical(aligned(a))) }
+    let middle = DVec3.ZERO
+    for f in faces { middle = middle + middle_of(f) * DVec3.length(f.cross) }
+    middle = middle / total
+    let m = kernel.Mat3.ZERO
+    let b = DVec3.ZERO
+    for f in faces {
+        let n = f.cross
+        if axis is .Some(a) { n = n - a * DVec3.dot(n, a) }
+        let .Some(n) = unit(n) else { continue }
+        let p = minus(kernel.Mat3.IDENTITY, outer(n))
+        if axis is .Some(a) { p = minus(p, outer(a)) }
+        p = times(p, DVec3.length(f.cross) / total)
+        m = plus(m, p)
+        b = b + p.vec(middle_of(f) - middle)
+    }
+    // Along the axis nothing pulls, so pin that direction to the middle.
+    if axis is .Some(a) { m = plus(m, outer(a)) }
+    let off = if std.f64.abs(m.determinant()) > 1.0e-9 { m.inverse().vec(b) } else { DVec3.ZERO }
+    .Some(Fit { axis, center: middle + off })
+}
+
+/// Drops rounding noise from an axis that is meant to follow a model axis.
+@deterministic
+priv fn aligned(a: DVec3) -> DVec3 {
+    for e in [DVec3.X, DVec3.Y, DVec3.Z] { if std.f64.abs(DVec3.dot(a, e)) > 1.0 - 1.0e-12 { return e } }
+    a
+}
+/// The first of three that is not zero.
+@deterministic
+priv fn lead(a: f64, b: f64, c: f64) -> f64 {
+    if std.f64.abs(a) > 1.0e-6 { a } else if std.f64.abs(b) > 1.0e-6 { b } else if std.f64.abs(c) > 1.0e-6 { c } else { 1.0 }
+}
+/// Up, else to the back, else to the right, so `v` runs a predictable way.
+@deterministic
+priv fn canonical(a: DVec3) -> DVec3 { if lead(a.y, a.z, a.x) < 0.0 { -a } else { a } }
+
+/// Jacobi's method for a symmetric matrix. Smallest value first.
+@deterministic
+priv fn principal(m: kernel.Mat3) -> ([f64; 3], [DVec3; 3]) {
+    let a: [[f64; 3]; 3] = [DVec3.to_array(m.x_axis), DVec3.to_array(m.y_axis), DVec3.to_array(m.z_axis)]
+    let v: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    let pairs: [(u64, u64); 3] = [(0, 1), (0, 2), (1, 2)]
+    for _ in 0u64..24u64 {
+        if std.f64.abs(a[0][1]) + std.f64.abs(a[0][2]) + std.f64.abs(a[1][2]) < 1.0e-17 { break }
+        for (p, q) in pairs {
+            if std.f64.abs(a[p][q]) < 1.0e-300 { continue }
+            let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q])
+            let t = kernel.signum(theta) / (std.f64.abs(theta) + std.f64.sqrt(theta * theta + 1.0))
+            let c = 1.0 / std.f64.sqrt(t * t + 1.0)
+            let s = t * c
+            for r in 0u64..3u64 {
+                let (x, y) = (a[r][p], a[r][q])
+                a[r][p] = c * x - s * y
+                a[r][q] = s * x + c * y
+            }
+            for k in 0u64..3u64 {
+                let (x, y) = (a[p][k], a[q][k])
+                a[p][k] = c * x - s * y
+                a[q][k] = s * x + c * y
+                let (x, y) = (v[p][k], v[q][k])
+                v[p][k] = c * x - s * y
+                v[q][k] = s * x + c * y
+            }
+        }
+    }
+    let order: [u64; 3] = [0, 1, 2]
+    // The first of two equal ones stays first.
+    for k in [0u64, 1u64, 0u64] {
+        if a[order[k + 1]][order[k + 1]] < a[order[k]][order[k]] {
+            let o = order[k]
+            order[k] = order[k + 1]
+            order[k + 1] = o
+        }
+    }
+    let (i, j, k) = (order[0], order[1], order[2])
+    ([a[i][i], a[j][j], a[k][k]], [DVec3.from_array(v[i]), DVec3.from_array(v[j]), DVec3.from_array(v[k])])
+}
+
+/// Every surface winds around the same line, like the two walls of a counterbored hole.
+@deterministic
+priv fn coaxial(solid: kernel.Solid, surfaces: [u32], scale: f64) -> bool {
+    let first: Option<(DVec3, DVec3)> = .None
+    for s in surfaces {
+        let .Some(own) = fit(patch(solid, [s]).view_of()) else { return false }
+        let .Some(axis) = own.axis else { return false }
+        let (a, c) = first ?? (axis, own.center)
+        first = .Some((a, c))
+        let off = own.center - c
+        if !(std.f64.abs(DVec3.dot(a, axis)) > 1.0 - 1.0e-6 && DVec3.length(off - a * DVec3.dot(off, a)) < scale * 1.0e-4) { return false }
+    }
+    true
+}
+
+@deterministic
+priv fn round_anchor(solid: kernel.Solid, faces: [Face], uv: Option<[f64; 2]>) -> Option<kernel.Frame> {
+    let .Some(own) = fit(faces) else { return .None }
+    let wall = Wall.new(faces, own)
+    if uv is .Some(at) { return .Some(wall.at(faces, at[0], at[1])) }
+    let .Some(axis) = own.axis else { return .Some(wall.at(faces, 0.5, 1.0)) }
+    if wall.partial { return .Some(wall.at(faces, 0.5, 0.5)) }
+    // The end of the axis that is free. Up, then the front, then the right.
+    let step = kernel.max(wall.high - wall.low, wall.radius) * 1.0e-3
+    let point = |sign: f64| -> DVec3 { wall.center + axis * (if sign > 0.0 { wall.high } else { wall.low }) }
+    let free = |sign: f64| -> bool { std.f64.abs(winding(solid, point(sign) + axis * sign * step)) < 0.5 }
+    let first = if lead(axis.y, -axis.z, axis.x) > 0.0 { 1.0f64 } else { -1.0f64 }
+    let sign = if !free(first) && free(-first) { -first } else { first }
+    .Some(kernel.Frame.new(point(sign), axis * sign))
+}
+
+/// A round surface unrolled: `u` around the axis, `v` along it.
+@derive(Copy)
+priv struct Wall {
+    center: DVec3
+    axis: DVec3
+    /// Where `u` is one half.
+    front: DVec3
+    ball: bool
+    low: f64
+    high: f64
+    radius: f64
+    /// Angles that `u` covers, right-handed about the axis.
+    start: f64
+    sweep: f64
+    partial: bool
+    /// The solid is outside the wall, as around a bore.
+    hollow: bool
+}
+
+@deterministic
+priv fn front_of(axis: DVec3) -> DVec3 {
+    let want = if std.f64.abs(axis.y) > 0.9 { -DVec3.Z } else { DVec3.Y }
+    DVec3.normalize(want - axis * DVec3.dot(want, axis))
+}
+
+@deterministic
+priv fn Wall.new(faces: [Face], own: Fit) -> Wall {
+    let axis = own.axis ?? DVec3.Y
+    let front = front_of(axis)
+    let side = DVec3.cross(axis, front)
+    let (low, high, radius, facing) = (std.f64.MAX, -std.f64.MAX, 0.0f64, 0.0f64)
+    for f in faces {
+        for p in f.corners {
+            let d = p - own.center
+            let along = DVec3.dot(d, axis)
+            low = kernel.min(low, along)
+            high = kernel.max(high, along)
+            radius = kernel.max(radius, DVec3.length(d - axis * along))
+        }
+        let d = middle_of(f) - own.center
+        let out = if own.axis is .Some(_) { d - axis * DVec3.dot(d, axis) } else { d }
+        facing += DVec3.dot(DVec3.normalize_or_zero(out), f.cross)
+    }
+    // Points on the axis itself, such as a cone's tip, have no angle.
+    let angles: Vec<f64> = []
+    for f in faces {
+        for p in f.corners {
+            let d = p - own.center
+            if DVec3.length(d - axis * DVec3.dot(d, axis)) > radius * 1.0e-3 {
+                angles.push(pe_math.libm_atan2(DVec3.dot(d, side), DVec3.dot(d, front)))
+            }
+        }
+    }
+    angles.sort()
+    // The widest empty wedge. A full turn has none wider than a facet.
+    let (gap, after) = (0.0f64, -kernel.PI)
+    for i in 0..angles.len() {
+        let next = if i + 1 < angles.len() { angles[i + 1] } else { angles[0] + kernel.TAU }
+        if next - angles[i] > gap {
+            gap = next - angles[i]
+            after = next
+        }
+    }
+    // Triangles and squares have wide facets, so look at the area instead.
+    let partial = gap > 1.2 && !covers(faces, own.center, axis, after - gap * 0.5)
+    let (start, sweep) = if partial { (after, kernel.TAU - gap) } else { (-kernel.PI, kernel.TAU) }
+    Wall { center: own.center, axis, front, ball: own.axis is .None, low, high, radius, start, sweep, partial, hollow: facing < 0.0 }
+}
+
+@deterministic
+priv fn Wall.at(w: Wall, faces: [Face], u: f64, v: f64) -> kernel.Frame {
+    // Seen from inside a bore, right is the other way around.
+    let (sin, cos) = pe_math.libm_sin_cos(w.start + w.sweep * (if w.hollow { 1.0 - u } else { u }))
+    let out = w.front * cos + DVec3.cross(w.axis, w.front) * sin
+    let height = w.low + (w.high - w.low) * v
+    let (from, way) = if w.ball {
+        let (sin, cos) = pe_math.libm_sin_cos((v - 0.5) * kernel.PI)
+        (w.center, out * cos + w.axis * sin)
+    } else {
+        let inset = (w.high - w.low) * 1.0e-7
+        (w.center + w.axis * kernel.clamp(height, w.low + inset, w.high - inset), out)
+    }
+    let best: Option<(f64, DVec3, u64)> = .None
+    for i in 0..faces.len() {
+        if (DVec3.dot(faces[i].cross, way) < 0.0) != w.hollow { continue }
+        let .Some(d) = hit(from, way, faces[i].corners) else { continue }
+        let nearer = match best { .None => true, .Some((b, _, _)) => if w.hollow { d < b - 1.0e-12 } else { d > b + 1.0e-12 } }
+        if nearer { best = .Some((d, from + way * d, i)) }
+    }
+    if best is .None {
+        // No wall in that direction, so take the closest there is.
+        let aim = from + way * w.radius
+        for i in 0..faces.len() {
+            let p = closest(aim, faces[i].corners)
+            let d = kernel.distance_squared(p, aim)
+            let nearer = match best { .None => true, .Some((b, _, _)) => d < b }
+            if nearer { best = .Some((d, p, i)) }
+        }
+    }
+    let (_, point, face) = best ?? (0.0, from + way * w.radius, 0)
+    kernel.Frame.with_up(point, smooth(faces, point, face), if w.ball { DVec3.Y } else { w.axis })
+}
+
+@inline @deterministic
+priv fn angle_between(a: DVec3, b: DVec3) -> f64 {
+    pe_math.libm_acos(kernel.clamp(DVec3.dot(a, b) / std.f64.sqrt(DVec3.length_squared(a) * DVec3.length_squared(b)), -1.0, 1.0))
+}
+
+/// The normal of the surface that the facets stand for.
+@deterministic
+priv fn smooth(faces: [Face], point: DVec3, face: u64) -> DVec3 {
+    let own = faces[face]
+    let sums = [DVec3.ZERO, DVec3.ZERO, DVec3.ZERO]
+    for f in faces {
+        let n = DVec3.normalize_or_zero(f.cross)
+        for k in 0u64..3u64 {
+            for i in 0u64..3u64 {
+                if own.ids[i] != f.ids[k] { continue }
+                sums[i] = sums[i] + n * angle_between(f.corners[(k + 1) % 3] - f.corners[k], f.corners[(k + 2) % 3] - f.corners[k])
+            }
+        }
+    }
+    let flat = DVec3.normalize_or_zero(own.cross)
+    let sum = DVec3.ZERO
+    for k in 0u64..3u64 {
+        let part = kernel.max(DVec3.dot(DVec3.cross(own.corners[(k + 1) % 3] - point, own.corners[(k + 2) % 3] - point), flat), 0.0)
+        sum = sum + DVec3.normalize_or_zero(sums[k]) * part
+    }
+    let .Some(n) = unit(sum) else { return flat }
+    if DVec3.dot(n, flat) > 0.5 { n } else { flat }
+}
+
+/// Some face lies in this direction from the axis.
+@deterministic
+priv fn covers(faces: [Face], center: DVec3, axis: DVec3, angle: f64) -> bool {
+    let front = front_of(axis)
+    let (sin, cos) = pe_math.libm_sin_cos(angle)
+    let out = front * cos + DVec3.cross(axis, front) * sin
+    for f in faces {
+        if hit(center + axis * DVec3.dot(middle_of(f) - center, axis), out, f.corners) is .Some(_) { return true }
+    }
+    false
+}
+
+/// Distance along a ray, from either side. Moller and Trumbore.
+@deterministic
+priv fn hit(from: DVec3, way: DVec3, t: [DVec3; 3]) -> Option<f64> {
+    let (e, f) = (t[1] - t[0], t[2] - t[0])
+    let p = DVec3.cross(way, f)
+    let det = DVec3.dot(e, p)
+    if std.f64.abs(det) < 1.0e-18 { return .None }
+    let s = from - t[0]
+    let u = DVec3.dot(s, p) / det
+    let q = DVec3.cross(s, e)
+    let v = DVec3.dot(way, q) / det
+    let slack = -1.0e-9
+    let d = DVec3.dot(f, q) / det
+    if u >= slack && v >= slack && u + v <= 1.0 - slack && d > 0.0 { .Some(d) } else { .None }
+}
+
+/// Nearest point of a triangle. Ericson, Real-Time Collision Detection 5.1.5.
+@deterministic
+priv fn closest(p: DVec3, t: [DVec3; 3]) -> DVec3 {
+    let n = DVec3.cross(t[1] - t[0], t[2] - t[0])
+    let inside = |x: DVec3, y: DVec3| -> bool { DVec3.dot(DVec3.cross(y - x, p - x), n) >= 0.0 }
+    if DVec3.length_squared(n) > 0.0 && inside(t[0], t[1]) && inside(t[1], t[2]) && inside(t[2], t[0]) {
+        return p - n * (DVec3.dot(p - t[0], n) / DVec3.length_squared(n))
+    }
+    let best = t[0]
+    let least = kernel.INFINITY
+    for k in 0u64..3u64 {
+        let x = t[k]
+        let e = t[(k + 1) % 3] - x
+        let q = x + e * kernel.clamp(DVec3.dot(p - x, e) / kernel.max(DVec3.length_squared(e), 1.0e-300), 0.0, 1.0)
+        let d = kernel.distance_squared(q, p)
+        if d < least {
+            least = d
+            best = q
+        }
+    }
+    best
+}
+
+/// Turns of the surface around a point: one inside, zero outside. Van Oosterom and Strackee, The Solid
+/// Angle of a Plane Triangle, 1983.
+@deterministic
+priv fn winding(solid: kernel.Solid, p: DVec3) -> f64 {
+    let turns = 0.0
+    for t in 0..solid.triangles.len() {
+        let q = solid.corners(t)
+        let (a, b, c) = (q[0] - p, q[1] - p, q[2] - p)
+        let (x, y, z) = (DVec3.length(a), DVec3.length(b), DVec3.length(c))
+        turns += pe_math.libm_atan2(DVec3.dot(a, DVec3.cross(b, c)), x * y * z + DVec3.dot(a, b) * z + DVec3.dot(b, c) * x + DVec3.dot(c, a) * y)
+    }
+    turns / kernel.TAU
+}

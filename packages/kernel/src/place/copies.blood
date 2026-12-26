@@ -1,0 +1,81 @@
+/// Where each copy of a pattern goes.
+namespace kernel.place
+
+/// One pattern makes at most this many copies.
+pub const MAX_COPIES: u64 = 10_000
+
+/// Motions for every copy, the original first. A ring that spans a full turn spaces its copies evenly.
+/// A shorter one puts the last copy at `angle`. A centred grid moves the original too, so that its
+/// middle stays put.
+pub fn copies(layout: recipe.ArrayLayout) -> Vec<kernel.Affine> fails { kernel.Fault } {
+    match layout {
+        .Line { count, step } => {
+            check(count.to_u64())?
+            let step = stride(step, [count, count, count], true)?
+            [kernel.Affine.from_translation(step * i.to_f64()) for i in 0..count.to_u64()]
+        }
+        .Ring { count, axis, center, angle } => {
+            check(count.to_u64())?
+            if !std.f64.is_finite(angle) || std.f64.abs(angle) > 360.0 || (count > 1u32 && std.f64.abs(angle) < 1.0e-9) {
+                fail kernel.Fault.new("copy_angle", "A ring spans up to 360 degrees either way, not ${kernel.told(angle)}.").with_fix("angle: 360")
+            }
+            let gaps = if std.f64.abs(angle) == 360.0 { count } else if count > 2u32 { count - 1u32 } else { 1u32 }
+            let center = finite(center)?
+            let out: Vec<kernel.Affine> = []
+            for i in 0..count.to_u64() {
+                let turn = rotation(kernel.axis_vector(axis), angle * i.to_f64() / gaps.to_f64())
+                out.push(kernel.Affine.new(turn, center - turn.vec(center)))
+            }
+            out
+        }
+        .Grid { counts, step, centered } => {
+            check(counts[0].to_u64() * counts[1].to_u64() * counts[2].to_u64())?
+            let step = stride(step, counts, false)?
+            let last = DVec3.new((counts[0] - 1u32).to_f64(), (counts[1] - 1u32).to_f64(), (counts[2] - 1u32).to_f64())
+            let start = if centered { last * -0.5 } else { DVec3.ZERO }
+            let out: Vec<kernel.Affine> = []
+            for y in 0..counts[1].to_u64() {
+                for z in 0..counts[2].to_u64() {
+                    for x in 0..counts[0].to_u64() {
+                        out.push(kernel.Affine.from_translation((DVec3.new(x.to_f64(), y.to_f64(), z.to_f64()) + start) * step))
+                    }
+                }
+            }
+            out
+        }
+        .Places { places } => {
+            check(places.len())?
+            let out: Vec<kernel.Affine> = []
+            for i in 0..places.len() {
+                let (at, turn, size) = (finite(places[i].move_by)?, finite(places[i].rotate)?, finite(places[i].scale)?)
+                if kernel.min_element(kernel.abs3(size)) < 1.0e-6 {
+                    fail kernel.Fault.new("flat_scale", "The scale of copy ${i + 1} would flatten it. Every number must differ from 0.").with_fix("scale: 1")
+                }
+                out.push(kernel.Affine.new(euler(DVec3.to_array(turn)).mul(kernel.Mat3.from_diagonal(size)), at))
+            }
+            out
+        }
+    }
+}
+
+priv fn check(total: u64) fails { kernel.Fault } {
+    if total >= 1 && total <= MAX_COPIES { return }
+    fail kernel.Fault.new("copy_count", "A pattern makes 1 to $MAX_COPIES copies including the original, not $total.")
+        .with_fix(if total == 0 { "Use 1 along a direction that does not repeat." } else { "Use fewer copies, or put detail in the texture." })
+}
+priv fn finite(p: [f64; 3]) -> DVec3 fails { kernel.Fault } {
+    let v = DVec3.from_array(p)
+    if !kernel.is_finite(v) { fail kernel.Fault.new("copy_step", "A pattern's step and center must be finite numbers.") }
+    v
+}
+priv fn stride(step: [f64; 3], counts: [u32; 3], line: bool) -> DVec3 fails { kernel.Fault } {
+    let p = finite(step)?
+    let still = if line { counts[0] > 1u32 && DVec3.length_squared(p) < 1.0e-18 } else {
+        for i in 0u64..3u64 { if counts[i] > 1u32 && std.f64.abs(step[i]) < 1.0e-9 { break true } } else { false }
+    }
+    if still {
+        fail kernel.Fault.new("copy_step", "The step ${kernel.shown(step)} would put copies on top of each other.")
+            .with_fix("Give a step for every direction that repeats, such as `[0.2, 0, 0]`.")
+    }
+    p
+}

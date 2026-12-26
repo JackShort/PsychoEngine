@@ -1,0 +1,182 @@
+/// How far one solid can slide toward another before they touch. Bounds are a poor guide to that: a
+/// post beside the bolts of a base would float at the height of the bolts.
+namespace kernel.place
+
+/// A triangle seen along the direction of travel. Height is `slope . p + rise`.
+@derive(Copy)
+priv struct Seen {
+    corners: [DVec2; 3]
+    min: DVec2
+    max: DVec2
+    slope: DVec2
+    rise: f64
+    low: f64
+    high: f64
+}
+
+@inline @deterministic
+priv fn Seen.at(f: Seen, p: DVec2) -> f64 {
+    // Rounding on a steep face must not reach past its own corners.
+    kernel.clamp(DVec2.dot(f.slope, p) + f.rise, f.low, f.high)
+}
+
+/// Overlaps thinner than this are edges passing each other, not contact.
+priv const GRAZE: f64 = 1.0e-7
+
+/// Triangles that can be landed on from one side.
+@deterministic
+priv fn seen(solid: kernel.Solid, normal: DVec3, u: DVec3, v: DVec3, side: f64) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    for t in 0..solid.triangles.len() {
+        let n = solid.normal(t)
+        // Walls along the direction of travel cannot be landed on.
+        if DVec3.dot(n, normal) * side < 1.0e-6 { continue }
+        let c = solid.corners(t)
+        let flat = |p: DVec3| -> DVec2 { DVec2.new(DVec3.dot(p, u), DVec3.dot(p, v)) }
+        let corners = [flat(c[0]), flat(c[1]), flat(c[2])]
+        let (h0, h1, h2) = (DVec3.dot(c[0], normal), DVec3.dot(c[1], normal), DVec3.dot(c[2], normal))
+        let slope = -DVec2.new(DVec3.dot(n, u), DVec3.dot(n, v)) / DVec3.dot(n, normal)
+        out.push(Seen {
+            corners
+            min: kernel.min2(kernel.min2(corners[0], corners[1]), corners[2])
+            max: kernel.max2(kernel.max2(corners[0], corners[1]), corners[2])
+            slope
+            rise: h0 - DVec2.dot(slope, corners[0])
+            low: kernel.min(kernel.min(h0, h1), h2)
+            high: kernel.max(kernel.max(h0, h1), h2)
+        })
+    }
+    out
+}
+
+/// The distance `shape` can move against `normal` until it meets `target`. Negative when it has to
+/// back out. None when it would pass by.
+@deterministic
+pub fn travel(shape: kernel.Solid, target: kernel.Solid, normal: DVec3) -> Option<f64> {
+    let (u, v) = kernel.any_orthonormal_pair(normal)
+    let above = seen(shape, normal, u, v, -1.0)
+    let below = seen(target, normal, u, v, 1.0)
+    if below.is_empty() { return .None }
+    let grid = Cells.new(below.view_of())
+    let best = kernel.INFINITY
+    let near: Vec<u32> = []
+    let shared: Vec<DVec2> = []
+    let spare: Vec<DVec2> = []
+    for a in above {
+        grid.near(a, mut near)
+        for k in 0..near.len() {
+            let b = below[near[k].to_u64()]
+            let apart = a.min.x > b.max.x || a.min.y > b.max.y || b.min.x > a.max.x || b.min.y > a.max.y
+            if apart || a.low - b.high >= best { continue }
+            overlap(a.corners, b.corners, mut shared, mut spare)
+            let n = shared.len()
+            if n < 3 { continue }
+            let area = 0.0
+            let around = 0.0
+            for i in 0..n {
+                let next = shared[(i + 1) % n]
+                area += kernel.perp_dot(shared[i], next)
+                around += DVec2.length(shared[i] - next)
+            }
+            if std.f64.abs(area) * 0.5 <= around * GRAZE { continue }
+            for i in 0..n { best = kernel.min(best, a.at(shared[i]) - b.at(shared[i])) }
+        }
+    }
+    if std.f64.is_finite(best) { .Some(best) } else { .None }
+}
+
+/// Where a line along `up` through `at` leaves `target` last, and the normal there. On a ridge it is
+/// the average of both sides.
+@deterministic
+pub fn ground(target: kernel.Solid, at: DVec3, up: DVec3) -> Option<(DVec3, DVec3)> {
+    let .Some(bounds) = target.bounds() else { return .None }
+    let size = kernel.max_element(bounds.size())
+    let (u, v) = kernel.any_orthonormal_pair(up)
+    let best = -kernel.INFINITY
+    let normal = DVec3.ZERO
+    for t in 0..target.triangles.len() {
+        let n = target.normal(t)
+        if DVec3.dot(n, up) < 1.0e-6 { continue }
+        let c = target.corners(t)
+        let flat = |p: DVec3| -> DVec2 { DVec2.new(DVec3.dot(p - at, u), DVec3.dot(p - at, v)) }
+        let f = [flat(c[0]), flat(c[1]), flat(c[2])]
+        let inside = for k in 0u64..3u64 {
+            let (a, b) = (f[k], f[(k + 1) % 3])
+            // Counter-clockwise from above, since the triangle faces up.
+            if !(kernel.perp_dot(DVec2.normalize_or_zero(b - a), -a) * DVec3.dot(DVec3.cross(u, v), up) > -size * 1.0e-9) { break false }
+        } else { true }
+        if !inside { continue }
+        let height = DVec3.dot(c[0] - at, n) / DVec3.dot(n, up)
+        if height > best + size * 1.0e-7 {
+            best = height
+            normal = n
+        } else if height > best - size * 1.0e-7 { normal = normal + n }
+    }
+    if std.f64.is_finite(best) { .Some((at + up * best, kernel.normalize_or(normal, up))) } else { .None }
+}
+
+/// The part of `a` inside `b`, one edge of `b` at a time.
+@deterministic
+priv fn overlap(a: [DVec2; 3], b: [DVec2; 3], mut out: Vec<DVec2>, mut before: Vec<DVec2>) {
+    let turn = kernel.signum(kernel.perp_dot(b[1] - b[0], b[2] - b[0]))
+    out.clear()
+    for p in a { out.push(p) }
+    for k in 0u64..3u64 {
+        let from = b[k]
+        let along = b[(k + 1) % 3] - b[k]
+        before.clear()
+        for p in out { before.push(p) }
+        out.clear()
+        for i in 0..before.len() {
+            let p = before[i]
+            let q = before[(i + 1) % before.len()]
+            let sp = kernel.perp_dot(along, p - from) * turn
+            let sq = kernel.perp_dot(along, q - from) * turn
+            if sp >= 0.0 { out.push(p) }
+            if (sp > 0.0 && sq < 0.0) || (sp < 0.0 && sq > 0.0) { out.push(kernel.lerp2(p, q, sp / (sp - sq))) }
+        }
+    }
+}
+
+/// Facets by the square cells their bounds cover.
+priv struct Cells {
+    origin: DVec2
+    cell: DVec2
+    side: u64
+    cells: Vec<Vec<u32>>
+}
+
+@deterministic
+priv fn Cells.new(facets: [Seen]) -> Cells {
+    let origin = facets[0].min
+    let end = facets[0].max
+    for f in facets {
+        origin = kernel.min2(origin, f.min)
+        end = kernel.max2(end, f.max)
+    }
+    let side = kernel.clamp(std.f64.floor(std.f64.sqrt(facets.len().to_f64())), 1.0, 128.0)
+    let grid = Cells { origin, cell: kernel.max2((end - origin) / side, DVec2.splat(1.0e-9)), side: side.to_u64(), cells: [] }
+    for _ in 0..grid.side * grid.side { grid.cells.push([]) }
+    for i in 0..facets.len() {
+        let (lo, hi) = grid.span(facets[i])
+        for y in lo[1]..=hi[1] { for x in lo[0]..=hi[0] { grid.cells[y * grid.side + x].push(i.to_u32()) } }
+    }
+    grid
+}
+
+@deterministic
+priv fn Cells.span(g: Cells, f: Seen) -> ([u64; 2], [u64; 2]) {
+    let last = (g.side - 1).to_f64()
+    let at = |x: f64| -> u64 { kernel.min(kernel.max(x, 0.0), last).to_u64() }
+    let (lo, hi) = ((f.min - g.origin) / g.cell, (f.max - g.origin) / g.cell)
+    ([at(lo.x), at(lo.y)], [at(hi.x), at(hi.y)])
+}
+
+@deterministic
+priv fn Cells.near(g: Cells, f: Seen, mut out: Vec<u32>) {
+    out.clear()
+    let (lo, hi) = g.span(f)
+    for y in lo[1]..=hi[1] { for x in lo[0]..=hi[0] { for i in g.cells[y * g.side + x] { out.push(i) } } }
+    out.sort_unstable()
+    out.dedup()
+}

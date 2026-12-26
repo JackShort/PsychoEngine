@@ -1,0 +1,229 @@
+/// Bend, twist and taper. All three move each cross-section rigidly or by a scale, so cutting the mesh
+/// into thin slices along the axis is enough to make the result smooth. Shared edges are cut once,
+/// which keeps it closed.
+namespace kernel.place
+
+/// Largest turn between neighbouring slices, in degrees.
+priv const STEP: f64 = 5.0
+
+/// Curls a shape that extends along `axis` through `angle` degrees toward a direction. The cross-section
+/// at `hold`, a share of the length, stays put. The default is toward the front for Y and up for X and Z.
+pub fn bend(mut shape: kernel.Shape, axis: recipe.Axis, angle: f64, toward: Option<[f64; 3]>, hold: f64) fails { kernel.Fault } {
+    range("bend", angle, 350.0)?
+    if !(hold >= 0.0 && hold <= 1.0) {
+        fail kernel.Fault.new("bend_hold", "`hold` is a share of the length from 0 to 1, not ${kernel.short(hold)}.").with_fix("hold: 0.5")
+    }
+    let along = kernel.axis_vector(axis)
+    let usual = if axis == recipe.Axis.Y { -DVec3.Z } else { DVec3.Y }
+    let given = match toward { .Some(t) => DVec3.from_array(t), .None => usual }
+    let flat = given - along * DVec3.dot(given, along)
+    if !kernel.is_finite(given) || DVec3.length_squared(flat) < 1.0e-12 * kernel.max(DVec3.length_squared(given), 1.0e-12) {
+        fail kernel.Fault.new("bend_direction", "A shape cannot bend along its own axis toward ${kernel.shown(DVec3.to_array(given))}.")
+            .with_fix("toward: ${kernel.shown(DVec3.to_array(usual))}")
+    }
+    if angle == 0.0 { return }
+    let toward = DVec3.normalize(flat) * kernel.signum(angle)
+    let turn = std.f64.abs(angle)
+    let b = extent(shape)?
+    let (low, length) = (DVec3.dot(b.min, along), DVec3.dot(b.size(), along))
+    let start = b.center() + along * (length * (hold - 0.5))
+    let radius = length / kernel.radians(turn)
+    let reach = 0.0
+    for p in shape.solid.points { reach = kernel.max(reach, DVec3.dot(p - start, toward)) }
+    if reach >= radius * 0.999 {
+        let most = kernel.degrees(length / reach) * 0.95
+        fail kernel.Fault.new("bend_too_tight", "Bending ${kernel.fixed(length, 4)} m by ${kernel.fixed(turn, 1)} degrees needs a radius of ${kernel.fixed(radius, 4)} m, but the shape is ${kernel.fixed(reach, 4)} m thick on the inside and would fold.")
+            .with_fix("Bend by ${kernel.fixed(std.f64.floor(most), 0)} degrees or less, or make the shape longer or thinner.")
+    }
+    deform(mut shape, along, stations(low, length, slices(angle)).view_of(), |p: DVec3| -> DVec3 {
+        let d = p - start
+        let (t, inward) = (DVec3.dot(d, along), DVec3.dot(d, toward))
+        let (s, c) = sin_cos(turn * t / length)
+        let side = d - along * t - toward * inward
+        start + side + toward * (radius - (radius - inward) * c) + along * ((radius - inward) * s)
+    })?
+}
+
+/// Turns the high end by `angle` degrees about `axis`, right-handed.
+pub fn twist(mut shape: kernel.Shape, axis: recipe.Axis, angle: f64) fails { kernel.Fault } {
+    range("twist", angle, 7200.0)?
+    if angle == 0.0 { return }
+    let along = kernel.axis_vector(axis)
+    let b = extent(shape)?
+    let (low, length, center) = (DVec3.dot(b.min, along), DVec3.dot(b.size(), along), b.center())
+    deform(mut shape, along, stations(low, length, slices(angle)).view_of(), |p: DVec3| -> DVec3 {
+        center + rotation(along, angle * (DVec3.dot(p, along) - low) / length).vec(p - center)
+    })?
+}
+
+/// Scales the high end across `axis`. Zero makes a point.
+pub fn taper(mut shape: kernel.Shape, axis: recipe.Axis, scale: f64) fails { kernel.Fault } {
+    if !(scale >= 0.0 && scale <= 100.0) {
+        fail kernel.Fault.new("taper_range", "A taper scales the far end by 0 to 100, not ${kernel.short(scale)}.").with_fix("scale: 0.6")
+    }
+    let along = kernel.axis_vector(axis)
+    let b = extent(shape)?
+    let (low, length, center) = (DVec3.dot(b.min, along), DVec3.dot(b.size(), along), b.center())
+    // Walls along the axis and caps across it stay flat without more points.
+    let slanted = for t in 0..shape.solid.triangles.len() {
+        let lean = std.f64.abs(DVec3.dot(shape.solid.normal(t), along))
+        let c = shape.solid.corners(t)
+        let (x, y, z) = (DVec3.dot(c[0], along), DVec3.dot(c[1], along), DVec3.dot(c[2], along))
+        if lean >= 0.001 && lean < 0.999 && kernel.max(kernel.max(x, y), z) - kernel.min(kernel.min(x, y), z) > length / 16.0 { break true }
+    } else { false }
+    let cuts: Vec<f64> = if slanted { stations(low, length, 16) } else { [] }
+    deform(mut shape, along, cuts.view_of(), |p: DVec3| -> DVec3 {
+        let d = p - center
+        let t = DVec3.dot(d, along)
+        center + along * t + (d - along * t) * (1.0 + (scale - 1.0) * (DVec3.dot(p, along) - low) / length)
+    })?
+}
+
+priv fn range(name: str, angle: f64, most: f64) fails { kernel.Fault } {
+    if std.f64.abs(angle) <= most { return }
+    let more = if name == "bend" { " For a closed ring use `torus`, or `sweep` a closed path." } else { "" }
+    fail kernel.Fault.new("${name}_range", "A $name goes from -${kernel.short(most)} to ${kernel.short(most)} degrees, not ${kernel.short(angle)}.$more")
+        .with_fix("angle: ${kernel.short(if angle < 0.0 { -most } else { most })}")
+}
+priv fn extent(shape: kernel.Shape) -> kernel.Bounds fails { kernel.Fault } {
+    if shape.solid.bounds() is .Some(b) { if kernel.min_element(b.size()) > 0.0 { return b } }
+    fail kernel.Fault.new("empty_shape", "This shape has no volume left to deform.")
+}
+@deterministic
+priv fn slices(angle: f64) -> u64 { kernel.max(std.f64.ceil(std.f64.abs(angle) / STEP), 1.0).to_u64() }
+@deterministic
+priv fn stations(low: f64, length: f64, count: u64) -> Vec<f64> { [low + length * i.to_f64() / count.to_f64() for i in 1..count] }
+
+priv fn deform(mut shape: kernel.Shape, along: DVec3, stations: [f64], map: |DVec3| -> DVec3) fails { kernel.Fault } {
+    let b = extent(shape)?
+    let spacing = DVec3.dot(b.size(), along) / (stations.len() + 1).to_f64()
+    refine(mut shape.solid, along, stations, spacing * 0.05)?
+    for i in 0..shape.solid.points.len() { shape.solid.points[i] = map(shape.solid.points[i]) }
+    let h = kernel.max_element(b.size()) * 1.0e-6
+    for (name, mark) in shape.marks.entries_cloned() {
+        let slope = |e: DVec3| -> DVec3 { (map(mark.point + e * h) - map(mark.point - e * h)) / (2.0 * h) }
+        let m = kernel.Mat3.from_cols(slope(DVec3.X), slope(DVec3.Y), slope(DVec3.Z))
+        shape.marks.insert(name.clone(), mark.carried(map(mark.point), m))
+    }
+    shape.solid.weld(kernel.WELD)
+    curve(mut shape.solid)
+    if !shape.solid.closure().is_closed() || shape.solid.volume() <= 0.0 {
+        fail kernel.Fault.new("deform_folded", "The shape folds onto itself when deformed this far.").with_fix("Use a smaller angle, or a scale above 0.")
+    }
+}
+
+/// Flat surfaces that no longer lie in a plane shade as curved ones.
+@deterministic
+priv fn curve(mut solid: kernel.Solid) {
+    let .Some(b) = solid.bounds() else { return }
+    let slack = kernel.max_element(b.size()) * 1.0e-6
+    let sums = Vec.filled<DVec3>(solid.surfaces.len(), DVec3.ZERO)
+    let origins = Vec.filled<Option<DVec3>>(solid.surfaces.len(), .None)
+    for t in 0..solid.triangles.len() {
+        let o = solid.owner[t].to_u64()
+        sums[o] = sums[o] + solid.cross(t)
+        if origins[o] is .None { origins[o] = .Some(solid.corners(t)[0]) }
+    }
+    for t in 0..solid.triangles.len() {
+        let o = solid.owner[t].to_u64()
+        let .Some(origin) = origins[o] else { continue }
+        if solid.surfaces[o].kind != unwrap.SurfaceKind.Flat { continue }
+        let n = DVec3.normalize_or_zero(sums[o])
+        let off = n == DVec3.ZERO || (for p in solid.corners(t) { if std.f64.abs(DVec3.dot(p - origin, n)) > slack { break true } } else { false })
+        if off { solid.surfaces[o].kind = .Curved }
+    }
+}
+
+/// Cuts every triangle at planes across `along`. A point close to a plane counts as on it, which avoids
+/// slivers and costs no accuracy, because points are moved by where they are and not by the slice they
+/// belong to.
+priv fn refine(mut solid: kernel.Solid, along: DVec3, stations: [f64], near: f64) fails { kernel.Fault } {
+    if stations.is_empty() { return }
+    let height: Vec<f64> = [DVec3.dot(p, along) for p in solid.points]
+    // Even levels are slices, odd ones the planes between them.
+    let levels: Vec<u64> = []
+    for t in height {
+        let (i, end) = (0u64, stations.len())
+        while i < end {
+            let m = (i + end) / 2
+            if stations[m] < t - near { i = m + 1 } else { end = m }
+        }
+        levels.push(if i < stations.len() && stations[i] <= t + near { 2 * i + 1 } else { 2 * i })
+    }
+    // The new point of each edge and plane.
+    let cuts: Map<(u32, u32, u64), u32> = Map.new()
+    let triangles: Vec<[u32; 3]> = []
+    let owner: Vec<u32> = []
+    let ring: Vec<(u32, u64)> = []
+    let piece: Vec<u32> = []
+    for t in 0..solid.triangles.len() {
+        let corners = solid.triangles[t]
+        let of = [levels[corners[0].to_u64()], levels[corners[1].to_u64()], levels[corners[2].to_u64()]]
+        let (low, high) = (of[0], of[0])
+        for l in of {
+            if l < low { low = l }
+            if l > high { high = l }
+        }
+        if high <= (low + 1) / 2 * 2 + 1 {
+            triangles.push(corners)
+            owner.push(solid.owner[t])
+            continue
+        }
+        ring.clear()
+        for k in 0u64..3u64 {
+            let (a, b) = (corners[k], corners[(k + 1) % 3])
+            let (la, lb) = (of[k], of[(k + 1) % 3])
+            ring.push((a, la))
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) }
+            let l = la
+            while true {
+                // The next plane on the way from `a` to `b`, always an odd level.
+                if la < lb { l = l + 1 + l % 2 } else if l >= 1 + l % 2 { l = l - 1 - l % 2 } else { break }
+                if la < lb && l >= lb || la >= lb && l <= lb { break }
+                let id = match cuts.get_cloned((lo, hi, l)) {
+                    .Some(id) => id
+                    .None => {
+                        let (x, y) = (height[lo.to_u64()], height[hi.to_u64()])
+                        let id = solid.point(kernel.lerp(solid.points[lo.to_u64()], solid.points[hi.to_u64()], (stations[l / 2] - x) / (y - x)))
+                        cuts.insert((lo, hi, l), id)
+                        id
+                    }
+                }
+                ring.push((id, l))
+            }
+        }
+        for slice in low / 2..=(high + 1) / 2 {
+            piece.clear()
+            for (i, l) in ring { if l + 1 >= 2 * slice && l <= 2 * slice + 1 { piece.push(i) } }
+            let n = piece.len()
+            if n < 3 { continue }
+            let apex = best_apex(solid.points.view_of(), piece.view_of())
+            for i in 1..n - 1 {
+                triangles.push([piece[apex], piece[(apex + i) % n], piece[(apex + i + 1) % n]])
+                owner.push(solid.owner[t])
+            }
+        }
+        if triangles.len() > kernel.MAX_TRIANGLES {
+            fail kernel.Fault.new("too_many_triangles", "Smoothing this deformation needs over ${kernel.MAX_TRIANGLES} triangles.")
+                .with_fix("Deform before adding detail, or use a smaller angle.")
+        }
+    }
+    solid.triangles = move triangles
+    solid.owner = move owner
+}
+
+/// The corner whose fan has the shortest inner edges.
+@deterministic
+priv fn best_apex(points: [DVec3], ring: [u32]) -> u64 {
+    let n = ring.len()
+    let costs: Vec<f64> = []
+    let least = std.f64.MAX
+    for k in 0..n {
+        let cost = 0.0
+        for i in 2..n - 1 { cost += kernel.distance_squared(points[ring[k].to_u64()], points[ring[(k + i) % n].to_u64()]) }
+        costs.push(cost)
+        least = kernel.min(least, cost)
+    }
+    for k in 0..n { if costs[k] <= least * (1.0 + 1.0e-9) { return k } }
+    0
+}

@@ -1,0 +1,74 @@
+/// A solid with the anchors that are named on it: what every step of a document gives.
+namespace kernel
+
+/// A point on a shape. Seen from outside, `u` points right and `v` up, so `u x v = normal`.
+@derive(Copy, Eq, Show)
+pub struct Frame {
+    pub point: DVec3
+    pub normal: DVec3
+    pub u: DVec3
+    pub v: DVec3
+}
+
+/// The upright frame for a direction. `kernel.place` has the table of all sides.
+@deterministic
+pub fn Frame.new(point: DVec3, normal: DVec3) -> Frame {
+    let n = clean(normal)
+    Frame.with_up(point, n, if std.f64.abs(n.y) > 0.999 { DVec3.Z } else { DVec3.Y })
+}
+
+/// `v` follows `up` as closely as the surface allows.
+@deterministic
+pub fn Frame.with_up(point: DVec3, normal: DVec3, up: DVec3) -> Frame {
+    let n = clean(normal)
+    let along = up - n * DVec3.dot(up, n)
+    if DVec3.length_squared(along) < 1.0e-18 { return Frame.new(point, n) }
+    let v = clean(along)
+    Frame { point, normal: n, u: DVec3.cross(v, n), v }
+}
+
+/// Carry the frame through a motion, a stretch or a reflection. It stays perpendicular and
+/// right-handed.
+@deterministic
+pub fn Frame.moved(f: Frame, m: Affine) -> Frame { f.carried(m.point(f.point), m.matrix) }
+
+@deterministic
+pub fn Frame.carried(f: Frame, point: DVec3, matrix: Mat3) -> Frame {
+    // The cofactor matrix carries normals, also through a flat squash.
+    let (x, y, z) = (matrix.x_axis, matrix.y_axis, matrix.z_axis)
+    let sign: f64 = if matrix.determinant() < 0.0 { -1.0 } else { 1.0 }
+    let cofactor = Mat3.from_cols(DVec3.cross(y, z), DVec3.cross(z, x), DVec3.cross(x, y))
+    Frame.with_up(point, cofactor.vec(f.normal) * sign, matrix.vec(f.v))
+}
+
+/// The axes of something that stands here: +Y along the normal and its back toward `v`. A level
+/// surface gives no turn.
+@deterministic
+pub fn Frame.stand(f: Frame) -> Affine { Affine.new(Mat3.from_cols(-f.u, f.normal, f.v), f.point) }
+
+/// Unit length, without the dust that turns leave on aligned directions.
+@deterministic
+priv fn clean(v: DVec3) -> DVec3 {
+    let n = normalize_or(v, DVec3.Y)
+    let none = |x: f64| -> f64 { if std.f64.abs(x) < 1.0e-12 { 0.0 } else { x } }
+    DVec3.normalize(DVec3.new(none(n.x), none(n.y), none(n.z)))
+}
+
+/// An evaluated step.
+pub struct Shape {
+    pub solid: Solid
+    /// In the order of their names.
+    pub marks: std.BTreeMap<str, Frame>
+}
+
+pub fn Shape.of(move solid: Solid) -> Shape { Shape { solid: move solid, marks: std.BTreeMap.new() } }
+pub fn Shape.empty() -> Shape { Shape.of(Solid.empty()) }
+/// Another solid with the same marks.
+pub fn Shape.with_solid(s: Shape, move solid: Solid) -> Shape { Shape { solid: move solid, marks: s.marks.clone() } }
+
+pub fn Shape.transform(mut s: Shape, m: Affine) {
+    s.solid.transform(m)
+    let moved = std.BTreeMap.new<str, Frame>()
+    for (name, f) in s.marks.entries_cloned() { moved.insert(name.clone(), f.moved(m)) }
+    s.marks = move moved
+}

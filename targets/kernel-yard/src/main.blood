@@ -1,0 +1,212 @@
+/// yard <folder> [--recipe NAME] [--op NAME] [--step N] [--most N]: runs every step of the recipes in the
+/// folder on the shapes that the Rust version made, and compares what comes out with that version's own.
+namespace yard
+
+priv struct Original {
+    shape: kernel.Shape
+    remark: str
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+priv fn f64_at(b: [u8], at: u64) -> f64 { std.f64.from_bits(u32_at(b, at).to_u64() | (u32_at(b, at + 4).to_u64() << 32)) }
+
+priv fn number(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(n) = v.get_view(key) else { return .None }
+    match n { .Number { value } => (try std.num.parse_f64(value.text)).ok(), _ => .None }
+}
+priv fn text(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(n) = v.get_view(key) else { return .None }
+    match n { .Str { value } => .Some(value.clone()), _ => .None }
+}
+
+pub fn read_original(path: str) -> Option<Original> needs { std.sys.Fs } {
+    let .Some(bytes) = (try std.sys.Fs.read(path)).ok() else { return .None }
+    let b = bytes.view_of()
+    let long = u32_at(b, 4).to_u64()
+    let .Some(told) = (try std.bytes.to_str(b[8..8 + long])).ok() else { return .None }
+    let .Some(head) = (try std.json.Value.parse(told)).ok() else { return .None }
+    let points = (number(head, "points") ?? 0.0).to_u64()
+    let triangles = (number(head, "triangles") ?? 0.0).to_u64()
+    let s = kernel.Solid.empty()
+    let at = 8 + long
+    for i in 0..points { s.points.push(DVec3.new(f64_at(b, at + i * 24), f64_at(b, at + i * 24 + 8), f64_at(b, at + i * 24 + 16))) }
+    at += points * 24
+    for i in 0..triangles { s.triangles.push([u32_at(b, at + i * 12), u32_at(b, at + i * 12 + 4), u32_at(b, at + i * 12 + 8)]) }
+    at += triangles * 12
+    for i in 0..triangles { s.owner.push(u32_at(b, at + i * 4)) }
+    if head.get_view("surfaces") is .Some(list) {
+        if list is .List { items } {
+            for i in 0..items.len() {
+                let f = items[i]
+                let kind = match text(f, "kind") ?? "" { "Curved" => unwrap.SurfaceKind.Curved, "Bevel" => unwrap.SurfaceKind.Bevel, "Free" => unwrap.SurfaceKind.Free, _ => unwrap.SurfaceKind.Flat }
+                let x = kernel.Surface.new(text(f, "name") ?? "", kind)
+                if number(f, "material") is .Some(m) { x.material = .Some(m.to_u32()) }
+                if number(f, "crease") is .Some(c) { x.crease = .Some(c) }
+                if f.get_view("grain") is .Some(g) { if g is .List { items } {
+                    let v: [f64; 3] = [0.0, 0.0, 0.0]
+                    for k in 0u64..3u64 { if items[k] is .Number { value } { v[k] = (try std.num.parse_f64(value.text)).ok() ?? 0.0 } }
+                    x.grain = .Some(DVec3.from_array(v))
+                } }
+                s.surfaces.push(move x)
+            }
+        }
+    }
+    let shape = kernel.Shape.of(move s)
+    if head.get_view("marks") is .Some(marks) {
+        if marks is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let v = values[i]
+                let at = |k: u64| -> DVec3 { vector(v, k) }
+                shape.marks.insert(keys[i].clone(), kernel.Frame { point: at(0), normal: at(1), u: at(2), v: at(3) })
+            }
+        }
+    }
+    .Some(Original { shape: move shape, remark: text(head, "remark") ?? "" })
+}
+
+priv fn vector(list: std.json.Value, k: u64) -> DVec3 {
+    let v: [f64; 3] = [0.0, 0.0, 0.0]
+    if list is .List { items } {
+        if items[k] is .List { items } {
+            for i in 0u64..3u64 { if items[i] is .Number { value } { v[i] = (try std.num.parse_f64(value.text)).ok() ?? 0.0 } }
+        }
+    }
+    DVec3.from_array(v)
+}
+
+/// The name of the first mark that is not where the original has it.
+priv fn moved_mark(a: kernel.Shape, b: kernel.Shape, slack: f64) -> str {
+    if a.marks.len() != b.marks.len() { return "${a.marks.len()} marks, original ${b.marks.len()}" }
+    for (name, f) in b.marks.entries_cloned() {
+        let .Some(own) = a.marks.get_cloned(name) else { return "no mark `$name`" }
+        let off = kernel.max(kernel.distance(own.point, f.point), kernel.distance(own.normal, f.normal) + kernel.distance(own.u, f.u) + kernel.distance(own.v, f.v))
+        if !(off <= slack) { return "mark `$name` is $off off" }
+    }
+    ""
+}
+
+/// Adds the marks and the remark to what [[compare]] says of the solids.
+priv fn judge(made: kernel.Made, original: Original) -> (u64, str) {
+    let (level, why) = compare(made.shape.solid, original.shape.solid)
+    if level > 2 { return (level, why) }
+    let remark = match made.remark { .Some(r) => remark_told(r), .None => "" }
+    if remark != original.remark { return (3, "remark `$remark`, original `${original.remark}`") }
+    let far = moved_mark(made.shape, original.shape, 1.0e-9)
+    if far != "" { return (3, far) }
+    let near = moved_mark(made.shape, original.shape, 0.0)
+    if level == 0 && near != "" { (1, near) } else { (level, why) }
+}
+priv fn remark_told(r: kernel.Remark) -> str {
+    match r { .Narrowed(w) => "Narrowed(${kernel.told(w)})", .Joined(how) => "Joined(\"$how\")", .Rounded(by) => "Rounded(${kernel.told(by)})" }
+}
+
+priv fn far_grain(a: Option<DVec3>, b: Option<DVec3>) -> bool {
+    match (a, b) { (.Some(a), .Some(b)) => kernel.distance(a, b) > 1.0e-9, (.None, .None) => false, _ => true }
+}
+
+/// How a shape compares with the original: 0 the same bits, 1 the same up to rounding, 2 the same
+/// shape in other triangles, 3 another shape. The text says where they differ.
+pub fn compare(a: kernel.Solid, b: kernel.Solid) -> (u64, str) {
+    let counts = "${a.points.len()} points ${a.triangles.len()} triangles ${a.surfaces.len()} surfaces, original ${b.points.len()} ${b.triangles.len()} ${b.surfaces.len()}"
+    let far = 0.0
+    let mesh = a.points.len() == b.points.len() && a.triangles.len() == b.triangles.len()
+    if mesh {
+        for i in 0..a.triangles.len() { if a.triangles[i] != b.triangles[i] { mesh = false; counts = "triangle $i ${a.triangles[i][0]} ${a.triangles[i][1]} ${a.triangles[i][2]}, original ${b.triangles[i][0]} ${b.triangles[i][1]} ${b.triangles[i][2]}"; break } }
+    }
+    if mesh { for i in 0..a.points.len() { far = std.f64.max(far, DVec3.length(a.points[i] - b.points[i])) } }
+    let names = a.surfaces.len() == b.surfaces.len()
+    let other = ""
+    if names {
+        for i in 0..a.surfaces.len() {
+            let x = a.surfaces[i]
+            let y = b.surfaces[i]
+            if x.name != y.name { names = false; other = "surface $i is `${x.name}`, original `${y.name}`"; break }
+            if x.kind != y.kind { names = false; other = "surface $i `${x.name}` has another kind"; break }
+            if x.material != y.material { names = false; other = "surface $i `${x.name}` has another material"; break }
+            if x.crease != y.crease || far_grain(x.grain, y.grain) { names = false; other = "surface $i `${x.name}` has another crease or grain"; break }
+        }
+    }
+    if names && mesh { for i in 0..a.owner.len() { if a.owner[i] != b.owner[i] { names = false; other = "triangle $i belongs to another surface"; break } } }
+    if mesh && names && far == 0.0 { return (0, "") }
+    if mesh && names && far < 1.0e-9 { return (1, "points up to ${far} apart") }
+    if mesh && !names { return (3, "same mesh, but $other") }
+    if mesh { return (3, "same triangles, points up to ${far} apart") }
+    let size = std.f64.max(1.0e-9, b.area())
+    let area = std.f64.abs(a.area() - b.area()) / size
+    let volume = std.f64.abs(a.volume() - b.volume()) / std.f64.max(1.0e-12, std.f64.abs(b.volume()))
+    let faces = std.BTreeMap.new<str, f64>()
+    for t in 0..a.triangles.len() {
+        let k = a.surfaces[a.owner[t].to_u64()].name.clone()
+        faces.insert(k.clone(), (faces.get_cloned(k) ?? 0.0) + DVec3.length(a.cross(t)) * 0.5)
+    }
+    for t in 0..b.triangles.len() {
+        let k = b.surfaces[b.owner[t].to_u64()].name.clone()
+        faces.insert(k.clone(), (faces.get_cloned(k) ?? 0.0) - DVec3.length(b.cross(t)) * 0.5)
+    }
+    let worst = 0.0; let who = ""
+    faces.for_each { k, v => if std.f64.abs(v) > worst { worst = std.f64.abs(v); who = k.clone() } }
+    let told = "$counts; area off by ${area}, volume by ${volume}, `$who` by $worst m2"
+    if area < 1.0e-6 && volume < 1.0e-6 && worst < size * 1.0e-6 { (2, told) } else { (3, told) }
+}
+
+priv fn wide(text: str, to: u64, left: bool) -> str {
+    let out = text.clone()
+    while out.len() < to { out = if left { "$out " } else { " $out" } }
+    out
+}
+
+pub struct Tally { pub op: str, pub same: u64, pub close: u64, pub alike: u64, pub other: u64, pub refused: u64, pub time: u64, pub first: Vec<str> }
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let args = std.os.args()
+    let only_recipe = ""; let only_op = ""; let only_step = ""; let most = 2u64
+    let i = 1u64
+    while i + 1 < args.len() {
+        match args[i] {
+            "--recipe" => { only_recipe = args[i + 1].clone() }
+            "--op" => { only_op = args[i + 1].clone() }
+            "--step" => { only_step = args[i + 1].clone() }
+            "--most" => { most = (try std.num.parse_u64(args[i + 1])).ok() ?? 2 }
+            _ => ()
+        }
+        i += 2
+    }
+    let tallies = Vec.new<Tally>()
+    for name in ["barrel", "crate", "lantern", "chest", "sword", "cart", "lamp", "rifle", "turret", "desk", "pickup", "guinea_pig", "cottage", "guard", "duck", "tree", "ranger"] {
+        if only_recipe != "" && only_recipe != name { continue }
+        let dir = "${args[0]}/$name"
+        let .Some(bytes) = (try std.sys.Fs.read("$dir/document.json")).ok() else { std.sys.Stdio.eprintln("$name: no document"); continue }
+        let .Some(told) = (try std.bytes.to_str(bytes.view_of())).ok() else { continue }
+        let doc = match try std.json.decode<recipe.Doc>(told) { .Ok(d) => d, .Err(_) => { std.sys.Stdio.eprintln("$name: the document cannot be read"); continue } }
+        let pool: Vec<kernel.Shape> = []
+        let remarks: Vec<str> = []
+        for s in 0..doc.nodes.len() {
+            let .Some(o) = read_original("$dir/steps/$s.shape") else { std.sys.Stdio.eprintln("$name $s: no original"); break }
+            remarks.push(o.remark.clone())
+            pool.push(move o.shape)
+        }
+        for s in 0..pool.len() {
+            let op = kernel.op_name(doc.nodes[s].op)
+            if only_op != "" && only_op != op || only_step != "" && only_step != "$s" { continue }
+            let start = std.sys.Clock.now()
+            let made = try kernel.run(doc.nodes[s].op, pool.view_of())
+            let time = std.sys.Clock.now() - start
+            let at = tallies.find_index { t => t.op == op } ?? tallies.len()
+            if at == tallies.len() { tallies.push(Tally { op: op.clone(), same: 0, close: 0, alike: 0, other: 0, refused: 0, time: 0, first: [] }) }
+            tallies[at].time += time
+            let (level, why) = match made { .Ok(m) => judge(m, Original { shape: pool[s].clone(), remark: remarks[s].clone() }), .Err(f) => (4u64, f.display()) }
+            match level { 0 => { tallies[at].same += 1 }, 1 => { tallies[at].close += 1 }, 2 => { tallies[at].alike += 1 }, 3 => { tallies[at].other += 1 }, _ => { tallies[at].refused += 1 } }
+            if level > 1 && tallies[at].first.len() < most { tallies[at].first.push("$name $s: $why") }
+        }
+    }
+    let out = "operation      same  close  alike  other refused       ms\n"
+    tallies.sort_by_key { t => t.op.clone() }
+    for t in tallies {
+        let ms = t.time / 1000000
+        out = "$out${wide(t.op, 14, true)}${wide("${t.same}", 5, false)}${wide("${t.close}", 7, false)}${wide("${t.alike}", 7, false)}${wide("${t.other}", 7, false)}${wide("${t.refused}", 8, false)}${wide("$ms", 9, false)}\n"
+        for f in t.first { out = "$out    $f\n" }
+    }
+    std.sys.Stdio.eprintln(out)
+}
