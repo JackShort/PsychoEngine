@@ -13,7 +13,7 @@ mod keep;
 mod level;
 mod clearing;
 mod links;
-mod past;
+pub mod past;
 mod pieces;
 mod pose;
 mod screw;

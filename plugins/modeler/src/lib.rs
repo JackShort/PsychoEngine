@@ -55,6 +55,8 @@ mod kitchen;
 #[cfg(feature = "author")]
 mod levels;
 #[cfg(feature = "author")]
+mod lint;
+#[cfg(feature = "author")]
 pub mod merge;
 #[cfg(feature = "author")]
 pub mod mesh;

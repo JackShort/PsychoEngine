@@ -145,7 +145,7 @@ fn columns(count: usize) -> usize {
     }
 }
 /// Tiles of one size in rows, with a thin gap between them.
-fn grid(tiles: &[Picture], columns: usize) -> Picture {
+pub fn grid(tiles: &[Picture], columns: usize) -> Picture {
     const GAP: u32 = 2;
     let (w, h) = tiles.first().map_or((1, 1), |t| (t.width, t.height));
     let (across, down) = (columns as u32, tiles.len().div_ceil(columns) as u32);

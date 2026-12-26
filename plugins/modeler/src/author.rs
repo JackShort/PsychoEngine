@@ -14,7 +14,7 @@ use world::{Project, plugin::PluginId};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ModelerPlugin;
 
-fn commands() -> [CommandDef; 9] {
+fn commands() -> [CommandDef; 10] {
     [
         CommandDef {
             name: "model.build",
@@ -133,6 +133,19 @@ fn commands() -> [CommandDef; 9] {
                 super::mesh_from_lists(db, s, args)
             }),
         },
+        CommandDef {
+            name: "scene.lint",
+            domain: "scene",
+            grant: "read",
+            effect: "read",
+            signature: "revision? level? run? ticks?:array kinds?:array allow?:array near?:number limit?:integer save? against? pictures?:any",
+            result: "ok:boolean revision things:integer counts:object issues:array notes:array left?:array givenUp?:array against?:object saved?:object previews?:array thumbnails?:array",
+            summary: "Find faults of a scene that its pictures hide, on the surfaces that are drawn: things that stand or move into each other and how deep in millimetres, things that float or are buried, faces that flicker, things nobody can see. Looks at the scene at rest, or at the ticks of a run. A baseline tells only what is new. scene.audit does the same for colliders.",
+            handler: Arc::new(|ctx, args| {
+                let (db, s) = ctx.active_session()?;
+                super::lint::lint(db, s, args)
+            }),
+        },
     ]
 }
 impl AuthorPlugin for ModelerPlugin {
@@ -145,10 +158,10 @@ impl AuthorPlugin for ModelerPlugin {
     }
     fn register_commands(&self, reg: &mut CommandRegistry) -> Result<()> {
         commands().into_iter().try_for_each(|c| reg.register(c))?;
-        reg.with_pictures(&["model.build", "model.inspect", "model.camera", "model.parts", "model.compare", "model.bake"])
+        reg.with_pictures(&["model.build", "model.inspect", "model.camera", "model.parts", "model.compare", "model.bake", "scene.lint"])
     }
     fn enrich_input_schema(&self, name: &str, schema: &mut Value) {
-        if name.starts_with("model.") {
+        if name.starts_with("model.") || name == "scene.lint" {
             guide::schema(name, schema);
         }
     }

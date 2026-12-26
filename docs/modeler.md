@@ -20,7 +20,7 @@ part("knob", sphere(0.015).at([0.25, 0.4, -0.236]), { parent: door, material: ma
 pe --session "$SID" model.build --base "$REV" --id cupboard --path recipes/cupboard.js --key cupboard-1
 ```
 
-Read `pe guide model` for the way to work and `pe guide "model api"` for every function. Smaller topics are `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading`, `model coats`, `model checks`, `model levels`, `model baking` and `model workflow`. `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` and `model creatures` give sizes and methods for one type of thing. `model examples` lists the finished recipes in [`plugins/modeler/recipes`](../plugins/modeler/recipes), and `model example rifle` reads one. The function list has one source, [`plugins/modeler/recipes/API.md`](../plugins/modeler/recipes/API.md), which also belongs to the recipe language.
+Read `pe guide model` for the way to work and `pe guide "model api"` for every function. Smaller topics are `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading`, `model coats`, `model checks`, `model lint`, `model levels`, `model baking` and `model workflow`. `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` and `model creatures` give sizes and methods for one type of thing. `model examples` lists the finished recipes in [`plugins/modeler/recipes`](../plugins/modeler/recipes), and `model example rifle` reads one. The function list has one source, [`plugins/modeler/recipes/API.md`](../plugins/modeler/recipes/API.md), which also belongs to the recipe language.
 
 ## Build
 
@@ -148,6 +148,24 @@ The ordinary pictures come from a quick renderer inside the modeler. `look: "gam
 `model.camera` finds where a photograph was taken from. It takes `path` or `artifact`, or only `size`, the width and height in pixels, and what is where: `points` with `pixel` and `at`, `circles` with `center`, `axis`, `radius` and points `on` their image, and `lengths` between two points. `at` is `[x, y, z]` in metres, with `null` for a number that is not known, or with `id` the name of a socket, a part or a surface. Six points that do not lie in one plane settle it, or a circle and two points, or fewer with `fov`. The answer has the `camera`, how many pixels each point is `off`, how far the eye and the lens `mayBeOff` if every point is a pixel off, and `settled`. If that is false, `why` says what is missing, and `rival` is another camera that fits as well. The lens is taken to be straight and the photograph not cropped to one side.
 
 `reference: {"path":"assets/photo.png","camera":{…}}` then draws the model through that camera at the photograph's frame, beside the photograph, half and half with it, and as two outlines. With `look: "game"` on `model.inspect` the game's renderer draws it. `overlap`, `outline` and `worst` count only what lies inside the frame, so a photograph of a part of the thing works. They need an even background. Without one the pictures come alone.
+
+## Faults of a whole scene
+
+The checks of a build look at one model. `scene.lint` looks at everything in a scene together, imported models and primitives too, and measures the surfaces that the game draws. `scene.audit` ([scene queries](scene-queries.md)) measures the colliders, so a scene wants both.
+
+| Kind | What it says |
+| --- | --- |
+| `moving` | Something goes into another thing during a run: how deep, where, from which tick to which |
+| `inside` | A body that is not fixed stands in something at rest |
+| `floats`, `buried` | A thing hangs just above what is under it and touches nothing, or most of it is under the ground |
+| `flicker` | Two surfaces lie in one plane, look the same way and can be seen from the floor |
+| `hidden` | A thing lies in another as a whole |
+| `near` | Something passes another thing with a smaller gap than `near` allows |
+| `built` | Fixed things that stand in each other. They are counted, and listed when you ask with `kinds`. |
+
+Without a `run` it looks at the scene at rest. With one it looks at `ticks: [from, to, step]` of it. `allow` names pairs that are meant, `pictures: true` draws the worst pairs from outside and cut open, and `limit` says how many findings come back. `save: "monday"` keeps the findings in the project's `.engine` folder, and `against: "monday"` then tells only new and worse ones and counts those that are solved.
+
+`scene.lint` never says that a scene is free of faults. It does not know whether two fixed things are meant to cross, so it only counts them. It measures a character with bones in the pose it was modeled in, leaves out what changes its size during a run, and does not read cutscenes. Three million triangles in distinct shapes and two million pairs of triangles for each two things are the most it looks at. The answer names what was over that, in `left` and `givenUp`.
 
 ## Joints and physics
 

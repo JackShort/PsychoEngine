@@ -319,6 +319,25 @@ Every build is measured. `problem` means it is broken or will misbehave, `warnin
 
 Findings do not block a build. Leave one alone only when you can say why.
 
+## lint
+
+`scene.lint` finds what a picture of a scene hides. It measures the surfaces that the game draws, of models from recipes, imported ones and primitives alike. `scene.audit` looks at the colliders instead, so a scene wants both.
+
+- `moving`: something goes into another thing while the game runs, with how deep, where, and from which tick to which.
+- `inside`: a body that is not fixed stands in something at rest.
+- `floats`: a thing hangs less than half a metre above what is under it and touches nothing. Higher up it counts as hung there.
+- `buried`: most of it is under the ground.
+- `flicker`: two surfaces lie in one plane, look the same way, and somebody on the floor could see them.
+- `hidden`: a thing lies in another as a whole.
+
+At rest it needs nothing but the scene. For what moves, start a run, step it through what you want to see (open the door, work the bellows), and pass `run` with `ticks: [from, to, step]`. `near: 5` then also tells where something passes another thing with less than 5 mm between them.
+
+Two fixed things that stand in each other are only counted, since walls, posts and rocks are built that way and no measurement tells a band across a door from a gate in its frame. Look at them once with `kinds: ["built"], pictures: true`. Parts of one placement, and things that a joint holds together, are never told against each other: the checks of `model.build` do that. Name other pairs that are meant in `allow`.
+
+Work with a baseline in a scene that has old faults: `save: "monday"` keeps what is there, `against: "monday"` tells only what is new or got more than a millimetre and a tenth deeper, and what is solved. A thing that was renamed is found again if the same asset stands within 5 cm.
+
+It leaves out models past three million triangles in sum and pairs whose surfaces are too tangled to follow, such as two dense trees in one place, and says which (`left`, `givenUp`). A character with bones is measured in the pose it was modeled in, and a thing that changes its size during a run is not measured there.
+
 ## weapons
 
 Read `model example rifle` or `model example sword` first. Millimetres, off two lines: the bore (or blade) and the trigger.

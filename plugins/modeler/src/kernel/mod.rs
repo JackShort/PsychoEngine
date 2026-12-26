@@ -27,6 +27,7 @@ pub mod follow;
 pub mod glb;
 pub mod keep;
 pub mod levels;
+pub mod lint;
 pub mod mesh;
 pub mod model;
 pub mod organic;

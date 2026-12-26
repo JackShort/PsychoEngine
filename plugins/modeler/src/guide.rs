@@ -30,6 +30,10 @@ pub fn search_words(phrase: &str, words: &[&str]) -> &'static [&'static str] {
     if has(&baked) || phrase.contains("normal map") || phrase.contains("high poly") || phrase.contains("ambient occlusion map") {
         return &["model.bake", "model.levels", "model baking"];
     }
+    let faults = ["lint", "clipping", "clips", "interpenetrate", "interpenetration", "penetration", "z-fighting", "zfighting", "flicker", "flickers", "floating"];
+    if has(&faults) && (has(&["scene", "model", "models", "props", "prop", "level", "mesh", "meshes"]) || phrase.contains("each other")) {
+        return &["scene.lint", "scene.audit", "model.inspect", "model lint"];
+    }
     // An export of the game is another thing.
     if has(&["meshopt"]) || has(&["export", "exporting"]) && has(&["model", "models", "mesh", "glb", "gltf"]) {
         return &["model.export", "model.levels", "model export"];
@@ -87,6 +91,7 @@ fn topics() -> &'static BTreeMap<String, String> {
             ("model coats", own("coats")),
             ("model checks", own("checks")),
             ("model reach", own("reach")),
+            ("model lint", own("lint")),
             ("model linkage", own("linkage")),
             ("model levels", own("levels")),
             ("model baking", own("baking")),
@@ -175,6 +180,18 @@ pub fn schema(op: &str, root: &mut Value) {
         say("tangents", "true writes them for every surface with texture coordinates, false for none. Without it those with a map of normals get them.");
         say("level", "Write one level alone. 0 is the model itself. An imported model always goes out with one.");
         say("levels", "false leaves the cheaper versions out of the file.");
+    } else if op == "scene.lint" {
+        p["kinds"]["items"] = json!({"enum":crate::lint::Kind::ALL.map(crate::lint::Kind::name)});
+        let mut say = |key: &str, text: &str| p[key]["description"] = json!(text);
+        say("run", "A run to look at instead of the scene at rest. It needs its own steps first: run.start, run.step.");
+        say("ticks", "[from, to] or [from, to, step] of the run. Without it 60 moments spread over all of it.");
+        say("kinds", "Only these. built lists fixed things that stand in each other, which is otherwise only counted.");
+        say("allow", "Pairs that are meant to be in each other: [[\"nozzle\", \"forge\"], [\"rope*\", \"*\"]], by entity, placement or asset.");
+        say("near", "Also tell where something that moves passes something else with a smaller gap than this, in millimetres.");
+        say("limit", "Findings in the answer, 20 without it.");
+        say("save", "Keep the findings under this name.");
+        say("against", "Tell only what is new or worse than under this name, and count what is solved.");
+        say("pictures", "true, or how many: a sheet with the worst pairs, the place marked.");
     } else if op == "model.levels" {
         say("levels", "From fine to coarse, up to 8: a number of triangles, or {triangles, error, maps, shell}, where error is in metres and whichever is met first ends the level, and maps: true bakes the finest level into textures of its own for this one. shell: true wraps the model in one closed surface for it, false keeps its parts, and without it the nearer of the two is taken. The last one is always in memory, so make it small.");
         say("hull", "Also fit simple collision shapes: \"convex\", \"compound\", or the settings of geometry.fit.");
