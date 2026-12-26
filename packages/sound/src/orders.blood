@@ -1,0 +1,62 @@
+/// What the game's side wants of the mix. It writes a list of orders and the side that mixes carries
+/// them out, so the two can live in different threads and still give the same samples.
+namespace sound
+
+@derive(Copy)
+pub enum Order {
+    Adjust { knob: Knob, at: u64, turn: Turn }
+    /// Lets the voice at this place of the list play.
+    Begin { place: u64 }
+    /// Fades a voice out from a frame on.
+    End { voice: u64, at: u64 }
+    /// The game has left the run that it was in. What is mixed ahead must not be heard any more.
+    Cut
+}
+
+pub struct Orders {
+    list: Vec<Order>
+    voices: Vec<Voice>
+}
+
+pub fn Orders.new() -> Orders { Orders { list: Vec.new<Order>(), voices: Vec.new<Voice>() } }
+
+pub fn Orders.is_empty(o: Orders) -> bool { o.list.is_empty() }
+
+pub fn Orders.push(mut o: Orders, order: Order) { o.list.push(order) }
+
+pub fn Orders.approach(mut o: Orders, knob: Knob, level: f64, at: u64, seconds: f32) {
+    o.list.push(Order.Adjust { knob, at, turn: Turn.Approach { level: level.to_f32(), seconds } })
+}
+
+pub fn Orders.cancel(mut o: Orders, knob: Knob, at: u64) { o.list.push(Order.Adjust { knob, at, turn: .Cancel }) }
+
+pub fn Orders.begin(mut o: Orders, move voice: Voice) {
+    o.voices.push(move voice)
+    o.list.push(Order.Begin { place: o.voices.len() - 1u64 })
+}
+
+/// Gives the voice that was ordered last another source.
+pub fn Orders.add(mut o: Orders, move source: Source) {
+    if o.voices.is_empty() { return }
+    let last = o.voices.len() - 1u64
+    o.voices[last].sources.push(move source)
+}
+
+/// Carries out all orders and empties the list. Says whether what is mixed ahead has to go.
+pub fn Mixer.obey(mut m: Mixer, mut o: Orders) -> bool {
+    let cut = false
+    for i in 0u64..o.list.len() {
+        match o.list[i] {
+            .Adjust { knob, at, turn } => m.turn(knob, at, turn)
+            .Begin { place } => {
+                let voice = std.mem.replace(mut o.voices[place], Voice.new(0u64, .Ui))
+                m.start(move voice)
+            }
+            .End { voice, at } => m.release(voice, at)
+            .Cut => { cut = true }
+        }
+    }
+    o.list.clear()
+    o.voices.clear()
+    cut
+}

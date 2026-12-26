@@ -1,0 +1,315 @@
+/// What plays and when. The rows, counts and samples come from `main`'s own mixer, which got the same
+/// project, ticks and events.
+namespace sound
+
+/// Both sides in one place. A real player has the mixer in a thread of its own.
+struct SoundStage {
+    c: Conductor
+    m: Mixer
+    out: Vec<f32>
+}
+
+fn stage(audio: str) -> SoundStage needs { std.test.Asserts } {
+    let plan = SoundPlan.new()
+    match SoundPlan.read(audio) {
+        .Ok(read) => { plan = read }
+        .Err(why) => std.test.assert_eq("the sounds of the project", why, "")
+    }
+    let prefs = SoundPrefs.new()
+    prefs.volume = 1.0f64
+    let m = Mixer.new(48000.0f64, 0.0f32)
+    m.exact = true
+    SoundStage { c: Conductor.new(move plan, prefs, 48000.0f64), m: move m, out: Vec.new<f32>() }
+}
+
+/// What the game's side does before a call and after it
+fn SoundStage.look(mut s: SoundStage) {
+    let ended = s.m.take_ended()
+    s.c.look(s.m.frame, s.m.frame, ended.view_of())
+}
+
+fn SoundStage.hear(mut s: SoundStage, frames: u64) {
+    let _ = s.m.obey(mut s.c.orders)
+    play_on(mut s.m, mut s.out, frames, 2u64)
+}
+
+fn SoundStage.scene(mut s: SoundStage, phase: SoundPhase, tick: u32, frames: u64) {
+    s.look()
+    s.c.scene(phase, tick)
+    s.hear(frames)
+}
+
+fn SoundStage.step(mut s: SoundStage, tick: u32, scene: SoundScene, news: [SoundNews]) {
+    s.look()
+    s.c.state(tick, scene, news, false)
+    s.hear(800u64)
+}
+
+fn seen_from(x: f64) -> SoundScene {
+    let s = SoundScene.new()
+    s.ear = .Some(Ear.new([x, 1.5f64, 0.0f64], [x, 1.5f64, -1.0f64]))
+    s
+}
+
+fn cue_news(mut list: Vec<SoundNews>, tick: i64, detail: str) {
+    list.push(SoundNews { tick, kind: "audio", detail: detail.clone() })
+}
+
+/// One row for each sound that was given to the mix. Times count in samples.
+fn SoundStage.rows(s: SoundStage) -> str {
+    let out = ""
+    for i in 0u64..s.c.history.len() {
+        let p = s.c.history[i]
+        let at = std.f64.round(p.time * 48000.0f64).to_u64()
+        let gain = std.f64.round(p.gain * 1000.0f64).to_u64()
+        let pitch = std.f64.round(p.pitch * 1000.0f64).to_u64()
+        let priority = std.f64.round(p.priority * 10.0f64).to_u64()
+        let file = if p.recorded { " file" } else { "" }
+        out = "${out}${p.cue} bus ${p.bus.index()} at ${at} tick ${p.tick} gain ${gain} pitch ${pitch} priority ${priority}${file}\n"
+    }
+    out
+}
+
+/// Scheduled, dropped, events, late, twice, stolen
+fn SoundStage.counted(s: SoundStage) -> str {
+    let n = s.c.counts
+    "${n.scheduled} ${n.dropped} ${n.events} ${n.late} ${n.duplicates} ${n.stolen}"
+}
+
+/// The voices that are left, those that fade out with a minus
+fn SoundStage.left(s: SoundStage) -> str {
+    let out = ""
+    for i in 0u64..s.c.voices.len() {
+        let v = s.c.voices[i]
+        let sign = if v.ending { "-" } else { "+" }
+        out = "${out}${sign}${v.id}"
+    }
+    out
+}
+
+test "the cues of a project play at their ticks and places" {
+    let s = stage("{\"cues\":{\"hit\":{\"preset\":\"boom\",\"gain\":0.5,\"pitch\":1.2,\"range\":30,\"bus\":\"ambient\",\"priority\":4,\"caption\":\"Boom\",\"captionMs\":900},\"say\":{\"layers\":[{\"hz\":300,\"duration\":0.4,\"gain\":0.3},{\"wave\":\"noise\",\"hz\":900,\"end\":400,\"duration\":0.2,\"gain\":0.2,\"start\":0.05,\"pan\":0.5}],\"bus\":\"dialogue\",\"caption\":{\"en\":\"Hello\"}},\"tap\":\"click\",\"rec\":{\"file\":\"clang\",\"gain\":0.8,\"duck\":true}},\"events\":{\"goal\":{\"cue\":\"bell\",\"gain\":0.4,\"minTicks\":10}},\"music\":{}}")
+    let data = Vec.with_capacity<f32>(6000u64)
+    for i in 0u64..6000u64 { data.push(((i * 37u64) % 200u64).to_f32() / 400.0f32 - 0.25f32) }
+    s.m.clips.push(Clip { channels: 1u64, rate: 24000.0f64, frames: 6000u64, data: move data })
+    s.c.file_ready(0u64, Recording { clip: 0u64, rate: 24000.0f64, frames: 6000u64 })
+    s.scene(.Playing, 0u32, 300u64)
+    for t in 1u32..61u32 {
+        let news = Vec.new<SoundNews>()
+        if t == 3u32 { cue_news(mut news, 3i64, "{\"cue\":\"hit\",\"pitch\":0.9,\"at\":[4,1,-6]}") }
+        if t == 10u32 {
+            cue_news(mut news, 10i64, "{\"cue\":\"say\"}")
+            news.push(SoundNews { tick: 10i64, kind: "goal", detail: "{}" })
+            news.push(SoundNews { tick: 10i64, kind: "other", detail: "{}" })
+        }
+        if t == 14u32 {
+            // Too soon after the last goal
+            news.push(SoundNews { tick: 14i64, kind: "goal", detail: "{}" })
+            cue_news(mut news, 14i64, "{\"cue\":\"tap\",\"gain\":2,\"at\":[-3,1,4],\"range\":5}")
+        }
+        if t == 15u32 {
+            // Only the last of these can be heard.
+            cue_news(mut news, 1i64, "{\"cue\":\"zap\"}")
+            cue_news(mut news, 15i64, "{\"cue\":\"no-such\"}")
+            cue_news(mut news, 15i64, "{\"cue\":\"bad name\"}")
+            cue_news(mut news, 15i64, "{x")
+            cue_news(mut news, 15i64, "{\"cue\":\"zap\",\"offsetSamples\":800}")
+            cue_news(mut news, 15i64, "{\"cue\":\"zap\",\"offsetSamples\":300}")
+        }
+        if t == 21u32 {
+            news.push(SoundNews { tick: 21i64, kind: "goal", detail: "{}" })
+            cue_news(mut news, 19i64, "{\"cue\":\"rec\",\"pitch\":1.5,\"bus\":\"ui\"}")
+        }
+        if t == 40u32 || t == 41u32 { cue_news(mut news, 40i64, "{\"cue\":\"pop\",\"at\":[7,2,0]}") }
+        let here = seen_from(t.to_f64() * 0.1f64)
+        s.step(t, here, news.view_of())
+        // The same batch once more is not heard again.
+        if t == 21u32 { s.step(t, here, news.view_of()) }
+        if t == 50u32 {
+            // The game goes back to tick 5. What was before that stays silent.
+            let past = Vec.new<SoundNews>()
+            cue_news(mut past, 3i64, "{\"cue\":\"hit\"}")
+            s.look()
+            s.c.state(5u32, seen_from(0.0f64), past.view_of(), true)
+            assert s.m.obey(mut s.c.orders)
+            s.hear(800u64)
+            let new = Vec.new<SoundNews>()
+            cue_news(mut new, 6i64, "{\"cue\":\"hit\"}")
+            s.step(6u32, seen_from(0.0f64), new.view_of())
+        }
+    }
+    let wanted = "hit bus 1 at 2704 tick 3 gain 500 pitch 1080 priority 40\nsay bus 3 at 8304 tick 10 gain 1000 pitch 1000 priority 30\nbell bus 2 at 8304 tick 10 gain 400 pitch 1000 priority 10\ntap bus 2 at 11504 tick 14 gain 2000 pitch 1000 priority 10\nzap bus 2 at 22140 tick 15 gain 1000 pitch 1000 priority 10\n"
+    let rest = "bell bus 2 at 26590 tick 21 gain 400 pitch 1000 priority 10\nrec bus 4 at 24990 tick 19 gain 800 pitch 1500 priority 20 file\nhit bus 1 at 42704 tick 6 gain 500 pitch 1200 priority 40\n"
+    std.test.assert_eq("sounds", s.rows(), "${wanted}${rest}")
+    std.test.assert_eq("counts", s.counted(), "8 5 18 1 3 0")
+    std.test.assert_eq("voices", s.left(), "+1+3+6+8")
+    let said = s.c.captions.len() == 3u64 && s.c.captions[0u64].json == "\"Boom\"" && s.c.captions[0u64].ms == 900.0f64
+    assert said && s.c.captions[1u64].json == "{\"en\":\"Hello\"}" && s.c.captions[1u64].ms == 2000.0f64
+    let at: [u64; 10] = [6001u64, 10001u64, 18003u64, 24001u64, 28001u64, 34003u64, 40001u64, 52001u64, 68003u64, 86001u64]
+    let heard: [f32; 10] = [-0.38136125f32, 0.1721631f32, 0.35085797f32, 0.031590123f32, 0.01496209f32, 0.031210072f32, 0.036681954f32, -0.08704211f32, -0.028035829f32, -0.2768774f32]
+    compare("cues", s.out.view_of(), at, heard, 1e-3f32)
+    energy("cues", s.out.view_of(), 0u64, 2u64, 441.4080176083512f64)
+    energy("cues", s.out.view_of(), 1u64, 2u64, 733.2597964211792f64)
+}
+
+test "the least important voice gives way" {
+    let s = stage("{\"voiceLimits\":{\"active\":3}}")
+    s.scene(.Playing, 1u32, 0u64)
+    let news = Vec.new<SoundNews>()
+    cue_news(mut news, 1i64, "{\"cue\":\"boom\"}")
+    cue_news(mut news, 1i64, "{\"cue\":\"bell\",\"priority\":0.5}")
+    cue_news(mut news, 1i64, "{\"cue\":\"win\"}")
+    cue_news(mut news, 1i64, "{\"cue\":\"zap\"}")
+    cue_news(mut news, 1i64, "{\"cue\":\"tick\",\"priority\":0}")
+    cue_news(mut news, 1i64, "{\"cue\":\"click\",\"bus\":\"ui\"}")
+    s.step(1u32, seen_from(0.0f64), news.view_of())
+    let speech = Vec.new<SoundNews>()
+    cue_news(mut speech, 2i64, "{\"cue\":\"boom\",\"bus\":\"dialogue\"}")
+    s.step(2u32, seen_from(0.0f64), speech.view_of())
+    for i in 0u64..9u64 {
+        let more = Vec.new<SoundNews>()
+        cue_news(mut more, 3i64, "{\"cue\":\"zap\",\"priority\":4.${i}}")
+        s.step(3u32, seen_from(0.0f64), more.view_of())
+    }
+    let none = Vec.new<SoundNews>()
+    for t in 4u32..20u32 { s.step(t, seen_from(0.0f64), none.view_of()) }
+    std.test.assert_eq("counts", s.counted(), "14 2 16 0 0 11")
+    // The last tones of the longest cue begin after its end.
+    std.test.assert_eq("voices", s.left(), "-3")
+    let at: [u64; 4] = [2001u64, 4001u64, 9001u64, 14001u64]
+    let heard: [f32; 4] = [0.28275985f32, 0.28777978f32, 0.2608509f32, -0.110652365f32]
+    compare("limits", s.out.view_of(), at, heard, 1e-3f32)
+    energy("limits", s.out.view_of(), 0u64, 2u64, 319.5345574092329f64)
+    energy("limits", s.out.view_of(), 1u64, 2u64, 316.40329527874445f64)
+}
+
+test "ambience and music last, follow the tension and go on after a pause" {
+    let s = stage("{\"ambient\":[{\"preset\":\"wind\",\"gain\":0.5},{\"file\":\"loop\",\"gain\":0.4,\"pitch\":1.5},\"crowd\",{\"graph\":\"x\"}],\"music\":{\"preset\":\"groove\",\"bpm\":120,\"gain\":0.7,\"transpose\":2}}")
+    let none = Vec.new<SoundNews>()
+    s.scene(.Menu, 0u32, 800u64)
+    s.scene(.Playing, 90u32, 0u64)
+    for t in 90u32..130u32 {
+        let now = seen_from(0.0f64)
+        if t >= 110u32 { now.tension = 0.8f64 }
+        // A cutscene turns the ambience down and then everything.
+        if t > 120u32 { now.gains = [1.0f64, 0.5f64, 1.0f64, 1.0f64, 1.0f64, 0.8f64] }
+        s.step(t, now, none.view_of())
+        if t == 100u32 {
+            s.scene(.Paused, 100u32, 0u64)
+            let data = Vec.with_capacity<f32>(10000u64)
+            for i in 0u64..10000u64 { data.push(((i * 7u64) % 1000u64).to_f32() / 2000.0f32 - 0.25f32) }
+            s.m.clips.push(Clip { channels: 2u64, rate: 48000.0f64, frames: 5000u64, data: move data })
+            s.c.file_ready(0u64, Recording { clip: 0u64, rate: 48000.0f64, frames: 5000u64 })
+            assert !s.c.running
+            s.hear(3000u64)
+            s.scene(.Playing, 100u32, 0u64)
+        }
+    }
+    std.test.assert_eq("voices", s.left(), "+5+6+7+8+9+10")
+    let at: [u64; 5] = [3001u64, 8001u64, 20001u64, 40001u64, 60001u64]
+    let heard: [f32; 5] = [-0.042706974f32, 0.095045224f32, 0.0074911397f32, 0.0482788f32, -0.12752545f32]
+    compare("lasting", s.out.view_of(), at, heard, 1e-3f32)
+    energy("lasting", s.out.view_of(), 0u64, 2u64, 187.76557810743557f64)
+    energy("lasting", s.out.view_of(), 1u64, 2u64, 204.36225303206427f64)
+
+    // At the end of a run everything that lasts fades out.
+    s.scene(.Over, 130u32, 9600u64)
+    std.test.assert_eq("voices at the end", s.left(), "-5-6-7-8-9-10")
+    let end: [u64; 3] = [70001u64, 72001u64, 80001u64]
+    let fading: [f32; 3] = [0.046971004f32, -0.037107263f32, 0.0f32]
+    compare("end", s.out.view_of(), end, fading, 1e-3f32)
+
+    // A click of the menu, a new run, the window goes away and comes back, and the player turns the sound off.
+    s.look()
+    s.c.play("click")
+    s.hear(800u64)
+    s.scene(.Playing, 200u32, 800u64)
+    s.look()
+    s.c.suspend()
+    s.c.play("click")
+    s.hear(4000u64)
+    s.look()
+    s.c.resume()
+    s.hear(4800u64)
+    let silence = SoundPrefs.new()
+    silence.on = false
+    s.look()
+    s.c.set_prefs(silence)
+    s.hear(4800u64)
+    std.test.assert_eq("clicks", s.rows(), "click bus 2 at 45536 tick 130 gain 1000 pitch 1000 priority 10\n")
+    std.test.assert_eq("voices without sound", s.left(), "-15-16-17")
+    energy("all", s.out.view_of(), 0u64, 2u64, 192.03237247026357f64)
+    energy("all", s.out.view_of(), 1u64, 2u64, 208.5323508005418f64)
+}
+
+test "music that comes late begins again with its recording" {
+    let s = stage("{\"music\":{\"file\":\"song\",\"pitch\":2}}")
+    s.scene(.Playing, 30u32, 800u64)
+    assert s.c.running && s.c.voices.is_empty()
+    let data = Vec.filled<f32>(24000u64, 0.25f32)
+    s.m.clips.push(Clip { channels: 1u64, rate: 24000.0f64, frames: 24000u64, data: move data })
+    s.look()
+    s.c.file_ready(0u64, Recording { clip: 0u64, rate: 24000.0f64, frames: 24000u64 })
+    s.hear(4800u64)
+    assert s.c.voices.len() == 1u64 && s.c.voices[0u64].looping && s.m.peak > 0.01f32
+}
+
+test "a cue of a sound graph is told but not heard" {
+    let s = stage("{\"graphs\":{\"bell\":{}},\"cues\":{\"answer\":{\"graph\":\"bell\",\"caption\":\"Reply\"},\"call\":{\"caption\":\"Who?\",\"preset\":\"click\"}}}")
+    s.scene(.Playing, 1u32, 0u64)
+    let news = Vec.new<SoundNews>()
+    cue_news(mut news, 1i64, "{\"cue\":\"answer\"}")
+    cue_news(mut news, 1i64, "{\"cue\":\"bell\"}")
+    cue_news(mut news, 1i64, "{\"stop\":\"answer\"}")
+    cue_news(mut news, 1i64, "{\"cue\":\"call\",\"action\":\"play\",\"cursor\":{\"instance\":\"ann\"}}")
+    cue_news(mut news, 1i64, "{\"cue\":\"call\",\"action\":\"stop\",\"cursor\":{\"instance\":\"bob\"}}")
+    cue_news(mut news, 1i64, "{\"cue\":\"call\",\"action\":\"stop\",\"cursor\":{\"instance\":\"ann\"}}")
+    s.step(1u32, seen_from(0.0f64), news.view_of())
+    std.test.assert_eq("counts", s.counted(), "0 2 6 0 0 0")
+    let said = ""
+    for i in 0u64..s.c.captions.len() { said = "${said}${s.c.captions[i].json}" }
+    std.test.assert_eq("captions", said, "\"Reply\"\"Who?\"\"\"")
+}
+
+test "a sound to the right is heard there and fades with the distance" {
+    let ahead = Ear.new([0.0f64; 3], [0.0f64, 0.0f64, -1.0f64])
+    let down = Ear.new([1.0f64, 9.0f64, 0.0f64], [1.0f64, 0.0f64, 0.0f64])
+    down.roll = 0.4f64
+    let tilted = Ear.new([1.0f64, 9.0f64, 0.0f64], [4.0f64, 5.0f64, 6.0f64])
+    tilted.up = .Some([0.6f64, 0.8f64, 0.0f64])
+    let ears: [Ear; 5] = [ahead, ahead, ahead, down, tilted]
+    let places: [[f64; 3]; 5] = [[1.0f64, 0.0f64, -1.0f64], [40.0f64, 0.0f64, -40.0f64], [0.0f64, 0.0f64, 5.0f64], [3.0f64, 2.0f64, 1.0f64], [3.0f64, 2.0f64, 1.0f64]]
+    let ranges: [f64; 5] = [20.0f64, 20.0f64, 20.0f64, 7.0f64, 0.0f64]
+    let wanted: [[f64; 3]; 5] = [
+        [0.7071067811865475f64, 0.9950248756218907f64, 18656.66244827281f64], [0.7071067811865475f64, 0.11111111111111109f64, 7100.0f64],
+        [0.0f64, 0.8094117647058823f64, 5013.70549055633f64], [0.19768792663549017f64, 0.47572815533980584f64, 13301.31060804109f64],
+        [-0.531313927552782f64, 0.00018515089798185524f64, 1536.762087068404f64]
+    ]
+    for i in 0u64..5u64 {
+        let p = heard_from(.Some(places[i]), .Some(ears[i]), ranges[i])
+        assert std.f64.abs(p.pan - wanted[i][0u64]) < 1e-9f64 && std.f64.abs(p.gain - wanted[i][1u64]) < 1e-9f64
+        assert std.f64.abs(p.cutoff - wanted[i][2u64]) < 1e-6f64
+    }
+    // Without a place or without a listener it is heard as it is.
+    assert heard_from(.None, .Some(ahead), 20.0f64).gain == 1.0f64 && heard_from(.Some(places[0u64]), .None, 20.0f64).pan == 0.0f64
+    // The middle of a streamed level has moved on.
+    let moved = ahead.moved([512.0f64, 0.0f64, -256.0f64])
+    assert moved.eye[0u64] == 512.0f64 && moved.target[2u64] == -257.0f64
+}
+
+test "a project says what plays" {
+    let p = SoundPlan.new()
+    if SoundPlan.read("{\"ambient\":{\"file\":\"rain\"},\"cues\":{\"a\":{\"file\":\"rain\"},\"b\":{\"file\":\"../b\"},\"c\":{\"layers\":[]}},\"voiceLimits\":{\"active\":0}}") is .Ok(read) { p = read }
+    // One recording, once in the list. A name that leads elsewhere is none.
+    assert p.files.len() == 1u64 && p.files[0u64] == "rain" && p.cues[0u64].shape.file == .Some(0u64) && p.cues[1u64].shape.file is .None
+    assert p.voices == 1u64 && p.tones("c").is_empty() && p.tones("boom").len() > 0u64 && p.tones("a").is_empty()
+    assert SoundPlan.read("{") is .Err(_)
+    // As a tick writes it into the log
+    let .Some(ask) = SoundAsk.read("{\"cue\":\"wake\",\"pitch\":0.75,\"at\":[0,2.5,-11],\"range\":14}") else {
+        assert false
+        return
+    }
+    let place = ask.shape.at ?? [0.0f64; 3]
+    assert ask.cue == "wake" && ask.shape.pitch == 0.75f64 && place[2u64] == -11.0f64 && ask.shape.range == .Some(14.0f64)
+    assert ask.shape.gain == 1.0f64 && ask.shape.offset == .Some(0u64) && !ask.shape.control && !ask.shape.named
+}
