@@ -142,7 +142,9 @@ priv fn entry_of(g: GameScripts, main: Declared, behaviors: Vec<Declared>) -> En
     e.add("namespace pe_game_entry")
     e.add("fn root_hooks() -> pe.WorldHooks<${state}> {")
     let start = if listed("start", main.funcs) { "${own}.start()" } else { "${state} {}" }
-    e.call(g.main, "start() -> State", "    let h = pe.WorldHooks.of<${state}>({ => ${start} }, { mut s: ${state}, mut f: pe.Frame => ${own}.step(mut s, mut f) })")
+    e.add("    let h = pe.WorldHooks.of<${state}>(")
+    e.call(g.main, "start() -> State", "        { => ${start} },")
+    e.call(g.main, "step(mut s: State, mut f: pe.Frame)", "        { mut s: ${state}, mut f: pe.Frame => ${own}.step(mut s, mut f) })")
     for x in world_forms() {
         if !listed(x.name, main.funcs) { continue }
         let (params, args) = if x.event.len() > 0u64 { (", move e: pe.${x.event}", ", e") } else { ("", "") }
@@ -259,6 +261,7 @@ pub fn pe_game_drop(which: u64) {
 pub fn compile_game(opts: CompileOptions, scripts: GameScripts) -> Result<CompiledGame, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .Some(m) = scripts.find(scripts.main) else { return .Err("missing script ${scripts.main}") }
     for i in 0u64..scripts.files.len() {
+        if !world.valid_id(scripts.files[i].name) { return .Err("${std.json.encode(scripts.files[i].name)} is no name of a script") }
         for k in 0u64..i {
             if script_namespace(scripts.files[i].name) == script_namespace(scripts.files[k].name) { return .Err("the scripts ${scripts.files[k].name} and ${scripts.files[i].name} have the same name in code") }
         }
@@ -331,7 +334,11 @@ priv fn write_workspace(root: str, cache: str, scripts: GameScripts, entry: str)
         if !stays { std.sys.Fs.remove("${root}/scripts/src/${old.name}")? }
     }
     // The script starts on the first line, so that the compiler names the lines of its author.
-    for f in scripts.files { put_text("${root}/scripts/src/${f.name}.venom.blood", "namespace ${script_namespace(f.name)}; ${f.text}\n")? }
+    // A comment for the reader of a function may not follow other code on its line, so it becomes a plain one.
+    for f in scripts.files {
+        let own = if f.text.starts_with("///") { std.text.from_utf8_lossy(std.bytes.of_str(f.text)[1u64..]) } else { f.text.clone() }
+        put_text("${root}/scripts/src/${f.name}.venom.blood", "namespace ${script_namespace(f.name)}; ${own}\n")?
+    }
     put_text("${root}/entry/src/entry.blood", entry)?
 }
 
@@ -352,15 +359,15 @@ priv fn game_command(opts: CompileOptions, prefix: str, db: str, path: str) -> s
 /// What the compiler said, with the names that the author gave the files. A line about the generated code
 /// becomes the form that the hook must have.
 priv fn own_words(text: str, entry: Entry) -> str {
-    let out = std.bytes.Bytes.new()
-    for line in std.text.lines(pe.plain_places(text)) {
-        out.push_str(line)
-        out.push_str("\n")
-    }
     let said: Vec<str> = []
     for f in entry.forms {
         if text.contains("entry/src/entry.blood:${f.0}:") && !listed(f.1, said) { said.push(f.1.clone()) }
     }
-    for s in said { out.push_str("${s}\n") }
+    for line in std.text.lines(pe.plain_places(text)) { said.push(line.clone()) }
+    let out = std.bytes.Bytes.new()
+    for s in said {
+        out.push_str(s)
+        out.push_str("\n")
+    }
     std.text.from_utf8_lossy(out.view_of())
 }

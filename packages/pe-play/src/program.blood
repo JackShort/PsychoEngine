@@ -22,9 +22,16 @@ pub const HOOK_DECIDE_BATCH: u32 = 65536u32
 
 /// The bit of a hook by the name that a project's files use, such as `onTick`, or 0.
 pub fn hook_bit(name: str) -> u32 {
-    let names: [str; 17] = ["onSpawn", "onStart", "onEnable", "onDisable", "onDestroy", "onTick", "onBatch", "onMessage", "onTimer"
-        , "onContact", "onTrigger", "onReload", "onMarker", "onSequence", "migrate", "onDecide", "onDecideBatch"]
+    let names = hook_names()
     for i in 0u64..17u64 { if names[i] == name { break 1u32 << i.to_u32() } } else { 0u32 }
+}
+pub fn hook_name(bit: u32) -> str {
+    let names = hook_names()
+    for i in 0u64..17u64 { if bit == 1u32 << i.to_u32() { break names[i].clone() } } else { "" }
+}
+priv fn hook_names() -> [str; 17] {
+    ["onSpawn", "onStart", "onEnable", "onDisable", "onDestroy", "onTick", "onBatch", "onMessage", "onTimer"
+        , "onContact", "onTrigger", "onReload", "onMarker", "onSequence", "migrate", "onDecide", "onDecideBatch"]
 }
 
 /// All scripts of a game. A loaded library and a program that has them built in both offer this.
@@ -276,29 +283,34 @@ priv fn lost_field(old: std.json.Value, new: std.json.Value) -> str {
 
 priv fn run_world<S: std.Storable>(mut s: S, mut f: Frame, h: WorldHooks<S>) {
     if f.l.call.mode == MODE_RELOAD {
+        f.mark(HOOK_RELOAD)
         if h.on_reload is .Some(go) { go(mut s, mut f) }
         return
     }
     let own = f.l.owners[0]
     if h.on_timer is .Some(go) {
+        f.mark(HOOK_TIMER)
         for i in own.due.from.to_u64()..own.due.to.to_u64() {
             let e = f.l.due[i]
             go(mut s, mut f, move e)
         }
     }
     if h.on_message is .Some(go) {
+        f.mark(HOOK_MESSAGE)
         for i in own.messages.from.to_u64()..own.messages.to.to_u64() {
             let e = f.l.messages[i]
             go(mut s, mut f, move e)
         }
     }
     if h.on_sequence is .Some(go) {
+        f.mark(HOOK_SEQUENCE)
         for i in f.l.call.sequence.from.to_u64()..f.l.call.sequence.to.to_u64() {
             let e = f.l.note_at(i)
             go(mut s, mut f, move e)
         }
     }
     f.answering = true
+    f.mark(0u32)
     let step = h.step
     step(mut s, mut f)
     f.answering = false
@@ -412,7 +424,7 @@ priv fn Cast.run<S: std.Storable, P: std.Storable>(mut c: Cast<S, P>, move l: Le
         c.slots[slot] = .Some(Slot { state: move state, params: move params, streams: std.mem.take(mut f.streams[owner]) })
     }
     c.sites = std.mem.take(mut f.sites)
-    if f.fault.len() > 0u64 { return refuse(l, "\n${from}\n${f.fault}") }
+    if f.fault.len() > 0u64 { return refuse(l, f.fault) }
     hand_over(f)
 }
 
@@ -430,6 +442,13 @@ priv fn run_owners_for<S: std.Storable, P: std.Storable>(mut own: Vec<Own<S, P>>
     r is .Ok(_)
 }
 
+/// Note which hook of the speaker runs.
+@inline
+priv fn Frame.mark(mut f: Frame, hook: u32) {
+    if f.l.now.len() < 2u64 || f.fault.len() > 0u64 { return }
+    f.l.now[0] = f.at
+    f.l.now[1] = hook
+}
 priv fn Frame.accepts(f: Frame, hook: u32) -> bool { f.l.call.flags & CALL_HOOKS == 0u32 || f.l.call.hooks & hook != 0u32 }
 
 priv fn run_owners<S: std.Storable, P: std.Storable>(mut own: Vec<Own<S, P>>, from: u64, to: u64, mut f: Frame, h: Hooks<S, P>) {
@@ -477,6 +496,7 @@ priv fn Frame.simple<S: std.Storable, P: std.Storable>(mut f: Frame, mut o: Own<
     let .Some(go) = hook else { return }
     if !f.accepts(bit) || f.fault.len() > 0u64 { return }
     f.speak_for(o.owner)
+    f.mark(bit)
     go(mut o, mut f)
 }
 
@@ -503,20 +523,20 @@ priv fn run_group<S: std.Storable, P: std.Storable>(mut own: Vec<Own<S, P>>, fro
     }
     let together = f.l.call.flags & CALL_BATCH != 0u32
     if thinking > 0u64 {
-        if together && h.on_decide_batch is .Some(go) && f.accepts(HOOK_DECIDE_BATCH) { f.together(mut own, from, to, OWNER_DECIDES, go) } else {
+        if together && h.on_decide_batch is .Some(go) && f.accepts(HOOK_DECIDE_BATCH) { f.together(mut own, from, to, OWNER_DECIDES, HOOK_DECIDE_BATCH, go) } else {
             for i in from..to { if f.l.owners[i].flags & (OWNER_ENABLED | OWNER_DECIDES) == OWNER_ENABLED | OWNER_DECIDES { f.simple(mut own[i], HOOK_DECIDE, h.on_decide) } }
         }
     }
     if due == 0u64 { return }
     if together {
-        if h.on_batch is .Some(go) && f.accepts(HOOK_BATCH) { f.together(mut own, from, to, OWNER_SCHEDULED, go) }
+        if h.on_batch is .Some(go) && f.accepts(HOOK_BATCH) { f.together(mut own, from, to, OWNER_SCHEDULED, HOOK_BATCH, go) }
         return
     }
     for i in from..to { if f.l.owners[i].flags & (OWNER_ENABLED | OWNER_SCHEDULED) == OWNER_ENABLED | OWNER_SCHEDULED { f.simple(mut own[i], HOOK_TICK, h.on_tick) } }
 }
 
 /// Give a hook all owners of a group that have a flag, in one list.
-priv fn Frame.together<S: std.Storable, P: std.Storable>(mut f: Frame, mut own: Vec<Own<S, P>>, from: u64, to: u64, flag: u32, go: fn(mut Vec<Own<S, P>>, mut Frame) -> ()) {
+priv fn Frame.together<S: std.Storable, P: std.Storable>(mut f: Frame, mut own: Vec<Own<S, P>>, from: u64, to: u64, flag: u32, hook: u32, go: fn(mut Vec<Own<S, P>>, mut Frame) -> ()) {
     if f.fault.len() > 0u64 { return }
     let rest: Vec<Own<S, P>> = Vec.with_capacity(own.len())
     let list: Vec<Own<S, P>> = Vec.with_capacity(to - from)
@@ -526,6 +546,7 @@ priv fn Frame.together<S: std.Storable, P: std.Storable>(mut f: Frame, mut own: 
         if i >= from && i < to && f.l.owners[i].flags & (OWNER_ENABLED | flag) == OWNER_ENABLED | flag { list.push(move o) } else { rest.push(move o) }
     }
     if list.len() > 0u64 { f.speak_for(list[0].owner) }
+    f.mark(hook)
     go(mut list, mut f)
     // Both lists are in order, so one pass puts them together again.
     let all: Vec<Own<S, P>> = Vec.with_capacity(rest.len() + list.len())
@@ -545,12 +566,14 @@ priv fn Frame.hear<S: std.Storable, P: std.Storable>(mut f: Frame, mut o: Own<S,
     if row.due.len() + row.messages.len() + row.contacts.len() + row.markers.len() + f.l.call.sequence.len() == 0u64 { return }
     f.speak_for(o.owner)
     if h.on_timer is .Some(go) && f.accepts(HOOK_TIMER) {
+        f.mark(HOOK_TIMER)
         for i in row.due.from.to_u64()..row.due.to.to_u64() {
             let e = f.l.due[i]
             go(mut o, mut f, move e)
         }
     }
     if h.on_message is .Some(go) && f.accepts(HOOK_MESSAGE) {
+        f.mark(HOOK_MESSAGE)
         for i in row.messages.from.to_u64()..row.messages.to.to_u64() {
             let e = f.l.messages[i]
             go(mut o, mut f, move e)
@@ -558,17 +581,19 @@ priv fn Frame.hear<S: std.Storable, P: std.Storable>(mut f: Frame, mut o: Own<S,
     }
     for i in row.contacts.from.to_u64()..row.contacts.to.to_u64() {
         let c = f.l.contacts[i]
+        f.mark(if c.sensor { HOOK_TRIGGER } else { HOOK_CONTACT })
         if c.sensor { if h.on_trigger is .Some(go) && f.accepts(HOOK_TRIGGER) { go(mut o, mut f, move c) } } else {
             if h.on_contact is .Some(go) && f.accepts(HOOK_CONTACT) { go(mut o, mut f, move c) }
         }
     }
-    if f.accepts(HOOK_MARKER) { f.hear_notes(mut o, row.markers, h.on_marker) }
+    if f.accepts(HOOK_MARKER) { f.hear_notes(mut o, row.markers, HOOK_MARKER, h.on_marker) }
     let sequence = f.l.call.sequence
-    if f.accepts(HOOK_SEQUENCE) { f.hear_notes(mut o, sequence, h.on_sequence) }
+    if f.accepts(HOOK_SEQUENCE) { f.hear_notes(mut o, sequence, HOOK_SEQUENCE, h.on_sequence) }
 }
 
-priv fn Frame.hear_notes<S: std.Storable, P: std.Storable>(mut f: Frame, mut o: Own<S, P>, notes: Span, hook: Option<fn(mut Own<S, P>, mut Frame, move Note) -> ()>) {
+priv fn Frame.hear_notes<S: std.Storable, P: std.Storable>(mut f: Frame, mut o: Own<S, P>, notes: Span, bit: u32, hook: Option<fn(mut Own<S, P>, mut Frame, move Note) -> ()>) {
     let .Some(go) = hook else { return }
+    f.mark(bit)
     for i in notes.from.to_u64()..notes.to.to_u64() {
         let n = f.l.note_at(i)
         go(mut o, mut f, move n)

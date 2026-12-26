@@ -108,6 +108,8 @@ priv fn ScriptRun.enter<P: pe.Program, W: ScriptWorld + std.Storable>(mut r: Scr
 }
 
 priv fn go<P: pe.Program, W: ScriptWorld + std.Storable>(mut program: P, mut view: ScriptView, mut seen: ScriptSeen, call: pe.CallRow, owners: pe.Span, desk: u64) -> i64 {
+    view.now[0] = 0u32
+    view.now[1] = 0u32
     let l = view.lend(mut seen, call, owners, desk, { d: u64, k: u32, q: [u8], mut o: [u8] => desk_ask<W>(d, k, q, mut o) }, { d: u64, rows: [pe.CommandRow], b: [u8] => desk_take<W>(d, rows, b) })
     program.enter(move l)
 }
@@ -589,22 +591,17 @@ priv fn ScriptRun.take_free<P>(mut r: ScriptRun<P>, rows: [pe.CommandRow], data:
 /// group that failed.
 priv fn ScriptRun.failure<P>(r: ScriptRun<P>, call: pe.CallRow, owners: pe.Span, name: str, why: str) -> str {
     let script = if call.module == 0u32 { r.plan.config.main.clone() } else { r.plan.config.modules[(call.module - 1u32).to_u64()].script.clone() }
-    let from = 0u64
-    let text = why.clone()
-    let size = owners.len()
-    let b: [u8] = why
-    if b.len() > 1u64 && b[0] == 10u8 {
-        let at = 1u64
-        while at < b.len() && b[at] >= 48u8 && b[at] <= 57u8 {
-            from = from * 10u64 + (b[at] - 48u8).to_u64()
-            at += 1u64
-        }
-        if at < b.len() { text = std.text.from_utf8_lossy(b[at + 1u64..b.len()]) }
-        size = std.num.min(std.num.max(call.batch, 1u32).to_u64(), owners.len() - std.num.min(from, owners.len()))
-    }
-    let o = r.view.owners[std.num.min(owners.from.to_u64() + from, r.view.owners.len() - 1u64)]
+    // The scripts noted where they were. Their group is the one with this owner.
+    let at = std.num.min(r.view.now[0].to_u64(), std.num.max(owners.len(), 1u64) - 1u64)
+    let batch = std.num.max(call.batch, 1u32).to_u64()
+    let from = at - at % batch
+    let size = std.num.min(batch, owners.len() - from)
+    let first = r.view.words.text(r.view.owners[owners.from.to_u64() + from].name)
     let label = if size > 1u64 { "first owner" } else { "owner" }
-    "module ${name}, script ${script}, ${mode_name(call.mode)}, ${label} ${r.view.words.text(o.name)} (${size} rows, budget ${call.steps}): ${text}"
+    let hook = pe.hook_name(r.view.now[1])
+    let who = r.view.words.text(r.view.owners[owners.from.to_u64() + at].name)
+    let place = if hook.len() == 0u64 { "" } else if size > 1u64 { "handler ${hook}, binding ${who}: " } else { "handler ${hook}: " }
+    "module ${name}, script ${script}, ${mode_name(call.mode)}, ${label} ${first} (${size} rows, budget ${call.steps}): ${place}${why}"
 }
 
 /// Bring the commands of every owner together, in the order in which the owners ran.

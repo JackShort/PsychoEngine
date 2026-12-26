@@ -71,3 +71,142 @@ test "a script that fails is stopped with its reason and line, and the game goes
         }
     }
 }
+
+const LAMPS: str = "{\"version\":1,\"events\":{\"lit\":{\"type\":\"object\",\"properties\":{\"by\":{\"type\":\"string\"}}}},\"behaviors\":{\"lamp\":{\"script\":\"lamp-post\",\"read\":[\"Transform\"],\"write\":[\"Transform\",\"Visual\"],\"subscribe\":[\"lit\"],\"publish\":[\"lit\"],\"params\":{\"type\":\"object\",\"properties\":{\"every\":{\"type\":\"integer\",\"default\":2}}}}}}"
+const LAMPS_MAIN: str = "@derive(std.Json)\npub struct State { lit: Vec<str> = [] }\npub fn step(mut s: State, mut f: pe.Frame) {\n    f.set_visible(\"b\", f.tick % 2u32 == 0u32)\n}\npub fn on_message(mut s: State, mut f: pe.Frame, e: pe.Message) {\n    if f.data<tools.Lit>(e.data) is .Some(l) { s.lit.push(l.by) }\n}\n"
+const LAMPS_TOOLS: str = "@derive(std.Json)\npub struct Lit { by: str }\npub fn rising(n: u32) -> f32 { n.to_f32() * 0.5f32 }\n"
+const LAMPS_POST: str = "/// A lamp that glows more and more.\n@derive(std.Json)\npub struct State { n: u32 = 0u32 }\n@derive(std.Json)\npub struct Params { every: u32 }\npub fn on_tick(mut me: pe.Own<State, Params>, mut f: pe.Frame) {\n    me.state.n += 1u32\n    if me.state.n % me.params.every != 0u32 { return }\n    let id = f.me()\n    f.set_translation(id, [tools.rising(me.state.n), 0.0f32, 0.0f32])\n    f.send_world(\"lit\", tools.Lit { by: f.name(id) })\n}\n"
+
+fn lamps(post: str) -> Vec<GameFile> { [file("game", LAMPS_MAIN), file("tools", LAMPS_TOOLS), file("lamp-post", post)] }
+fn two_lamps() -> Vec<world.ScriptActor> {
+    let out: Vec<world.ScriptActor> = []
+    for id in ["a", "b"] {
+        let a = world.ScriptActor.of(id)
+        let _ = a.bindings.insert("glow", world.ScriptBinding.of("lamp"))
+        out.push(move a)
+    }
+    out
+}
+fn state_text(mut s: world.ScriptStage<GameLibrary>, owner: str) -> str {
+    let .Some(o) = s.run.plan.owner_named(owner) else { return "no owner ${owner}" }
+    match s.run.state_of(o) {
+        .Ok(t) => t.0.clone()
+        .Err(e) => e.clone()
+    }
+}
+/// Swap the lamp for another text of it. The answer is why it did not work.
+fn swap(mut s: world.ScriptStage<GameLibrary>, post: str) -> Option<str> needs { GameDlRaw, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let made = match compile_game(options("lamps"), GameScripts.of(config(LAMPS), lamps(post))) {
+        .Ok(m) => move m
+        .Err(e) => { return .Some(move e) }
+    }
+    let library = match GameLibrary.load(made.path) {
+        .Ok(l) => move l
+        .Err(e) => { return .Some(move e) }
+    }
+    let p = match plan(LAMPS, two_lamps()) {
+        .Ok(p) => move p
+        .Err(e) => { return .Some(move e) }
+    }
+    s.reload(move p, move library)
+}
+
+test "a game of several files keeps its states when a script changes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, std.Unsafe } {
+        match stage("lamps", LAMPS, lamps(LAMPS_POST), two_lamps()) {
+            .Err(e) => assert e == ""
+            .Ok(started) => {
+                let s = move started
+                fine(s.advance(3u32))
+                assert state_text(mut s, "a/glow") == "{\"n\":3}"
+                assert state_text(mut s, "world") == "{\"lit\":[\"a\",\"b\"]}"
+                assert s.seen.poses[1].translation[0] == 1.0f32
+
+                // Another rule, and a field more with a value of its own.
+                fine(swap(mut s, LAMPS_POST.replace("n: u32 = 0u32", "n: u32 = 0u32, warm: bool = true").replace("+= 1u32", "+= 10u32")))
+                assert state_text(mut s, "a/glow") == "{\"n\":3,\"warm\":true}"
+                fine(s.step())
+                assert state_text(mut s, "a/glow") == "{\"n\":13,\"warm\":true}"
+
+                // What does not fit is refused, and the game goes on as it was.
+                let why = swap(mut s, "@derive(std.Json)\npub struct State { n: Vec<str> = [] }\npub fn on_tick(mut me: pe.Own<State, pe.Plain>, mut f: pe.Frame) {}\n") ?? "it was taken"
+                assert why.starts_with("a/glow.state: field `n`: expected a list")
+                fine(s.step())
+                assert state_text(mut s, "a/glow") == "{\"n\":23,\"warm\":true}"
+
+                // An error of a hook names the hook, its instance, the file and the line.
+                fine(swap(mut s, LAMPS_POST.replace("n: u32 = 0u32", "n: u32 = 0u32, warm: bool = true").replace("me.state.n += 1u32", "if f.name(f.me()) == \"b\" { me.state.n = 1u32 / (me.state.n - me.state.n) }")))
+                let stop = s.step() ?? "it went on"
+                assert stop.contains("script lamp-post, step, owner b/glow (1 rows, budget") && stop.contains("handler onTick: trap: ") && stop.contains("lamp-post.venom:7")
+                assert state_text(mut s, "b/glow") == "{\"n\":23,\"warm\":true}"
+                s.run.close()
+            }
+        }
+    }
+}
+
+fn why_not(settings: str, files: Vec<GameFile>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match compile_game(options("faulty"), GameScripts.of(config(settings), files)) {
+        .Ok(_) => "it compiled"
+        .Err(e) => e.clone()
+    }
+}
+
+test "what is wrong with a script is told in the words of its author" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let wrong = why_not("{\"version\":1}", [file("game", COUNTING.replace("earn(f.tick)", "earn(f.tik)"))])
+        assert wrong.contains("game.venom:5") && wrong.contains("tik") && !wrong.contains("scripts/src")
+        let form = why_not("{\"version\":1}", [file("game", COUNTING.replace("pub fn step(mut s: State, mut f: pe.Frame)", "pub fn step(mut f: pe.Frame, mut s: State)"))])
+        assert form.contains("game.venom: this form is needed: pub fn step(mut s: State, mut f: pe.Frame)")
+        assert why_not("{\"version\":1}", [file("game", "pub fn begin() {}")]) == "game.venom: the script of the world needs `pub fn step(mut s: State, mut f: pe.Frame)`"
+        assert why_not("{\"version\":1}", [file("game", COUNTING.replace("pub fn step", "fn step"))]) == "game.venom:4: write `pub fn step`, so that the engine can call it"
+        assert why_not("{\"version\":1}", [file("game", COUNTING.replace("pub struct State", "struct State"))]) == "game.venom:2: write `pub struct State`, so that the engine can keep it"
+        assert why_not("{\"version\":1}", [file("other", COUNTING)]) == "missing script game"
+        assert why_not("{\"version\":1}", [file("game", COUNTING), file("../game", COUNTING)]) == "\"../game\" is no name of a script"
+        assert why_not("{\"version\":1}", [file("game", COUNTING), file("a-b", ""), file("a_b", "")]) == "the scripts a-b and a_b have the same name in code"
+        let hook = why_not(LAMPS, lamps(LAMPS_POST.replace("fn on_tick", "fn on_step")))
+        assert hook.starts_with("lamp-post.venom:6: there is no hook `on_step`. The hooks are on_spawn, on_start,")
+    }
+}
+
+test "a script reaches nothing but its game" {
+    let dl = "$$"
+    let refused = [
+        ("std.time.now_ns()", "std.time"), ("std.rand.next()", "f.draw()"), ("std.perf.now_ns()", "f.tick"), ("std.sys.Fs.read_text(\"x\")", "std.sys"), ("std.os.x()", "std.os")
+        ("std.rt.x()", "std.rt"), ("std.hot.box_new<u64>(1u64)", "std.hot"), ("std.fuel.set(9u64)", "std.fuel"), ("std.mem.size_of<u64>()", "std.mem.size_of"), ("std.sync.x()", "std.sync")
+        ("dbg(1u64)", "dbg"), ("provide { X } { 1u64 }", "provide"), ("{ let std2 = std }", "std"), ("\"${dl}{std.time.now_ns()}\"", "std.time")
+        ("\"a ${dl}{\"b ${dl}{dbg(1u64)}\"}\"", "dbg"), ("\"${dl}{(1u64)}// \".len() + dbg(1u64)", "dbg"), ("'\"'.x() + dbg(1u64)", "dbg"), ("r\"\\\".len() + dbg(1u64)", "dbg")
+        ("r#\" \"# + dbg(1u64) + r#\" \"#", "dbg"), ("\"${dl}${dl}${dl}{dbg(1u64)}\"", "dbg"), ("\"\"\" \" ${dl}{dbg(1u64)} \"\"\"", "dbg")
+    ]
+    for x in refused {
+        let why = match confine("\nfn f() {\n    ${x.0}\n}\n") {
+            .Some(r) => "${r.line} ${r.why}"
+            .None => "nothing in ${x.0}"
+        }
+        assert why.starts_with("3 ") && why.contains(x.1)
+    }
+    for top in ["extern service X { fn x() = \"y\" }", "@export(\"x\")\nfn x() {}", "@c_symbol(\"x\")\nfn x() {}", "layer X {}", "namespace std", "test \"x\" {}", "bundle X {}"] {
+        assert confine(top) is .Some(_)
+    }
+    for plain in [
+        "\"std.time and dbg(1) and provide\"", "\"${dl}${dl}{dbg(1u64)}\"", "1u64 // dbg, it's a \"test", "'\"' // dbg", "'\\'' // extern", "r#\"a \" dbg(1u64) ${dl}{dbg(1u64)}\"#", "\"\"\"\n dbg \" provide \"\"\""
+        , "s.test", "s.layer.provide", "\"é dbg 日本 🚀\"", "\"\\\" dbg \\\\\"", "std.f32.sqrt(2.0f32)", "std.mem.take(mut s.list)", "\"${dl}{s.name} dbg\"", "my_std.x"
+    ] {
+        let why = match confine("fn f(s: X) { ${plain} }") {
+            .Some(r) => "${plain}: ${r.why}"
+            .None => ""
+        }
+        assert why == ""
+    }
+}
+
+test "the scripts get the interface that the engine has" {
+    provide { std.sys.SystemFs } {
+        for f in PLAY_FILES {
+            let disk = std.sys.Fs.read_text("packages/pe-play/${f.0}") catch { _ => "" }
+            if disk.len() == 0u64 { disk = std.sys.Fs.read_text("../pe-play/${f.0}") catch { _ => "no file ${f.0}" } }
+            // After a change to pe-play run scripts/play_texts.py.
+            assert disk == f.1
+        }
+    }
+}
