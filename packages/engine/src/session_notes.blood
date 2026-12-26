@@ -1,0 +1,74 @@
+/// Which project each session belongs to. A session is in the history of its project, but a client only
+/// knows its ID. So the user's state folder has a small file for each, `sessions/ID.json`. With it every
+/// service of this user finds the project again, also one that starts later.
+namespace engine
+
+pub struct SessionNote {
+    /// The full path of the project's folder.
+    pub project: str
+    pub actor: str
+}
+
+/// A session in the history of a project.
+pub struct NotedSession {
+    pub project: str
+    pub session: Session
+    /// The newest revision of its branch.
+    pub head: str
+}
+
+/// Notes to which project a session belongs, for the services that come after this one.
+fn write_session_note(state: str, session: str, note: SessionNote) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let path = "$state/sessions/${check_id(session)?}.json"
+    let failed = || EngineFault.new("io_error", "'$path' cannot be written, and without it no service finds the session again.")
+    if !own_folder("$state/sessions") { return .Err(failed()) }
+    let text = JsonOut.with_capacity(256u64)
+    text.push_raw("{\"project\":")
+    text.push_str(note.project)
+    text.push_raw(",\"actor\":")
+    text.push_str(note.actor)
+    text.push_raw(",\"engineVersion\":")
+    text.push_str(ENGINE_VERSION)
+    text.push_byte(125u8)
+    // Written whole or not at all
+    if (try std.sys.Fs.write(path, std.bytes.of_str(text.into_str()))).is_err() { return .Err(failed()) }
+    .Ok(())
+}
+
+/// The note about a session, if there is one.
+pub fn read_session_note(state: str, session: str) -> Result<Option<SessionNote>, EngineFault> needs { std.sys.Fs } {
+    if state.is_empty() || check_id(session) is .Err(_) { return .Ok(.None) }
+    let path = "$state/sessions/$session.json"
+    let failed = || EngineFault.new("io_error", "'$path', which names the project of this session, cannot be read.")
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return .Err(failed()) }) { return .Ok(.None) }
+    let text = std.sys.Fs.read_text(path) catch { _ => return .Err(failed()) }
+    let .Ok(note) = parse_json_obj(text) else { return .Err(failed()) }
+    let .Some(project) = j_opt_str(note, "project") else { return .Err(failed()) }
+    .Ok(.Some(SessionNote { project, actor: j_opt_str(note, "actor") ?? "" }))
+}
+
+/// The sessions of `actor` in all projects that the notes name, but for the project in `own`. One that
+/// is gone or cannot be read is left out: a list must not fail for a folder that nobody asked about.
+pub fn noted_sessions(state: str, actor: str, own: str) -> Result<Vec<NotedSession>, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let out = Vec.new<NotedSession>()
+    let folder = "$state/sessions"
+    if state.is_empty() || !(std.sys.Fs.exists(folder) catch { std.sys.IoError { .. } => false }) { return .Ok(move out) }
+    let files = std.sys.Fs.list(folder) catch { _ => return .Err(EngineFault.new("io_error", "The folder '$folder' cannot be read.")) }
+    let projects = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..files.len() {
+        let .Some((id, ending)) = rsplit_once_byte(files[i].name, 46u8) else { continue }
+        if ending != "json" { continue }
+        if read_session_note(state, id) is .Ok(.Some(note)) {
+            if note.actor == actor && note.project != own { let _ = projects.insert(note.project.clone(), true) }
+        }
+    }
+    for project in projects.keys_cloned() {
+        if sessions_in_folder(project, actor) is .Ok(found) {
+            for i in 0u64..found.len() {
+                let (session, head) = found[i]
+                out.push(NotedSession { project: project.clone(), session: session.clone_session(), head: head.clone() })
+            }
+        }
+    }
+    .Ok(move out)
+}

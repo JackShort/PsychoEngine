@@ -423,6 +423,51 @@ priv fn redo_line(revisions: pe_codec.SortedMap<Revision>, tip: str, head: str) 
 /// Loads every table into a verified `ProjectStore`, all from one moment.
 ///
 /// `hex(NULL)` is an empty text, so a missing value is asked for first.
+/// A session from its row, which begins with `S`.
+priv fn session_of_row(cols: [str]) -> Result<Session, EngineFault> {
+    let names = parse_str_list_json(hex_decode_str(cols[4u64])?)
+    .Ok(Session {
+        id: hex_decode_str(cols[1u64])?
+        actor: hex_decode_str(cols[2u64])?
+        branch: hex_decode_str(cols[3u64])?
+        grants: match parse_grant_set(names.view_of()) {
+            .Ok(gs) => gs
+            .Err(_) => pe_plugin.GrantSet.empty().with(.Read)
+        }
+        opened: parse_u64_or(cols[5u64], 1u64)
+        active: cols[6u64].trim() == "-1"
+    })
+}
+
+/// The sessions of somebody in the project of this folder, each with the head of its branch. This reads
+/// no more than that, and changes nothing, so it does not matter whether a service has the project open.
+fn sessions_in_folder(root: str, actor: str) -> Result<Vec<(Session, str)>, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let out = Vec.new<(Session, str)>()
+    // Opening would make a new one
+    if !has_history(root) { return .Ok(move out) }
+    let path = history_path(root)
+    let handle = match pe.ffi.sqlite.open(path, SQLITE_WAIT_MS) {
+        .Ok(h) => h
+        .Err(e) => return .Err(EngineFault.new("sqlite_open", "cannot open '${path}': ${e.message}"))
+    }
+    let rows = run_sql(handle, "SELECT 'S', hex(id), hex(actor), hex(branch), hex(grants), opened, coalesce(closed, -1), hex((SELECT head FROM branches WHERE name=sessions.branch)) FROM sessions WHERE actor=${sql_text(actor)} ORDER BY opened ASC, id ASC;")
+    let _ = pe.ffi.sqlite.SqliteRaw.close(handle)
+    let lines = parse_nonempty_lines(rows?)
+    for i in 0u64..lines.len() {
+        let cols = split_pipe_cols(lines[i])
+        if cols.len() < 8u64 { continue }
+        out.push((session_of_row(cols.view_of())?, hex_decode_str(cols[7u64].trim())?))
+    }
+    .Ok(move out)
+}
+
+priv fn history_path(root: str) -> str { "${root}/.engine/venom.sqlite" }
+
+/// Whether the project in this folder has a history of its own already.
+pub fn has_history(root: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(history_path(root)) catch { std.sys.IoError { .. } => false }
+}
+
 priv fn load_project_store_from_sqlite(
     handle: u64,
     root: str,
@@ -501,27 +546,9 @@ priv fn load_project_store_from_sqlite(
                 let _ = branches.insert(bname, move b)
             }
         } else if tag == "S" && cols.len() >= 7u64 {
-            let sid = hex_decode_str(cols[1u64])?
-            let s_actor = hex_decode_str(cols[2u64])?
-            let s_branch = hex_decode_str(cols[3u64])?
-            let g_json = hex_decode_str(cols[4u64])?
-            let opened = parse_u64_or(cols[5u64], 1u64)
-            let closed_raw = cols[6u64].trim()
-            let active = closed_raw == "-1"
-            let g_names = parse_str_list_json(g_json)
-            let grants = match parse_grant_set(g_names.view_of()) {
-                .Ok(gs) => gs
-                .Err(_) => pe_plugin.GrantSet.empty().with(.Read)
-            }
-            if opened > max_clock { max_clock = opened }
-            let _ = sessions.insert(sid.clone(), Session {
-                id: sid
-                actor: s_actor
-                branch: s_branch
-                grants
-                opened
-                active
-            })
+            let session = session_of_row(cols.view_of())?
+            if session.opened > max_clock { max_clock = session.opened }
+            let _ = sessions.insert(session.id.clone(), move session)
         } else if tag == "G" && cols.len() >= 7u64 {
             let st_id = hex_decode_str(cols[1u64])?
             let st_sess = hex_decode_str(cols[2u64])?
@@ -608,7 +635,7 @@ pub fn SqliteProjectStore.open(
     if (try std.sys.Fs.make_dir_all(eng_dir)).is_err() {
         return .Err(EngineFault.new("io_error", "failed to create '${eng_dir}'"))
     }
-    let db_path = "${eng_dir}/venom.sqlite"
+    let db_path = history_path(root)
     let handle = match pe.ffi.sqlite.open(db_path, SQLITE_WAIT_MS) {
         .Ok(h) => h
         .Err(e) => return .Err(EngineFault.new("sqlite_open", "cannot open '${db_path}': ${e.message}"))

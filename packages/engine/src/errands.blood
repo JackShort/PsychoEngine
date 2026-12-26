@@ -33,6 +33,10 @@ pub service Errands {
     fn library_keep(shelf: str, name: str, bytes: Vec<u8>) -> Result<(), EngineFault>
     /// Make a new project in a folder of its own, and answer `project.create`.
     fn create(what: NewProject) -> Result<str, EngineFault>
+    /// Note in the user's state folder to which project a session belongs.
+    fn note_session(state: str, session: str, note: SessionNote) -> Result<(), EngineFault>
+    /// The sessions of `actor` in all projects that the state folder knows, but for the one in `own`.
+    fn other_sessions(state: str, actor: str, own: str) -> Result<Vec<NotedSession>, EngineFault>
 }
 
 /// A host without a folder, which knows only the records of its project.
@@ -52,6 +56,8 @@ pub layer Errands.Folderless: Errands {
     fn library_read(_shelf: str, _name: str) -> Result<Option<Vec<u8>>, EngineFault> { .Err(no_library()) }
     fn library_keep(_shelf: str, _name: str, _bytes: Vec<u8>) -> Result<(), EngineFault> { .Err(no_library()) }
     fn create(_what: NewProject) -> Result<str, EngineFault> { .Err(EngineFault.new("no_folder", "This host has no files, so it cannot create a project.")) }
+    fn note_session(_state: str, _session: str, _note: SessionNote) -> Result<(), EngineFault> { .Ok(()) }
+    fn other_sessions(_state: str, _actor: str, _own: str) -> Result<Vec<NotedSession>, EngineFault> { .Ok(Vec.new<NotedSession>()) }
 }
 
 fn no_folder() -> EngineFault { EngineFault.new("no_folder", "This service has no folder of a project. Start it with `--project DIR`.") }
@@ -179,16 +185,28 @@ fn keep_in_library(shelf: str, name: str, bytes: Vec<u8>) -> Result<(), EngineFa
     .Ok(())
 }
 
-/// Makes the folders of a library, which nobody but its owner can look into. Whether they are there.
+/// A full path as people write it. Windows can give one back as `\\?\C:\games`, in which `/` is no
+/// separator any more.
+fn as_written(full: str) -> str {
+    let b: [u8] = full
+    if full.starts_with("\\\\?\\UNC\\") { return "\\\\${std.text.from_utf8_lossy(b[8u64..b.len()])}" }
+    if !full.starts_with("\\\\?\\") || b.len() < 7u64 || b[5u64] != 58u8 { return full.clone() }
+    std.text.from_utf8_lossy(b[4u64..b.len()])
+}
+
+/// Makes a folder that nobody but its owner can look into. Whether it is there.
+fn own_folder(path: str) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return false } { return true }
+    let .Some((above, _)) = rsplit_once_byte(path, 47u8) else { return false }
+    if (try std.sys.Fs.make_dir_all(above)).is_err() { return false }
+    // Another service may have been faster
+    if (try std.sys.Fs.create_dir_mode(path, 448u32)).is_ok() { return true }
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+/// Makes the folders of a library. Whether they are there.
 priv fn own_library_folder(shelf: str) -> bool needs { std.sys.Fs } {
-    if !(std.sys.Fs.exists(shelf) catch { std.sys.IoError { .. } => return false }) {
-        let .Some((above, _)) = rsplit_once_byte(shelf, 47u8) else { return false }
-        if (try std.sys.Fs.make_dir_all(above)).is_err() { return false }
-        // Another service may have been faster
-        let made = (try std.sys.Fs.create_dir_mode(shelf, 448u32)).is_ok()
-        if !made && !(std.sys.Fs.exists(shelf) catch { std.sys.IoError { .. } => return false }) { return false }
-    }
-    (try std.sys.Fs.make_dir_all("$shelf/items")).is_ok() && (try std.sys.Fs.make_dir_all("$shelf/content")).is_ok()
+    own_folder(shelf) && (try std.sys.Fs.make_dir_all("$shelf/items")).is_ok() && (try std.sys.Fs.make_dir_all("$shelf/content")).is_ok()
 }
 
 /// A host with the folder of its project, and with the words for the scripts of `libraries`.
@@ -237,12 +255,14 @@ pub layer Errands.Folder(libraries: Vec<pe_script.ScriptLibrary>): Errands needs
         // The end of a path is not looked for by `resolve`
         let stat = std.sys.Fs.stat(full) catch { std.sys.IoError { .. } => return .Err(missing()) }
         if !(stat.kind is std.sys.FileKind.Dir) { return .Err(missing()) }
-        .Ok(move full)
+        .Ok(as_written(full))
     }
     fn library_items(shelf: str) -> Result<Vec<str>, EngineFault> { list_library(shelf) }
     fn library_read(shelf: str, name: str) -> Result<Option<Vec<u8>>, EngineFault> { read_library(shelf, name) }
     fn library_keep(shelf: str, name: str, bytes: Vec<u8>) -> Result<(), EngineFault> { keep_in_library(shelf, name, bytes) }
     fn create(what: NewProject) -> Result<str, EngineFault> { create_in_folder(what) }
+    fn note_session(state: str, session: str, note: SessionNote) -> Result<(), EngineFault> { write_session_note(state, session, note) }
+    fn other_sessions(state: str, actor: str, own: str) -> Result<Vec<NotedSession>, EngineFault> { noted_sessions(state, actor, own) }
 }
 
 /// A script of a game without any words but its own. Its call does not go into the script, so that is

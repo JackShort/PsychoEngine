@@ -69,7 +69,8 @@ priv fn sleep_before_next_wait_ends(clients: [DaemonClient], longest: u64) -> u6
 
 /// Answers whatever is complete in what the client has sent, up to a request that has to wait.
 /// `has_waited`: the first one has waited and gets its answer now. One that asks a running game is run
-/// first and waits then, see `game_waits.blood`.
+/// first and waits then, see `game_waits.blood`. `only_first`: no more than one, as the next may be for
+/// another project.
 ///
 /// Returns how many requests that were, and whether the service ends after them. `served` is how many
 /// there were before.
@@ -78,6 +79,7 @@ priv fn answer_client(
     mut c: DaemonClient,
     mut slots: engine.ConnectionSlots,
     has_waited: bool,
+    only_first: bool,
     opts: DaemonOptions,
     actual_http_port: Option<u16>,
     web_token: str,
@@ -124,14 +126,7 @@ priv fn answer_client(
                 c.game_wait = question_left(mut svc, given)
                 if c.game_wait is .Some(_) { break }
                 given = .None
-                let rem = c.rx.len() - consumed
-                if rem == 0u64 {
-                    c.rx.clear()
-                } else {
-                    let tail = std.bytes.Bytes.with_capacity(rem)
-                    tail.push_bytes(c.rx.view_of()[consumed..c.rx.len()])
-                    c.rx = move tail
-                }
+                c.drop_line(consumed)
                 count += 1u64
                 if reply_opt is .Some(rep) {
                     c.tx.push_str(rep)
@@ -141,6 +136,7 @@ priv fn answer_client(
                     ends = true
                     c.close_after_tx = true
                 }
+                if only_first { break }
             }
             if c.tx_off < c.tx.len() {
                 flush_client_tx(mut poller, mut c, mut slots)

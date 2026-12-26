@@ -38,10 +38,25 @@ fn EngineService.create_project(svc: EngineService, args_json: str) -> Result<st
     let id = check_id(j_opt_str(args, "id") ?? "blank")?
     let name = j_opt_str(args, "name") ?? "Untitled"
     if name.is_empty() || name.len() > 100u64 { return .Err(EngineFault.new("invalid_request", "`name` needs 1 to 100 bytes.")) }
+    let path = j_req_str(args, "path")?
+    if !svc.scope.is_empty() {
+        // The folder itself may not be there yet
+        let flavor = std.path.host_flavor()
+        let whole = match Errands.whole_path(path) {
+            .Ok(there) => there
+            .Err(_) => {
+                let clean = std.path.normalize_in(flavor, path)
+                let above = std.path.parent_in(flavor, clean) catch { _ => return .Err(EngineFault.new("invalid_request", "The `path` of a new project must be absolute.")) }
+                let name = std.path.file_name_in(flavor, clean) catch { _ => "" }
+                std.path.join_in(flavor, Errands.whole_path(above)?, name)
+            }
+        }
+        svc.check_scope(whole)?
+    }
     let project = Project.starting(id, name)
     project.validate()?
     Errands.create(NewProject {
-        path: j_req_str(args, "path")?
+        path
         actor: svc.actor.clone()
         request_key: extract_request_key(args)?
         input: request_hash(args_json)

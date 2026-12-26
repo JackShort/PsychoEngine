@@ -38,6 +38,8 @@ struct DaemonClient {
     pub waiting: Option<JobWait> = .None
     /// The question to a running game that it waits for.
     pub game_wait: Option<u64> = .None
+    /// The project that its request is about while it waits, see `OpenProject.number`.
+    pub project: u64 = 0u64
     /// The end of a `.Pipe`, whose `fd_raw` is -1.
     pub pipe: u64 = 0u64
 }
@@ -51,6 +53,8 @@ pub struct DaemonOptions {
     pub once: bool
     pub self_test: bool
     pub quiet: bool
+    /// The only folder whose projects it may use.
+    pub root: Option<str> = .None
     /// Who works on background jobs. Without one `build.create` says that nobody does.
     pub job_worker: Option<JobWorker> = .None
     /// What plays instead of the desktop player that `engine.discover_native_player_bin` finds.
@@ -375,6 +379,27 @@ priv fn fault_envelope(actor: str, id_json: str, schema: str, op_name: str, f: e
     jb.into_str()
 }
 
+/// The answer to a command line that the service has run.
+priv fn cli_envelope(actor: str, id_json: str, schema: str, code: u8, json: Option<str>, text: Option<str>) -> str {
+    let jb = engine.JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"api\":")
+    jb.push_u64(engine.ENGINE_API.to_u64())
+    jb.push_raw(",\"id\":")
+    jb.push_raw(id_json)
+    jb.push_raw(",\"actor\":")
+    jb.push_str(actor)
+    jb.push_raw(",\"schema\":")
+    jb.push_str(schema)
+    jb.push_raw(",\"result\":{\"exitCode\":")
+    jb.push_u64(code.to_u64())
+    jb.push_raw(",\"json\":")
+    match json { .Some(j) => jb.push_raw(j), .None => jb.push_raw("null") }
+    jb.push_raw(",\"text\":")
+    match text { .Some(t) => jb.push_str(t), .None => jb.push_raw("null") }
+    jb.push_raw("}}")
+    jb.into_str()
+}
+
 /// Saves what a request has changed. Its answer must be this error if there is one: a request that
 /// is not on the disk has not succeeded. Jobs come second, as they refer to sessions and revisions, and
 /// drafts last, as they refer to builds.
@@ -437,7 +462,7 @@ priv fn dispatch_daemon_message(
 ) -> (Option<str>, bool) needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.SqliteRaw } {
     let trimmed = raw_line.trim()
     if trimmed.len() == 0u64 { return (.None, false) }
-    read_named_builds(opts.project_dir, trimmed, mut svc)
+    read_named_builds(trimmed, mut svc)
 
     // 1. Direct JSON-RPC 2.0 MCP message (single request or batch array)
     if is_mcp_message(trimmed) {
@@ -479,23 +504,7 @@ priv fn dispatch_daemon_message(
         if save_changes(sqlite_db, mut svc) is .Some(f) {
             return (.Some(fault_envelope(svc.actor, id_json, schema, op_name, f)), false)
         }
-        let jb = engine.JsonOut.with_capacity(512u64)
-        jb.push_raw("{\"api\":")
-        jb.push_u64(engine.ENGINE_API.to_u64())
-        jb.push_raw(",\"id\":")
-        jb.push_raw(id_json)
-        jb.push_raw(",\"actor\":")
-        jb.push_str(svc.actor)
-        jb.push_raw(",\"schema\":")
-        jb.push_str(schema)
-        jb.push_raw(",\"result\":{\"exitCode\":")
-        jb.push_u64(code.to_u64())
-        jb.push_raw(",\"json\":")
-        match j_opt { .Some(j) => jb.push_raw(j), .None => jb.push_raw("null") }
-        jb.push_raw(",\"text\":")
-        match t_opt { .Some(t) => jb.push_str(t), .None => jb.push_raw("null") }
-        jb.push_raw("}}")
-        return (.Some(jb.into_str()), false)
+        return (.Some(cli_envelope(svc.actor, id_json, schema, code, j_opt, t_opt)), false)
     }
 
     // Plugin command via daemon envelope
@@ -599,7 +608,7 @@ priv fn dispatch_http_request(
             let resp = engine.http_text_response(405u32, "Method Not Allowed", "application/json", "{\"error\":\"use POST /api/mcp\"}")
             return (engine.encode_http_binary_response(resp, head_only), false)
         }
-        read_named_builds(opts.project_dir, req.body, mut svc)
+        read_named_builds(req.body, mut svc)
         let reply = match mcp.handle_raw_with_plugin<StockPluginBundle>(mut svc, .Some(bundle), req.body) {
             .Some(r) => r
             .None => "{\"ok\":true,\"notification\":true}"
@@ -758,6 +767,10 @@ needs {
     let svc = move start
     svc.jobs.seed = new_random_hex()?
     tell_time(mut svc)
+    if opts.root is .Some(root) {
+        svc.scope = engine.Errands.whole_path(root)?
+        if opts.project_dir is .Some(pdir) { svc.check_scope(engine.Errands.whole_path(pdir)?)? }
+    }
 
     // Optional real SQLite WAL store backing the resident daemon
     let sqlite_db: Option<engine.SqliteProjectStore> = match opts.project_dir {
@@ -854,9 +867,9 @@ needs {
     }
 
     let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
-    // Between here and `project.end` nothing may leave this function.
+    // Between here and `projects.end` nothing may leave this function.
     let has_wal = sqlite_db is .Some(_)
-    let project = OpenProject.begin(folder, move svc, move sqlite_db, opts)
+    let projects = OpenProjects.begin(OpenProject.begin(1u64, folder, move svc, move sqlite_db, opts))
 
     loop {
         if shutdown_requested {
@@ -873,13 +886,13 @@ needs {
             shutdown_drain_ticks += 1u64
         }
 
-        let nap = project.may_sleep_ns(std.perf.now_ns())
+        let nap = projects.may_sleep_ns(std.perf.now_ns())
         let timeout_ns: u64 = if shutdown_requested { 25_000_000u64 } else { sleep_before_next_wait_ends(clients.view_of(), nap) }
-        if pipe_door != 0u64 { timeout_ns = sleep_at_pipes(clients.view_of(), timeout_ns, http_raw >= 0i32 || project.games.has_sockets()) }
+        if pipe_door != 0u64 { timeout_ns = sleep_at_pipes(clients.view_of(), timeout_ns, http_raw >= 0i32 || projects.has_sockets()) }
         let nev = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch {
             std.sys.IoError { .. } => 0u64
         }
-        tell_time(mut project.svc)
+        projects.tell_time()
 
         for ei in 0u64..nev {
             let ev = events[ei]
@@ -996,9 +1009,8 @@ needs {
                 if clients[ci].closed { continue }
 
                 if eof { clients[ci].gone = true }
-                let (count, ends) = answer_client(
-                    mut poller, mut clients[ci], mut slots, false, opts, actual_http_port, web_token,
-                    mut project.svc, mut mcp, bundle, reg_summary, project.db, requests_served,
+                let (count, ends) = projects.answer(
+                    mut poller, mut clients[ci], mut slots, false, opts, actual_http_port, web_token, mut mcp, bundle, reg_summary, requests_served,
                 )
                 requests_served += count
                 match clients[ci].kind { .Unix | .Pipe => { unix_requests += count }, .Http => { http_requests += count } }
@@ -1013,9 +1025,8 @@ needs {
                 if clients[ci].closed || !(clients[ci].kind is .Pipe) { continue }
                 if clients[ci].tx_off < clients[ci].tx.len() { flush_client_tx(mut poller, mut clients[ci], mut slots) }
                 if clients[ci].closed || !hear_pipe_client(mut poller, mut clients[ci], mut slots) { continue }
-                let (count, ends) = answer_client(
-                    mut poller, mut clients[ci], mut slots, false, opts, actual_http_port, web_token,
-                    mut project.svc, mut mcp, bundle, reg_summary, project.db, requests_served,
+                let (count, ends) = projects.answer(
+                    mut poller, mut clients[ci], mut slots, false, opts, actual_http_port, web_token, mut mcp, bundle, reg_summary, requests_served,
                 )
                 requests_served += count
                 unix_requests += count
@@ -1024,22 +1035,20 @@ needs {
         }
 
         // After the requests, so that a job begins in the same round in which it was asked for.
-        project.turn(mut poller, std.perf.now_ns(), shutdown_requested)
+        projects.turn(mut poller, std.perf.now_ns(), shutdown_requested)
 
         // Whoever has waited long enough. A service that ends lets nobody wait.
         let now_ns = std.perf.now_ns()
         for ci in 0u64..clients.len() {
             if clients[ci].closed {
                 // Nobody hears the answer to what it had asked a game
-                if clients[ci].game_wait is .Some(number) { project.svc.live.games.forget(number) }
-                clients[ci].game_wait = .None
+                projects.forget_question(mut clients[ci])
             }
             if clients[ci].closed || !clients[ci].is_waiting() { continue }
-            if !shutdown_requested && !clients[ci].may_go_on(project.svc, now_ns) { continue }
+            if !shutdown_requested && !projects.may_go_on(clients[ci], now_ns) { continue }
             clients[ci].waiting = .None
-            let (count, ends) = answer_client(
-                mut poller, mut clients[ci], mut slots, true, opts, actual_http_port, web_token,
-                mut project.svc, mut mcp, bundle, reg_summary, project.db, requests_served,
+            let (count, ends) = projects.answer(
+                mut poller, mut clients[ci], mut slots, true, opts, actual_http_port, web_token, mut mcp, bundle, reg_summary, requests_served,
             )
             requests_served += count
             match clients[ci].kind { .Unix | .Pipe => { unix_requests += count }, .Http => { http_requests += count } }
@@ -1056,7 +1065,7 @@ needs {
         }
     }
 
-    let unsaved = project.end(mut poller)
+    let unsaved = projects.end(mut poller)
 
     // Graceful cleanup: close all clients, listeners, poller, unlink socket+pid
     for ci in 0u64..clients.len() {

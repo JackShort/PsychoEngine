@@ -5,6 +5,8 @@ namespace engine
 /// Runs an operation of the engine, also one that needs the folder.
 pub fn EngineService.run(mut svc: EngineService, op: str, args_json: str) -> Result<str, EngineFault> needs { Errands } {
     if op == "session.open" { return svc.open_asked_project(args_json) }
+    if op == "session.list" { return svc.list_sessions(args_json) }
+    if op == "session.attach" { return svc.attach_session(args_json) }
     if op == "workspace.sync" { return svc.sync_workspace(args_json) }
     if op == "workspace.status" { return svc.workspace_status(args_json) }
     if op == "workspace.import" { return svc.import_workspace(args_json) }
@@ -20,8 +22,22 @@ pub fn EngineService.run(mut svc: EngineService, op: str, args_json: str) -> Res
     svc.call(op, args_json)
 }
 
-/// `session.open`. A service has one project, so whoever asks for another one gets an error and no
-/// session on the wrong one.
+/// The full path of the project's folder. Empty if it has none.
+priv fn EngineService.whole_root(svc: EngineService) -> str needs { Errands } {
+    match svc.folder {
+        .Some(folder) => match Errands.whole_path(folder.root) { .Ok(path) => path, .Err(_) => folder.root.clone() }
+        .None => ""
+    }
+}
+
+/// Whether the service may use a project in this folder, whose path is in full.
+pub fn EngineService.check_scope(svc: EngineService, folder: str) -> Result<(), EngineFault> {
+    if svc.scope.is_empty() || folder == svc.scope || lies_within(folder, svc.scope) { return .Ok(()) }
+    .Err(EngineFault.new("outside_root", "`$folder` is not in `${svc.scope}`, and this service only uses projects there."))
+}
+
+/// `session.open`. This has one project, so whoever asks for another one gets an error and no session
+/// on the wrong one. A service with several has found the right one before.
 priv fn EngineService.open_asked_project(mut svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
     let args = parse_json_obj(args_json)?
     if svc.folder is .None {
@@ -30,17 +46,79 @@ priv fn EngineService.open_asked_project(mut svc: EngineService, args_json: str)
         }
         return svc.call("session.open", args_json)
     }
-    let root = svc.root()?
-    let open = match Errands.whole_path(root) { .Ok(path) => path, .Err(_) => root }
+    let open = svc.whole_root()
     if j_opt_str(args, "project") is .Some(asked) {
         if Errands.whole_path(asked)? != open {
             return .Err(EngineFault.new("other_project", "This service has the project `$open`. Start another one with `pe serve --project $asked`."))
         }
     }
-    let out = parse_json_obj(svc.call("session.open", args_json)?)?
-    set_member(mut out, "project", text_value(open))
+    let answer = svc.call("session.open", args_json)?
+    let session = j_req_str(parse_json_obj(answer)?, "session")?
+    if !svc.library.home.is_empty() {
+        if Errands.note_session(svc.library.home, session, SessionNote { project: open.clone(), actor: svc.actor.clone() }) is .Err(f) {
+            // Nobody gets to know its ID
+            let _ = svc.store.close_session(svc.actor, session)
+            return .Err(f)
+        }
+    }
+    with_project(answer, open)
+}
+
+/// What is told about a session, with the project that it is on.
+priv fn with_project(session_json: str, project: str) -> Result<str, EngineFault> {
+    let out = parse_json_obj(session_json)?
+    if !project.is_empty() { set_member(mut out, "project", text_value(project)) }
     set_member(mut out, "schemaDigest", text_value(registry_schema_digest()))
     .Ok(std.json.encode<std.json.Value>(out))
+}
+
+priv fn EngineService.attach_session(mut svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    with_project(svc.call("session.attach", args_json)?, svc.whole_root())
+}
+
+/// `session.list`: the sessions here and in all other projects that the user's state folder knows, or
+/// those of one project.
+priv fn EngineService.list_sessions(mut svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let args = parse_json_obj(args_json)?
+    let own = svc.whole_root()
+    let only = match j_opt_str(args, "project") { .Some(asked) => Errands.whole_path(asked)?, .None => "" }
+    if !only.is_empty() { svc.check_scope(only)? }
+    let closed = j_opt_bool(args, "closed", false)
+    // In the order of their IDs. A copy of a project has the same ones.
+    let rows = pe_codec.SortedMap.new<str>()
+    if only.is_empty() || only == own {
+        for i in 0u64..svc.store.sessions.len() {
+            if svc.store.sessions.val_at_view(i) is .Some(s) {
+                if s.actor != svc.actor || (!s.active && !closed) { continue }
+                let head = match svc.store.branch_head(s.branch) { .Ok(r) => r, .Err(_) => "" }
+                let _ = rows.insert("${s.id} $own", session_row(s, head, own)?)
+            }
+        }
+    }
+    let others = if only.is_empty() || only != own { Errands.other_sessions(svc.library.home, svc.actor, own)? } else { Vec.new<NotedSession>() }
+    for i in 0u64..others.len() {
+        let one = others[i]
+        if (!one.session.active && !closed) || (!only.is_empty() && one.project != only) || svc.check_scope(one.project) is .Err(_) { continue }
+        let _ = rows.insert("${one.session.id} ${one.project}", session_row(one.session, one.head, one.project)?)
+    }
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"sessions\":[")
+    for i in 0u64..rows.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if rows.val_at_view(i) is .Some(row) { jb.push_raw(row) }
+    }
+    jb.push_raw("],\"actor\":")
+    jb.push_str(svc.actor)
+    jb.push_raw(",\"schemaDigest\":")
+    jb.push_str(registry_schema_digest())
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+priv fn session_row(s: Session, head: str, project: str) -> Result<str, EngineFault> {
+    let row = parse_json_obj(s.info_json(head))?
+    if !project.is_empty() { set_member(mut row, "project", text_value(project)) }
+    .Ok(std.json.encode<std.json.Value>(row))
 }
 
 /// `workspace.sync`: writes `main` into the files of the project. `base` is the head of `main`, or the

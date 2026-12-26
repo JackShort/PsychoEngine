@@ -22,6 +22,21 @@ Configure `--root` and `--grants` on the daemon. A client that passes `--socket`
 
 `pe serve` takes the same addresses with `--socket`, also together with `--http PORT`. On Windows it then looks at both channels in turn, so a call over the pipe can wait up to 16 ms while a web connection is open, and a new web connection waits as long.
 
+## Several projects
+
+One service answers for all projects of its user. `session.open` names the folder with its full path, and from then on the session tells which project a request is about, so no other request has to name it:
+
+```sh
+pe --socket /tmp/pe/engine.sock session.open '{"project":"/work/games/island"}'
+pe --socket /tmp/pe/engine.sock project.inspect '{"session":"ID"}'
+```
+
+- **Any later service finds a session again.** The user's state folder has a small file for each one, `sessions/ID.json`, with the path of its project. `session.list` tells the sessions of all projects, or with `project` those of one.
+- **Projects do not touch each other.** Each has its own history, jobs and games. If a folder is gone, requests with its sessions get `project_gone` with the path, and all others go on.
+- **`pe serve --project DIR`** opens one at the start. It answers requests that name neither a project nor a session. Without it, an empty project in memory does, and nothing of that is kept.
+- **`pe serve --root DIR`** only uses projects in that folder. Any other gets `outside_root`.
+- **A batch of MCP** is for one session. One that mixes projects gets `mixed_batch`, and nothing of it is run.
+
 ## Commands over HTTP
 
 `pe serve --http PORT` gives out the files of a folder and takes commands at `http://127.0.0.1:PORT/api/rpc` and `/api/mcp`. Any website that is open in a browser on the same computer can send requests to that address, so the service checks each one:
