@@ -195,6 +195,11 @@ impl Stamp {
         let stamp = program.map(|id| custom.map_or((0, None), |c| (c.epoch(), id.and_then(|id| c.stamp(id)))));
         Self(stamp, program.and(custom).and_then(|c| c.own(base)))
     }
+    /// Dynamic rows must be visited every picture to keep their own slots alive.
+    /// Static slots are stable within a material epoch.
+    pub fn stationary(&self) -> Option<Option<u64>> {
+        self.1.is_none().then_some(self.0.map(|(epoch, _)| epoch))
+    }
     /// Whether the material has not changed since.
     pub fn holds(&mut self, custom: Option<&crate::materials::custom::CustomMaterials>, id: Option<&str>) -> bool {
         let Some((epoch, stamp)) = &mut self.0 else { return true };
@@ -202,6 +207,11 @@ impl Stamp {
         let before = std::mem::replace(epoch, custom.epoch());
         self.1.is_none_or(|own| custom.keeps(own)) && (before == *epoch || *stamp == id.and_then(|id| custom.stamp(id)))
     }
+}
+/// What stays unchanged in a prepared row, shared with single-worker prop traversal.
+pub(super) struct Prepared {
+    pub made: Made,
+    pub leaves: Option<Leaves>,
 }
 pub(super) struct Row {
     /// The box of a piece that sways, in still air.
@@ -214,11 +224,13 @@ pub(super) struct Row {
     /// Whether the rest of the row is known.
     pub ready: bool,
     pub program: Stamp,
-    pub leaves: Option<Leaves>,
     /// `None` for a piece that cannot be seen at all.
-    pub made: Option<Made>,
+    pub prepared: Option<std::sync::Arc<Prepared>>,
 }
 impl Row {
+    pub fn leaves(&self) -> Option<&Leaves> {
+        self.prepared.as_ref()?.leaves.as_ref()
+    }
     /// Whether the row is known and its material has not changed since.
     pub fn holds(&mut self, custom: Option<&crate::materials::custom::CustomMaterials>, id: Option<&str>) -> bool {
         self.ready = self.ready && self.program.holds(custom, id);
@@ -257,7 +269,7 @@ impl Rest {
             && model.pieces.iter().all(|p| p.skin.is_none() && p.node.is_none() && p.morph.is_none() && p.tress.is_none());
         let rows: Vec<Row> = model.pieces.iter().zip(volume).zip(now).filter(|_| suits).map(|((piece, volume), &(_, bounds, _, reach, solid))| Row {
             still: piece.material.wind.map(|w| (volume.in_world(place, None, None), w)),
-            bounds, reach, solid, ready: false, program: Stamp::default(), leaves: None, made: None,
+            bounds, reach, solid, ready: false, program: Stamp::default(), prepared: None,
         }).collect();
         let sways = rows.iter().any(|r| r.still.is_some());
         let mut all = Bounds::default();

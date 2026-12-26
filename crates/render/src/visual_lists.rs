@@ -26,6 +26,8 @@ pub(super) struct Env<'a> {
     pub aim: demand::Aim,
     pub boxes: Option<crate::rig::BoxTest>,
     pub sun: Option<[Frustum; CASCADES]>,
+    /// A lamp or a cascade needs shadows from stationary props this frame.
+    pub still_casters: bool,
     /// What the map of soft shadows holds.
     pub haze: Option<Frustum>,
     /// See `Planner::picture`.
@@ -105,10 +107,15 @@ impl<'a> Projection<'a> {
         } else {
             (env.sight.first(), false, 0.)
         };
+        Self::at(env, model, loaded, active_sight, view, visible, px, part.slot, part.drawn, part.high, part.step)
+    }
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn at(env: &Env<'a>, model: &Model, loaded: Option<u32>, active_sight: Option<Sight<'a>>, view: &'a View, visible: bool, px: f32, slot: usize, drawn: bool, high: bool, step: u8) -> Self {
         // A film's choice after a cut and the obstacles of a simulation
         // step must be independent of the level the last picture chose.
-        let clear = env.advancing || (env.reset || !part.drawn) && env.filming;
-        let (mut high, mut step) = if clear { (false, 0) } else { (part.high, part.step) };
+        let clear = env.advancing || (env.reset || !drawn) && env.filming;
+        let (mut high, mut step) = if clear { (false, 0) } else { (high, step) };
         let (mut request, mut finer) = (None, None);
         if let Some(detail) = &model.detail {
             let compact = if view.compact { 1.23 } else { 1. };
@@ -119,7 +126,7 @@ impl<'a> Projection<'a> {
             if !env.advancing {
                 step = model.step(px / compact, if high { step } else { u8::MAX });
                 let wanted = px >= limit * if high { 0.82 } else { 1. };
-                high = wanted && loaded.is_some() && !env.fitting.get(part.slot).is_some_and(|&f| f);
+                high = wanted && loaded.is_some() && !env.fitting.get(slot).is_some_and(|&f| f);
             }
         }
         Self { sight: active_sight, view, visible, px, high, step, request, finer }
@@ -131,6 +138,112 @@ impl<'a> Projection<'a> {
         if let Some(page) = self.finer { out.finer.push(page); }
     }
 }
+/// Compact facts about a stationary, single-piece prop. In particular, an
+/// unseen one needs no chase through part, pose, rest and material for the
+/// bounce light. It still asks for its pages and casts into every active map.
+pub(super) struct Prop {
+    slot: usize,
+    bounds: Bounds,
+    radius: f32,
+    base: u32,
+    fine: Option<(u32, u8)>,
+    epoch: Option<u64>,
+    piece: std::sync::Arc<rest::Prepared>,
+    drawn: bool,
+    refracts: bool,
+    step: u8,
+    casts: bool,
+    shadow_only: bool,
+    traced: bool,
+    shade: bool,
+    moved: u32,
+    sort: f32,
+    solid: bool,
+}
+impl Prop {
+    fn of(part: &Part, bounds: Bounds, base: u32, fine: Option<(u32, u8)>, traced: bool, row: &rest::Row) -> Option<Self> {
+        let piece = row.prepared.as_ref()?;
+        let made = &piece.made;
+        if made.haze || made.bulges || made.custom_masked || made.wind { return None; }
+        Some(Self {
+            slot: part.slot, bounds, radius: bounds.radius(), base, fine,
+            epoch: row.program.stationary()?, piece: piece.clone(),
+            drawn: part.drawn, refracts: part.refracts, step: part.step,
+            casts: part.casts, shadow_only: part.shadow_only, traced,
+            shade: made.shade > 0., moved: part.moved, sort: part.sort_offset, solid: false,
+        })
+    }
+    fn draw(&mut self, out: &mut Lists, index: usize, root: &mut Root, env: &Env, models: &[SourceModel], custom: Option<&CustomMaterials>) -> bool {
+        let Some(boxes) = &env.boxes else { return false };
+        let gpu = &models[self.slot];
+        if gpu.base != Some(self.base)
+            || self.epoch.is_some() && self.epoch != custom.map(CustomMaterials::epoch)
+            || env.simulated.get(index).is_some_and(|&s| s) { return false; }
+        let model = &env.catalog.models[self.slot];
+        let b = self.bounds;
+        let view = env.sight.first();
+        let px = 2. * self.radius * view.px / (b.center().distance(view.eye) - 0.3 * self.radius).max(0.05);
+        // A piece that passed at the smaller margin also passes at the
+        // larger one. Try first what was likeliest in the last picture.
+        let seen = self.drawn && boxes.visible(b.lo, b.hi, 0.04);
+        let visible = seen || boxes.visible(b.lo, b.hi, 0.05);
+        let shown = seen || (!self.drawn && visible && boxes.visible(b.lo, b.hi, 0.04));
+        let p = Projection::at(env, model, gpu.loaded, Some(env.sight), view, visible, px, self.slot, self.drawn, self.fine.is_some(), self.step);
+        if gpu.loaded.filter(|_| p.high).map(|page| (page, p.step)) != self.fine { return false; }
+        if let Some(page) = p.request { out.requests.push(page); }
+        if let Some(page) = p.finer { out.finer.push(page); }
+        let glass = env.filming || refracts(px, self.refracts);
+        if (self.drawn, self.step, self.refracts) != (visible, p.step, glass) {
+            (self.drawn, self.step, self.refracts) = (visible, p.step, glass);
+            let part = &mut root.parts[0];
+            (part.drawn, part.step, part.refracts) = (visible, p.step, glass);
+        }
+        if let Some(leaves) = &self.piece.leaves { out.stand(leaves, None, env.split_limit); }
+        let now = Now {
+            view, sight: Some(env.sight), visible, shadow_only: self.shadow_only, px,
+            cascades: [self.casts; CASCADES], shadow: self.casts && (env.sun.is_none() || out.keys.is_some()),
+            section_mask: u32::MAX, rigged: false, dynamic: false, moved: self.moved, broken: false,
+            rests: true, traced_active: self.traced, broken_traced: false,
+        };
+        let shadows = if self.shade && self.casts && (env.still_casters || self.moved != 0) {
+            now.casts(env, b, b, true, false)
+        } else { Default::default() };
+        let hits = rest::Hits { visible: shown && !self.shadow_only, ..shadows };
+        let made = &self.piece.made;
+        if hits.visible && !hits.near && !hits.sun() && self.solid {
+            out.ask(&env.aim, b, made, custom);
+            let lit = env.lit && made.light != 0;
+            let mut object = made.object;
+            if lit { object.custom_mat[3] = made.light; }
+            let mut item = Lists::pending(made, &object, out.objects.len() as u32, lit, false, b, gpu.volume[0].bodies.len() == 1,
+                sorted_at(b.center().distance_squared(view.eye), self.sort));
+            item.boxed = out.boxes.len() as u32;
+            out.objects.push(object);
+            out.opaque.push(item);
+            out.boxes.push(crate::behind::Piece::new(b.lo, b.hi));
+            out.stats.programs[made.program as usize] += 1;
+            out.stats.families[made.family] += 1;
+            out.stats.opaque_triangles += made.count as usize / 3;
+            out.stats.triangles += made.count as usize / 3;
+            out.stats.submitted += 1;
+            out.stats.high += p.high as usize;
+            out.stats.visible += 1;
+        } else if hits.any() {
+            let part = &mut root.parts[0];
+            let matrix = part.previous[0];
+            let who = Who { root: index, part: 0, id: &root.id, tag: root.tag, driven: false, breaks: false, animated: false, sort_offset: 0. };
+            let sent = rest::Sent { made: *made, hits, matrix, old: matrix, bounds: b, reach: b, joints: 0, morph: 0, sim: false };
+            out.stats.visible += usize::from(hits.visible);
+            out.piece(env, &who, &now, custom, part, model, gpu, 0, sent);
+            // Once the glow settles, drawing only to the camera has no pose,
+            // material or history to update until this row changes.
+            self.solid = part.glow[0].ttl == 0 && !made.clear && !made.strand && made.family != 2 && made.family != 3
+                && !part.cluster_jobs.first().is_some_and(Option::is_some);
+        } else { out.stats.culled += 1; }
+        true
+    }
+}
+
 /// Where a part is seen in this frame and how it is drawn.
 pub(super) struct Now<'a> {
     pub view: &'a View,
@@ -374,7 +487,7 @@ impl Places<'_> {
             for room in &rooms[a.rooms..b.rooms] {
                 let [root, part, row] = room.of.map(|v| v as usize);
                 let row = roots[root].parts[part].rest.as_ref().map(|r| &r.rows[row]);
-                let Some((row, leaves)) = row.and_then(|r| Some((r, r.leaves.as_ref()?))) else { continue };
+                let Some((row, leaves)) = row.and_then(|r| Some((r, r.leaves()?))) else { continue };
                 let (first, boxes) = (at.proxies + proxies, leaves.boxes(room.splits));
                 for (to, &proxy) in self.proxies[proxies..].iter_mut().zip(boxes) {
                     *to = if room.splits { proxy } else { row.whole(proxy) };
@@ -683,14 +796,29 @@ impl Lists {
         if let Some(row) = row.filter(|_| !split) {
             self.proxies[at..].iter_mut().for_each(|p| *p = row.whole(*p));
         }
-        self.planes.extend(leaves.planes(split).iter().map(|&(i, plane)| (at + i, plane)));
+        let planes = leaves.planes(split);
+        if !planes.is_empty() {
+            self.planes.extend(planes.iter().map(|&(i, plane)| (at + i, plane)));
+        }
     }
     /// A fixed prop with one rigid piece has no controller to sample, no
     /// moving trees to tell the traced scene about, and no second part that
     /// could make us roll this one back. Its cached pose lasts until a page,
     /// material, placement or origin change. The cameras and lights still
     /// decide what it draws every frame.
-    pub fn fixed(&mut self, index: usize, root: &mut Root, env: &Env, models: &[SourceModel], custom: Option<&CustomMaterials>) -> bool {
+    fn fixed(&mut self, index: usize, root: &mut Root, cached: Option<&mut Option<Prop>>, env: &Env, models: &[SourceModel], custom: Option<&CustomMaterials>) -> bool {
+        let mut cached = cached;
+        if let Some(slot) = cached.as_deref_mut() {
+            if let Some(prop) = slot
+                && root.look.is_some() && !root.placed && root.visible
+                && prop.draw(self, index, root, env, models, custom)
+            {
+                #[cfg(test)]
+                { self.fixed += 1; }
+                return true;
+            }
+            *slot = None;
+        }
         if root.wanders() || root.home.is_some() || root.look.is_none() || !root.visible || root.rigged || root.breaks
             || env.simulated.get(index).is_some_and(|&s| s)
         {
@@ -719,10 +847,14 @@ impl Lists {
         projection.apply(env, part, self);
         part.drawn = projection.visible;
         let row = &part.rest.as_ref().unwrap().rows[0];
-        if let Some(leaves) = &row.leaves {
+        if let Some(slot) = cached && !part.viewmodel {
+            *slot = Prop::of(part, bounds, base, high, traced_active, row);
+        }
+        if let Some(leaves) = row.leaves() {
             self.stand(leaves, None, env.split_limit);
         }
-        if let Some(made) = &row.made {
+        if let Some(piece) = &row.prepared {
+            let made = &piece.made;
             // Its piece and its part have identical bounds. Do the lamp and
             // cascade tests once, at the piece, where cached maps can skip them.
             let now = Now {
@@ -981,6 +1113,45 @@ impl Lists {
             broken_traced,
         }
     }
+    fn ask(&mut self, aim: &demand::Aim, b: Bounds, made: &rest::Made, custom: Option<&CustomMaterials>) {
+        let object = &made.object;
+        let opacity = object.tint.w;
+        aim.ask(&mut self.asks, b, 0., opacity, made.texture, made.emissive, made.clear);
+        // Relief and secondary layered maps are read where their colour map is.
+        aim.ask(&mut self.asks, b, 0., opacity, made.relief, None, made.clear);
+        aim.ask(&mut self.asks, b, 0., opacity, made.second, None, made.clear);
+        // A custom surface samples the layers its parameters name.
+        if object.custom_mat[0] != 0
+            && let Some(cm) = custom
+        {
+            for layer in cm.surfaces(object.custom_mat[0], object.custom_mat[1]) {
+                if made.texture != Some(layer) {
+                    aim.ask(&mut self.asks, b, 0., opacity, Some(layer), None, made.clear);
+                }
+            }
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn pending(made: &rest::Made, object: &Object, object_row: u32, lit: bool, glass: bool, reach: Bounds, one_body: bool, distance: f32) -> Pending {
+        let rest::Made { start, count, program, .. } = *made;
+        Pending {
+            start,
+            count,
+            distance,
+            object: object_row,
+            frosted: glass && made.roughness > 0.,
+            glass,
+            program,
+            masked: made.masked,
+            deferred: made.deferred && !lit,
+            custom_master: object.custom_mat[0],
+            unlit: object.custom_mat[2] & crate::materials::custom::UNLIT != 0,
+            reach: if made.clear { reach.center().extend(reach.radius()) } else { Vec4::ZERO },
+            half: Vec3::ZERO,
+            boxed: 0,
+            faces: solid_glass(object) && one_body,
+        }
+    }
     /// Put a piece into every list that draws it.
     #[allow(clippy::too_many_arguments)]
     pub fn piece(
@@ -1006,21 +1177,7 @@ impl Lists {
             let bent = made.wind && crate::bends::over(env.bends, reach.lo, reach.hi).next().is_some();
             if hits.visible {
                 let aim = if std::ptr::eq(now.view, env.sight.first()) { &env.aim } else { &demand::Aim::new(now.view.clip) };
-                let opacity = object.tint.w;
-                aim.ask(&mut self.asks, b, 0., opacity, made.texture, made.emissive, made.clear);
-                // Relief and secondary layered maps are read where their colour map is.
-                aim.ask(&mut self.asks, b, 0., opacity, made.relief, None, made.clear);
-                aim.ask(&mut self.asks, b, 0., opacity, made.second, None, made.clear);
-                // A custom surface samples the layers its parameters name.
-                if object.custom_mat[0] != 0
-                    && let Some(cm) = custom
-                {
-                    for layer in cm.surfaces(object.custom_mat[0], object.custom_mat[1]) {
-                        if made.texture != Some(layer) {
-                            aim.ask(&mut self.asks, b, 0., opacity, Some(layer), None, made.clear);
-                        }
-                    }
-                }
+                self.ask(aim, b, &made, custom);
             }
             let bends = piece.skin.is_some() && now.rigged;
             let moving = matrix != old
@@ -1083,23 +1240,8 @@ impl Lists {
                 self.stats.haze += 1;
             }
             if hits.visible {
-                let item = Pending {
-                    start,
-                    count,
-                    distance: sorted_at(bc.distance_squared(now.view.eye), part.sort_offset + who.sort_offset),
-                    object: object_row,
-                    frosted: glass && made.roughness > 0.,
-                    glass,
-                    program,
-                    masked: made.masked,
-                    deferred: made.deferred && !lit,
-                    custom_master: object.custom_mat[0],
-                    unlit: object.custom_mat[2] & crate::materials::custom::UNLIT != 0,
-                    reach: if made.clear { reach.center().extend(reach.radius()) } else { Vec4::ZERO },
-                    half: Vec3::ZERO,
-                    boxed: 0,
-                    faces: solid_glass(&object) && gpu.volume[i].bodies.len() == 1,
-                };
+                let item = Self::pending(&made, &object, object_row, lit, glass, reach, gpu.volume[i].bodies.len() == 1,
+                    sorted_at(bc.distance_squared(now.view.eye), part.sort_offset + who.sort_offset));
                 self.stats.families[made.family] += 1;
                 if made.strand {
                     self.stats.strand_parts += 1;
@@ -1700,7 +1842,7 @@ impl<'a> Reuse<'a> {
             let kept = part.rest.take().expect("put back above");
             // Those of a hidden section are never made.
             for (i, row) in kept.rows.iter().enumerate().filter(|(_, r)| r.ready) {
-                if let Some(leaves) = &row.leaves {
+                if let Some(leaves) = row.leaves() {
                     if let Some((rooms, most)) = grouped.as_mut() {
                         rooms.push(Room { of: [index, *part_index, i].map(|v| v as u32), count: leaves.count, takes: leaves.takes(), splits: false });
                         // A later join assigns room in actor order.
@@ -1712,7 +1854,8 @@ impl<'a> Reuse<'a> {
                         out.stand(leaves, Some(row), env.split_limit);
                     }
                 }
-                let Some(made) = &row.made else { continue };
+                let Some(piece) = &row.prepared else { continue };
+                let made = &piece.made;
                 match now.sent(env, made, row.bounds, row.reach, world) {
                     Some(sent) => out.piece(env, &who, now, custom, part, model, &models[part.slot], i, sent),
                     None => out.stats.culled += 1,
@@ -1790,8 +1933,8 @@ impl<'g> Turns<'g> {
     /// Consume the common stretches of scenery without building an optional
     /// presentation per prop. Stop at the first actor requiring a full pose.
     #[inline(never)]
-    pub fn simple(&mut self, out: &mut Lists, roots: &mut [Root], env: &Env, models: &[SourceModel], custom: Option<&CustomMaterials>) -> Option<usize> {
-        self.alone.by_ref().find(|&index| !out.fixed(index, &mut roots[index], env, models, custom))
+    pub fn simple(&mut self, out: &mut Lists, roots: &mut [Root], props: &mut [Option<Prop>], env: &Env, models: &[SourceModel], custom: Option<&CustomMaterials>) -> Option<usize> {
+        self.alone.by_ref().find(|&index| !out.fixed(index, &mut roots[index], props.get_mut(index), env, models, custom))
     }
     /// The next actor to work out. What comes before it has its place in `out`, but is not in it
     /// until this answers with `None`.
@@ -1837,6 +1980,61 @@ mod tests {
             format!("{:?}", plan.roots.iter().flat_map(|r| &r.parts).map(|p| (p.drawn, p.high, p.step, p.dynamic_ttl, p.last_shadow_stamp)).collect::<Vec<_>>()),
             format!("{:?} {:?}", plan.stats.omitted_proxies, (plan.stats.refractive, plan.stats.transparent_triangles, plan.stats.cut_programs)),
         ]
+    }
+
+    #[test]
+    fn retained_props_follow_visibility_lamps_gestures_and_detail() {
+        let p = project(json!([
+            {"id":"lamp","name":"Lamp","components":{"Visual":{"kind":"model","asset":"prop"}}},
+            {"id":"post","name":"Post","components":{"Transform":{"translation":[40,0,0]},"Visual":{"kind":"model","asset":"prop"}}},
+            {"id":"shade","name":"Shade","components":{"Visual":{"kind":"model","asset":"prop","shadowOnly":true}}}
+        ]));
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        triangle(&mut m, &mut g, "prop");
+        m.visuals.slots = vec![0; 3];
+        let model = &mut m.visuals.models[0];
+        model.pieces[0].material.glow = [0.5; 3];
+        model.pieces[0].boxes = vec![[[-1., 0., -0.1], [0., 1., 0.1]], [[0., 0., -0.1], [1., 1., 0.1]]];
+        model.detail = Some(Detail { page: 32, threshold: 18., ranges: vec![[0, 3]] });
+        model.steps.push(Step { below: 65., ranges: vec![[3, 3]] });
+        m.pages.push(art::scene::Page { id: 32, visual_vertices: 6, visual_indices: 6, ..Default::default() });
+        let [mut fast, mut slow] = [(); 2].map(|_| Planner::new(&p, &m, &mut g).unwrap());
+        for frame in 0..68 {
+            let shift = if (16..=28).contains(&frame) { -40. } else { 0. };
+            let clip = Mat4::from_scale(Vec3::splat(0.05)) * Mat4::from_translation(vec3(shift, 0., 0.));
+            let px = match frame { 36..=40 => 220., 41..=45 => 22., _ => 700. };
+            let eye = View { clip, px, compact: frame > 28, ..camera() };
+            for (plan, audit) in [(&mut fast, false), (&mut slow, true)] {
+                // Start with only the visible camera. Switch to a held and a redrawn
+                // cascade and to lamps that want shadows for an offscreen prop.
+                plan.sun_frustums = Some(std::array::from_fn(|_| if (20..25).contains(&frame) {
+                    Frustum::from_clip(clip)
+                } else {
+                    Frustum::between(clip, 1)
+                }));
+                plan.shadow_keys = (16..25).contains(&frame).then(Vec::new);
+                let mut lamps = Nearby::default();
+                lamps.fill([(Vec3::ZERO, 8.)].into_iter());
+                plan.lamp_reach = Some(lamps);
+                if frame == 30 { plan.models[0].loaded = Some(12); }
+                if frame == 49 { plan.models[0].loaded = Some(41); }
+                if frame == 54 { plan.set_origin(vec3(12., 0., 0.)); }
+                if frame == 59 { plan.forget(); }
+                let held = placed::HeldPose {
+                    id: "lamp".into(), asset: None, translation: [36., 0., 0.],
+                    rotation: [0., 0., 0., 1.], scale: [1.; 3],
+                };
+                plan.hold(&p, &m, if (62..65).contains(&frame) { std::slice::from_ref(&held) } else { &[] });
+                with_threads(1, || plan.extract(&m.visuals, &eye, frame as f32 / 60., frame == 0 || frame == 24, audit,
+                    frame % 8, None, |_| unreachable!()));
+            }
+            if frame == 14 {
+                assert!(fast.props[0].as_ref().is_some_and(|p| p.solid));
+                assert!(fast.props[1].as_ref().is_some_and(|p| !p.drawn));
+            }
+            if frame == 62 { assert!(fast.props[0].is_none()); }
+            assert_eq!(everything(&fast), everything(&slow), "frame {frame}");
+        }
     }
 
     #[test]

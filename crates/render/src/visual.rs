@@ -1886,6 +1886,8 @@ struct Planner {
     /// See visual_lists.rs. Between two frames these only keep their room.
     lists: lists::Lists,
     groups: Vec<lists::Group>,
+    /// The compact traversal only applies to fixed scene slots on a single worker.
+    props: Vec<Option<lists::Prop>>,
     joints: Vec<Joint>,
     stamps: samples::Stamps,
     morphs: MorphRows,
@@ -2231,6 +2233,7 @@ impl Planner {
             instances: vec![],
             objects: vec![],
             lists: Default::default(),
+            props: vec![],
             groups: vec![],
             joints: vec![],
             stamps: Default::default(),
@@ -2437,6 +2440,9 @@ impl Planner {
             aim: demand::Aim::new(sight.first().clip),
             boxes: (sight.views().len() == 1).then(|| crate::rig::BoxTest::new(sight.first())),
             sun: self.sun_frustums,
+            still_casters: has_keys || self.sun_frustums.as_ref().is_none_or(|maps| {
+                maps.iter().any(|f| f.active && (f.gather == crate::cascades::Gather::All || f.misses(0)))
+            }),
             haze: self.haze_frustum,
             picture: self.picture,
             lamps: self.lamp_reach.as_ref(),
@@ -2464,6 +2470,7 @@ impl Planner {
         // Reports, the path tracer and what the player holds need more than the groups know.
         let alone = advancing || audit || gathers || env.attributes || env.has_viewmodels || self.viewmodel_preview.is_some();
         let direct_lists = !alone && world::parallel::configured_threads() == 1;
+        self.props.resize_with(if direct_lists { self.cells.shared } else { 0 }, || None);
         let mut saved = lists::Reuse::default();
         let mut turns = if alone || direct_lists {
             lists::Turns::alone(self.roots.len())
@@ -2482,7 +2489,7 @@ impl Planner {
         };
         loop {
             let (root_index, known) = if direct_lists {
-                let Some(index) = turns.simple(&mut out, &mut self.roots, &env, &self.models, custom.as_deref()) else { break };
+                let Some(index) = turns.simple(&mut out, &mut self.roots, &mut self.props, &env, &self.models, custom.as_deref()) else { break };
                 (index, None)
             } else {
                 let Some(next) = turns.next(&mut out, &self.roots, split_limit) else { break };
@@ -2852,7 +2859,7 @@ impl Planner {
                     }
                     if paint.unseen {
                         if let Some(row) = row {
-                            (row.ready, row.leaves, row.made) = (true, None, None);
+                            (row.ready, row.prepared) = (true, None);
                         }
                         continue;
                     }
@@ -3243,7 +3250,7 @@ impl Planner {
                         stamp,
                     };
                     if let Some(row) = &mut row {
-                        (row.ready, row.leaves, row.made) = (true, leaves, Some(made));
+                        (row.ready, row.prepared) = (true, Some(std::sync::Arc::new(rest::Prepared { made, leaves })));
                     } else {
                         let made = Some(rest::Sent { made, hits, matrix, old, bounds: b, reach, joints, morph, sim: has_pres_sim });
                         fresh.push(rest::Fresh { index: i, leaves, held, made });
@@ -3262,13 +3269,13 @@ impl Planner {
                     if let Some(leaves) = held {
                         let of = leaves.boxes(leaves.splits(out.proxies.len(), split_limit));
                         out.proxies.extend(of.iter().map(|&proxy| moved.map_or(proxy, |m| m.leaf(proxy))));
-                    } else if let Some(leaves) = new.as_ref().map_or_else(|| row.and_then(|r| r.leaves.as_ref()), |n| n.leaves.as_ref()) {
+                    } else if let Some(leaves) = new.as_ref().map_or_else(|| row.and_then(rest::Row::leaves), |n| n.leaves.as_ref()) {
                         out.stand(leaves, row, split_limit);
                     }
                     let sent = match (new, row) {
                         (Some(new), _) => new.made,
-                        (None, Some(rest::Row { made: Some(made), bounds, reach, .. })) => {
-                            let sent = now.sent(&env, made, *bounds, *reach, &world);
+                        (None, Some(rest::Row { prepared: Some(piece), bounds, reach, .. })) => {
+                            let sent = now.sent(&env, &piece.made, *bounds, *reach, &world);
                             out.stats.culled += usize::from(sent.is_none());
                             sent
                         }
