@@ -30,7 +30,7 @@ A film keeps every texture at full detail whatever the pool, because it waits fo
 
 ## When geometry does not fit
 
-The root of every model stays loaded, outside the pool, so a full pool never leaves a hole. While the pages that the views use and ask for exceed the pool, the renderer raises the pixel error that models may show, by a quarter at a time and up to 16 times. Fewer pages are then needed everywhere, instead of detail going to whatever loaded first. The error comes down again in steps of a tenth while the views need less than 75% of the pool. A step that overfilled the pool is not tried again for 600 frames, unless the pool grows, so a still view does not swing between two levels. `geometry.errorScale` is the current factor.
+The root of every model stays loaded, outside the pool, so a full pool never leaves a hole. While the pages that the views use and ask for exceed the pool, the renderer raises the pixel error that models may show, by a quarter at a time and up to 16 times. Fewer pages are then needed everywhere, instead of detail going to whatever loaded first. The pool has to be too small for 16 frames in a row, or for shorter spans that keep coming back: a far shadow cascade asks for its pages only on the frames that draw it. The error comes down again in steps of a tenth while the views need less than 75% of the pool. A step that overfilled the pool is not tried again for 600 frames, unless the pool grows, so a still view does not swing between two levels. `geometry.errorScale` is the current factor.
 
 ## Sizes
 
