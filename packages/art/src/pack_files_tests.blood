@@ -1,0 +1,134 @@
+namespace art
+
+// The rules and the texts of the refusals are those of `crates/desktop/src/bundle.rs` at eddc118e.
+
+priv fn listed(files: [(str, str)], schema: u32, more: str) -> str {
+    let s = "{\"schema\":${schema},\"build\":\"b\",${more}\"files\":{"
+    for i in 0u64..files.len() {
+        if i > 0u64 { s.push(",") }
+        s.push("\"${files[i].0}\":{\"bytes\":${files[i].1.len()},\"sha256\":\"${pe_codec.sha256(files[i].1)}\",\"type\":\"x\"}")
+    }
+    s.push("}}")
+    s
+}
+
+priv fn refusal(folder: str, text: str) -> str {
+    try { let _ = PackManifest.read(folder, text)?; "" } catch { e => pack_said(e) }
+}
+
+test "a manifest names its files and refuses others" {
+    let m = PackManifest.read("/game/content", listed([("materials/0-256.mat", "abc"), ("a.txt", "")], 1u32, ""))?
+    assert m.len() == 2u64 && m.build == "b"
+    assert m.has("a.txt") && m.has("materials/0-256.mat") && !m.has("materials/0-512.mat")
+    let .Some(pin) = m.pin("materials/0-256.mat") else { assert false; return }
+    assert pin.bytes == 3u64
+    assert pack_path(m, "materials/0-256.mat", pin) == "/game/content/materials/0-256.mat"
+    assert pin.fault("x", "abc") is .None
+    assert pin.fault("x", "abd") == .Some("Content has changed • x")
+    assert pin.fault("x", "ab") == .Some("Incomplete file • x")
+
+    assert refusal("/a", listed([], 3u32, "")) == "Unsupported game manifest"
+    assert refusal("/a", "{\"schema\":1,\"files\":{}}") == "Unsupported game manifest"
+    assert refusal("/a", "{\"schema\":1,\"build\":\"b\"}") == "Invalid game manifest: files"
+    assert refusal("/a", "{\"schema\":1,\"build\":\"b\",\"files\":{\"a\":{\"bytes\":1}}}") == "Invalid manifest entry • a"
+    for name in ["../a", "a//b", "./a", "/a", "a/", "a:b", "a\\\\b", ""] {
+        assert refusal("/a", listed([(name.clone(), "abc")], 1u32, "")).starts_with("Invalid manifest entry")
+    }
+    assert refusal("/a", "{\"schema\":1,").starts_with("Invalid game manifest: ")
+    assert refusal("/a", "{\"schema\":1,\"build\":\"b\",\"files\":{}} x").starts_with("Invalid game manifest: ")
+}
+
+test "of two entries with one name the later counts and the order does not matter" {
+    let one = "\"bytes\":1,\"sha256\":\"${pe_codec.sha256("a")}\""
+    let two = "\"bytes\":2,\"sha256\":\"${pe_codec.sha256("ab")}\""
+    let m = PackManifest.read("/g", "{\"schema\":1,\"build\":\"b\",\"files\":{\"z\":{${one}},\"b\":{${one}},\"z\":{${two}},\"a\":{${one}}}}")?
+    assert m.len() == 3u64
+    let .Some(z) = m.pin("z") else { assert false; return }
+    assert z.bytes == 2u64
+    assert m.has("a") && m.has("b")
+}
+
+test "a preview reads its pages from the folder it shares" {
+    let page = "\"scenery/aa.mesh\":{\"bytes\":4,\"sha256\":\"${pe_codec.sha256("page")}\",\"shared\":true}"
+    let base = "\"scenery/foundation.mesh\":{\"bytes\":4,\"sha256\":\"${pe_codec.sha256("base")}\",\"shared\":false}"
+    let text = |schema: u32, pages: str| -> str { "{\"schema\":${schema},\"build\":\"b\",\"pages\":${pages},\"files\":{${page},${base}}}" }
+    let m = PackManifest.read("/all/preview-stages/stage-1", text(2u32, "\"preview-pages\""))?
+    let .Some(a) = m.pin("scenery/aa.mesh") else { assert false; return }
+    let .Some(f) = m.pin("scenery/foundation.mesh") else { assert false; return }
+    assert pack_path(m, "scenery/aa.mesh", a) == "/all/preview-pages/aa.mesh"
+    assert pack_path(m, "scenery/foundation.mesh", f) == "/all/preview-stages/stage-1/scenery/foundation.mesh"
+    // A build has all its files itself, whatever its manifest says.
+    let own = PackManifest.read("/all/x/y", text(1u32, "\"preview-pages\""))?
+    let .Some(b) = own.pin("scenery/aa.mesh") else { assert false; return }
+    assert pack_path(own, "scenery/aa.mesh", b) == "/all/x/y/scenery/aa.mesh"
+    for elsewhere in ["null", "\"..\"", "\"../..\"", "\"a/b\"", "\"C:\\\\x\"", "\"\""] {
+        assert refusal("/all/x/y", text(2u32, elsewhere)) == "Invalid game manifest: pages"
+    }
+}
+
+priv fn said(a: PackArrival) -> str { match a.bytes { .Ok(b) => "${b.len()} bytes", .Err(why) => why.clone() } }
+
+test "files arrive checked and what cannot be had says why" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/g/materials")?
+        for (name, text) in [("0-256", "map"), ("1-256", "mop"), ("2-256", "ma")] { std.sys.Fs.write("/g/materials/${name}.mat", std.bytes.of_str(text))? }
+        let m = PackManifest.read("/g", listed([("materials/0-256.mat", "map"), ("materials/1-256.mat", "map"), ("materials/2-256.mat", "map"), ("materials/3-256.mat", "map")], 1u32, ""))?
+        let p = PackFiles.new(move m)
+        let r = p.reader(.Maps)
+        let asked: Vec<PackTicket> = []
+        for i in 0u32..5u32 { asked.push(p.ask(.Maps, material_file("", i, 256u32), .Raw)) }
+        // Both are read well, and neither is a map.
+        asked.push(p.ask(.Maps, material_file("", 0u32, 256u32), .Map { format: .Bc7, edge: .None }))
+        asked.push(p.ask_held(.Maps, "held", std.bytes.of_str("no part"), .Tiles { format: .Bc7, mask: 1u32 }))
+        assert p.waiting(.Maps) == 7u64 && p.waiting(.Tiles) == 0u64
+        let got: Vec<PackArrival> = []
+        // Only what the game does not have is known before anything was read.
+        assert p.take(.Maps, 9u64, mut got) == 1u64 && got[0u64].ticket == asked[4u64]
+        assert said(got[0u64]) == "Missing file in this build • materials/4-256.mat"
+        while r.step() {}
+        assert p.take(.Maps, 4u64, mut got) == 4u64 && p.take(.Maps, 4u64, mut got) == 2u64
+        assert p.waiting(.Maps) == 0u64
+        for (i, k) in [(1u64, 0u64), (2u64, 1u64), (3u64, 2u64), (4u64, 3u64), (5u64, 5u64), (6u64, 6u64)] { assert got[i].ticket == asked[k] }
+        assert got[1u64].name == "materials/0-256.mat" && got[1u64].bytes == .Ok(std.bytes.of_str("map")) && got[1u64].file.is_empty()
+        assert said(got[2u64]) == "Content has changed • materials/1-256.mat"
+        assert said(got[3u64]) == "Incomplete file • materials/2-256.mat"
+        assert said(got[4u64]).starts_with("Could not load materials/3-256.mat (")
+        assert got[5u64].bytes is .Err(_) && got[6u64].bytes is .Err(_) && got[6u64].file.is_empty()
+        PackReader.close(move r)
+        PackFiles.close(move p)
+    }
+    assert material_tiles_file("levels/a/", 3u32, 1u32, 2u32, 0u32) == "levels/a/materials/3-v1-2-0.mat"
+}
+
+test "a withdrawn wish has no answer" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/g")?
+        let names = ["a", "b", "c", "d"]
+        let list: Vec<(str, str)> = []
+        for n in names { std.sys.Fs.write("/g/${n}", std.bytes.of_str(n))?; list.push((n.clone(), n.clone())) }
+        let p = PackFiles.new(PackManifest.read("/g", listed(list, 1u32, ""))?)
+        let r = p.reader(.Tiles)
+        let got: Vec<PackArrival> = []
+        let t: Vec<PackTicket> = []
+        for n in names { t.push(p.ask(.Tiles, n, .Raw)) }
+        assert p.take(.Tiles, 9u64, mut got) == 0u64
+        // The first was read already, the third was not begun.
+        assert r.step()
+        assert p.withdraw(t[0u64]) && p.withdraw(t[2u64]) && !p.withdraw(t[2u64])
+        assert p.waiting(.Tiles) == 2u64
+        assert r.step() && r.step() && !r.step()
+        assert p.take(.Tiles, 9u64, mut got) == 2u64
+        assert got[0u64].ticket == t[1u64] && got[0u64].name == "b" && got[1u64].ticket == t[3u64] && got[1u64].name == "d"
+        assert !p.withdraw(t[3u64])
+        // All at once, begun or not.
+        for n in names { let _ = p.ask(.Tiles, n, .Raw) }
+        let _ = p.ask(.Tiles, "none", .Raw)
+        let _ = p.ask(.Maps, "a", .Raw)
+        assert r.step()
+        p.withdraw_all(.Tiles)
+        assert p.waiting(.Tiles) == 0u64 && p.waiting(.Maps) == 1u64 && !r.step()
+        assert p.take(.Tiles, 9u64, mut got) == 0u64
+        PackReader.close(move r)
+        PackFiles.close(move p)
+    }
+}

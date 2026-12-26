@@ -1,0 +1,211 @@
+/// The list of the files of an exported game: `manifest.json`, with the size and the digest of each.
+/// Nothing is read from the game that this list does not name.
+///
+/// Port of `crates/desktop/src/bundle.rs`.
+namespace art
+
+/// What the list says about a file.
+@derive(Copy)
+pub struct PackPin {
+    pub bytes: u64
+    pub sha256: [u8; 32]
+    /// Whether `sha256` was written as a digest is. Nothing matches one that was not.
+    sound: bool
+    /// It lies in the folder that several previews share
+    shared: bool
+    /// There is only a compressed copy of it
+    only_packed: bool
+}
+
+pub struct PackManifest {
+    root: str
+    /// The folder that previews share
+    pages: Option<str>
+    pub build: str
+    /// In the order of their bytes
+    names: Vec<str>
+    pins: Vec<PackPin>
+}
+
+@derive(std.Json)
+priv struct PackedRow {
+    bytes: Option<u64> = .None
+    sha256: Option<str> = .None
+    only: u64 = 0u64
+}
+
+@derive(std.Json)
+priv struct PinRow {
+    bytes: Option<u64> = .None
+    sha256: Option<str> = .None
+    shared: bool = false
+    brotli: Option<PackedRow> = .None
+}
+
+/// A relative name made only of plain path segments.
+pub fn is_plain_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.is_empty() || b.len() >= 512u64 { return false }
+    let from = 0u64
+    for i in 0u64..b.len() + 1u64 {
+        if i < b.len() && b[i] != '/' {
+            if b[i] == '\\' || b[i] == ':' || b[i] == 0u8 { return false }
+            continue
+        }
+        let n = i - from
+        if n == 0u64 || n == 1u64 && b[from] == '.' || n == 2u64 && b[from] == '.' && b[from + 1u64] == '.' { return false }
+        from = i + 1u64
+    }
+    true
+}
+
+/// The folder that holds `path`.
+priv fn folder_above(path: str) -> Option<str> {
+    let b: [u8] = path
+    let n = b.len()
+    while n > 1u64 && b[n - 1u64] == '/' { n -= 1u64 }
+    if n == 0u64 || n == 1u64 && b[0u64] == '/' { return .None }
+    while n > 0u64 && b[n - 1u64] != '/' { n -= 1u64 }
+    while n > 1u64 && b[n - 1u64] == '/' { n -= 1u64 }
+    .Some(std.text.from_utf8_lossy(b[0u64..n]))
+}
+
+priv fn joined(folder: str, name: str) -> str {
+    if folder.is_empty() { name.clone() } else if folder.ends_with("/") { "${folder}${name}" } else { "${folder}/${name}" }
+}
+
+/// Lower case only, as the files are written.
+priv fn digest_of(hex: str) -> Option<[u8; 32]> {
+    let b: [u8] = hex
+    if b.len() != 64u64 { return .None }
+    let out = [0u8; 32]
+    for i in 0u64..64u64 {
+        let c = b[i]
+        let v = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10u8 } else { return .None }
+        out[i / 2u64] = out[i / 2u64] << 4u8 | v
+    }
+    .Some(out)
+}
+
+priv fn pin_of(text: [u8], m: JsonMember, shares: bool) -> Option<PackPin> {
+    let at = m.value.from
+    let row: PinRow = try { std.Json.from_json_at(text, mut at, 1u64)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(bytes) = row.bytes else { return .None }
+    let .Some(hex) = row.sha256 else { return .None }
+    if at != m.value.to || hex.len() != 64u64 || !is_plain_name(m.name) { return .None }
+    let digest = digest_of(hex)
+    let only = match row.brotli { .Some(b) => b.only == 1u64 && b.bytes is .Some(_) && b.sha256 is .Some(_), .None => false }
+    .Some(PackPin { bytes, sha256: digest ?? [0u8; 32], sound: digest is .Some(_), shared: shares && row.shared, only_packed: only })
+}
+
+/// Reads the text of `manifest.json`, which lies in `folder` beside the files.
+pub fn PackManifest.read(folder: str, text: [u8]) -> PackManifest fails { ArtError } {
+    pack_manifest_of(folder, text) catch {
+        std.json.Bad { at, field, expected, found } => {
+            fail .InvalidFormat("Invalid game manifest: ${std.json.Bad { at, field, expected, found }.format()}")
+        }
+        _ => ?
+    }
+}
+
+priv fn pack_manifest_of(folder: str, text: [u8]) -> PackManifest fails { ArtError, std.json.Bad } {
+    let .Some(outline) = JsonOutline.of(text) else { fail .InvalidFormat("Invalid game manifest: its brackets do not match") }
+    let at = std.json.skip_ws(text, 0u64)
+    let root = outline.members(text, at)?
+    let end = std.json.skip_ws(text, outline.end(at) ?? 0u64)
+    if end != text.len() { fail outline_bad(end, "the end") }
+    let schema: Option<std.json.Value> = .None
+    let build: Option<str> = .None
+    let shared: Option<str> = .None
+    let files: Option<JsonSpan> = .None
+    for m in root {
+        let p = m.value.from
+        match m.name {
+            "schema" => schema = .Some(std.Json.from_json_at(text, mut p, 1u64)?)
+            "build" => if text[p] == '"' { build = .Some(std.Json.from_json_at(text, mut p, 1u64)?) }
+            "pages" => if text[p] == '"' { shared = .Some(std.Json.from_json_at(text, mut p, 1u64)?) }
+            "files" => if text[p] == '{' { files = .Some(m.value) }
+            _ => {}
+        }
+    }
+    let kind = match schema { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    if kind != 1u64 && kind != 2u64 { fail .InvalidData("Unsupported game manifest") }
+    // The second kind is that of previews. It names the folder of the pages that they share, which
+    // lies beside the folder that holds this one.
+    let pages: Option<str> = .None
+    if kind == 2u64 {
+        let name = shared ?? ""
+        let above: Option<str> = match folder_above(folder) { .Some(up) => folder_above(up), .None => .None }
+        let .Some(all) = above else { fail .InvalidData("Invalid game manifest: pages") }
+        if !is_plain_name(name) || name.contains("/") { fail .InvalidData("Invalid game manifest: pages") }
+        pages = .Some(joined(all, name))
+    }
+    let .Some(made) = build else { fail .InvalidData("Unsupported game manifest") }
+    let .Some(span) = files else { fail .InvalidData("Invalid game manifest: files") }
+
+    let list = outline.entries(text, span.from)?
+    let n = list.len()
+    let found: Vec<Option<PackPin>> = Vec.filled<Option<PackPin>>(n, .None)
+    let list_v = list.view_of()
+    std.sync.SimPool.par_chunks_mut<Option<PackPin>>(mut found.items.slice_mut(0u64, n), 1024u64, |i: u64, mut some: [Option<PackPin>]| {
+        for k in 0u64..some.len() { some[k] = pin_of(text, list_v[i * 1024u64 + k], kind == 2u64) }
+    })
+    let names = Vec.with_capacity<str>(n)
+    let pins = Vec.with_capacity<PackPin>(n)
+    let sorted = true
+    for m in move list {
+        let JsonMember { name, .. } = move m
+        let .Some(pin) = found[names.len()] else { fail .InvalidData("Invalid manifest entry • ${name}") }
+        if names.len() > 0u64 && names[names.len() - 1u64] >= name { sorted = false }
+        names.push(move name)
+        pins.push(pin)
+    }
+    if !sorted {
+        let order = Vec.with_capacity<u64>(n)
+        for i in 0u64..n { order.push(i) }
+        order.sort_unstable_by({ a: u64, b: u64 => if names[a] != names[b] { names[a].cmp(names[b]) } else { a.cmp(b) } })
+        let own = Vec.with_capacity<str>(n)
+        let sizes = Vec.with_capacity<PackPin>(n)
+        for i in 0u64..n {
+            // Of two with the same name the later one counts.
+            if i + 1u64 < n && names[order[i + 1u64]] == names[order[i]] { continue }
+            own.push(names[order[i]].clone())
+            sizes.push(pins[order[i]])
+        }
+        names = move own
+        pins = move sizes
+    }
+    PackManifest { root: folder.clone(), pages, build: made, names, pins }
+}
+
+pub fn PackManifest.len(m: PackManifest) -> u64 { m.names.len() }
+
+pub fn PackManifest.pin(m: PackManifest, name: str) -> Option<PackPin> {
+    let from = 0u64
+    let to = m.names.len()
+    while from < to {
+        let mid = (from + to) / 2u64
+        if m.names[mid] < name { from = mid + 1u64 } else { to = mid }
+    }
+    if from < m.names.len() && m.names[from] == name { .Some(m.pins[from]) } else { .None }
+}
+
+pub fn PackManifest.has(m: PackManifest, name: str) -> bool { m.pin(name) is .Some(_) }
+
+/// Where a file of the list lies on the disk.
+priv fn pack_path(m: PackManifest, name: str, pin: PackPin) -> str {
+    if pin.shared && m.pages is .Some(pages) {
+        let b: [u8] = name
+        let from = b.len()
+        while from > 0u64 && b[from - 1u64] != '/' { from -= 1u64 }
+        return joined(pages, std.text.from_utf8_lossy(b[from..b.len()]))
+    }
+    joined(m.root, name)
+}
+
+/// Whether these are the bytes that the list means. If not, says why.
+pub fn PackPin.fault(p: PackPin, name: str, data: [u8]) -> Option<str> {
+    if data.len() != p.bytes { return .Some("Incomplete file • ${name}") }
+    if !p.sound || pe_codec.sha256_bytes(data) != p.sha256 { return .Some("Content has changed • ${name}") }
+    .None
+}

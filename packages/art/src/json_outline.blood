@@ -1,0 +1,221 @@
+/// Where the outer brackets of a large JSON text lie, so that several threads can read its parts at
+/// once. The scene of a city has 134 MB of it.
+///
+/// This finds brackets and nothing else. What lies between them is judged by whoever reads it.
+namespace art
+
+/// Brackets inside so many others are left out.
+const OUTLINE_DEPTH: u64 = 4u64
+const OUTLINE_STEP: u64 = 64u64
+
+/// The brackets in the order in which they open.
+pub struct JsonOutline {
+    opens: Vec<u64>
+    /// One past the bracket that closes each, or 0 while it is open
+    ends: Vec<u64>
+}
+
+/// What is known about the text up to some place.
+@derive(Copy)
+priv struct OutlineState {
+    depth: u64
+    /// All ones inside a string, else 0
+    inside: u64
+    /// Whether the next byte of the string is escaped
+    escaped: bool
+    /// The rows of the brackets that are open, from the outside
+    open: [u64; 4]
+}
+
+@inline
+priv fn JsonOutline.enter(mut o: JsonOutline, mut s: OutlineState, at: u64) {
+    if s.depth < OUTLINE_DEPTH {
+        s.open[s.depth] = o.opens.len()
+        o.opens.push(at)
+        o.ends.push(0u64)
+    }
+    s.depth += 1u64
+}
+
+/// False if nothing is open.
+@inline
+priv fn JsonOutline.leave(mut o: JsonOutline, mut s: OutlineState, at: u64) -> bool {
+    if s.depth == 0u64 { return false }
+    s.depth -= 1u64
+    if s.depth < OUTLINE_DEPTH { o.ends[s.open[s.depth]] = at + 1u64 }
+    true
+}
+
+/// Byte by byte, for blocks with escapes and for the end of the text.
+@inline(never)
+priv fn JsonOutline.slowly(mut o: JsonOutline, mut s: OutlineState, text: [u8], from: u64, to: u64) -> bool {
+    for i in from..to {
+        let c = text[i]
+        if s.inside != 0u64 {
+            if s.escaped { s.escaped = false } else if c == '\\' { s.escaped = true } else if c == '"' { s.inside = 0u64 }
+            continue
+        }
+        if c == '"' {
+            s.inside = std.u64.MAX
+        } else if c == '{' || c == '[' {
+            o.enter(mut s, i)
+        } else if c == '}' || c == ']' {
+            if !o.leave(mut s, i) { return false }
+        }
+    }
+    true
+}
+
+/// One bit for each byte of the block that is `c` once the bits of `with` are set in it.
+@inline(always) @overflow(wrap)
+priv fn outline_bits(text: [u8], at: u64, with: u8, c: u8) -> u64 {
+    let lift = std.simd.u8x16.splat(with)
+    let want = std.simd.u8x16.splat(c)
+    let a = ((std.simd.u8x16.load(text, at) | lift) == want).bitmask().to_u64()
+    let b = ((std.simd.u8x16.load(text, at + 16u64) | lift) == want).bitmask().to_u64()
+    let d = ((std.simd.u8x16.load(text, at + 32u64) | lift) == want).bitmask().to_u64()
+    let e = ((std.simd.u8x16.load(text, at + 48u64) | lift) == want).bitmask().to_u64()
+    a | b << 16u64 | d << 32u64 | e << 48u64
+}
+
+/// None if brackets or a string stay open, or more close than open.
+@overflow(wrap)
+pub fn JsonOutline.of(text: [u8]) -> Option<JsonOutline> {
+    let o = JsonOutline { opens: [], ends: [] }
+    let s = OutlineState { depth: 0u64, inside: 0u64, escaped: false, open: [0u64; 4] }
+    let n = text.len()
+    let at = 0u64
+    while at + OUTLINE_STEP <= n {
+        if s.escaped || outline_bits(text, at, 0u8, '\\') != 0u64 {
+            if !o.slowly(mut s, text, at, at + OUTLINE_STEP) { return .None }
+            at += OUTLINE_STEP
+            continue
+        }
+        // Each bit becomes the parity of the quotes up to it, which is 1 inside a string.
+        let within = outline_bits(text, at, 0u8, '"')
+        within = within ^ within << 1u64
+        within = within ^ within << 2u64
+        within = within ^ within << 4u64
+        within = within ^ within << 8u64
+        within = within ^ within << 16u64
+        within = within ^ within << 32u64
+        within = within ^ s.inside
+        s.inside = 0u64 - (within >> 63u64)
+        // The bit 0x20 is all that sets round and square ones of a pair apart.
+        let opens = outline_bits(text, at, 0x20u8, '{') & (within ^ std.u64.MAX)
+        let closes = outline_bits(text, at, 0x20u8, '}') & (within ^ std.u64.MAX)
+        let less = closes.popcount()
+        if s.depth >= OUTLINE_DEPTH + less {
+            s.depth = s.depth + opens.popcount() - less
+        } else {
+            let both = opens | closes
+            while both != 0u64 {
+                let bit = both.trailing_zeros()
+                if opens >> bit & 1u64 != 0u64 { o.enter(mut s, at + bit) } else if !o.leave(mut s, at + bit) { return .None }
+                both = both & (both - 1u64)
+            }
+        }
+        at += OUTLINE_STEP
+    }
+    if !o.slowly(mut s, text, at, n) || s.depth != 0u64 || s.inside != 0u64 { return .None }
+    .Some(o)
+}
+
+/// One past the end of the list or object that opens at `at`. None if it is not among the outer
+/// ones.
+pub fn JsonOutline.end(o: JsonOutline, at: u64) -> Option<u64> {
+    let i = o.row(at)?
+    .Some(o.ends[i])
+}
+
+priv fn JsonOutline.row(o: JsonOutline, at: u64) -> Option<u64> {
+    let from = 0u64
+    let to = o.opens.len()
+    while from < to {
+        let mid = (from + to) / 2u64
+        if o.opens[mid] < at { from = mid + 1u64 } else { to = mid }
+    }
+    if from < o.opens.len() && o.opens[from] == at { .Some(from) } else { .None }
+}
+
+/// From the first byte of something up to the one past its last.
+@derive(Copy, Eq, Show)
+pub struct JsonSpan {
+    pub from: u64
+    pub to: u64
+}
+
+pub fn JsonSpan.len(s: JsonSpan) -> u64 { s.to - s.from }
+
+/// A field of an object: its name, and where its value lies.
+pub struct JsonMember {
+    pub name: str
+    pub value: JsonSpan
+}
+
+priv fn outline_bad(at: u64, expected: str) -> std.json.Bad {
+    std.json.Bad { at, expected: expected.clone(), found: std.json.Token.Other }
+}
+
+/// The end of the value at `at`.
+priv fn JsonOutline.past(o: JsonOutline, text: [u8], at: u64) -> u64 fails { std.json.Bad } {
+    if at < text.len() && (text[at] == '{' || text[at] == '[') {
+        let .Some(end) = o.end(at) else { fail outline_bad(at, "an outer list or object") }
+        return end
+    }
+    let end = at
+    std.json.skip_value_at(text, mut end, 1u64)?
+    end
+}
+
+/// The fields of the object at `at`. No name may be there twice. For the few fields of a record.
+pub fn JsonOutline.members(o: JsonOutline, text: [u8], at: u64) -> Vec<JsonMember> fails { std.json.Bad } {
+    let out = o.entries(text, at)?
+    for i in 1u64..out.len() {
+        for k in 0u64..i { if out[k].name == out[i].name { fail outline_bad(out[i].value.from, "each field once") } }
+    }
+    out
+}
+
+/// The entries of the object at `at` as they come, also those whose name was there before.
+pub fn JsonOutline.entries(o: JsonOutline, text: [u8], at: u64) -> Vec<JsonMember> fails { std.json.Bad } {
+    if at >= text.len() || text[at] != '{' { fail outline_bad(at, "an object") }
+    let .Some(end) = o.end(at) else { fail outline_bad(at, "an outer object") }
+    let out: Vec<JsonMember> = []
+    let p = std.json.skip_ws(text, at + 1u64)
+    if p + 1u64 == end && text[p] == '}' { return out }
+    loop {
+        let name: str = std.Json.from_json_at(text, mut p, 1u64)?
+        p = std.json.skip_ws(text, p)
+        if p >= end || text[p] != ':' { fail outline_bad(p, "':'") }
+        p = std.json.skip_ws(text, p + 1u64)
+        let to = o.past(text, p)?
+        out.push(JsonMember { name: move name, value: JsonSpan { from: p, to } })
+        p = std.json.skip_ws(text, to)
+        if p + 1u64 == end && text[p] == '}' { return out }
+        if p >= end || text[p] != ',' { fail outline_bad(p, "',' or '}'") }
+        p = std.json.skip_ws(text, p + 1u64)
+    }
+}
+
+/// The items of a list of lists or objects.
+pub fn JsonOutline.items(o: JsonOutline, text: [u8], at: u64) -> Vec<JsonSpan> fails { std.json.Bad } {
+    if at >= text.len() || text[at] != '[' { fail outline_bad(at, "a list") }
+    let .Some(row) = o.row(at) else { fail outline_bad(at, "an outer list") }
+    let end = o.ends[row]
+    let out: Vec<JsonSpan> = []
+    let p = std.json.skip_ws(text, at + 1u64)
+    if p + 1u64 == end && text[p] == ']' { return out }
+    row += 1u64
+    loop {
+        // What opened inside of the item before comes first.
+        while row < o.opens.len() && o.opens[row] < p { row += 1u64 }
+        if row >= o.opens.len() || o.opens[row] != p { fail outline_bad(p, "a list or an object") }
+        let to = o.ends[row]
+        out.push(JsonSpan { from: p, to })
+        p = std.json.skip_ws(text, to)
+        if p + 1u64 == end && text[p] == ']' { return out }
+        if p >= end || text[p] != ',' { fail outline_bad(p, "',' or ']'") }
+        p = std.json.skip_ws(text, p + 1u64)
+    }
+}

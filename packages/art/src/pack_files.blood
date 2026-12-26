@@ -1,0 +1,385 @@
+/// Reads the files of an exported game while the game runs. Tasks of their own read each file, check
+/// it against the list and prepare it for the graphics card, so that no picture waits for the disk.
+///
+/// The thread that draws asks with `PackFiles.ask`, takes what is there with `PackFiles.take`, and
+/// drops what it no longer needs with `PackFiles.withdraw`. None of these waits. The program runs its
+/// frames inside `with_pack_files`, which starts the readers and ends them.
+///
+/// Port of `Shell::load`, `load_virtual` and `collect` in `crates/desktop/src/runtime.rs`, which start
+/// a thread for each file.
+namespace art
+
+/// Each kind of file has readers of its own, so that a large map does not hold up what is small.
+@derive(Copy, Eq, Show)
+pub enum PackLane {
+    /// Whole maps of a material: `materials/0-256.mat`
+    Maps
+    /// Parts of large maps: `materials/0-v1-2-3.mat`
+    Tiles
+}
+
+/// What a reader does with a file before it hands it over.
+@derive(Copy)
+pub enum PackWork {
+    /// Nothing: its bytes as they are
+    Raw
+    /// A map as blocks with all its levels (`prepare_material`), from `edge` down
+    Map { format: BlockFormat, edge: Option<u32> }
+    /// The tiles of a part that `mask` names, as blocks (`prepare_virtual_page`)
+    Tiles { format: BlockFormat, mask: u32 }
+    /// The sky (`decode_backdrop`)
+    Sky
+}
+
+/// Names one wish. No two are the same while a `PackFiles` lives.
+@derive(Copy, Eq, Show)
+pub struct PackTicket { id: u64 }
+
+pub struct PackArrival {
+    pub ticket: PackTicket
+    pub name: str
+    /// What the wish asked for, or why it cannot be had
+    pub bytes: Result<Vec<u8>, str>
+    /// For `PackWork.Tiles` that came from the disk also the file itself. It is small, and
+    /// `ask_held` makes other tiles of it.
+    pub file: Vec<u8>
+}
+
+/// How many files of each kind are read at once.
+@derive(Copy)
+pub struct PackThreads {
+    pub maps: u32
+    pub tiles: u32
+}
+
+/// For a machine with so many cores.
+pub fn PackThreads.of(cores: u32) -> PackThreads {
+    PackThreads { maps: 4u32, tiles: std.num.max(cores / 2u32, 2u32) }
+}
+
+priv struct PackJob {
+    id: u64
+    name: str
+    path: str
+    pin: PackPin
+    work: PackWork
+    /// The file, if whoever asks has it
+    held: Option<Vec<u8>>
+}
+
+/// One reader. It takes one file after the other.
+pub linear struct PackReader {
+    jobs: std.sync.Receiver<PackJob>
+    done: std.sync.Sink<PackArrival>
+}
+
+priv linear struct Lane {
+    jobs: std.sync.Channel<PackJob>
+    done: std.sync.Channel<PackArrival>
+    /// Wishes whose answer was not taken yet
+    open: Vec<u64>
+    /// Answers that needed no reader
+    refused: Vec<PackArrival>
+}
+
+pub linear struct PackFiles {
+    manifest: PackManifest
+    maps: Lane
+    tiles: Lane
+    next: u64
+}
+
+/// `materials/0-256.mat`: the map of a layer with this edge. `prefix` is that of the level.
+pub fn material_file(prefix: str, slot: u32, edge: u32) -> str { "${prefix}materials/${slot}-${edge}.mat" }
+
+/// `materials/0-v1-2-3.mat`: part x, y of a level of a large map.
+pub fn material_tiles_file(prefix: str, slot: u32, level: u32, x: u32, y: u32) -> str {
+    "${prefix}materials/${slot}-v${level}-${x}-${y}.mat"
+}
+
+// ---------------------------------------------------------------------------
+// The readers
+// ---------------------------------------------------------------------------
+
+priv fn pack_file(name: str, path: str, pin: PackPin) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if pin.only_packed { return .Err("Unsupported compressed file • ${name}") }
+    let data = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("Could not load ${name} (${kind})")
+    }
+    if pin.fault(name, data.view_of()) is .Some(why) { return .Err(why) }
+    .Ok(data)
+}
+
+priv fn pack_prepare(data: [u8], work: PackWork) -> Result<Vec<u8>, str> {
+    try {
+        .Ok(match work {
+            .Raw => data.to_vec()
+            .Map { format, edge } => prepare_material(data, format, edge)?
+            .Tiles { format, mask } => prepare_virtual_page(data, mask, format)?
+            .Sky => decode_backdrop(data)?
+        })
+    } catch { e => .Err(pack_said(e)) }
+}
+
+priv fn pack_said(e: ArtError) -> str {
+    match e {
+        .InvalidData(s) => s.clone()
+        .InvalidFormat(s) => s.clone()
+        .InvalidDimensions(s) => s.clone()
+        .Truncated(s) => s.clone()
+        .Unsupported(s) => s.clone()
+        .LimitExceeded(s) => s.clone()
+    }
+}
+
+priv fn pack_answer(move job: PackJob) -> PackArrival needs { std.sys.Fs } {
+    let PackJob { id, name, path, pin, work, held } = move job
+    let ticket = PackTicket { id }
+    if move held is .Some(data) {
+        return PackArrival { ticket, name, bytes: pack_prepare(data.view_of(), work), file: [] }
+    }
+    match pack_file(name, path, pin) {
+        .Err(why) => PackArrival { ticket, name, bytes: .Err(why), file: [] }
+        .Ok(data) => {
+            if work is .Raw { return PackArrival { ticket, name, bytes: .Ok(data), file: [] } }
+            let bytes = pack_prepare(data.view_of(), work)
+            let keep = work is .Tiles { .. } && bytes is .Ok(_)
+            PackArrival { ticket, name, bytes, file: if keep { data } else { [] } }
+        }
+    }
+}
+
+/// Reads until the `PackFiles` is closed. For a task of its own.
+pub fn PackReader.run(move r: PackReader) needs { std.sys.Fs } {
+    loop {
+        let job = try { r.jobs.recv()? } catch { std.sync.ChannelClosed => break }
+        let _ = r.done.try_send(pack_answer(move job))
+    }
+    PackReader.close(move r)
+}
+
+/// Reads the next file if one is wanted, and says whether one was. For a program without threads.
+pub fn PackReader.step(r: PackReader) -> bool needs { std.sys.Fs } {
+    match r.jobs.try_recv() {
+        .Ok(job) => { let _ = r.done.try_send(pack_answer(move job)); true }
+        .Err(_) => false
+    }
+}
+
+pub fn PackReader.close(move r: PackReader) {
+    let PackReader { jobs, done } = move r
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move done)
+}
+
+/// Runs `body` with files at hand and `threads` tasks that read them. Afterwards it waits for the
+/// files that are being read, and for no others. A body that can fail returns a `Result`. Without
+/// threads, as in a browser, a reader would never return: there `PackReader.step` does the work.
+pub fn with_pack_files<R>(move manifest: PackManifest, threads: PackThreads, body: |mut PackFiles| -> R from { body }) -> R needs { std.sys.Fs, std.tasks.Tasks } {
+    let files = PackFiles.new(move manifest)
+    // A task cannot be given a reader, only a place to fetch one.
+    let readers = std.sync.Channel.new<PackReader>(0u64)
+    pack_seats(files, .Maps, threads.maps, readers)
+    pack_seats(files, .Tiles, threads.tiles, readers)
+    let out = scope {
+        let crew = fork { pack_crew(readers, threads.maps + threads.tiles) }
+        let out = body(mut files)
+        files.finish()
+        crew.join_ok()
+        out
+    }
+    PackFiles.close(move files)
+    for r in move std.sync.Channel.into_vec(move readers) { PackReader.close(move r) }
+    out
+}
+
+/// Apart from `with_pack_files`: the compiler refuses to call a closure after a loop that forks.
+priv fn pack_crew(readers: std.sync.Channel<PackReader>, count: u32) needs { std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u32..count {
+            let t = fork { pack_task(readers) }
+            tasks.push_linear(move t)
+        }
+        for t in move tasks { t.join_ok() }
+    }
+}
+
+priv fn pack_seats(files: PackFiles, lane: PackLane, count: u32, readers: std.sync.Channel<PackReader>) {
+    for _ in 0u32..count {
+        match readers.try_send(files.reader(lane)) { .Ok(_) => {}, .Err(back) => pack_unsent(move back) }
+    }
+}
+
+priv fn pack_task(readers: std.sync.Channel<PackReader>) needs { std.sys.Fs } {
+    match readers.try_recv() { .Ok(r) => PackReader.run(move r), .Err(_) => {} }
+}
+
+priv fn pack_unsent(move back: std.sync.SendError<PackReader>) {
+    match move back { .Full { item } => PackReader.close(move item), .Closed { item } => PackReader.close(move item) }
+}
+
+priv fn Lane.new() -> Lane {
+    Lane { jobs: std.sync.Channel.new<PackJob>(0u64), done: std.sync.Channel.new<PackArrival>(0u64), open: [], refused: [] }
+}
+
+priv fn Lane.close(move lane: Lane) {
+    let Lane { jobs, done, open: _, refused: _ } = move lane
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+}
+
+// ---------------------------------------------------------------------------
+// The thread that draws
+// ---------------------------------------------------------------------------
+
+/// Nothing is read before a reader runs.
+pub fn PackFiles.new(move manifest: PackManifest) -> PackFiles {
+    PackFiles { manifest, maps: Lane.new(), tiles: Lane.new(), next: 0u64 }
+}
+
+/// Another reader for a kind of file.
+pub fn PackFiles.reader(p: PackFiles, lane: PackLane) -> PackReader {
+    match lane { .Maps => p.maps.reader(), .Tiles => p.tiles.reader() }
+}
+
+priv fn Lane.reader(l: Lane) -> PackReader {
+    let jobs = l.jobs.with_receiver(|r| r.share())
+    PackReader { jobs: move jobs, done: l.done.sink() }
+}
+
+/// Drops all wishes and ends the readers once they are through with the file that each is at.
+priv fn PackFiles.finish(mut p: PackFiles) {
+    p.maps.withdraw_all()
+    p.tiles.withdraw_all()
+    std.sync.Channel.close(p.maps.jobs)
+    std.sync.Channel.close(p.tiles.jobs)
+}
+
+/// What readers are left find nothing more to do.
+pub fn PackFiles.close(move p: PackFiles) {
+    let PackFiles { manifest: _, maps, tiles, next: _ } = move p
+    Lane.close(move maps)
+    Lane.close(move tiles)
+}
+
+/// Whether the game has this file.
+pub fn PackFiles.has(p: PackFiles, name: str) -> bool { p.manifest.has(name) }
+
+/// Asks for a file by its name in the list, without waiting. Files are begun in the order in which
+/// they were asked for. One that the game does not have comes back as an arrival that says so.
+pub fn PackFiles.ask(mut p: PackFiles, lane: PackLane, name: str, work: PackWork) -> PackTicket {
+    let id = p.next
+    p.next += 1u64
+    let pin = p.manifest.pin(name)
+    let job: Option<PackJob> = match pin {
+        .Some(pin) => .Some(PackJob { id, name: name.clone(), path: pack_path(p.manifest, name, pin), pin, work, held: .None })
+        .None => .None
+    }
+    match lane { .Maps => p.maps.put(id, name, move job), .Tiles => p.tiles.put(id, name, move job) }
+    PackTicket { id }
+}
+
+/// The same for a file that is already here, as `PackArrival.file` gave it. Nothing is read, and it
+/// was checked when it came.
+pub fn PackFiles.ask_held(mut p: PackFiles, lane: PackLane, name: str, move file: Vec<u8>, work: PackWork) -> PackTicket {
+    let id = p.next
+    p.next += 1u64
+    let pin = PackPin { bytes: file.len(), sha256: [0u8; 32], sound: false, shared: false, only_packed: false }
+    let job = PackJob { id, name: name.clone(), path: "", pin, work, held: .Some(file) }
+    match lane { .Maps => p.maps.put(id, name, .Some(job)), .Tiles => p.tiles.put(id, name, .Some(job)) }
+    PackTicket { id }
+}
+
+/// Takes at most `most` answers to `out`, in the order in which they were ready, and says how many.
+/// Never waits. A withdrawn wish has no answer.
+pub fn PackFiles.take(mut p: PackFiles, lane: PackLane, most: u64, mut out: Vec<PackArrival>) -> u64 {
+    match lane { .Maps => p.maps.take(most, mut out), .Tiles => p.tiles.take(most, mut out) }
+}
+
+/// Waits until there is an answer or the time is over, then takes like `take`. For a loading screen.
+pub fn PackFiles.wait(mut p: PackFiles, lane: PackLane, most: u64, nanoseconds: u64, mut out: Vec<PackArrival>) -> u64 {
+    match lane { .Maps => p.maps.wait(most, nanoseconds, mut out), .Tiles => p.tiles.wait(most, nanoseconds, mut out) }
+}
+
+/// Drops a wish. What was not begun is never read, and what was begun is thrown away when it is
+/// done. False if its answer was taken before, or it was withdrawn before.
+pub fn PackFiles.withdraw(mut p: PackFiles, ticket: PackTicket) -> bool {
+    p.maps.withdraw(ticket.id) || p.tiles.withdraw(ticket.id)
+}
+
+/// Drops all wishes of a kind, as for another level.
+pub fn PackFiles.withdraw_all(mut p: PackFiles, lane: PackLane) {
+    match lane { .Maps => p.maps.withdraw_all(), .Tiles => p.tiles.withdraw_all() }
+}
+
+/// Wishes whose answers were not taken yet.
+pub fn PackFiles.waiting(p: PackFiles, lane: PackLane) -> u64 {
+    match lane { .Maps => p.maps.open.len(), .Tiles => p.tiles.open.len() }
+}
+
+priv fn Lane.put(mut l: Lane, id: u64, name: str, move job: Option<PackJob>) {
+    l.open.push(id)
+    match move job {
+        .Some(j) => { let _ = l.jobs.try_send(move j) }
+        .None => l.refused.push(PackArrival { ticket: PackTicket { id }, name: name.clone(), bytes: .Err("Missing file in this build • ${name}"), file: [] })
+    }
+}
+
+priv fn Lane.settle(mut l: Lane, id: u64) -> bool {
+    for i in 0u64..l.open.len() {
+        if l.open[i] == id {
+            let _ = l.open.remove(i) ?? id
+            return true
+        }
+    }
+    false
+}
+
+priv fn Lane.take(mut l: Lane, most: u64, mut out: Vec<PackArrival>) -> u64 {
+    let n = 0u64
+    while n < most && !l.refused.is_empty() {
+        let a = try { l.refused.remove(0u64)? } catch { std.NotFound { .. } => break }
+        if l.settle(a.ticket.id) { out.push(move a); n += 1u64 }
+    }
+    while n < most {
+        match l.done.try_recv() {
+            .Ok(a) => if l.settle(a.ticket.id) { out.push(move a); n += 1u64 }
+            .Err(_) => break
+        }
+    }
+    n
+}
+
+priv fn Lane.wait(mut l: Lane, most: u64, nanoseconds: u64, mut out: Vec<PackArrival>) -> u64 {
+    let begun = std.perf.now_ns()
+    loop {
+        let n = l.take(most, mut out)
+        if n > 0u64 || most == 0u64 || l.open.is_empty() { return n }
+        let gone = std.perf.now_ns() - begun
+        if gone >= nanoseconds { return 0u64 }
+        match l.done.recv_timeout(nanoseconds - gone) {
+            .Ok(a) => if l.settle(a.ticket.id) {
+                out.push(move a)
+                return 1u64 + l.take(most - 1u64, mut out)
+            }
+            .Err(_) => return 0u64
+        }
+    }
+}
+
+priv fn Lane.withdraw(mut l: Lane, id: u64) -> bool {
+    if !l.settle(id) { return false }
+    // Whatever no thread has begun is taken back and queued again without it.
+    let back: Vec<PackJob> = []
+    let _ = l.jobs.drain(mut back)
+    for j in move back { if j.id != id { let _ = l.jobs.try_send(move j) } }
+    true
+}
+
+priv fn Lane.withdraw_all(mut l: Lane) {
+    l.open.clear()
+    l.refused.clear()
+    let back: Vec<PackJob> = []
+    let _ = l.jobs.drain(mut back)
+}

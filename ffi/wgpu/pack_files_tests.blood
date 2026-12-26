@@ -1,0 +1,40 @@
+namespace pe.ffi.wgpu
+
+// Tests in this package may start threads, those of `art` may not.
+
+test "threads read the files of a game while another thread asks" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/g/materials")?
+        let list = "{\"schema\":1,\"build\":\"b\",\"files\":{"
+        for i in 0u32..64u32 {
+            let text = "map ${i}"
+            std.sys.Fs.write("/g/${art.material_file("", i, 256u32)}", std.bytes.of_str(text))?
+            if i > 0u32 { list.push(",") }
+            list.push("\"${art.material_file("", i, 256u32)}\":{\"bytes\":${text.len()},\"sha256\":\"${pe_codec.sha256(text)}\"}")
+        }
+        list.push("}}")
+        let m = art.PackManifest.read("/g", list)?
+        let right = art.with_pack_files(move m, art.PackThreads { maps: 4u32, tiles: 2u32 }, |mut p: art.PackFiles| {
+            let asked: Vec<art.PackTicket> = []
+            for i in 0u32..64u32 { asked.push(p.ask(if i % 2u32 == 0u32 { .Maps } else { .Tiles }, art.material_file("", i, 256u32), .Raw)) }
+            let gone = p.withdraw(asked[63u64])
+            let seen = 0u64
+            let got: Vec<art.PackArrival> = []
+            for lane in [art.PackLane.Maps, art.PackLane.Tiles] {
+                while p.waiting(lane) > 0u64 {
+                    got.clear()
+                    if p.wait(lane, 3u64, 20000000000u64, mut got) == 0u64 { break }
+                    for a in got {
+                        for i in 0u32..64u32 {
+                            if asked[i.to_u64()] == a.ticket && a.bytes == .Ok(std.bytes.of_str("map ${i}")) { seen += 1u64 }
+                        }
+                    }
+                }
+            }
+            // What is still wanted at the end is not waited for.
+            for i in 0u32..64u32 { let _ = p.ask(.Maps, art.material_file("", i, 256u32), .Raw) }
+            gone && seen == 63u64
+        })
+        assert right
+    }
+}
