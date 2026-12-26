@@ -232,25 +232,31 @@ pub fn clamp_shadow_edge(requested: u32, max_tex_2d: u32, min_edge: u32) -> u32 
     edge
 }
 
-pub fn resolve_render_budgets(tier: QualityTier, overrides: BudgetOverrides, max_tex_2d: u32) -> RenderBudgets {
+/// The numbers of a level with those that a project sets itself in their place. The compact levels
+/// are for the smallest devices and stay as they are, whatever a project asks for.
+pub fn resolve_render_budgets(tier: QualityTier, asked: BudgetOverrides, max_tex_2d: u32) -> RenderBudgets {
+    let overrides = if tier.is_compact() { BudgetOverrides.none() } else { asked }
     let sun_req = match overrides.sun_shadow { .Some(v) => v, .None => tier.sun_shadow() }
     let loc_req = match overrides.local_shadow_atlas { .Some(v) => v, .None => tier.local_shadow_atlas() }
-    let tex_pool = match overrides.texture_pool_mib {
-        .Some(m) => m.to_u64() * MIB_U64
-        .None => tier.texture_pool()
-    }
     let virt_req = match overrides.virtual_cache_mib {
         .Some(m) => m.to_u64() * MIB_U64
         .None => tier.virtual_budget()
+    }
+    // A larger tile cache comes on top of the other textures of the level
+    let more_tiles = if virt_req > tier.virtual_budget() { virt_req - tier.virtual_budget() } else { 0u64 }
+    let tex_pool = match overrides.texture_pool_mib {
+        .Some(m) => m.to_u64() * MIB_U64
+        .None => tier.texture_pool() + more_tiles
     }
     let virt = if virt_req < tex_pool { virt_req } else { tex_pool }
     let geom = match overrides.geometry_budget_mib {
         .Some(m) => m.to_u64() * MIB_U64
         .None => tier.geometry_budget()
     }
+    // Larger maps bring the room to keep them
     let shad = match overrides.shadow_pool_mib {
         .Some(m) => m.to_u64() * MIB_U64
-        .None => tier.shadow_pool()
+        .None => world.shadow_pool_mib(sun_req, loc_req).to_u64() * MIB_U64
     }
     let cuts = match overrides.cut_indices { .Some(v) => v, .None => tier.cut_indices() }
     let (gpu_mib, total_set) = match overrides.gpu_budget_mib {
@@ -259,7 +265,7 @@ pub fn resolve_render_budgets(tier: QualityTier, overrides: BudgetOverrides, max
     }
     RenderBudgets {
         tier
-        sun_shadow: clamp_shadow_edge(sun_req, max_tex_2d, 512u32)
+        sun_shadow: clamp_shadow_edge(sun_req, max_tex_2d, 256u32)
         local_shadow_atlas: clamp_shadow_edge(loc_req, max_tex_2d, 512u32)
         virtual_cache_bytes: virt
         texture_pool: tex_pool

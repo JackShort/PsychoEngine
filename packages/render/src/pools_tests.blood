@@ -123,3 +123,32 @@ test "a named level wins, and a total keeps the level that it was written for" {
     tiles.virtual_cache_mib = .Some(256u32)
     assert big.level(.None, tiles, 16384u32).tier == .Ultra
 }
+
+test "what a project sets itself holds, and the rest is the level's own" {
+    // Larger maps and tiles bring their room along
+    let own = BudgetOverrides.none()
+    own.sun_shadow = .Some(8192u32)
+    own.local_shadow_atlas = .Some(16384u32)
+    own.virtual_cache_mib = .Some(1024u32)
+    let large = resolve_render_budgets(.Ultra, own, 16384u32)
+    std.test.assert_eq("maps", [large.sun_shadow, large.local_shadow_atlas], [8192u32, 16384u32])
+    std.test.assert_eq("tiles", large.virtual_cache_bytes, 1024u64 * MIB_U64)
+    std.test.assert_eq("pools", pools_mib(large), [3512u64, 1024u64, 4608u64])
+    assert !large.total_set
+    // A card with smaller images gets smaller maps
+    let clamped = resolve_render_budgets(.Ultra, own, 8192u32)
+    std.test.assert_eq("maps of 8192", [clamped.sun_shadow, clamped.local_shadow_atlas], [8192u32, 8192u32])
+    // The compact levels stay as they are
+    assert resolve_render_budgets(.Compact, own, 16384u32) == level(.Compact)
+
+    let mixed = BudgetOverrides.none()
+    mixed.sun_shadow = .Some(2048u32)
+    mixed.virtual_cache_mib = .Some(640u32)
+    mixed.geometry_budget_mib = .Some(256u32)
+    mixed.gpu_budget_mib = .Some(6000u32)
+    let some = resolve_render_budgets(.Ultra, mixed, 16384u32)
+    std.test.assert_eq("some maps", [some.sun_shadow, some.local_shadow_atlas], [2048u32, 8192u32])
+    std.test.assert_eq("some pools", pools_mib(some), [3128u64, 256u64, 672u64])
+    std.test.assert_eq("indices", some.cut_indices, 16777216u64)
+    assert some.total_set && some.gpu_budget_mib == 6000u32
+}
