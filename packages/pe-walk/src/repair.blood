@@ -138,7 +138,7 @@ pub fn MeshKeeper.new(move bake: NavMesh) -> MeshKeeper {
 pub fn MeshKeeper.mesh(k: MeshKeeper) -> view NavMesh { k.mesh }
 
 @deterministic
-pub fn MeshKeeper.step<G: Ground>(mut k: MeshKeeper, terrain: G, physics: NavPhysics, water: NavWaterSource, tick: u32) fails { NavError } {
+pub fn MeshKeeper.step<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(mut k: MeshKeeper, terrain: G, physics: B, water: NavWaterSource, tick: u32) fails { NavError } {
     if k.mesh.config.rebake_per_tick == 0u64 || k.mesh.is_tiled { return }
     let moved = k.repair.look(physics)
     if moved.is_empty() && !(k.repair.worked != tick && k.repair.busy()) { return }
@@ -147,26 +147,28 @@ pub fn MeshKeeper.step<G: Ground>(mut k: MeshKeeper, terrain: G, physics: NavPhy
 
 /// Finds the baked bodies that moved, broke, came or went since the last look
 @deterministic
-fn MeshRepair.look(mut r: MeshRepair, physics: NavPhysics) -> Vec<MovedBody> {
+fn MeshRepair.look<B: WalkBodies>(mut r: MeshRepair, physics: B) -> Vec<MovedBody> {
     let moved: Vec<MovedBody> = []
     // Both lists are in the order of their names, and mostly a body is as far behind the last one as before
+    let n = physics.len()
     let at = 0u64
     let before = 0u64
     for i in 0u64..r.bodies.len() {
         let guess = at + r.bodies[i].place.saturating_sub(before)
         before = r.bodies[i].place
-        let known = physics.entries.key_at(guess) is .Some(k) && k == r.bodies[i].id
+        let known = guess < n && physics.name(guess) == r.bodies[i].id
         if known { at = guess } else {
-            while physics.entries.key_at(at) is .Some(k) && pe_codec.cmp_str_bytes(k, r.bodies[i].id) is .Less { at += 1u64 }
-            known = physics.entries.key_at(at) is .Some(k) && k == r.bodies[i].id
+            while at < n && pe_codec.cmp_str_bytes(physics.name(at), r.bodies[i].id) is .Less { at += 1u64 }
+            known = at < n && physics.name(at) == r.bodies[i].id
         }
         r.bodies[i].place = at
         r.bodies[i].known = known
         let now: Option<([f32; 3], [f32; 4])> = .None
         let shape = 0u64
-        if known && physics.entries.val_at_view(at) is .Some(e) {
-            shape = e.shape_version
-            if e.pose.enabled { now = .Some((e.pose.translation, e.pose.rotation)) }
+        if known {
+            let b = physics.look(at)
+            shape = b.shape_version
+            if b.enabled { now = .Some((b.at, b.turn)) }
         }
         let was = r.bodies[i].now
         if now == was && shape == r.bodies[i].shape { continue }
@@ -182,11 +184,11 @@ fn MeshRepair.look(mut r: MeshRepair, physics: NavPhysics) -> Vec<MovedBody> {
 
 /// One tick of the repair, for the bodies that `look` has found
 @deterministic
-fn MeshRepair.step<G: Ground>(
+fn MeshRepair.step<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     mut r: MeshRepair,
     mut mesh: NavMesh,
     terrain: G,
-    physics: NavPhysics,
+    physics: B,
     water: NavWaterSource,
     tick: u32,
     moved: [MovedBody],
@@ -235,12 +237,12 @@ fn MeshRepair.step<G: Ground>(
 
 /// Empties the columns that the moved bodies stood or stand in
 @deterministic
-fn MeshRepair.empty_columns(
+fn MeshRepair.empty_columns<B: WalkBodies>(
     mut r: MeshRepair,
     mut mesh: NavMesh,
     mut layers: Vec<NavLayer>,
     mut touched: Vec<Vec<u32>>,
-    physics: NavPhysics,
+    physics: B,
     moved: [MovedBody],
 ) {
     let rects: Vec<[f32; 4]> = []
@@ -251,9 +253,9 @@ fn MeshRepair.empty_columns(
             continue
         }
         let rect = b.bounds
-        if b.known && physics.entries.val_at_view(b.place) is .Some(e) {
-            if m.was is .Some(pose) { shape_footprint_xz(e.body.shape, pose.0, pose.1, mut rect) }
-            if b.now is .Some(pose) { shape_footprint_xz(e.body.shape, pose.0, pose.1, mut rect) }
+        if b.known {
+            if m.was is .Some(pose) { physics.cover(b.place, pose.0, pose.1, mut rect) }
+            if b.now is .Some(pose) { physics.cover(b.place, pose.0, pose.1, mut rect) }
         }
         if rect[0u64] <= rect[2u64] && rect[1u64] <= rect[3u64] { rects.push(rect) }
     }
@@ -325,30 +327,36 @@ fn MeshRepair.set_fixed(r: MeshRepair, mut mesh: NavMesh, moved: [MovedBody]) {
 
 /// Spends the columns of this tick, the lowest first, then the links
 @deterministic
-fn MeshRepair.rebuild<G: Ground>(
+fn MeshRepair.rebuild<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     mut r: MeshRepair,
     mesh: NavMesh,
     mut layers: Vec<NavLayer>,
     mut touched: Vec<Vec<u32>>,
     terrain: G,
-    physics: NavPhysics,
+    physics: B,
     water: NavWaterSource,
 ) fails { NavError } {
     let left = mesh.config.rebake_per_tick
     let places = r.near(layers, mesh.config, left, physics)
-    let tree = physics.tree_at(places)
+    let index = physics.index(places)
+    let all: Among<G, X, B> = Among { ground: terrain, bodies: physics, index }
+    // The faces of a mesh are asked for one by one, if the walking mesh lies on any
     let soup = for b in r.bodies { if b.soup && b.now is .Some(_) { break true } } else { false }
+    let others = if soup { r.without_soup(places) } else { Vec.new<u32>() }
+    let plain_index = physics.index(others)
+    let plain: Among<G, X, B> = Among { ground: terrain, bodies: physics, index: plain_index }
     let vertical = r.vertical()
-    let ctx: BakeContext<G> = BakeContext {
+    let ctx: BakeContext<G, X, B> = BakeContext {
         terrain
-        index: tree.part(BODY_BAKED)
-        simple: if soup { .Some(tree.part(BODY_SIMPLE)) } else { .None }
+        all
+        soup
+        plain
         water
         empty: mesh.fixed.is_empty()
         ground: false
         vertical
     }
-    let ground = |l: NavLayer| -> bool { (l.profile.mask & physics.terrain_layer) != 0u32 }
+    let ground = |l: NavLayer| -> bool { (l.profile.mask & physics.ground_layer()) != 0u32 }
     let spans = 0u64
     for l in layers { spans += l.spans.len() }
     let room = MAX_CELLS.saturating_sub(spans)
@@ -379,10 +387,24 @@ fn MeshRepair.rebuild<G: Ground>(
     }
 }
 
+/// Of these places those of bodies that are not made of faces or parts
+@deterministic
+fn MeshRepair.without_soup(r: MeshRepair, places: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let next = 0u64
+    for b in r.bodies {
+        if next == places.len() { break }
+        if b.now is .None || b.place.to_u32() != places[next] { continue }
+        next += 1u64
+        if !b.soup { out.push(b.place.to_u32()) }
+    }
+    out
+}
+
 /// The places in the physics of the bodies that can matter to the columns whose turn is next. A town has
 /// hundreds of bodies, and a tick repairs a corner of one of them.
 @deterministic
-fn MeshRepair.near(mut r: MeshRepair, layers: [NavLayer], config: WalkConfig, budget: u64, physics: NavPhysics) -> Vec<u32> {
+fn MeshRepair.near<B: WalkBodies>(mut r: MeshRepair, layers: [NavLayer], config: WalkConfig, budget: u64, physics: B) -> Vec<u32> {
     // Links reach further than a step does
     let all = waiting(r.dirty) <= budget && (waiting(r.sources) > 0u64 || (r.relink && !config.links.is_empty()))
     let whole = NOTHING_COVERED
@@ -427,11 +449,10 @@ fn NearBox.over(b: NearBox, rect: [f32; 4]) -> bool {
 }
 
 @deterministic
-fn BakedBody.measure(mut b: BakedBody, physics: NavPhysics) {
-    let .Some(e) = physics.entries.val_at_view(b.place) else { return }
-    let (lo, hi) = shape_world_aabb(e.body.shape, e.pose.translation, e.pose.rotation)
-    b.reach = NearBox { lo, hi }
-    b.soup = e.body.shape.is_soup()
+fn BakedBody.measure<B: WalkBodies>(mut b: BakedBody, physics: B) {
+    if !b.known { return }
+    b.reach = physics.bounds(b.place)
+    b.soup = physics.look(b.place).soup
     b.measured = true
 }
 
@@ -558,7 +579,7 @@ fn NavSpan.drop_link(mut s: NavSpan, tag: u16) { s.edges.retain(|e| !(e.link is 
 /// A diagonal passage between two spans of diagonal columns, where both ways round exist. It is tested from the
 /// lower row, as in the bake.
 @deterministic
-fn NavLayer.cross<G: Ground>(mut layer: NavLayer, ctx: BakeContext<G>, links: [NavLink], m: u32, n: u32, mut touched: Vec<u32>) {
+fn NavLayer.cross<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(mut layer: NavLayer, ctx: BakeContext<G, X, B>, links: [NavLink], m: u32, n: u32, mut touched: Vec<u32>) {
     let w = layer.grid.width
     let lower = layer.spans[m.to_u64()].column / w < layer.spans[n.to_u64()].column / w
     let a = if lower { m } else { n }
@@ -580,9 +601,9 @@ fn NavLayer.cross<G: Ground>(mut layer: NavLayer, ctx: BakeContext<G>, links: [N
 
 /// Gives an emptied column its floors and passages back. `room` is how many spans the mesh may still grow by.
 @deterministic
-fn NavLayer.rebuild_column<G: Ground>(
+fn NavLayer.rebuild_column<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     mut layer: NavLayer,
-    ctx: BakeContext<G>,
+    ctx: BakeContext<G, X, B>,
     config: WalkConfig,
     column: u64,
     mut room: u64,
@@ -643,7 +664,7 @@ fn NavLayer.rebuild_column<G: Ground>(
 
 /// Withdraws the generated links that start in a column and offers them again
 @deterministic
-fn NavLayer.reoffer_column<G: Ground>(mut layer: NavLayer, ctx: BakeContext<G>, config: WalkConfig, column: u64, mut touched: Vec<u32>) {
+fn NavLayer.reoffer_column<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(mut layer: NavLayer, ctx: BakeContext<G, X, B>, config: WalkConfig, column: u64, mut touched: Vec<u32>) {
     let authored = config.links.len()
     for slot in 0u64..layer.columns[column].len() {
         let from = layer.columns[column][slot]
@@ -658,7 +679,7 @@ fn NavLayer.reoffer_column<G: Ground>(mut layer: NavLayer, ctx: BakeContext<G>, 
 
 /// Resolves every authored link again once the floor is whole
 @deterministic
-fn NavLayer.relink<G: Ground>(mut layer: NavLayer, ctx: BakeContext<G>, config: WalkConfig, mut touched: Vec<u32>) {
+fn NavLayer.relink<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(mut layer: NavLayer, ctx: BakeContext<G, X, B>, config: WalkConfig, mut touched: Vec<u32>) {
     for i in 0u64..config.links.len() {
         let old = layer.links[i].clone_res()
         let before = layer.held(old, i.to_u16())

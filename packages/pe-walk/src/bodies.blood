@@ -1,0 +1,152 @@
+namespace pe_walk
+
+/// The place of the ground in an answer, and of nobody in a filter
+pub const NO_PLACE: u32 = 0xffff_ffffu32
+
+/// What whoever walks wants to know of a body
+@derive(Copy, Eq, Show)
+pub struct WalkBody {
+    pub kind: NavBodyKind
+    pub sensor: bool
+    pub enabled: bool
+    /// Whether it stands on something since the last tick
+    pub grounded: bool
+    /// Whether the ground carries it
+    pub terrain: bool
+    pub layer: u32
+    pub mask: u32
+    pub at: [f32; 3]
+    pub turn: [f32; 4]
+    pub velocity: [f32; 3]
+    /// It counts the changes of its shape
+    pub shape_version: u64
+    /// `.None` if it is no sphere and no capsule
+    pub round: Option<Round>
+    /// Whether it is made of faces or parts, which can lie above each other
+    pub soup: bool
+}
+
+/// An upright capsule, or a sphere if it has no straight part
+@derive(Copy, Eq, Show)
+pub struct Round { pub radius: f32, pub half_height: f32 }
+
+/// What a question met. Without a way it is the first body of the list that touches.
+@derive(Copy, Eq, Show)
+pub struct BodyHit {
+    /// Where the body stands in the list, or `NO_PLACE` for the ground
+    pub place: u32
+    pub point: [f32; 3]
+    pub normal: [f32; 3]
+    pub distance: f32
+    pub penetration: f32
+}
+
+/// The bodies of a world, as whoever walks among them asks for them. A body goes by its place in the list of
+/// the world, which is in the order of the names and holds until a body comes or goes. The world answers with
+/// its own geometry, so that nobody copies a body and a walker meets what the bodies of the world meet.
+pub trait WalkBodies {
+    fn len(b: Self) -> u64
+    /// For a place below `len`
+    fn name(b: Self, place: u64) -> view str from { b }
+    fn find(b: Self, id: str) -> Option<u64>
+    /// The place of a body with this number, or one past the end
+    fn place_of(b: Self, who: BodyNo) -> u64
+    fn look(b: Self, place: u64) -> WalkBody
+    /// How far the last tick took a body that moves and slides
+    fn went(b: Self, place: u64) -> Option<[f32; 3]>
+    /// What it stands on
+    fn stands_on(b: Self, place: u64) -> Option<u64>
+    /// The box around it
+    fn bounds(b: Self, place: u64) -> NearBox
+    /// Grows [minX, minZ, maxX, maxZ] over its shape at a pose
+    fn cover(b: Self, place: u64, at: [f32; 3], turn: [f32; 4], mut rect: [f32; 4])
+    /// The world boxes of all that changed about its shape after the version `since`, or `.None` where that is
+    /// not known and anything may have changed
+    fn reshaped(b: Self, place: u64, since: u64) -> Option<Vec<[[f32; 3]; 2]>>
+    fn ground_layer(b: Self) -> u32
+    /// Whether everything moves in one plane
+    fn is_planar(b: Self) -> bool
+}
+
+/// What such a world meets where. `G` is its ground, and `X` is what it keeps to find some of its bodies fast.
+/// A question that it refuses, for example one from beyond its edge, meets nothing.
+pub trait WalkQuestions<G, X> {
+    /// Of the enabled bodies those at `places`, which are in order
+    fn index(b: Self, places: [u32]) -> X
+    /// These and all fixed ones
+    fn index_beside(b: Self, places: [u32]) -> X
+    /// What a ray meets, the nearest first and at most `f.limit`: each body once, and the ground if the filter takes it
+    fn ray(b: Self, x: X, ground: G, from: [f32; 3], toward: [f32; 3], distance: f32, f: NavQueryFilter, mut out: Vec<BodyHit>)
+    /// Every face above or below a place of the bodies that are made of some, body by body
+    fn faces(b: Self, x: X, px: f32, pz: f32, f: NavQueryFilter, mut out: Vec<BodyHit>)
+    /// The first body on a straight way, never the ground
+    fn sweep(b: Self, x: X, r: Round, from: [f32; 3], way: [f32; 3], f: NavQueryFilter) -> Option<BodyHit>
+    /// Whether there is one
+    fn touches(b: Self, x: X, r: Round, from: [f32; 3], way: [f32; 3], f: NavQueryFilter) -> bool
+    /// Whether a body that moves and slides gets from one place to another, `stride` metres in a tick
+    fn walk(b: Self, x: X, ground: G, r: Round, ends: [[f32; 3]; 2], stride: f32, request: CharacterMove, f: NavQueryFilter) -> bool
+}
+
+/// The ground and the bodies of a level, lent for a while
+@derive(Copy)
+struct Lent<G, B> { ground: view G, bodies: view B }
+
+/// Some bodies and the ground below them, for questions
+@derive(Copy)
+struct Among<G, X, B> {
+    ground: view G
+    bodies: view B
+    index: view X
+}
+
+/// The name of what a question met
+@deterministic
+fn Among.name<G, X, B: WalkBodies>(a: Among<G, X, B>, place: u32) -> str {
+    if place == NO_PLACE { GROUND_ID.clone() } else { WalkBodies.name<B>(a.bodies, place.to_u64()).to_owned() }
+}
+
+/// The first thing in the way of somebody whose middle is `lift` above the feet
+@deterministic
+fn Among.swept<G, X, B: WalkQuestions<G, X>>(a: Among<G, X, B>, body: (Round, f32), f: NavQueryFilter, from: [f32; 3], to: [f32; 3]) -> Option<BodyHit> {
+    WalkQuestions.sweep<B>(a.bodies, a.index, body.0, [from[0u64], from[1u64] + body.1, from[2u64]], way_of(from, to), f)
+}
+
+/// Whether nothing is in the way. Quicker than `swept`, which looks for the nearest thing.
+@deterministic
+fn Among.free<G, X, B: WalkQuestions<G, X>>(a: Among<G, X, B>, body: (Round, f32), f: NavQueryFilter, from: [f32; 3], to: [f32; 3]) -> bool {
+    !WalkQuestions.touches<B>(a.bodies, a.index, body.0, [from[0u64], from[1u64] + body.1, from[2u64]], way_of(from, to), f)
+}
+
+@deterministic
+fn way_of(from: [f32; 3], to: [f32; 3]) -> [f32; 3] { [to[0u64] - from[0u64], to[1u64] - from[1u64], to[2u64] - from[2u64]] }
+
+@deterministic
+fn Among.blocked<G, X, B: WalkQuestions<G, X>>(a: Among<G, X, B>, p: Profile, from: [f32; 3], to: [f32; 3], ignore: u32) -> Option<BodyHit> {
+    a.swept(p.shape(), p.filter(ignore), from, to)
+}
+
+/// A short vertical ray is used both for support along a portal and to see where a moving platform is
+@deterministic
+fn Among.support<G, X, B: WalkQuestions<G, X>>(a: Among<G, X, B>, p: Profile, at: [f32; 3], depth: f32, ignore: u32) -> Option<BodyHit> {
+    let f = p.filter(ignore)
+    f.limit = 8u64
+    let hits: Vec<BodyHit> = []
+    WalkQuestions.ray<B>(a.bodies, a.index, a.ground, [at[0u64], at[1u64] + depth, at[2u64]], [0.0f32, -1.0f32, 0.0f32], 2.0f32 * depth, f, mut hits)
+    for h in hits { if h.normal[1u64] + 0.0001f32 >= p.floor_normal() { return .Some(h) } }
+    .None
+}
+
+/// Whether somebody who moves and slides gets from one floor to another. The head keeps the padding of the
+/// sweeps, which have seen the sides.
+@deterministic
+fn Among.walk<G, X, B: WalkQuestions<G, X>>(a: Among<G, X, B>, p: Profile, ignore: u32, ends: [[f32; 3]; 2]) -> bool {
+    let half = (p.height + p.padding + 0.003f32) * 0.5f32
+    let f = p.filter(ignore)
+    f.terrain = p.terrain
+    let from: [f32; 3] = [ends[0u64][0u64], ends[0u64][1u64] + half, ends[0u64][2u64]]
+    let to: [f32; 3] = [ends[1u64][0u64], ends[1u64][1u64] + half, ends[1u64][2u64]]
+    WalkQuestions.walk<B>(
+        a.bodies, a.index, a.ground, Round { radius: p.radius, half_height: half - p.radius }, [from, to], profile_stride(p),
+        p.controller([0.0f32, 0.0f32, 0.0f32]), f,
+    )
+}

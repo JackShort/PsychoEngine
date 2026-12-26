@@ -1,5 +1,5 @@
-/// The bodies of one tick, lent by the physics, with a table that finds those near a place: a box of any
-/// query looks only at the squares it touches, and nobody copies a body.
+/// Some bodies of a `NavPhysics` for one tick, with a table that finds those near a place: a box of any query
+/// looks only at the squares it touches, and nobody copies a body.
 namespace pe_walk
 
 /// Width of a square in metres
@@ -10,16 +10,11 @@ const NEAR_WIDE: i64 = 64i64
 const NEAR_ALL: i64 = 256i64
 /// Room for what rounding does to the edge of a box
 const NEAR_ROOM: f32 = 0.01f32
+/// The end of a walk
 const NEAR_NONE: u32 = 0xffff_ffffu32
 
-/// What a body is to those who ask: part of the baked mesh, or in the way of the walkers now
-pub const BODY_BAKED: u8 = 1u8
-pub const BODY_LIVE: u8 = 2u8
-/// A baked body that is no heap of triangles
-pub const BODY_SIMPLE: u8 = 4u8
-
 @derive(Copy)
-pub struct NearBox { lo: [f32; 3], hi: [f32; 3] }
+pub struct NearBox { pub lo: [f32; 3], pub hi: [f32; 3] }
 
 @derive(Copy)
 struct NearSpan { x0: i32, x1: i32, z0: i32, z1: i32 }
@@ -29,13 +24,8 @@ struct NearSpan { x0: i32, x1: i32, z0: i32, z1: i32 }
 struct NearItem { body: u32, x: i32, z: i32 }
 
 pub struct BodyTree {
-    pub bodies: Vec<view NavBodyEntry>
-    pub sorts: Vec<u8>
-    /// The mark of the pose of each live body
-    pub marks: Vec<BlockerMark>
-    pub terrain_layer: u32
-    /// Where in the tree the body at a place of the list of the physics is, or `NEAR_NONE`
-    of_place: Vec<u32>
+    /// Their places in the list of the physics, in order
+    places: Vec<u32>
     boxes: Vec<NearBox>
     spans: Vec<NearSpan>
     wide: Vec<u32>
@@ -70,60 +60,16 @@ fn near_slot(x: i32, z: i32, slots: u64) -> u64 {
     ((h ^ (h >> 15u32)).to_u64()) & (slots - 1u64)
 }
 
+/// The bodies at `places`, sorted into their squares
 @deterministic
-pub fn BodyTree.new(room: u64, terrain_layer: u32) -> BodyTree {
-    BodyTree {
-        bodies: Vec.with_capacity<view NavBodyEntry>(room), sorts: Vec.with_capacity<u8>(room)
-        marks: Vec.with_capacity<BlockerMark>(room), terrain_layer
-        of_place: Vec.new<u32>(), boxes: Vec.with_capacity<NearBox>(room), spans: Vec.with_capacity<NearSpan>(room), wide: Vec.new<u32>()
+fn BodyTree.of(p: NavPhysics, move places: Vec<u32>) -> BodyTree {
+    let n = places.len()
+    let t = BodyTree {
+        places: move places, boxes: Vec.with_capacity<NearBox>(n), spans: Vec.with_capacity<NearSpan>(n), wide: Vec.new<u32>()
         starts: Vec.new<u32>(), items: Vec.new<NearItem>()
     }
-}
-
-@deterministic
-pub fn BodyTree.put(mut t: BodyTree, e: view NavBodyEntry, sort: u8) { t.put_marked(e, sort, BlockerMark.zero()) }
-
-@deterministic
-fn BodyTree.put_marked(mut t: BodyTree, e: view NavBodyEntry, sort: u8, mark: BlockerMark) {
-    t.bodies.push(move e)
-    t.sorts.push(sort)
-    t.marks.push(mark)
-}
-
-/// Where the body `id` is in the tree, whose bodies are in the order of their names
-@deterministic
-fn BodyTree.find(t: BodyTree, id: str) -> Option<u32> {
-    let lo = 0u64
-    let hi = t.bodies.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        match pe_codec.cmp_str_bytes(t.bodies[mid].id, id) {
-            .Less => { lo = mid + 1u64 }
-            .Greater => { hi = mid }
-            .Equal => return .Some(mid.to_u32())
-        }
-    }
-    .None
-}
-
-/// Whether body `i` is in the way of a walker with this layer and mask
-@deterministic
-fn BodyTree.in_way(t: BodyTree, i: u64, layer: u32, mask: u32) -> bool {
-    let b = t.bodies[i].body
-    (t.sorts[i] & BODY_LIVE) != 0u8 && (b.mask & layer) != 0u32 && (b.layer & mask) != 0u32
-}
-
-@deterministic
-pub fn BodyTree.part(t: BodyTree, parts: u8) -> NavQueryIndex { NavQueryIndex { tree: t, parts } }
-
-/// Sorts the bodies into their squares; whoever puts bodies in calls it once after the last
-@deterministic
-pub fn BodyTree.settle(mut t: BodyTree) {
-    let n = t.bodies.len()
     for i in 0u64..n {
-        let e = t.bodies[i]
-        let (lo, hi) = shape_world_aabb(e.body.shape, e.pose.translation, e.pose.rotation)
-        let b = NearBox { lo, hi }
+        let b = p.bounds(t.places[i].to_u64())
         t.boxes.push(b)
         t.spans.push(b.span())
     }
@@ -151,6 +97,7 @@ pub fn BodyTree.settle(mut t: BodyTree) {
             next[slot] += 1u32
         } }
     }
+    t
 }
 
 /// The box of a capsule that goes from `from` along `way`
@@ -193,7 +140,7 @@ fn NearBox.meets(a: NearBox, b: NearBox) -> bool {
 @deterministic
 fn BodyTree.next(t: BodyTree, mut w: NearWalk) -> u32 {
     if w.all {
-        while w.wide.to_u64() < t.bodies.len() {
+        while w.wide.to_u64() < t.boxes.len() {
             let i = w.wide
             w.wide += 1u32
             if t.boxes[i.to_u64()].meets(w.of) { return i }
@@ -226,4 +173,81 @@ fn BodyTree.next(t: BodyTree, mut w: NearWalk) -> u32 {
         w.end = t.starts[slot + 1u64]
     }
     NEAR_NONE
+}
+
+/// Every enabled body
+@deterministic
+fn NavPhysics.tree_of_all(p: NavPhysics) -> BodyTree {
+    let places: Vec<u32> = []
+    for i in 0u64..p.entries.len() { if p.at(i).pose.enabled { places.push(i.to_u32()) } }
+    BodyTree.of(p, move places)
+}
+
+/// A made-up world, for tests and for whoever has no other
+impl WalkBodies for NavPhysics {
+    fn len(b: NavPhysics) -> u64 { b.entries.len() }
+    fn name(b: NavPhysics, place: u64) -> view str { b.at(place).id }
+    fn find(b: NavPhysics, id: str) -> Option<u64> { b.place_named(id) }
+    fn place_of(b: NavPhysics, who: BodyNo) -> u64 { if who.generation == 0u32 { who.index.to_u64() } else { NO_PLACE.to_u64() } }
+    fn look(b: NavPhysics, place: u64) -> WalkBody {
+        let e = b.at(place)
+        WalkBody {
+            kind: e.body.kind, sensor: e.body.sensor, enabled: e.pose.enabled, grounded: e.pose.grounded, terrain: e.body.terrain
+            layer: e.body.layer, mask: e.body.mask, at: e.pose.translation, turn: e.pose.rotation, velocity: e.pose.velocity
+            shape_version: e.shape_version
+            round: match e.body.shape {
+                .Capsule { radius, half_height } => .Some(Round { radius, half_height })
+                .Sphere { radius } => .Some(Round { radius, half_height: 0.0f32 })
+                _ => .None
+            }
+            soup: e.body.shape.is_soup()
+        }
+    }
+    fn went(b: NavPhysics, place: u64) -> Option<[f32; 3]> {
+        match b.at(place).pose.movement { .Some(m) => .Some(m.displacement), .None => .None }
+    }
+    fn stands_on(b: NavPhysics, place: u64) -> Option<u64> {
+        let .Some(id) = b.at(place).pose.support else { return .None }
+        b.place_named(id)
+    }
+    fn bounds(b: NavPhysics, place: u64) -> NearBox {
+        let e = b.at(place)
+        let (lo, hi) = shape_world_aabb(e.body.shape, e.pose.translation, e.pose.rotation)
+        NearBox { lo, hi }
+    }
+    fn cover(b: NavPhysics, place: u64, at: [f32; 3], turn: [f32; 4], mut rect: [f32; 4]) {
+        shape_footprint_xz(b.at(place).body.shape, at, turn, mut rect)
+    }
+    fn reshaped(b: NavPhysics, place: u64, since: u64) -> Option<Vec<[[f32; 3]; 2]>> { b.changes_of_shape(place, since) }
+    fn ground_layer(b: NavPhysics) -> u32 { b.terrain_layer }
+    fn is_planar(b: NavPhysics) -> bool { b.is_2d }
+}
+
+impl<G: Ground> WalkQuestions<G, BodyTree> for NavPhysics {
+    fn index(b: NavPhysics, places: [u32]) -> BodyTree { BodyTree.of(b, places.to_vec()) }
+    fn index_beside(b: NavPhysics, places: [u32]) -> BodyTree {
+        let all: Vec<u32> = []
+        let next = 0u64
+        for i in 0u64..b.entries.len() {
+            let named = next < places.len() && places[next].to_u64() == i
+            if named { next += 1u64 }
+            let e = b.at(i)
+            if named || ((e.body.kind is .Static) && e.pose.enabled) { all.push(i.to_u32()) }
+        }
+        BodyTree.of(b, move all)
+    }
+    fn ray(b: NavPhysics, x: BodyTree, ground: G, from: [f32; 3], toward: [f32; 3], distance: f32, f: NavQueryFilter, mut out: Vec<BodyHit>) {
+        b.among(x).ray(ground, from, toward, distance, f, mut out)
+    }
+    fn faces(b: NavPhysics, x: BodyTree, px: f32, pz: f32, f: NavQueryFilter, mut out: Vec<BodyHit>) { b.among(x).vertical_faces(px, pz, f, mut out) }
+    fn sweep(b: NavPhysics, x: BodyTree, r: Round, from: [f32; 3], way: [f32; 3], f: NavQueryFilter) -> Option<BodyHit> {
+        if way == [0.0f32; 3] { return b.among(x).overlap_capsule(from, r.radius, r.half_height, f) }
+        b.among(x).sweep_capsule(from, r.radius, r.half_height, way, f)
+    }
+    fn touches(b: NavPhysics, x: BodyTree, r: Round, from: [f32; 3], way: [f32; 3], f: NavQueryFilter) -> bool {
+        b.among(x).touches_capsule(from, r.radius, r.half_height, way, f)
+    }
+    fn walk(b: NavPhysics, x: BodyTree, ground: G, r: Round, ends: [[f32; 3]; 2], stride: f32, request: CharacterMove, f: NavQueryFilter) -> bool {
+        b.among(x).walk_capsule(ground, r.radius, r.half_height, f, ends, stride, request)
+    }
 }

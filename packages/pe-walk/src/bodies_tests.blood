@@ -1,0 +1,113 @@
+/// Tests of a world that is none of this package.
+namespace pe_walk
+
+/// Endless upright posts and the people between them, by name. It keeps no boxes, only who may be asked for.
+struct Posts { names: Vec<str>, bodies: Vec<WalkBody> }
+
+fn Posts.put(mut p: Posts, name: str, kind: NavBodyKind, at: [f32; 3], radius: f32) {
+    p.names.push(name.clone())
+    p.bodies.push(WalkBody {
+        kind, sensor: false, enabled: true, grounded: true, terrain: true, layer: 1u32, mask: 0xffff_ffffu32
+        at, turn: UNIT_QUAT, velocity: [0.0f32; 3], shape_version: 0u64
+        round: .Some(Round { radius, half_height: 0.9f32 - radius }), soup: false
+    })
+}
+
+impl WalkBodies for Posts {
+    fn len(b: Posts) -> u64 { b.bodies.len() }
+    fn name(b: Posts, place: u64) -> view str { b.names[place] }
+    fn find(b: Posts, id: str) -> Option<u64> {
+        for i in 0u64..b.names.len() { if b.names[i] == id { return .Some(i) } }
+        .None
+    }
+    fn place_of(_b: Posts, who: BodyNo) -> u64 { who.index.to_u64() }
+    fn look(b: Posts, place: u64) -> WalkBody { b.bodies[place] }
+    fn went(_b: Posts, _place: u64) -> Option<[f32; 3]> { .None }
+    fn stands_on(_b: Posts, _place: u64) -> Option<u64> { .None }
+    fn bounds(b: Posts, place: u64) -> NearBox {
+        let rect: [f32; 4] = [1.0e30f32, 1.0e30f32, -1.0e30f32, -1.0e30f32]
+        b.cover(place, b.bodies[place].at, UNIT_QUAT, mut rect)
+        NearBox { lo: [rect[0u64], 0.0f32, rect[1u64]], hi: [rect[2u64], 1.8f32, rect[3u64]] }
+    }
+    fn cover(b: Posts, place: u64, at: [f32; 3], _turn: [f32; 4], mut rect: [f32; 4]) {
+        cover_xz(pe_math.Vec3.from_array(at), match b.bodies[place].round { .Some(r) => r.radius, .None => 0.0f32 }, mut rect)
+    }
+    fn reshaped(_b: Posts, _place: u64, _since: u64) -> Option<Vec<[[f32; 3]; 2]>> { .None }
+    fn ground_layer(_b: Posts) -> u32 { 1u32 }
+    fn is_planar(_b: Posts) -> bool { false }
+}
+
+/// The first post on a way
+fn Posts.first(b: Posts, x: [u32], r: Round, from: [f32; 3], way: [f32; 3], f: NavQueryFilter) -> Option<BodyHit> {
+    let first: Option<BodyHit> = .None
+    for place in x {
+        if place == f.ignore { continue }
+        let post = b.bodies[place.to_u64()]
+        // How near the way comes to its middle
+        let to = horiz_vec2(post.at).sub(horiz_vec2(from))
+        let along = pe_math.Vec2.new(way[0u64], way[2u64])
+        let part = if along.length_squared() > 0.0f32 { pe_math.f32_clamp(to.dot(along) / along.length_squared(), 0.0f32, 1.0f32) } else { 0.0f32 }
+        let off = along.scale(part).sub(to)
+        let reach = r.radius + match post.round { .Some(p) => p.radius, .None => 0.0f32 }
+        if off.length() >= reach { continue }
+        let away = part * along.length()
+        if first is .Some(h) && h.distance <= away { continue }
+        first = .Some(BodyHit { place, point: post.at, normal: [off.x, 0.0f32, off.y], distance: away, penetration: reach - off.length() })
+    }
+    first
+}
+
+impl<G: Ground> WalkQuestions<G, Vec<u32>> for Posts {
+    fn index(_b: Posts, places: [u32]) -> Vec<u32> { places.to_vec() }
+    fn index_beside(b: Posts, places: [u32]) -> Vec<u32> {
+        let all = places.to_vec()
+        for i in 0u64..b.bodies.len() { if b.bodies[i].kind is .Static { all.push(i.to_u32()) } }
+        all
+    }
+    fn ray(_b: Posts, _x: Vec<u32>, _ground: G, _from: [f32; 3], _toward: [f32; 3], _distance: f32, _f: NavQueryFilter, mut out: Vec<BodyHit>) { out.clear() }
+    fn faces(_b: Posts, _x: Vec<u32>, _px: f32, _pz: f32, _f: NavQueryFilter, mut out: Vec<BodyHit>) { out.clear() }
+    fn sweep(b: Posts, x: Vec<u32>, r: Round, from: [f32; 3], way: [f32; 3], f: NavQueryFilter) -> Option<BodyHit> { b.first(x, r, from, way, f) }
+    fn touches(b: Posts, x: Vec<u32>, r: Round, from: [f32; 3], way: [f32; 3], f: NavQueryFilter) -> bool {
+        b.first(x, r, from, way, f) is .Some(_)
+    }
+    fn walk(b: Posts, x: Vec<u32>, _ground: G, r: Round, ends: [[f32; 3]; 2], _stride: f32, _request: CharacterMove, f: NavQueryFilter) -> bool {
+        b.first(x, r, ends[0u64], way_of(ends[0u64], ends[1u64]), f) is .None
+    }
+}
+
+test "somebody walks round the posts of another world" {
+    let world = Posts { names: [], bodies: [] }
+    // In the order of their names, as the bodies of every world
+    world.put("anna", .Kinematic, [-4.25f32, 0.9f32, 0.25f32], 0.3f32)
+    world.put("post-1", .Static, [-1.0f32, 0.9f32, 0.0f32], 0.8f32)
+    world.put("post-2", .Static, [1.5f32, 0.9f32, 1.2f32], 0.6f32)
+    world.put("post-3", .Kinematic, [1.5f32, 0.9f32, -1.4f32], 0.6f32)
+    let ground = NavTerrain.flat_dry()
+    let mesh = NavMesh.bake(WalkConfig.new([-6.0f32, -4.0f32, 6.0f32, 4.0f32], 0.5f32), ground, -2.0f32, world)?
+    assert mesh.fixed.len() == 2u64
+    // The one that may move is no hole in the mesh, but in the way
+    let layer = mesh.layer_view("walk")?
+    assert layer.pick([-1.0f32, 0.0f32, 0.0f32]) is .None && layer.pick([1.5f32, 0.0f32, -1.4f32]) is .Some(_)
+    let agents = NavAgents.new()
+    let goals = pe_codec.SortedMap.new<Goal>()
+    let goal = Goal.to_point([4.25f32, 0.0f32, 0.25f32])
+    // This world lets nobody slide along a post, so a step aside would end in one
+    goal.avoid = false
+    let _ = goals.insert("anna", move goal)
+    let water = NavWaterSource.from_terrain(ground, -2.0f32)
+    let nearest = 100.0f32
+    let there = false
+    for tick in 1u32..=1200u32 {
+        let moves = agents.travel(mesh, ground, world, tick, goals, LevelFrame.empty(), water)?
+        if moves.get_view("anna") is .Some(m) {
+            for k in 0u64..3u64 { world.bodies[0u64].at[k] += m.displacement[k] }
+        }
+        for i in 1u64..4u64 {
+            let gap = horiz_dist(world.bodies[0u64].at, world.bodies[i].at) - 0.3f32 - match world.bodies[i].round { .Some(r) => r.radius, .None => 0.0f32 }
+            nearest = pe_math.f32_min(nearest, gap)
+        }
+        if agents.followers.get_view("anna") is .Some(a) && a.track.status == "arrived" { there = true; break }
+    }
+    assert there
+    assert nearest > 0.0f32 && nearest < 0.5f32
+}

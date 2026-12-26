@@ -443,10 +443,13 @@ pub fn NavMesh.layer_view(m: NavMesh, name: str) -> view NavLayer fails { NavErr
 // Baking Context, Downward Column Sampling & Volume Lattice Sampling
 // ============================================================================
 
-pub struct BakeContext<G> {
-    pub terrain: view G
-    pub index: NavQueryIndex
-    pub simple: Option<NavQueryIndex>
+pub struct BakeContext<G, X, B> {
+    terrain: view G
+    /// The baked bodies
+    all: Among<G, X, B>
+    /// Whether some of them are made of faces or parts, and the others
+    soup: bool
+    plain: Among<G, X, B>
     pub water: NavWaterSource
     pub empty: bool
     pub ground: bool
@@ -493,92 +496,21 @@ fn cover_xz(at: pe_math.Vec3, radius: f32, mut out: [f32; 4]) {
     out[3u64] = pe_math.f32_max(out[3u64], at.z + radius)
 }
 
+/// From the lowest to the highest point of these bodies, with a metre of room
 @deterministic
-pub fn vertical_bounds_from_physics(physics: NavPhysics, fixed: pe_codec.SortedMap<([f32; 3], [f32; 4])>) -> [f32; 2] {
+fn vertical_range(boxes: [NearBox]) -> [f32; 2] {
+    if boxes.is_empty() { return [-1000.0f32, 1000.0f32] }
     let lo = 1.0e30f32
     let hi = -1.0e30f32
-    let any = false
-    for i in 0u64..fixed.len() {
-        if fixed.key_at(i) is .Some(id) {
-            if physics.bounds(id) is .Some((blo, bhi)) {
-                lo = pe_math.f32_min(lo, blo[1u64])
-                hi = pe_math.f32_max(hi, bhi[1u64])
-                any = true
-            }
-        }
+    for b in boxes {
+        lo = pe_math.f32_min(lo, b.lo[1u64])
+        hi = pe_math.f32_max(hi, b.hi[1u64])
     }
-    if !any { return [-1000.0f32, 1000.0f32] }
     [pe_math.f32_clamp(lo - 1.0f32, -100000.0f32, 100000.0f32), pe_math.f32_clamp(hi + 1.0f32, -100000.0f32, 100000.0f32)]
 }
 
 @deterministic
-pub fn bake_support<G: Ground>(
-    index: NavQueryIndex,
-    terrain: G,
-    p: Profile,
-    at: [f32; 3],
-    depth: f32,
-    ignore: Option<u32>,
-) -> Option<NavHit> {
-    let filter = p.filter(ignore)
-    filter.limit = 8u64
-    let hits = index.ray(terrain, [at[0u64], at[1u64] + depth, at[2u64]], [0.0f32, -1.0f32, 0.0f32], 2.0f32 * depth, filter)
-    let floor_n = p.floor_normal()
-    for i in 0u64..hits.len() {
-        if hits[i].normal[1u64] + 0.0001f32 >= floor_n {
-            return .Some(hits[i].clone_hit())
-        }
-    }
-    .None
-}
-
-@deterministic
-pub fn bake_swept(
-    index: NavQueryIndex,
-    cap_rad: f32,
-    cap_hh: f32,
-    lift: f32,
-    filter: NavQueryFilter,
-    from: [f32; 3],
-    to: [f32; 3],
-) -> Option<NavHit> {
-    let trans: [f32; 3] = [from[0u64], from[1u64] + lift, from[2u64]]
-    if from[0u64] == to[0u64] && from[1u64] == to[1u64] && from[2u64] == to[2u64] {
-        index.overlap_capsule(trans, cap_rad, cap_hh, filter)
-    } else {
-        let disp: [f32; 3] = [to[0u64] - from[0u64], to[1u64] - from[1u64], to[2u64] - from[2u64]]
-        index.sweep_capsule(trans, cap_rad, cap_hh, disp, filter)
-    }
-}
-
-@deterministic
-pub fn bake_blocked(
-    index: NavQueryIndex,
-    p: Profile,
-    from: [f32; 3],
-    to: [f32; 3],
-    ignore: Option<u32>,
-) -> Option<NavHit> {
-    let (r, hh, lift) = p.shape_capsule()
-    bake_swept(index, r, hh, lift, p.filter(ignore), from, to)
-}
-
-@deterministic
-pub fn bake_free(
-    index: NavQueryIndex,
-    cap_rad: f32,
-    cap_hh: f32,
-    lift: f32,
-    filter: NavQueryFilter,
-    from: [f32; 3],
-    to: [f32; 3],
-) -> bool {
-    let disp: [f32; 3] = [to[0u64] - from[0u64], to[1u64] - from[1u64], to[2u64] - from[2u64]]
-    !index.touches_capsule([from[0u64], from[1u64] + lift, from[2u64]], cap_rad, cap_hh, disp, filter)
-}
-
-@deterministic
-pub fn BakeContext.flooded<G: Ground>(ctx: BakeContext<G>, p: Profile, at: [f32; 3]) -> bool {
+pub fn BakeContext.flooded<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(ctx: BakeContext<G, X, B>, p: Profile, at: [f32; 3]) -> bool {
     let limit = match p.wade_depth {
         .Some(w) => w
         .None => G.wade_depth(ctx.terrain)
@@ -590,7 +522,7 @@ pub fn BakeContext.flooded<G: Ground>(ctx: BakeContext<G>, p: Profile, at: [f32;
 }
 
 @deterministic
-pub fn BakeContext.grade<G: Ground>(ctx: BakeContext<G>, p: Profile, at: [f32; 3]) -> bool {
+pub fn BakeContext.grade<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(ctx: BakeContext<G, X, B>, p: Profile, at: [f32; 3]) -> bool {
     if !ctx.ground || !p.terrain || G.is_void(ctx.terrain) { return false }
     let x = at[0u64]
     let y = at[1u64]
@@ -604,7 +536,7 @@ pub fn BakeContext.grade<G: Ground>(ctx: BakeContext<G>, p: Profile, at: [f32; 3
 }
 
 @deterministic
-priv fn BakeContext.footprint<G: Ground>(ctx: BakeContext<G>, p: Profile, at: [f32; 3], normal: [f32; 3]) -> bool {
+priv fn BakeContext.footprint<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(ctx: BakeContext<G, X, B>, p: Profile, at: [f32; 3], normal: [f32; 3]) -> bool {
     let r = match p.support_radius {
         .Some(sr) => sr
         .None => p.radius * 0.5f32
@@ -622,7 +554,7 @@ priv fn BakeContext.footprint<G: Ground>(ctx: BakeContext<G>, p: Profile, at: [f
         let y = at[1u64] - (u * normal[0u64] + v * normal[2u64]) / normal[1u64]
         let pt: [f32; 3] = [at[0u64] + u, y, at[2u64] + v]
         if ctx.grade(p, pt) { continue }
-        let .Some(hit) = bake_support<G>(ctx.index, ctx.terrain, p, pt, depth, .None) else {
+        let .Some(hit) = ctx.all.support(p, pt, depth, NO_PLACE) else {
             return false
         }
         if ctx.flooded(p, hit.point) { return false }
@@ -632,7 +564,7 @@ priv fn BakeContext.footprint<G: Ground>(ctx: BakeContext<G>, p: Profile, at: [f
 
 /// Whether a fly/swim medium admits a body with feet at `at` (`volume.rs::Context::open`).
 @deterministic
-pub fn BakeContext.volume_open<G: Ground>(ctx: BakeContext<G>, p: Profile, at: [f32; 3]) -> bool {
+pub fn BakeContext.volume_open<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(ctx: BakeContext<G, X, B>, p: Profile, at: [f32; 3]) -> bool {
     let x = at[0u64]
     let y = at[1u64]
     let z = at[2u64]
@@ -663,8 +595,8 @@ pub fn BakeContext.volume_open<G: Ground>(ctx: BakeContext<G>, p: Profile, at: [
 
 /// Samples open 3D lattice cells for one column (highest first, `volume.rs::Context::stack`).
 @deterministic
-priv fn BakeContext.volume_stack<G: Ground>(
-    ctx: BakeContext<G>,
+priv fn BakeContext.volume_stack<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+    ctx: BakeContext<G, X, B>,
     p: Profile,
     grid: NavGrid,
     column: u64,
@@ -688,7 +620,7 @@ priv fn BakeContext.volume_stack<G: Ground>(
         stats.samples += 1u64
         if !ctx.volume_open(p, at) {
             stats.void_cols += 1u64
-        } else if !ctx.empty && bake_blocked(ctx.index, p, at, at, .None) is .Some(_) {
+        } else if !ctx.empty && ctx.all.blocked(p, at, at, NO_PLACE) is .Some(_) {
             stats.blocked += 1u64
         } else {
             out.push((at, [0.0f32, 1.0f32, 0.0f32], medium_id.clone()))
@@ -699,7 +631,7 @@ priv fn BakeContext.volume_stack<G: Ground>(
 
 /// Samples straight 3D volume passage between neighboring lattice cells (`volume.rs::Context::passage`).
 @deterministic
-pub fn BakeContext.volume_passage<G: Ground>(ctx: BakeContext<G>, p: Profile, a: [f32; 3], b: [f32; 3]) -> bool {
+pub fn BakeContext.volume_passage<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(ctx: BakeContext<G, X, B>, p: Profile, a: [f32; 3], b: [f32; 3]) -> bool {
     let dist3 = pe_math.Vec3.from_array(b).sub(pe_math.Vec3.from_array(a)).length()
     let pieces_f = pe_math.f32_max(std.f32.ceil(dist3 / (p.volume.pitch() * 0.5f32)), 2.0f32)
     let pieces = pieces_f.to_u32()
@@ -707,7 +639,7 @@ pub fn BakeContext.volume_passage<G: Ground>(ctx: BakeContext<G>, p: Profile, a:
         let q = point_lerp(a, b, i.to_f32() / pieces.to_f32())
         if !ctx.volume_open(p, q) { return false }
     }
-    ctx.empty || bake_blocked(ctx.index, p, a, b, .None) is .None
+    ctx.empty || ctx.all.blocked(p, a, b, NO_PLACE) is .None
 }
 
 /// Comparator for column floor candidates: highest Y first, then lexicographical body ID, then highest normal.y.
@@ -739,8 +671,8 @@ priv fn face_under_ceiling(faces: [f32], y: f32, raised: f32, low: f32, high: f3
 
 /// Walkable floor sampling for a single grid column, highest first (`bake.rs::Context::column`).
 @deterministic
-pub fn BakeContext.sample_column<G: Ground>(
-    ctx: BakeContext<G>,
+pub fn BakeContext.sample_column<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+    ctx: BakeContext<G, X, B>,
     p: Profile,
     grid: NavGrid,
     column: u64,
@@ -767,20 +699,17 @@ pub fn BakeContext.sample_column<G: Ground>(
         candidates.push(([x, G.height(t, x, z), z], n, GROUND_ID))
     }
     if !ctx.empty {
-        let filter = p.filter(.None)
-        if ctx.simple is .Some(_) {
-            ctx.index.vertical_faces(x, z, filter, mut candidates)
+        let filter = p.filter(NO_PLACE)
+        let hits: Vec<BodyHit> = []
+        if ctx.soup {
+            WalkQuestions.faces<B>(ctx.all.bodies, ctx.all.index, x, z, filter, mut hits)
+            for h in hits { candidates.push((h.point, h.normal, ctx.all.name(h.place))) }
             if candidates.len() > MAX_COLUMN_SURFACES {
                 fail nav_err("more than ${MAX_COLUMN_SURFACES} surfaces overlap a navigation column")
             }
         }
-        let ray_idx = match ctx.simple {
-            .Some(si) => si
-            .None => ctx.index
-        }
-        let lim = MAX_COLUMN_COLLIDERS + 1u64
-        let mh = ray_idx.most_hits()
-        filter.limit = if lim < mh { lim } else { mh }
+        let rayed = if ctx.soup { ctx.plain } else { ctx.all }
+        filter.limit = MAX_COLUMN_COLLIDERS + 1u64
         let y_lo = ctx.vertical[0u64]
         let top = ctx.vertical[1u64]
         let total_hits: u64 = 0u64
@@ -788,14 +717,12 @@ pub fn BakeContext.sample_column<G: Ground>(
             let span = pe_math.f32_max(top - y_lo, 1.0f32)
             let distance = pe_math.f32_min(span, RAY_CHUNK)
             let last = span <= RAY_CHUNK
-            let hits = ray_idx.ray<G>(t, [x, top, z], [0.0f32, -1.0f32, 0.0f32], distance, filter)
+            WalkQuestions.ray<B>(rayed.bodies, rayed.index, rayed.ground, [x, top, z], [0.0f32, -1.0f32, 0.0f32], distance, filter, mut hits)
             total_hits += hits.len()
             if total_hits > MAX_COLUMN_COLLIDERS {
                 fail nav_err("more than ${MAX_COLUMN_COLLIDERS} static colliders overlap a navigation column")
             }
-            for i in 0u64..hits.len() {
-                candidates.push((hits[i].point, hits[i].normal, hits[i].id.clone()))
-            }
+            for h in hits { candidates.push((h.point, h.normal, ctx.all.name(h.place))) }
             if last { break }
             top = pe_math.f32_max(top - distance + 1.0f32, y_lo)
         }
@@ -825,14 +752,15 @@ pub fn BakeContext.sample_column<G: Ground>(
         }
         if !dup { dedup.push((c.0, c.1, c.2.clone())) }
     }
-    let (cap_r, cap_hh, hold) = p.shape_capsule()
-    let low = hold - cap_r - cap_hh + 0.01f32
-    let high = hold + cap_r + cap_hh - 0.01f32
+    let shape = p.shape()
+    let (round, hold) = shape
+    let low = hold - round.radius - round.half_height + 0.01f32
+    let high = hold + round.radius + round.half_height - 0.01f32
     let faces = Vec.new<f32>()
     for i in 0u64..dedup.len() {
         if dedup[i].2 != GROUND_ID { faces.push(dedup[i].0[1u64]) }
     }
-    let base_filter = p.filter(.None)
+    let base_filter = p.filter(NO_PLACE)
     for i in 0u64..dedup.len() {
         let at = dedup[i].0
         let normal = dedup[i].1
@@ -891,13 +819,13 @@ pub fn BakeContext.sample_column<G: Ground>(
         if !ctx.empty && normal[1u64] >= 0.99999f32 && lift > 0.004f32 {
             let sweep_start: [f32; 3] = [x, at[1u64] + p.radius + lift, z]
             let sweep_disp: [f32; 3] = [0.0f32, 0.003f32 - lift, 0.0f32]
-            if ctx.index.sweep_capsule(sweep_start, p.radius, 0.0f32, sweep_disp, base_filter) is .Some(h) {
+            if WalkQuestions.sweep<B>(ctx.all.bodies, ctx.all.index, Round { radius: p.radius, half_height: 0.0f32 }, sweep_start, sweep_disp, base_filter) is .Some(h) {
                 if h.normal[1u64] + 0.0001f32 >= floor_y && h.distance > 0.0f32 && lift - h.distance > 0.004f32 {
                     at[1u64] = at[1u64] + (lift - h.distance)
                 }
             }
         }
-        if !ctx.empty && !bake_free(ctx.index, cap_r, cap_hh, hold, base_filter, at, at) {
+        if !ctx.empty && !ctx.all.free(shape, base_filter, at, at) {
             if face_under_ceiling(faces.view_of(), at[1u64], 0.0f32, low, high) {
                 stats.headroom += 1u64
             } else {
@@ -934,7 +862,7 @@ pub fn ColSampleBucket.empty() -> ColSampleBucket {
 /// Samples all columns of `layer` (using `SimPool` when multiple columns & threads are configured),
 /// merging column buckets in strict column-index order for bit-exact 1T == NT determinism!
 @deterministic
-pub fn BakeContext.bake_floors<G: Ground>(ctx: BakeContext<G>, mut layer: NavLayer, limit: u64) fails { NavError } {
+pub fn BakeContext.bake_floors<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(ctx: BakeContext<G, X, B>, mut layer: NavLayer, limit: u64) fails { NavError } {
     let p = layer.profile
     let grid = layer.grid
     let ncols = grid.count()
@@ -998,7 +926,7 @@ pub fn BakeContext.bake_floors<G: Ground>(ctx: BakeContext<G>, mut layer: NavLay
 
 /// Joins one 3D volume lattice cell to its neighbors across faces and edges (`volume.rs::Layer::lattice`).
 @deterministic
-pub fn NavLayer.connect_lattice_cell<G: Ground>(mut layer: NavLayer, ctx: BakeContext<G>, m: u32, mut touched: Vec<u32>) {
+pub fn NavLayer.connect_lattice_cell<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(mut layer: NavLayer, ctx: BakeContext<G, X, B>, m: u32, mut touched: Vec<u32>) {
     let p = layer.profile
     let col = layer.spans[m.to_u64()].column
     let at = layer.spans[m.to_u64()].at
@@ -1039,37 +967,37 @@ pub fn NavLayer.connect_lattice_cell<G: Ground>(mut layer: NavLayer, ctx: BakeCo
 // ============================================================================
 
 @deterministic
-pub fn NavMesh.bake<G: Ground>(config: WalkConfig, terrain: G, water_y: f32, physics: NavPhysics) -> NavMesh fails { NavError } {
+pub fn NavMesh.bake<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(config: WalkConfig, terrain: G, water_y: f32, physics: B) -> NavMesh fails { NavError } {
     NavMesh.bake_inner(config, terrain, water_y, physics, NavWaterSource.from_terrain(terrain, water_y), true)?
 }
 
 @deterministic
-pub fn NavMesh.bake_with_water<G: Ground>(
+pub fn NavMesh.bake_with_water<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     config: WalkConfig,
     terrain: G,
     water_y: f32,
-    physics: NavPhysics,
+    physics: B,
     water: NavWaterSource,
 ) -> NavMesh fails { NavError } {
     NavMesh.bake_inner(config, terrain, water_y, physics, water, true)?
 }
 
 @deterministic
-pub fn NavMesh.bake_for_tile<G: Ground>(config: WalkConfig, terrain: G, water_y: f32, physics: NavPhysics) -> NavMesh fails { NavError } {
+pub fn NavMesh.bake_for_tile<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(config: WalkConfig, terrain: G, water_y: f32, physics: B) -> NavMesh fails { NavError } {
     NavMesh.bake_inner(config, terrain, water_y, physics, NavWaterSource.from_terrain(terrain, water_y), false)?
 }
 
 @deterministic
-priv fn NavMesh.bake_inner<G: Ground>(
+priv fn NavMesh.bake_inner<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     config: WalkConfig,
     terrain: G,
     water_y: f32,
-    physics: NavPhysics,
+    physics: B,
     water: NavWaterSource,
     finalize: bool,
 ) -> NavMesh fails { NavError } {
     config.validate()?
-    if physics.is_2d {
+    if physics.is_planar() {
         fail nav_err("play.navigation requires a 3D physics world")
     }
     if terrain.fault() is .Some(why) { fail nav_err(why) }
@@ -1079,15 +1007,16 @@ priv fn NavMesh.bake_inner<G: Ground>(
     let live_ids = pe_codec.SortedMap.new<bool>()
     for i in 0u64..config.blockers.len() {
         let bid = config.blockers[i]
-        let .Some(e) = physics.body_view(bid) else { fail nav_err("unknown navigation blocker ${bid}") }
-        if e.body.sensor { fail nav_err("navigation ignores sensors, including ${bid}") }
+        let .Some(place) = physics.find(bid) else { fail nav_err("unknown navigation blocker ${bid}") }
+        if physics.look(place).sensor { fail nav_err("navigation ignores sensors, including ${bid}") }
         let _ = live_ids.insert(bid.clone(), true)
     }
     for i in 0u64..config.links.len() {
         let l = config.links[i]
         if l.body is .Some(bid) {
-            let .Some(e) = physics.body_view(bid) else { fail nav_err("${l.id} references missing body ${bid}") }
-            if e.body.sensor || ((l.kind is .Platform) && !(e.body.kind is .Kinematic)) {
+            let .Some(place) = physics.find(bid) else { fail nav_err("${l.id} references missing body ${bid}") }
+            let b = physics.look(place)
+            if b.sensor || ((l.kind is .Platform) && !(b.kind is .Kinematic)) {
                 fail nav_err("${l.id} needs a solid gate or kinematic platform")
             }
             let _ = live_ids.insert(bid.clone(), true)
@@ -1095,19 +1024,20 @@ priv fn NavMesh.bake_inner<G: Ground>(
     }
     let fixed = pe_codec.SortedMap.new<([f32; 3], [f32; 4])>()
     let fixed_bounds = pe_codec.SortedMap.new<[f32; 4]>()
-    let fixed_ids = Vec.new<str>()
-    let any_soup = false
-    for i in 0u64..physics.entries.len() {
-        if physics.entries.val_at_view(i) is .Some(e) {
-            if (e.body.kind is .Static) && !e.body.sensor && e.pose.enabled && !live_ids.contains(e.id) {
-                let rect: [f32; 4] = [1.0e30f32, 1.0e30f32, -1.0e30f32, -1.0e30f32]
-                shape_footprint_xz(e.body.shape, e.pose.translation, e.pose.rotation, mut rect)
-                let _ = fixed.insert(e.id.clone(), (e.pose.translation, e.pose.rotation))
-                let _ = fixed_bounds.insert(e.id.clone(), rect)
-                fixed_ids.push(e.id.clone())
-                if e.body.shape.is_soup() { any_soup = true }
-            }
-        }
+    // Their places, and of those that are not made of faces or parts
+    let places: Vec<u32> = []
+    let plain: Vec<u32> = []
+    let boxes: Vec<NearBox> = []
+    for i in 0u64..physics.len() {
+        let b = physics.look(i)
+        if !(b.kind is .Static) || b.sensor || !b.enabled || live_ids.contains(physics.name(i)) { continue }
+        let rect: [f32; 4] = [1.0e30f32, 1.0e30f32, -1.0e30f32, -1.0e30f32]
+        physics.cover(i, b.at, b.turn, mut rect)
+        let _ = fixed.insert(physics.name(i).to_owned(), (b.at, b.turn))
+        let _ = fixed_bounds.insert(physics.name(i).to_owned(), rect)
+        places.push(i.to_u32())
+        if !b.soup { plain.push(i.to_u32()) }
+        boxes.push(physics.bounds(i))
     }
     let revision: str = if finalize {
         let h = pe_codec.Blake3Hasher.new()
@@ -1115,7 +1045,7 @@ priv fn NavMesh.bake_inner<G: Ground>(
         h.update_str(config.fingerprint())
         terrain.mix(mut h)
         h.update_f32_le(canon_f32(water_y))
-        h.update_u32_le(physics.terrain_layer)
+        h.update_u32_le(physics.ground_layer())
         h.update_u64_le(fixed.len())
         for i in 0u64..fixed.len() {
             if fixed.key_at(i) is .Some(k) && fixed.val_at_view(i) is .Some(v) {
@@ -1128,8 +1058,13 @@ priv fn NavMesh.bake_inner<G: Ground>(
     } else {
         ""
     }
-    let tree = physics.tree_of(fixed_ids.view_of())
-    let vertical = vertical_bounds_from_physics(physics, fixed)
+    let index = physics.index(places)
+    let soup = plain.len() < places.len()
+    if !soup { plain.clear() }
+    let plain_index = physics.index(plain)
+    let vertical = vertical_range(boxes)
+    let all: Among<G, X, B> = Among { ground: terrain, bodies: physics, index }
+    let without: Among<G, X, B> = Among { ground: terrain, bodies: physics, index: plain_index }
     let layers = pe_codec.SortedMap.new<NavLayer>()
     let count: u64 = 0u64
     let prof_keys = config.profiles.keys_cloned()
@@ -1138,13 +1073,14 @@ priv fn NavMesh.bake_inner<G: Ground>(
         let .Some(profile) = config.profiles.get_view(name) else { continue }
         let grid = NavGrid.of(config, profile)
         let layer = NavLayer.empty(grid, profile)
-        let ctx: BakeContext<G> = BakeContext {
+        let ctx: BakeContext<G, X, B> = BakeContext {
             terrain
-            index: tree.part(BODY_BAKED)
-            simple: if any_soup { .Some(tree.part(BODY_SIMPLE)) } else { .None }
+            all
+            soup
+            plain: without
             water
             empty: fixed.is_empty()
-            ground: (profile.mask & physics.terrain_layer) != 0u32
+            ground: (profile.mask & physics.ground_layer()) != 0u32
             vertical
         }
         ctx.bake_floors(mut layer, MAX_CELLS - count)?

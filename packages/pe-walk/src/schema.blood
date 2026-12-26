@@ -409,8 +409,9 @@ pub fn Profile.validate(p: Profile) fails { NavError } {
     p.traversal.validate()?
 }
 
+/// `ignore` is the place of a body to look through, or `NO_PLACE`
 @deterministic
-pub fn Profile.filter(p: Profile, ignore: Option<u32>) -> NavQueryFilter {
+pub fn Profile.filter(p: Profile, ignore: u32) -> NavQueryFilter {
     NavQueryFilter {
         terrain: false
         sensors: false
@@ -427,9 +428,9 @@ pub fn Profile.floor_normal(p: Profile) -> f32 {
     slope_cos(p.max_slope_degrees)
 }
 
-/// Returns `(capsule_radius, capsule_half_height, lift)` matching `walk.rs::ProfileExt::shape`.
+/// The body that the sweeps use and how far its middle is above the feet (`walk.rs::ProfileExt::shape`)
 @deterministic
-pub fn Profile.shape_capsule(p: Profile) -> (f32, f32, f32) {
+pub fn Profile.shape(p: Profile) -> (Round, f32) {
     let radius = p.radius + p.padding
     let step = if p.medium.is_walk() {
         pe_math.f32_min(p.step_height, pe_math.f32_max(p.height - 2.0f32 * radius, 0.0f32))
@@ -437,15 +438,15 @@ pub fn Profile.shape_capsule(p: Profile) -> (f32, f32, f32) {
         0.0f32
     }
     let half_height = pe_math.f32_max((p.height + p.padding - step) * 0.5f32 - radius, 0.0f32)
-    (radius, half_height, step + radius + half_height + 0.003f32)
+    (Round { radius, half_height }, step + radius + half_height + 0.003f32)
 }
 
-/// Matching `walk.rs::ProfileExt::crown`.
+/// The same with its head `by` higher (`walk.rs::ProfileExt::crown`)
 @deterministic
-pub fn Profile.crown_capsule(p: Profile, by_in: f32) -> (f32, f32, f32) {
-    let (radius, half_height, lift) = p.shape_capsule()
-    let by = pe_math.f32_max(by_in * 0.5f32, -half_height)
-    (radius, half_height + by, lift + by)
+pub fn Profile.crown(p: Profile, by: f32) -> (Round, f32) {
+    let (round, lift) = p.shape()
+    let more = pe_math.f32_max(by * 0.5f32, -round.half_height)
+    (Round { radius: round.radius, half_height: round.half_height + more }, lift + more)
 }
 
 @deterministic
@@ -476,37 +477,31 @@ pub fn Profile.reach(p: Profile) -> f32 {
 }
 
 @deterministic
-pub fn Profile.check_actor(p: Profile, physics: NavPhysics, id: str) -> [f32; 3] fails { NavError } {
-    let .Some(entry) = physics.body_view(id) else {
-        fail nav_err("unknown navigation actor ${id}")
-    }
-    p.check_entry(entry)?
+pub fn Profile.check_actor<B: WalkBodies>(p: Profile, bodies: B, id: str) -> [f32; 3] fails { NavError } {
+    let .Some(place) = bodies.find(id) else { fail nav_err("unknown navigation actor ${id}") }
+    p.check_place(bodies, place)?
 }
 
-/// Where the feet of a body are that may walk with this profile
+/// Where the feet of the body at `place` are, if it may walk with this profile
 @deterministic
-pub fn Profile.check_entry(p: Profile, entry: NavBodyEntry) -> [f32; 3] fails { NavError } {
-    let id = entry.id
-    let b = entry.body
-    let pose = entry.pose
-    if !(b.kind is .Kinematic) || b.sensor || !pose.enabled {
-        fail nav_err("${id}: navigation requires an enabled solid kinematic body")
+pub fn Profile.check_place<B: WalkBodies>(p: Profile, bodies: B, place: u64) -> [f32; 3] fails { NavError } {
+    let b = bodies.look(place)
+    if !(b.kind is .Kinematic) || b.sensor || !b.enabled {
+        fail nav_err("${bodies.name(place)}: navigation requires an enabled solid kinematic body")
     }
-    let (radius, height) = match b.shape {
-        .Capsule { radius, half_height } => (radius, 2.0f32 * (radius + half_height))
-        .Sphere { radius } => (radius, 2.0f32 * radius)
-        _ => fail nav_err("${id}: use an upright capsule or sphere for navigation")
-    }
+    let .Some(round) = b.round else { fail nav_err("${bodies.name(place)}: use an upright capsule or sphere for navigation") }
+    let radius = round.radius
+    let height = 2.0f32 * (radius + round.half_height)
     if std.f32.abs(radius - p.radius) > 0.0001f32
         || std.f32.abs(height - p.height) > 0.0001f32
         || b.layer != p.layer
         || b.mask != p.mask
         || b.terrain != p.terrain
-        || (height > 2.0f32 * radius && (std.f32.abs(pose.rotation[0u64]) + std.f32.abs(pose.rotation[2u64]) > 0.0001f32))
+        || (height > 2.0f32 * radius && (std.f32.abs(b.turn[0u64]) + std.f32.abs(b.turn[2u64]) > 0.0001f32))
     {
-        fail nav_err("${id}: navigation profile must match Body height, radius, layer, mask, terrain and upright orientation")
+        fail nav_err("${bodies.name(place)}: navigation profile must match Body height, radius, layer, mask, terrain and upright orientation")
     }
-    [pose.translation[0u64], pose.translation[1u64] - height * 0.5f32, pose.translation[2u64]]
+    [b.at[0u64], b.at[1u64] - height * 0.5f32, b.at[2u64]]
 }
 
 @derive(Copy, Eq, Show)
