@@ -1,39 +1,159 @@
-// Pure-Venom 3D Modeler Recipe converted from `plugins/modeler/recipes/duck.psy` (`caps: []`, `@deterministic`).
 // A mallard drake: one soft body in a coat of feathers and down, with folded wings, webbed feet and bones.
 // It waddles, flaps and dabbles. Metres, front is -Z.
+const STEP: f64 = 0.022
 
-@derive(Copy, Eq, Show)
-pub struct RecipeParams {
-    pub plump: f32
+fn both(shape: Shape) -> Shape needs { Recipe } { shape.mirror(.X) }
+
+/// The bill is high and narrow at the head, flat and wide at its end.
+fn beak(rows: [(f64, f64, f64, f64)]) -> Shape needs { Recipe } {
+    let sections: Vec<Section> = []
+    for (z, x, y, up) in rows { sections.push(section(ellipse(x, y).shift([0.0, up]), z)) }
+    loft(sections, smooth: true, axis: .Z).turn(.Y, 180.0)
 }
 
-priv fn push_recipe_spec(mut out: std.bytes.Bytes) {
-    out.push_str("{\"recipe\":\"duck\",\"sourcePath\":\"plugins/modeler/recipes/duck.venom\",\"paramSchema\":{\"plump\":{\"value\":1,\"min\":0.85,\"max\":1.15,\"about\":\"how round the body is, 1 is average\"}},\"materials\":[{\"name\":\"flank\",\"base\":{\"color\":\"#a9")
-    out.push_str("a49a\",\"roughness\":0.85,\"shading\":{\"family\":\"fabric\",\"weight\":0.35,\"roughness\":0.7}}},{\"name\":\"head\",\"base\":{\"color\":\"#1d5a3c\",\"roughness\":0.42,\"shading\":{\"family\":\"fabric\",\"weight\":0.5,\"roughness\":0.35}}},{\"name\":\"collar")
-    out.push_str("\",\"base\":{\"color\":\"#ece8de\",\"roughness\":0.85,\"shading\":{\"family\":\"fabric\",\"weight\":0.35,\"roughness\":0.7}}},{\"name\":\"breast\",\"base\":{\"color\":\"#5e3524\",\"roughness\":0.8,\"shading\":{\"family\":\"fabric\",\"weight\":0.35,\"roughness\"")
-    out.push_str(":0.7}}},{\"name\":\"rump\",\"base\":{\"color\":\"#23252a\",\"roughness\":0.7,\"shading\":{\"family\":\"fabric\",\"weight\":0.35,\"roughness\":0.7}}},{\"name\":\"wing\",\"base\":{\"color\":\"#776a5b\",\"roughness\":0.8,\"shading\":{\"family\":\"fabric\",\"weight")
-    out.push_str("\":0.35,\"roughness\":0.7}}},{\"name\":\"bill\",\"base\":{\"color\":\"#c9a52f\",\"roughness\":0.45}},{\"name\":\"web\",\"base\":{\"color\":\"#d9702a\",\"roughness\":0.55,\"shading\":{\"family\":\"skin\",\"weight\":0.35}}},{\"name\":\"eye\",\"base\":{\"color\":\"#2")
-    out.push_str("a211a\",\"iris\":\"#6b4322\",\"shading\":{\"family\":\"eye\",\"iris\":0.24}}}],\"partCount\":3,\"parts\":[{\"name\":\"body\",\"kind\":\"blend\",\"opsCount\":7,\"opts\":{\"mass\":0.9,\"coat\":[{\"kind\":\"feathers\",\"length\":0.032,\"width\":0.02,\"cover\":6,\"flo")
-    out.push_str("w\":[{\"along\":[[0,0.33,-0.2],[0,0.38,-0.15],[0,0.33,-0.09],[0,0.25,-0.07],[0,0.22,0],[0,0.21,0.1],[0,0.2,0.24]]},{\"along\":[[0,0.32,-0.18],[0,0.27,-0.16],[0,0.2,-0.17],[0,0.1,-0.06],[0,0.1,0.08],[0,0.17,0.22]]}],\"bare\":{\"k")
-    out.push_str("ind\":\"box\",\"args\":[{\"from\":[-0.1,0.285,-0.3],\"to\":[0.1,0.5,0]}],\"ops\":[]},\"triangles\":13000},{\"kind\":\"down\",\"length\":0.013,\"width\":0.008,\"cover\":8,\"flow\":[{\"along\":[[0,0.33,-0.2],[0,0.38,-0.15],[0,0.33,-0.09],[0,0.25,-0.")
-    out.push_str("07],[0,0.22,0],[0,0.21,0.1],[0,0.2,0.24]]},{\"along\":[[0,0.32,-0.18],[0,0.27,-0.16],[0,0.2,-0.17],[0,0.1,-0.06],[0,0.1,0.08],[0,0.17,0.22]]}],\"on\":{\"kind\":\"box\",\"args\":[{\"from\":[-0.1,0.285,-0.3],\"to\":[0.1,0.5,0]}],\"ops\":[")
-    out.push_str("]},\"bare\":[{\"kind\":\"sphere\",\"args\":[0.0125],\"ops\":[{\"op\":\"at\",\"args\":[[0.0275,0.357,-0.163]]},{\"op\":\"mirror\",\"args\":[\"x\"]}]},{\"kind\":\"ellipsoid\",\"args\":[0.04,0.035,0.05],\"ops\":[{\"op\":\"at\",\"args\":[[0,0.336,-0.195]]}]}],\"t")
-    out.push_str("riangles\":9000}]}},{\"name\":\"bill\",\"kind\":\"loft\",\"opsCount\":3,\"opts\":{\"bone\":\"head\",\"touches\":[\"body\"]}},{\"name\":\"bill_low\",\"kind\":\"loft\",\"opsCount\":3,\"opts\":{\"bone\":\"jaw\",\"touches\":[\"body\",\"bill\"]}}],\"joints\":[],\"annotat")
-    out.push_str("ions\":[]}")
+fn sway(time: f64, side: f64) -> Key { pose(time, rotate: [0.0, side * 5.0, side * 7.0], shift: [side * -0.012, -0.012, 0.0], ease: .Smooth) }
+
+fn level(time: f64, side: f64) -> Key { pose(time, rotate: [0.0, side * -4.0, side * -7.0], ease: .Smooth) }
+
+/// The ankle goes back along the ground, then forward through the air. This is its place at one moment.
+fn ankle_at(x: f64, beat: f64) -> [f64; 3] {
+    let phase = if beat >= 1.0 { beat - 1.0 } else { beat }
+    if phase < 0.5 { return [x, 0.012, -STEP + phase * 4.0 * STEP - 0.006] }
+    [x, 0.012 + std.f64.sin((phase - 0.5) * 2.0 * std.f64.PI) * 0.013, STEP - (phase - 0.5) * 4.0 * STEP - 0.006]
 }
 
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let p = RecipeParams {
-        plump: (cur.f64_or("plump", 1.0f64) catch { _ => 1.0f64 }).to_f32()
+fn ankle(x: f64, start: f64) -> Vec<Key> {
+    let out: Vec<Key> = []
+    for i in 0..9 { let t = i.to_f64() / 8.0; out.push(pose(t * 0.8, reach: ankle_at(x, t + start))) }
+    out
+}
+
+/// The toes point at a place ahead: level on the ground, hanging in the air.
+fn toes(x: f64, start: f64) -> Vec<Key> {
+    let out: Vec<Key> = []
+    for i in 0..9 {
+        let t = i.to_f64() / 8.0
+        let p = ankle_at(x, t + start)
+        out.push(pose(t * 0.8, aim: [x * 1.12, p[1] - 0.008 - (p[1] - 0.012) * 1.4, p[2] - 0.064]))
     }
-    let bounds = Vec3.splat(p.plump)
-    let half = bounds * 0.5f32
-    let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("{\"recipe\":\"duck\",\"params\":{\"plump\":${p.plump}},\"bounds\":[${bounds.x},${bounds.y},${bounds.z}],\"halfExtents\":[${half.x},${half.y},${half.z}],\"spec\":")
-    push_recipe_spec(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    out
+}
+
+fn turned_to(time: f64, x: f64) -> Key { pose(time, rotate: [x, 0.0, 0.0], ease: .Smooth) }
+
+/// The wings turn about their shoulders: out and up, then down. The left one mirrors y and z.
+fn flap(side: f64) -> Vec<Key> {
+    let out: Vec<Key> = []
+    for (i, up) in [(0.0f64, 0.0f64), (1.0f64, 60.0f64), (2.0f64, 5.0f64), (3.0f64, 60.0f64), (4.0f64, 0.0f64)] {
+        out.push(pose(i * 0.12, rotate: if up == 0.0 { [0.0, 0.0, 0.0] } else { [0.0, side * 50.0, side * up] }, ease: .Smooth))
+    }
+    out
+}
+
+pub fn model() needs { Recipe } {
+    let w = param("plump", 1.0, min: 0.85, max: 1.15, about: "how round the body is, 1 is average")
+
+    // Feathers are the family fabric: a soft bright edge and little gloss.
+    let down = surface(.Fabric, weight: 0.35, roughness: 0.7)
+    let gray = material("flank", .Plain, color: "#a9a49a", roughness: 0.85, surface: down)
+    let green = material("head", .Plain, color: "#1d5a3c", roughness: 0.42, surface: surface(.Fabric, weight: 0.5, roughness: 0.35))
+    let white = material("collar", .Plain, color: "#ece8de", roughness: 0.85, surface: down)
+    let chestnut = material("breast", .Plain, color: "#5e3524", roughness: 0.8, surface: down)
+    let black = material("rump", .Plain, color: "#23252a", roughness: 0.7, surface: down)
+    let brown = material("wing", .Plain, color: "#776a5b", roughness: 0.8, surface: down)
+    let horn = material("bill", .Plain, color: "#c9a52f", roughness: 0.45)
+    let web = material("web", .Plain, color: "#d9702a", roughness: 0.55, surface: surface(.Skin, weight: 0.35))
+    // `color` is what lies around the iris. A bird shows no white, so it is dark.
+    let eye = material("eye", .Plain, color: "#2a211a", iris: "#6b4322", surface: surface(.Eye, iris: 0.24))
+
+    // Body, neck, head and tail are one skin, so nothing gapes when it bends.
+    let body = blend([
+        ellipsoid(0.17 * w, 0.15, 0.25).center_at([0.0, 0.165, 0.01]),
+        ellipsoid(0.145 * w, 0.14, 0.14).center_at([0.0, 0.18, -0.08]),
+        ellipsoid(0.085, 0.036, 0.2).turn(.X, -8.0).center_at([0.0, 0.187, 0.15]),
+        limb([[0.0, 0.2, -0.1], [0.0, 0.27, -0.125], [0.0, 0.325, -0.13]], [0.05, 0.033, 0.034]),
+        ellipsoid(0.072, 0.074, 0.098).center_at([0.0, 0.345, -0.145]),
+    ], 0.045).reduce(9000).paint(gray)
+    // The coat: what lies inside a shape takes its color, and the last one wins.
+    let collar = box(0.3, 0.2, 0.3).turn(.X, 8.0)
+    let painted = body
+        .paint_inside(chestnut, ellipsoid(0.4, 0.27, 0.22).center_at([0.0, 0.2, -0.13]))
+        .paint_inside(white, collar.center_at([0.0, 0.37, -0.13]))
+        .paint_inside(green, collar.center_at([0.0, 0.385, -0.13]))
+        .paint_inside(black, ellipsoid(0.3, 0.3, 0.2).center_at([0.0, 0.2, 0.2]))
+    // Balls set into the sides of the head, a third showing. They look outwards by themselves.
+    let eyes = both(ellipsoid(0.017, 0.017, 0.017).center_at([0.0265, 0.357, -0.163])).paint(eye)
+    let lids = both(sphere(0.0125).center_at([0.0275, 0.357, -0.163]))
+    let bill_root = ellipsoid(0.04, 0.035, 0.05).center_at([0.0, 0.336, -0.195])
+    // Down on head and neck, feathers below. Tips point away from the bill, over the back and under the belly to the tail.
+    let face = box_between([-0.1, 0.285, -0.3], [0.1, 0.5, 0.0])
+    let flow = flow_along([[0.0, 0.33, -0.2], [0.0, 0.38, -0.15], [0.0, 0.33, -0.09], [0.0, 0.25, -0.07], [0.0, 0.22, 0.0], [0.0, 0.21, 0.1], [0.0, 0.2, 0.24]])
+    for way in flow_along([[0.0, 0.32, -0.18], [0.0, 0.27, -0.16], [0.0, 0.2, -0.17], [0.0, 0.1, -0.06], [0.0, 0.1, 0.08], [0.0, 0.17, 0.22]]) { flow.push(way) }
+    // Feathers and air: a whole mallard is about 1.1 kg.
+    part("body", painted.add(eyes), mass: 0.9, coats: [
+        coat(.Feathers, length: 0.032, width: 0.02, cover: 6.0, flow: flow.clone(), bare: [patch_inside(face)], triangles: 13000),
+        coat(.Down, length: 0.013, width: 0.008, cover: 8.0, flow: flow.clone(), on: [patch_inside(face)], bare: [patch_inside(lids), patch_inside(bill_root)], triangles: 9000),
+    ])
+
+    // The lower half of the bill is a little shorter.
+    let upper = beak([(0.0f64, 0.017f64, 0.015f64, 0.0f64), (0.02f64, 0.0145f64, 0.0105f64, -0.002f64), (0.045f64, 0.0165f64, 0.005f64, -0.006f64), (0.058f64, 0.012f64, 0.0035f64, -0.0065f64), (0.063f64, 0.005f64, 0.0015f64, -0.007f64)])
+    let lower = beak([(0.0f64, 0.013f64, 0.007f64, -0.012f64), (0.03f64, 0.013f64, 0.004f64, -0.0125f64), (0.052f64, 0.011f64, 0.0025f64, -0.013f64), (0.057f64, 0.005f64, 0.0015f64, -0.0125f64)])
+    part("bill", upper.shift([0.0, 0.336, -0.184]).paint(horn), bone: "head", touches: ["body"])
+    part("bill_low", lower.shift([0.0, 0.336, -0.184]).paint(horn), bone: "jaw", touches: ["body", "bill"])
+
+    // A folded wing: a shield of small feathers over five long ones.
+    let quills: Vec<Shape> = [ellipsoid(0.03, 0.085, 0.17)]
+    for n in 0..5 {
+        let i = n.to_f64()
+        quills.push(limb([[0.0, 0.02 - i * 0.008, 0.0], [0.002, 0.012 - i * 0.011, 0.1], [-0.02, 0.014 - i * 0.011, 0.175 - i * 0.017]], [0.016, 0.015, 0.006], flat: 0.4))
+    }
+    let wing = blend(quills, 0.008).reduce(3500)
+    // The long quills stay bare at their ends.
+    let ends = box_between([-0.2, 0.0, 0.17], [0.2, 0.4, 0.4])
+    part("wings", both(wing.turn(.Z, 14.0).turn(.Y, 4.0).center_at([0.077 * w, 0.185, 0.045])).paint(brown), bone: "wing", touches: ["body"], mass: 0.1, coats: [
+        coat(.Feathers, length: 0.042, width: 0.022, cover: 5.0, lift: 12.0, bend: 12.0, flow: [toward(BACK)], bare: [patch_inside(ends)], triangles: 7000),
+    ])
+
+    // A foot: three toes and a spur, with skin between them that curves in at its edge.
+    let skin = outline([0.0, 0.012], [
+        curve([[0.012, -0.01]], [0.034, -0.052]), curve([[0.014, -0.046]], [0.0, -0.066]), curve([[-0.014, -0.046]], [-0.034, -0.052]), curve([[-0.012, -0.01]], [0.0, 0.012]),
+    ])
+    let bones: Vec<Shape> = [extrude(skin, 0.005).center_at([0.0, 0.0045, -0.027])]
+    for (x, z) in [(0.034f64, -0.052f64), (0.0f64, -0.066f64), (-0.034f64, -0.052f64)] { bones.push(limb([[0.0, 0.01, 0.004], [x, 0.005, z]], [0.0065, 0.0045])) }
+    bones.push(limb([[0.0, 0.01, 0.004], [0.0, 0.006, 0.022]], [0.006, 0.003]))
+    bones.push(limb([[0.0, 0.012, 0.002], [0.0, 0.05, 0.008], [0.0, 0.1, 0.004]], [0.0075, 0.0065, 0.012]))
+    let foot = blend(bones, 0.006).slice([0.0, 0.002, 0.0], UP).reduce(2500)
+    part("legs", both(foot.turn(.Y, -8.0).shift([0.04, -0.002, -0.01])).paint(web), touches: ["body"])
+
+    // Bones run through the middle of what they carry, parents first. Bill, jaw and wings are carried whole,
+    // and a radius of 0 keeps the bones of jaw and wings from pulling at the body.
+    rig([
+        bone("hips", [0.0, 0.18, -0.08], head: [0.0, 0.16, 0.05]),
+        bone("neck", [0.0, 0.315, -0.128], parent: "hips", head: [0.0, 0.215, -0.105]),
+        bone("head", [0.0, 0.35, -0.2], parent: "neck"),
+        bone("jaw", [0.0, 0.323, -0.24], parent: "head", head: [0.0, 0.327, -0.17], radius: 0.0),
+        bone("tail", [0.0, 0.2, 0.23], parent: "hips", head: [0.0, 0.18, 0.12]),
+        bone("wing", [0.075 * w, 0.18, 0.18], parent: "hips", head: [0.07 * w, 0.21, -0.02], radius: 0.0, mirror: true),
+        bone("thigh", [0.04, 0.066, 0.008], parent: "hips", head: [0.04, 0.12, 0.0], mirror: true),
+        bone("shin", [0.04, 0.012, -0.006], parent: "thigh"),
+        bone("foot", [0.045, 0.004, -0.07], parent: "shin"),
+    ])
+
+    // A waddle. The body rolls over the leg that stands and the head stays level. Feet are placed, so they do not slide.
+    clip("walk", [
+        track("hips", [sway(0.0, 1.0), sway(0.4, -1.0), sway(0.8, 1.0)]),
+        track("neck", [level(0.0, 1.0), level(0.4, -1.0), level(0.8, 1.0)]),
+        track("tail", [pose(0.0, rotate: [0.0, 10.0, 0.0], ease: .Smooth), pose(0.4, rotate: [0.0, -10.0, 0.0], ease: .Smooth), pose(0.8, rotate: [0.0, 10.0, 0.0])]),
+        track("shin_right", ankle(0.04, 0.0)), track("shin_left", ankle(-0.04, 0.5)),
+        track("foot_right", toes(0.04, 0.0)), track("foot_left", toes(-0.04, 0.5)),
+    ], seconds: 0.8, loops: true)
+    clip("flap", [
+        track("wing_right", flap(1.0)), track("wing_left", flap(-1.0)),
+        track("neck", [turned_to(0.0, 0.0), turned_to(0.24, 10.0), turned_to(0.6, 0.0)]),
+    ], seconds: 0.6)
+    clip("quack", [
+        track("jaw", [turned_to(0.0, 0.0), turned_to(0.15, -18.0), turned_to(0.4, 0.0)]),
+        track("head", [turned_to(0.0, 0.0), turned_to(0.15, 10.0), turned_to(0.5, 0.0)]),
+    ], seconds: 0.5)
+    budget(triangles: 48000, materials: 9, size: [0.21, 0.385, 0.5])
 }

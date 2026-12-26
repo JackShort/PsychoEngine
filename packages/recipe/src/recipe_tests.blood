@@ -1,0 +1,237 @@
+namespace recipe
+
+priv fn defaults() -> Map<str, std.json.Value> { Map.new<str, std.json.Value>() }
+
+/// The document of a recipe that must be free of mistakes.
+priv fn sound_doc(r: Report) -> Doc {
+    for m in r.mistakes { assert m.message == "" }
+    r.document.clone() ?? Doc.empty()
+}
+
+priv fn codes(r: Report) -> str {
+    let out = ""
+    for m in r.mistakes { out.push(m.code); out.push(" ") }
+    out
+}
+
+priv fn part_of(d: Doc, name: str) -> DocPart {
+    for p in d.parts { if p.name == name { return p.clone() } }
+    assert name == "a part of the model"
+    d.parts[0].clone()
+}
+
+priv fn joint_of(d: Doc, name: str) -> DocJoint {
+    part_of(d, name).joint ?? DocJoint { kind: .Ball, axis: UP, pivot: resolved(Place {}, 0u32, .None) }
+}
+
+test "a recipe becomes a document with its parts, materials and parameters" {
+    let r = Report {}
+    provide { Recipe.Live(defaults()) } {
+        let width = param("width", 0.5, min: 0.2, max: 1.0, about: "of the lid")
+        let wood = material("wood", .Oak, roughness: 0.7)
+        let tub = box(width, 0.3, 0.4).bevel("all", mm(4.0)).paint(wood).on(ground())
+        part("tub", tub, collider: .Box, mass: 4.0)
+        part("lid", box(width, 0.02, 0.4).paint(wood).on(tub), parent: "tub", joint: hinge(RIGHT, tub.at("top", edge: "back"), limits: [0.0, 100.0]))
+        budget(triangles: 500)
+        r = report()
+    }
+    let d = sound_doc(r)
+    assert d.parts.len() == 2u64
+    assert d.materials[0].name == "wood"
+    assert d.params.contains("width")
+    let lid = part_of(d, "lid")
+    assert (lid.parent ?? "") == "tub"
+    assert (joint_of(d, "lid").limits ?? [9.0, 9.0]) == [0.0, 100.0]
+    assert (part_of(d, "tub").mass ?? 0.0) == 4.0
+}
+
+test "the same step is written once, and steps that nothing uses are left out" {
+    let r = Report {}
+    provide { Recipe.Live(defaults()) } {
+        let _ = sphere(9.0)
+        part("pair", [box(1.0, 1.0, 1.0).shift([-2.0, 0.0, 0.0]), box(1.0, 1.0, 1.0).shift([2.0, 0.0, 0.0])])
+        r = report()
+    }
+    let d = sound_doc(r)
+    // A box, two places for it, and what joins them.
+    assert d.nodes.len() == 4u64
+    assert r.notes.len() == 1u64
+    assert r.notes[0].message.contains("sphere")
+}
+
+test "one run tells of every mistake, with its line and a way to mend it" {
+    let r = Report {}
+    provide { Recipe.Live(defaults()) } {
+        let bad = box(-1.0, 1.0, 1.0)
+        let round = cylinder(0.0, 1.0)
+        part("body", [bad, round], touches: ["bdy"])
+        r = report()
+    }
+    assert r.document is .None
+    assert codes(r) == "out_of_range out_of_range unknown_part "
+    assert ((r.mistakes[1].line ?? 0u32) - (r.mistakes[0].line ?? 0u32)) == 1u32
+    assert r.mistakes[2].fix == "\"body\""
+}
+
+test "a mistake in a loop is told once" {
+    let r = Report {}
+    provide { Recipe.Live(defaults()) } {
+        for i in 0..20 { let _ = box(i.to_f64() - 100.0, 1.0, 1.0) }
+        r = report()
+    }
+    assert codes(r) == "out_of_range no_parts "
+}
+
+test "a value for a parameter must fit, and its name must exist" {
+    let given = defaults()
+    given.insert("width", .Number { value: std.json.Number { text: "7" } })
+    given.insert("hight", .Number { value: std.json.Number { text: "1" } })
+    let r = Report {}
+    provide { Recipe.Live(given) } {
+        let w = param("width", 0.5, min: 0.2, max: 1.0)
+        let h = param("height", 1.0)
+        part("body", box(w, h, 1.0))
+        r = report()
+    }
+    assert r.mistakes.len() == 2u64
+    assert r.mistakes[0].message.contains("width")
+    assert r.mistakes[1].code == "unknown_param"
+    assert r.mistakes[1].fix == "\"height\""
+    let good = defaults()
+    good.insert("width", .Number { value: std.json.Number { text: "0.25" } })
+    let seen = 0.0
+    provide { Recipe.Live(good) } { seen = param("width", 0.5, min: 0.2, max: 1.0) }
+    assert seen == 0.25
+}
+
+test "two parts cannot have one name, and parts cannot hang on each other" {
+    let r = Report {}
+    provide { Recipe.Live(defaults()) } {
+        part("a", box(1.0, 1.0, 1.0), parent: "b")
+        part("b", box(1.0, 1.0, 1.0), parent: "a")
+        part("b", sphere(1.0))
+        r = report()
+    }
+    assert codes(r) == "duplicate_name parent_loop "
+}
+
+test "a clip that leaves its joint's limits is refused, and so is one for no part" {
+    let r = Report {}
+    provide { Recipe.Live(defaults()) } {
+        part("frame", box(1.0, 1.0, 1.0))
+        part("door", box(1.0, 1.0, 0.1).shift([0.0, 0.0, 2.0]), parent: "frame", joint: hinge(UP, "left", limits: [0.0, 90.0]))
+        clip("open", [track("door", [key(0.0, 0.0), key(1.0, 120.0)])], seconds: 1.0)
+        clip("shut", [track("dor", [key(0.0, 0.0), key(1.0, 10.0)])], seconds: 1.0)
+        r = report()
+    }
+    assert codes(r).contains("out_of_range ")
+    assert codes(r).contains("unknown_part ")
+    assert r.mistakes[0].fix.contains("limits: [0")
+}
+
+test "an assembly becomes a part and its pieces, wherever it is placed" {
+    let r = Report {}
+    provide { Recipe.Live(defaults()) } {
+        let leaf = box(0.8, 2.0, 0.04)
+        let door = assembly(box(1.0, 2.2, 0.1).cut(box(0.9, 2.1, 1.0)), [piece("leaf", leaf, joint: hinge(UP, "left", limits: [0.0, 90.0]))])
+        part("front", door.shift([0.0, 1.1, -3.0]))
+        part("back", door.turn(.Y, 180.0).shift([0.0, 1.1, 3.0]))
+        r = report()
+    }
+    let d = sound_doc(r)
+    assert d.parts.len() == 4u64
+    assert (part_of(d, "back_leaf").parent ?? "") == "back"
+    assert part_of(d, "front_leaf").joint is .Some(_)
+}
+
+test "a changed assembly is one solid shape, and a note says so" {
+    let r = Report {}
+    provide { Recipe.Live(defaults()) } {
+        let door = assembly(box(1.0, 2.2, 0.1), [piece("leaf", box(0.8, 2.0, 0.04), joint: hinge(UP, "left"))])
+        part("door", door.bevel("all", mm(2.0)))
+        r = report()
+    }
+    assert sound_doc(r).parts.len() == 1u64
+    assert r.notes[0].code == "assembly_fixed"
+}
+
+test "a joint follows another one of its assembly under the part's name" {
+    let r = Report {}
+    provide { Recipe.Live(defaults()) } {
+        let gears = assembly(box(1.0, 0.1, 1.0), [
+            piece("small", cylinder(0.1, 0.05).shift([-0.1, 0.1, 0.0]), joint: spin(UP)),
+            piece("large", cylinder(0.2, 0.05).shift([0.2, 0.1, 0.0]), joint: spin(UP, follows: "small", times: -0.5)),
+        ])
+        part("clock", gears)
+        r = report()
+    }
+    let its = joint_of(sound_doc(r), "clock_large").follows
+    assert its is .Some(_)
+    if its is .Some(f) { assert f.joint == "clock_small" }
+}
+
+test "a pair of bones is named by its side" {
+    let r = Report {}
+    provide { Recipe.Live(defaults()) } {
+        part("body", capsule(0.2, 1.0))
+        part("gloves", sphere(0.1).shift([0.5, 0.0, 0.0]).mirror(.X), bone: "arm", touches: ["body"])
+        rig([bone("spine", [0.0, 0.5, 0.0], head: [0.0, -0.5, 0.0]), bone("arm", [0.6, 0.0, 0.0], parent: "spine", head: [0.2, 0.3, 0.0], mirror: true)])
+        clip("wave", [track("arm_left", [pose(0.0, rotate: [0.0, 0.0, 0.0]), pose(1.0, rotate: [0.0, 0.0, 40.0], ease: .Smooth)])], seconds: 1.0)
+        r = report()
+    }
+    let d = sound_doc(r)
+    let names = ""
+    if d.rig is .Some(rig) { for b in rig.bones { names.push(b.name); names.push(" ") } }
+    assert names == "spine arm_right arm_left "
+}
+
+test "chance gives the same numbers for the same seed, inside its bounds" {
+    let (a, b, c) = (random("4"), random("4"), random("5"))
+    let same = true
+    let other = false
+    for _ in 0..200 {
+        let x = a.between(2.0, 3.0)
+        same = same && x == b.between(2.0, 3.0) && x >= 2.0 && x < 3.0
+        other = other || x != c.between(2.0, 3.0)
+    }
+    assert same
+    assert other
+    let low = 9i64
+    let high = -9i64
+    for _ in 0..200 { let n = a.whole(1i64, 3i64); if n < low { low = n }; if n > high { high = n } }
+    assert (low, high) == (1i64, 3i64)
+}
+
+test "polar goes from the front to the right, and a height is only added when given" {
+    let p = polar(2.0, 90.0)
+    assert distance(p, [2.0, 0.0, 0.0]) < 1.0e-12
+    assert distance(polar(2.0, 0.0, y: 0.5), [0.0, 0.5, -2.0]) < 1.0e-12
+}
+
+test "a preset is found by its name" {
+    let r = Report {}
+    let metal: Preset = .Plain
+    provide { Recipe.Live(defaults()) } {
+        metal = preset("brass")
+        let _ = preset("bras")
+        r = report()
+    }
+    assert metal == .Brass
+    assert r.mistakes[0].code == "unknown_value"
+    assert r.mistakes[0].fix == "\"brass\""
+}
+
+test "a document comes back from its own text" {
+    let r = Report {}
+    provide { Recipe.Live(defaults()) } {
+        let red = material("red", .Paint, color: "#c03020", layers: [layer("dust", color: "#998877", on: [on_slope(UP)])])
+        let bar = sweep(circle(mm(8.0)), line([[0.0, 0.0, 0.0], [0.0, 0.3, 0.0], [0.2, 0.3, 0.0]], round: 0.05))
+        part("bar", bar.paint(red), decals: [lettering("NO. 4", spot([0.0, 0.1, mm(-8.0)], FRONT), mm(6.0))], sockets: [socket("end", bar.at("top"))])
+        r = report()
+    }
+    let d = sound_doc(r)
+    let text = std.json.encode(d)
+    let back = (try std.json.decode<Doc>(text)).ok() ?? Doc.empty()
+    assert std.json.encode(back) == text
+    assert back.parts[0].decals.len() == 1u64
+}

@@ -1,43 +1,187 @@
-// Pure-Venom 3D Modeler Recipe converted from `plugins/modeler/recipes/desk.psy` (`caps: []`, `@deterministic`).
 // A walnut pedestal desk: five drawers that slide, a cupboard that opens.
 // The side you sit at is the front, -Z.
+@derive(Copy)
+struct Look { walnut: Material, dark: Material, oak: Material, hide: Material, brass: Material }
 
-@derive(Copy, Eq, Show)
-pub struct RecipeParams {
-    pub width: f32
-    pub depth: f32
-    pub open: f32
+const THICK: f64 = 0.022      // carcass boards
+const RAIL: f64 = 0.018       // rails between drawers
+const GAP: f64 = 0.0015
+
+fn board(w: f64, h: f64, d: f64) -> Shape needs { Recipe } { box(w, h, d).bevel("all", mm(2.0)) }
+
+/// A panel whose middle rises towards the front (-Z) on wide sloping margins. A bevel cannot
+/// make this: it takes as much from the front as from the side.
+fn fielded(w: f64, h: f64) -> Shape needs { Recipe } {
+    let slope = cm(3.0)
+    loft([section(rect(w, h), 0.0), section(rect(w - slope * 2.0, h - slope * 2.0), mm(8.0))]).turn(.X, -90.0).add(box(w, h, mm(8.0)).shift([0.0, 0.0, mm(3.0)]))
 }
 
-priv fn push_recipe_spec(mut out: std.bytes.Bytes) {
-    out.push_str("{\"recipe\":\"desk\",\"sourcePath\":\"plugins/modeler/recipes/desk.venom\",\"paramSchema\":{\"width\":{\"value\":1.5,\"min\":1.3,\"max\":1.9},\"depth\":{\"value\":0.76,\"min\":0.65,\"max\":0.9},\"open\":{\"value\":105,\"min\":60,\"max\":115,\"about\":\"degr")
-    out.push_str("ees the cupboard opens\"}},\"materials\":[{\"name\":\"walnut\",\"base\":{\"color\":\"#4d2a18\",\"roughness\":0.34,\"wear\":0.2}},{\"name\":\"panel\",\"base\":\"walnut\",\"color\":\"#87502c\",\"roughness\":0.32,\"wear\":0.1},{\"name\":\"oak\",\"base\":{\"color\"")
-    out.push_str(":\"#b08a5a\",\"roughness\":0.7}},{\"name\":\"hide\",\"base\":\"leather\",\"color\":\"#1d4a37\",\"roughness\":0.5,\"wear\":0.05,\"dirt\":0,\"scale\":0.35},{\"name\":\"brass\",\"base\":{\"color\":\"#d3a549\",\"roughness\":0.28,\"wear\":0.15,\"dirt\":0.1}}],\"part")
-    out.push_str("Count\":7,\"parts\":[{\"name\":\"body\",\"kind\":\"shape\",\"opsCount\":0,\"opts\":{\"collider\":\"hulls\"}},{\"name\":\"drawer_left_top\",\"kind\":\"shape\",\"opsCount\":0,\"opts\":{\"parent\":{\"kind\":\"part_ref\",\"args\":[\"body\"],\"ops\":[]},\"joint\":{\"kind")
-    out.push_str("\":\"slider\",\"args\":[{\"axis\":[0,0,-1],\"at\":\"center\",\"limits\":[0,0.5199999999999999]}],\"ops\":[]},\"collider\":\"hulls\"}},{\"name\":\"drawer_middle\",\"kind\":\"shape\",\"opsCount\":0,\"opts\":{\"parent\":{\"kind\":\"part_ref\",\"args\":[\"body\"],\"")
-    out.push_str("ops\":[]},\"joint\":{\"kind\":\"slider\",\"args\":[{\"axis\":[0,0,-1],\"at\":\"center\",\"limits\":[0,0.5199999999999999]}],\"ops\":[]},\"collider\":\"hulls\"}},{\"name\":\"drawer_right_top\",\"kind\":\"shape\",\"opsCount\":0,\"opts\":{\"parent\":{\"kind\":\"p")
-    out.push_str("art_ref\",\"args\":[\"body\"],\"ops\":[]},\"joint\":{\"kind\":\"slider\",\"args\":[{\"axis\":[0,0,-1],\"at\":\"center\",\"limits\":[0,0.5199999999999999]}],\"ops\":[]},\"collider\":\"hulls\"}},{\"name\":\"drawer_left_middle\",\"kind\":\"shape\",\"opsCount\":0")
-    out.push_str(",\"opts\":{\"parent\":{\"kind\":\"part_ref\",\"args\":[\"body\"],\"ops\":[]},\"joint\":{\"kind\":\"slider\",\"args\":[{\"axis\":[0,0,-1],\"at\":\"center\",\"limits\":[0,0.5199999999999999]}],\"ops\":[]},\"collider\":\"hulls\"}},{\"name\":\"drawer_left_bottom\"")
-    out.push_str(",\"kind\":\"shape\",\"opsCount\":0,\"opts\":{\"parent\":{\"kind\":\"part_ref\",\"args\":[\"body\"],\"ops\":[]},\"joint\":{\"kind\":\"slider\",\"args\":[{\"axis\":[0,0,-1],\"at\":\"center\",\"limits\":[0,0.5199999999999999]}],\"ops\":[]},\"collider\":\"hulls\"}},")
-    out.push_str("{\"name\":\"door\",\"kind\":\"shape\",\"opsCount\":0,\"opts\":{\"parent\":{\"kind\":\"part_ref\",\"args\":[\"body\"],\"ops\":[]},\"joint\":{\"kind\":\"hinge\",\"args\":[{\"axis\":\"y\",\"at\":[0.7015,0.33999999999999997,-0.354],\"limits\":[-105,0]}],\"ops\":[]},")
-    out.push_str("\"collider\":\"box\"}}],\"joints\":[],\"annotations\":[{\"clip\":[\"open_all\",{\"seconds\":3,\"tracks\":{\"drawer_middle\":[[0,0,\"smooth\"],[0.8,0.35,\"smooth\"],[2.2,0.35,\"smooth\"],[3,0]],\"drawer_left_top\":[[0.2,0,\"smooth\"],[1,0.3,\"smooth\"")
-    out.push_str("],[2.2,0.3,\"smooth\"],[3,0]],\"door\":[[0.3,0,\"smooth\"],[1.2,-105,\"smooth\"],[2,-105,\"smooth\"],[3,0]]}}]}]}")
-}
-
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let p = RecipeParams {
-        width: (cur.f64_or("width", 1.5f64) catch { _ => 1.5f64 }).to_f32()
-        depth: (cur.f64_or("depth", 0.76f64) catch { _ => 0.76f64 }).to_f32()
-        open: (cur.f64_or("open", 105.0f64) catch { _ => 105.0f64 }).to_f32()
+/// A frame with raised panels, facing -Z, centred. Panels sit 4 mm in their grooves.
+fn panelled(look: Look, w: f64, h: f64, count: u32, stile: f64) -> Shape needs { Recipe } {
+    let n = count.to_f64()
+    let field = (w - stile * (n + 1.0)) / n
+    let post = board(stile, h, THICK)
+    let across = board(field + mm(8.0), stile, THICK)
+    let raised = fielded(field + mm(8.0), h - stile * 2.0 + mm(8.0))
+    let frame: Vec<Shape> = []
+    let bars: Vec<Shape> = []
+    let panels: Vec<Shape> = []
+    for i in 0u32..count + 1u32 {
+        let x = -w / 2.0 + stile * (i.to_f64() + 0.5) + field * i.to_f64()
+        frame.push(post.center_at([x, 0.0, 0.0]))
+        if i == count { continue }
+        for s in [1.0f64, -1.0f64] { bars.push(across.center_at([x + (stile + field) / 2.0, s * (h - stile) / 2.0, 0.0])) }
+        panels.push(raised.shift([x + (stile + field) / 2.0, 0.0, 0.0]).paint(look.dark))
     }
-    let bounds = Vec3.new(p.width, p.depth, p.open)
-    let half = bounds * 0.5f32
-    let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("{\"recipe\":\"desk\",\"params\":{\"width\":${p.width},\"depth\":${p.depth},\"open\":${p.open}},\"bounds\":[${bounds.x},${bounds.y},${bounds.z}],\"halfExtents\":[${half.x},${half.y},${half.z}],\"spec\":")
-    push_recipe_spec(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    for bar in bars { frame.push(bar) }
+    union(frame).paint(look.walnut).add(panels)
+}
+
+/// The plinth's board on bracket feet, its lower edge cut in a shallow ogee.
+fn skirt(w: f64, h: f64) -> Shape needs { Recipe } {
+    let (leg, rise, half) = (cm(11.0), cm(5.0), w / 2.0)
+    extrude(outline([-half, 0.0], [
+        to([-half + leg * 0.6, 0.0]), curve([[-half + leg * 0.75, rise * 0.7]], [-half + leg, rise * 0.75]), curve([[-half + leg * 1.2, rise]], [-half + leg * 1.5, rise]),
+        to([half - leg * 1.5, rise]), curve([[half - leg * 1.2, rise]], [half - leg, rise * 0.75]), curve([[half - leg * 0.75, rise * 0.7]], [half - leg * 0.6, 0.0]),
+        to([half, 0.0]), to([half, h]), to([-half, h]),
+    ]), mm(20.0), axis: .Z).bevel("all", mm(2.0))
+}
+
+/// A drop handle on two roses.
+fn handle(look: Look, span: f64) -> Shape needs { Recipe } {
+    let x = span / 2.0
+    let rose = revolve(polygon([[0.0, 0.0], [mm(13.0), 0.0], [mm(13.0), mm(2.0)], [mm(9.0), mm(4.0)], [mm(6.0), mm(5.0)], [mm(6.0), mm(12.0)], [0.0, mm(14.0)]]), axis: .Z).turn(.Y, 180.0)
+    // The bail bulges past its roses, like a drop of water.
+    let bail = sweep(circle(mm(4.0)), spline([
+        [-x, 0.0, 0.0], [-x - mm(4.0), -mm(10.0), -mm(2.0)], [-x + mm(8.0), -mm(25.0), -mm(4.0)], [0.0, -mm(30.0), -mm(5.0)],
+        [x - mm(8.0), -mm(25.0), -mm(4.0)], [x + mm(4.0), -mm(10.0), -mm(2.0)], [x, 0.0, 0.0],
+    ]), segments: 10)
+    union([rose.shift([x, 0.0, 0.0]).mirror(.X), bail.shift([0.0, 0.0, -mm(9.0)])]).paint(look.brass)
+}
+
+/// A lock plate with a keyhole.
+fn plate_of(look: Look, h: f64) -> Shape needs { Recipe } {
+    let keyhole = cylinder(mm(3.0), 1.0, axis: .Z).add(box(mm(2.4), mm(10.0), 1.0).shift([0.0, -mm(5.0), 0.0]))
+    extrude(ellipse(h * 0.36, h / 2.0), mm(2.0), axis: .Z).cut(keyhole, label: "keyhole").paint(look.brass)
+}
+
+struct Drawer { name: str, x: f64, bottom: f64, h: f64, w: f64, handles: Vec<f64> }
+
+/// A drawer that fills an opening. The front is walnut with a raised bead, the box is thin oak.
+fn drawer(look: Look, d: Drawer, back: f64) needs { Recipe } {
+    let (lip, long, side, up) = (mm(20.0), back * 2.0 - cm(6.0), mm(11.0), d.h - cm(3.0))
+    let (x, y, z, w, h) = (d.x, d.bottom + d.h / 2.0, -back, d.w, d.h)
+    let shapes: Vec<Shape> = [
+        board(w, h, lip).center_at([x, y, z + lip / 2.0]).paint(look.dark),
+        extrude(rect(w, h).cut([rect(w - mm(12.0), h - mm(12.0))]), mm(10.0), axis: .Z).bevel("convex", mm(1.6)).center_at([x, y, z]).paint(look.walnut),
+        box(w - mm(6.0), up, long).cut(box(w - mm(6.0) - side * 2.0, up, long - side * 2.0).shift([0.0, mm(8.0), 0.0]), label: "inside").bevel("top", mm(2.0))
+            .center_at([x, d.bottom + up / 2.0, z + lip + long / 2.0 - mm(3.0)]).paint(look.oak),
+    ]
+    for at in d.handles { shapes.push(handle(look, cm(10.0)).shift([x + at, y + mm(8.0), z + mm(1.0)])) }
+    shapes.push(plate_of(look, mm(34.0)).center_at([x, y + h / 2.0 - cm(2.6), z - mm(0.6)]))
+    let _ = part(d.name, shapes, parent: "body", joint: slider(FRONT, limits: [0.0, long - cm(12.0)]).about("center"), collider: .Hulls)
+}
+
+/// Bottom and height of the opening between two rails.
+fn between(a: f64, b: f64) -> (f64, f64) { (a + RAIL / 2.0 + GAP, b - a - RAIL - GAP * 2.0) }
+
+pub fn model() needs { Recipe } {
+    let width = param("width", 1.5, min: 1.3, max: 1.9)
+    let depth = param("depth", 0.76, min: 0.65, max: 0.9)
+    let open = param("open", 105.0, min: 60.0, max: 115.0, about: "degrees the cupboard opens")
+    let look = Look {
+        walnut: material("walnut", .Walnut, color: "#4d2a18", roughness: 0.34, wear: 0.2)
+        dark: material("panel", .Walnut, color: "#87502c", roughness: 0.32, wear: 0.1)
+        oak: material("oak", .Oak, color: "#b08a5a", roughness: 0.7)       // drawer boxes, seldom seen
+        hide: material("hide", .Leather, color: "#1d4a37", roughness: 0.5, wear: 0.05, dirt: 0.0, scale: 0.35)
+        brass: material("brass", .Brass, color: "#d3a549", roughness: 0.28, wear: 0.15, dirt: 0.1)
+    }
+
+    // Heights that suit a person: the top at 77 cm, knees under 61 cm.
+    let (high, slab, foot) = (0.77f64, mm(32.0), cm(9.0))
+    let under = high - slab                    // underside of the top
+    let frieze = cm(13.0)                      // the row of shallow drawers
+    let back = depth / 2.0 - cm(3.0)
+    let front = -back
+    let outer = width / 2.0 - cm(2.5)          // outside of the pedestals
+    let inner = cm(29.0)                       // half the knee hole
+    let (middle, wide) = ((outer + inner) / 2.0, outer - inner)
+
+    // Carcass. Boards overlap by a few millimetres, as joints do.
+    let tall = under - foot
+    let mid = foot + tall / 2.0
+    let end = panelled(look, back * 2.0, tall, 2, cm(5.5)).turn(.Y, -90.0).center_at([outer - THICK / 2.0, mid, 0.0])
+    let cheek = board(THICK, tall, back * 2.0).center_at([inner + THICK / 2.0, mid, 0.0])
+    let rear = panelled(look, outer * 2.0, tall, 4, cm(5.5)).turn(.Y, 180.0).center_at([0.0, mid, back - THICK / 2.0])
+    let left = -middle
+    let room = wide - THICK * 2.0                                   // clear width between the cheeks
+    let line = under - RAIL - frieze - RAIL / 2.0                   // middle of the rail below the frieze
+    let low = foot + RAIL / 2.0
+    let split = low + (line - low) * 0.53
+    let top_rail = under - RAIL / 2.0
+    // A rail that shows at the front, with a plain oak board behind it that carries the drawer.
+    let dividers: Vec<Shape> = []
+    for (x, y, w) in [(left, low, room), (left, line, room), (left, top_rail, room), (middle, low, room), (middle, line, room), (middle, top_rail, room), (left, split, room), (0.0f64, line, inner * 2.0), (0.0f64, top_rail, inner * 2.0)] {
+        dividers.push(union([
+            board(w + mm(6.0), RAIL, cm(5.0)).center_at([x, y, front + cm(2.5)]).paint(look.walnut),
+            box(w + mm(6.0), RAIL - mm(4.0), back * 2.0 - cm(4.0)).center_at([x, y - mm(2.0), cm(1.0)]).paint(look.oak),
+        ]))
+    }
+    let shelf = board(room + mm(4.0), mm(16.0), back * 2.0 - cm(12.0)).center_at([middle, low + (line - low) * 0.55, cm(3.0)]).paint(look.oak)
+
+    // Plinth: how far it stands out, a moulded board on each side and a cap.
+    let step = mm(14.0)
+    let (w, d, rise) = (wide + step * 2.0, back * 2.0 + step * 2.0, foot - mm(8.0))
+    let face = skirt(w, rise).center_at([0.0, rise / 2.0, -d / 2.0 + mm(10.0)])
+    let flank = skirt(d, rise).turn(.Y, 90.0).center_at([w / 2.0 - mm(10.0), rise / 2.0, 0.0])
+    let cap = box(w, mm(16.0), d).bevel("top", mm(10.0), curve: -1.0, segments: 4).center_at([0.0, foot, 0.0])
+    let block = union([face.mirror(.Z), flank.mirror(.X), cap]).paint(look.walnut)
+
+    // Top: a thick slab with a rounded edge over a hollow moulding, and a leather field with a gilt line.
+    let cove = box(outer * 2.0 + mm(24.0), mm(14.0), back * 2.0 + mm(24.0)).bevel("bottom", mm(11.0), curve: -1.0, segments: 4).center_at([0.0, under - mm(5.0), 0.0])
+    let (fw, fd) = (width - cm(18.0), depth - cm(16.0))
+    let plate = box(width, slab, depth).bevel("vertical", mm(12.0)).bevel("top", mm(12.0), segments: 5).bevel("bottom", mm(5.0))
+        .center_at([0.0, under + slab / 2.0, 0.0]).cut(box(fw, mm(4.0), fd).center_at([0.0, high, 0.0]), label: "inlay")
+    let leather = box(fw - mm(1.0), mm(4.0), fd - mm(1.0)).bevel("top", mm(1.5)).center_at([0.0, high - mm(1.4), 0.0])
+    let rings: Vec<Shape> = []
+    for (inset, wire) in [(cm(3.0), mm(5.0)), (cm(6.0), mm(2.5))] {
+        rings.push(extrude(rect(fw - inset, fd - inset).cut([rect(fw - inset - wire * 2.0, fd - inset - wire * 2.0)]), mm(1.0)))
+    }
+    let gilt = union(rings).center_at([0.0, high + mm(0.6), 0.0])
+
+    let shapes: Vec<Shape> = [end.mirror(.X), cheek.mirror(.X).paint(look.walnut), rear]
+    for one in dividers { shapes.push(one) }
+    for one in [shelf, block.shift([middle, 0.0, 0.0]).mirror(.X), cove.paint(look.walnut), plate.paint(look.walnut), leather.paint(look.hide), gilt.paint(look.brass)] { shapes.push(one) }
+    part("body", shapes, collider: .Hulls)
+
+    let (bottom, h) = between(line, top_rail)
+    let own = room - GAP * 2.0
+    drawer(look, Drawer { name: "drawer_left_top", x: left, bottom, h, w: own, handles: [0.0] }, back)
+    drawer(look, Drawer { name: "drawer_middle", x: 0.0, bottom, h, w: inner * 2.0 - GAP * 2.0, handles: [-cm(15.0), cm(15.0)] }, back)
+    drawer(look, Drawer { name: "drawer_right_top", x: middle, bottom, h, w: own, handles: [0.0] }, back)
+    for (name, a, b) in [("middle", split, line), ("bottom", low, split)] {
+        let (bottom, h) = between(a, b)
+        drawer(look, Drawer { name: "drawer_left_$name", x: left, bottom, h, w: own, handles: [0.0] }, back)
+    }
+
+    // Cupboard door, hung on its outer edge. The knuckles stand proud of the front, so it swings clear.
+    let (door_low, door_high) = between(low, line)
+    let hang: [f64; 3] = [middle + own / 2.0, door_low + door_high / 2.0, front - mm(4.0)]
+    let leaf = panelled(look, own, door_high, 1, cm(5.0)).center_at([middle, hang[1], front + THICK / 2.0])
+    let knuckle = cylinder(mm(4.5), cm(6.0)).bevel("all", mm(1.0)).add(sphere(mm(4.5)).shift([0.0, cm(3.2), 0.0]).mirror(.Y))
+    let knuckles = knuckle.shift([0.0, door_high / 2.0 - cm(7.0), 0.0]).mirror(.Y).shift(hang).paint(look.brass)
+    let lock_x = middle - own / 2.0 + cm(2.6)
+    let knob = revolve(polygon([[0.0, 0.0], [mm(11.0), 0.0], [mm(10.0), mm(3.0)], [mm(6.0), mm(6.0)], [mm(6.0), mm(12.0)], [mm(12.0), mm(18.0)], [mm(12.0), mm(23.0)], [mm(7.0), mm(27.0)], [0.0, mm(28.0)]]), axis: .Z)
+        .turn(.Y, 180.0).shift([lock_x, hang[1] + cm(3.0), front + mm(2.0)]).paint(look.brass)
+    let key_shape = tube(mm(11.0), mm(3.5), mm(4.0), axis: .X).bevel("all", mm(1.0)).stretch([1.0, 1.25, 1.0]).shift([0.0, 0.0, -mm(32.0)])
+        .add([cylinder(mm(2.8), mm(32.0), axis: .Z).shift([0.0, 0.0, -mm(8.0)]), torus(mm(3.4), mm(1.6), axis: .Z).shift([0.0, 0.0, -mm(17.0)])])
+    let lock = plate_of(look, mm(34.0)).add(key_shape.paint(look.brass)).shift([lock_x, hang[1] - cm(3.0), front - mm(0.2)])
+    part("door", [leaf, knuckles, knob, lock], parent: "body", joint: hinge(UP, point(hang), limits: [-open, 0.0]), collider: .Box)
+
+    clip("open_all", [
+        track("drawer_middle", [key(0.0, 0.0, ease: .Smooth), key(0.8, 0.35, ease: .Smooth), key(2.2, 0.35, ease: .Smooth), key(3.0, 0.0)]),
+        track("drawer_left_top", [key(0.2, 0.0, ease: .Smooth), key(1.0, 0.3, ease: .Smooth), key(2.2, 0.3, ease: .Smooth), key(3.0, 0.0)]),
+        track("door", [key(0.3, 0.0, ease: .Smooth), key(1.2, -open, ease: .Smooth), key(2.0, -open, ease: .Smooth), key(3.0, 0.0)]),
+    ], seconds: 3.0)
+    budget(triangles: 30000, materials: 5, size: [1.5, 0.77, 0.8])
 }

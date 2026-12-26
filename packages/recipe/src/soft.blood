@@ -1,0 +1,219 @@
+/// Soft forms: bodies, limbs and stones.
+namespace recipe
+
+pub struct BlendMore {
+    /// The smallest detail that is kept.
+    cell: f64 = UNSET
+    /// Shapes that melt away from it.
+    minus: Vec<Shape> = []
+}
+
+/// Melt shapes together. `radius` is how far neighbours flow into each other. Paint them first.
+pub fn blend<S: Solids>(shapes: S, radius: f64, o: BlendMore = BlendMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = line_of("$site")
+    let list = wholes(shapes, "blend", line)
+    let r = above(radius, "blend() radius", line)
+    let cell: Option<f64> = if given(o.cell) { option(above(o.cell, "blend() cell", line)) } else { .None }
+    let away: Vec<u32> = []
+    for m in o.minus { away.push(fused(m, line).node) }
+    from_shape(list[0], .Blend { items: nodes_of(list), radius: r, cell, minus: away }, "blend", line)
+}
+
+pub fn ellipsoid(width: f64, height: f64, depth: f64, o: RoundMore = RoundMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = line_of("$site")
+    let size = [above(width, "ellipsoid() width", line), above(height, "ellipsoid() height", line), above(depth, "ellipsoid() depth", line)]
+    let of = emit(.Sphere { radius: 0.5, segments: some_u32(o.segments) }, "ellipsoid", line)
+    new_shape(.Transform { of, scale: size }, "ellipsoid", line)
+}
+
+/// Values between keys without overshoot, after Fritsch and Carlson, "Monotone Piecewise Cubic
+/// Interpolation" (1980). A limb must not bulge past its keys.
+priv struct Between { at: Vec<f64>, v: Vec<f64>, slope: Vec<f64> }
+
+priv fn Between.new(at: Vec<f64>, v: Vec<f64>) -> Between {
+    let n = at.len()
+    let step: Vec<f64> = []
+    for i in 1u64..n { step.push((v[i] - v[i - 1u64]) / (at[i] - at[i - 1u64])) }
+    let slope: Vec<f64> = []
+    for i in 0u64..n {
+        slope.push(if i == 0u64 { step[0] } else if i == n - 1u64 { step[n - 2u64] } else {
+            let (a, b) = (step[i - 1u64], step[i])
+            if a * b <= 0.0 { 0.0 } else { 2.0 * a * b / (a + b) }
+        })
+    }
+    Between { at: at.clone(), v: v.clone(), slope }
+}
+
+priv fn Between.value(b: Between, t: f64) -> f64 {
+    let i = 0u64
+    while i + 2u64 < b.at.len() && t > b.at[i + 1u64] { i += 1u64 }
+    let w = b.at[i + 1u64] - b.at[i]
+    let x = (t - b.at[i]) / w
+    b.v[i] + (b.v[i + 1u64] - b.v[i]) * x * x * (3.0 - 2.0 * x) + w * x * (1.0 - x) * (b.slope[i] * (1.0 - x) - b.slope[i + 1u64] * x)
+}
+
+priv fn past(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    let d = times(minus(b, a), 1.0 / distance(a, b))
+    let run = dot(minus(c, times(plus(a, b), 0.5)), d)
+    minus(c, times(d, 2.0 * run))
+}
+
+/// The curve that a spline path takes through its points, as centripetal Catmull-Rom pieces. It is
+/// drawn here only to see where it is tight.
+priv fn along(p: Vec<[f64; 3]>, at: f64) -> [f64; 3] {
+    let whole = std.f64.floor(at).to_u64()
+    let i = if whole > p.len() - 2u64 { p.len() - 2u64 } else { whole }
+    let (b, c) = (p[i], p[i + 1u64])
+    let a = if i > 0u64 { p[i - 1u64] } else { past(b, c, p[2]) }
+    let d = if i + 2u64 < p.len() { p[i + 2u64] } else { past(c, b, p[i - 1u64]) }
+    let (r, s, t) = (std.f64.sqrt(distance(a, b)), std.f64.sqrt(distance(b, c)), std.f64.sqrt(distance(c, d)))
+    let (q1, q2) = (inner_control(a, b, c, r, s), inner_control(d, c, b, t, s))
+    let x = at - i.to_f64()
+    let (ab, bc, cd) = (mix(b, q1, x), mix(q1, q2, x), mix(q2, c, x))
+    mix(mix(ab, bc, x), mix(bc, cd, x), x)
+}
+
+priv fn inner_control(a: [f64; 3], b: [f64; 3], c: [f64; 3], r: f64, s: f64) -> [f64; 3] {
+    let out = b
+    for k in 0u64..3u64 {
+        out[k] = (c[k] * r * r - a[k] * s * s + b[k] * (2.0 * r * r + 3.0 * r * s + s * s)) / (3.0 * r * (r + s))
+    }
+    out
+}
+
+/// One limb that is being drawn.
+priv struct Limb { points: Vec<[f64; 3]>, r: Vec<f64>, at: Vec<f64>, thick: Between, flat: f64, segments: Option<u32>, items: Vec<u32>, line: Option<u32> }
+
+/// How thick it is so far along the points `first` to `last`, with whole numbers at the points.
+priv fn Limb.width(l: Limb, first: u64, last: u64, i: f64) -> f64 {
+    let whole = std.f64.floor(i)
+    let k = first + whole.to_u64()
+    let next = if k + 1u64 < l.at.len() { l.at[k + 1u64] } else { l.at[last] }
+    l.thick.value(l.at[k] + (i - whole) * (next - l.at[k]))
+}
+
+/// The inner point nearest to where a tube with these radii would fold through itself, or 0.
+priv fn Limb.tightest(l: Limb, first: u64, last: u64) -> u64 {
+    let points = l.points.slice(first, last + 1u64)
+    if points.len() < 3u64 { return 0u64 }
+    let steps = 16u64 * (points.len() - 1u64)
+    let p: Vec<[f64; 3]> = []
+    for i in 0u64..steps + 1u64 { p.push(along(points, i.to_f64() / 16.0)) }
+    let worst: f64 = 1.2
+    let place: f64 = 0.0
+    for i in 1u64..steps {
+        let (u, v) = (minus(p[i], p[i - 1u64]), minus(p[i + 1u64], p[i]))
+        let (lu, lv) = (length(u), length(v))
+        let turn = std.f64.acos(std.f64.clamp(dot(u, v) / (lu * lv), -1.0, 1.0))
+        let tight = l.width(first, last, i.to_f64() / 16.0) * turn * 2.0 / (lu + lv)
+        if tight * 1.44 > worst { worst = tight * 1.44; place = i.to_f64() / 16.0 }
+    }
+    if place == 0.0 { return 0u64 }
+    let near = nearest_whole(place).to_u64()
+    let most = points.len() - 2u64
+    let low = if near < most { near } else { most }
+    if low < 1u64 { 1u64 } else { low }
+}
+
+priv fn Limb.ball(mut l: Limb, i: u64) needs { Recipe } {
+    let of = emit(.Sphere { radius: tidy(l.r[i] * l.flat), segments: l.segments }, "limb", l.line)
+    l.items.push(emit(.Transform { of, move_by: l.points[i] }, "limb", l.line))
+}
+
+/// One smooth tube where it can bend that far. A hock or an elbow drawn tighter becomes a joint: two
+/// tubes that meet in a ball.
+priv fn Limb.tube(mut l: Limb, first: u64, last: u64) needs { Recipe } {
+    let joint = l.tightest(first, last)
+    if joint != 0u64 {
+        Limb.tube(mut l, first, first + joint)
+        Limb.ball(mut l, first + joint)
+        Limb.tube(mut l, first + joint, last)
+        return
+    }
+    let widest = 0.0
+    for i in first..last + 1u64 { if l.r[i] > widest { widest = l.r[i] } }
+    let count = if last - first == 1u64 && l.r[first] == l.r[last] { 2u64 } else { 6u64 * (last - first) + 1u64 }
+    let scale: Vec<f64> = []
+    for i in 0u64..count {
+        scale.push(tidy(l.thick.value(l.at[first] + (l.at[last] - l.at[first]) * i.to_f64() / (count - 1u64).to_f64()) / widest))
+    }
+    let profile: Profile = if l.flat < 1.0 { .Ellipse { radii: [widest, tidy(widest * l.flat)], segments: l.segments } }
+        else { .Circle { radius: widest, segments: l.segments } }
+    let points = l.points.slice(first, last + 1u64)
+    let path: Path3 = if points.len() > 2u64 { .Spline { points } } else { .Line { points } }
+    l.items.push(emit(.Sweep { profile, path, scale, segments: .None }, "limb", l.line))
+}
+
+pub struct LimbMore {
+    /// Thickness across, as a share of the width.
+    flat: f64 = 1.0
+    segments: u32 = 0
+}
+
+/// A round-ended tube through the points, with a radius at each of them. One radius serves all.
+pub fn limb(points: Vec<[f64; 3]>, radii: Vec<f64>, o: LimbMore = LimbMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = line_of("$site")
+    let list = sound_path(points, "limb()", line)
+    if list.len() < 2u64 || radii.len() == 0u64 || radii.len() > 1u64 && radii.len() != list.len() {
+        refuse("out_of_range", "limb() has ${list.len()} points but ${radii.len()} radii. Give one radius, or one for each point.", "limb([[0.0, 0.0, 0.0], [0.0, -0.3, 0.0]], [0.06, 0.05])", line)
+        return new_shape(.Sphere { radius: 1.0, segments: .None }, "limb", line)
+    }
+    let r: Vec<f64> = []
+    let at: Vec<f64> = []
+    for i in 0u64..list.len() {
+        r.push(above(if radii.len() > 1u64 { radii[i] } else { radii[0] }, "limb() radii[$i]", line))
+        if i == 0u64 { at.push(0.0); continue }
+        let d = distance(list[i], list[i - 1u64])
+        if d < 1.0e-6 {
+            refuse("out_of_range", "limb() points[$i] is the same as the one before it.", "", line)
+            return new_shape(.Sphere { radius: 1.0, segments: .None }, "limb", line)
+        }
+        at.push(at[i - 1u64] + d)
+    }
+    let last = list.len() - 1u64
+    let l = Limb { points: list, thick: Between.new(at, r), r, at, flat: within(o.flat, 0.001, 1.0, "limb() flat", line), segments: some_u32(o.segments), items: [], line }
+    Limb.ball(mut l, 0u64)
+    Limb.tube(mut l, 0u64, last)
+    Limb.ball(mut l, last)
+    new_shape(.Union { items: l.items.clone() }, "limb", line)
+}
+
+pub struct RockMore {
+    seed: u32 = 1
+    /// How many flat faces are chopped off, up to 40.
+    faces: u32 = 14
+    /// From 0 for sharp edges to 1 for a river stone.
+    worn: f64 = 0.5
+    rough: f64 = 0.5
+    triangles: u32 = 3000
+}
+
+/// A block chopped by planes, worn round and roughened.
+pub fn rock(width: f64, height: f64, depth: f64, o: RockMore = RockMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = line_of("$site")
+    let size = [above(width, "rock() width", line), above(height, "rock() height", line), above(depth, "rock() depth", line)]
+    let faces = within(o.faces.to_f64(), 0.0, 40.0, "rock() faces", line)
+    let (worn, rough) = (within(o.worn, 0.0, 1.0, "rock() worn", line), within(o.rough, 0.0, 1.0, "rock() rough", line))
+    let r = random("rock ${o.seed}")
+    let of = emit(.Box { size, segments: .None }, "rock", line)
+    for i in 0u64..faces.to_u64() {
+        // Directions spread evenly over a ball, each nudged a little.
+        let y = 1.0 - 2.0 * (i.to_f64() + 0.5) / faces
+        let turn = i.to_f64() * 2.399963 + r.between(-0.5, 0.5)
+        let flat = std.f64.sqrt(1.0 - y * y)
+        let raw = [flat * std.f64.cos(turn), y + r.between(-0.25, 0.25), flat * std.f64.sin(turn)]
+        let long = length(raw)
+        let n = [raw[0] / long, raw[1] / long, raw[2] / long]
+        let reach = length([n[0] * size[0] / 2.0, n[1] * size[1] / 2.0, n[2] * size[2] / 2.0]) * r.between(0.8, 1.02)
+        of = emit(.Slice {
+            of, point: [tidy(n[0] * reach), tidy(n[1] * reach), tidy(n[2] * reach)], normal: [tidy(-n[0]), tidy(-n[1]), tidy(-n[2])]
+            label: .Some("face")
+        }, "rock", line)
+    }
+    of = emit(.Subdivide { of, levels: 3, keep: .Some(.Word("all")), hold: .Some(tidy(2.6 - 2.2 * worn)) }, "rock", line)
+    let small = if size[0] < size[1] { size[0] } else { size[1] }
+    if size[2] < small { small = size[2] }
+    if rough > 0.0 { of = emit(.Displace { of, by: tidy(small * 0.09 * rough), size: tidy(small * 0.45), relief: .Ridged, seed: o.seed, detail: .None }, "rock", line) }
+    of = emit(.Reduce { of, triangles: o.triangles }, "rock", line)
+    new_shape(.Rename { of, surfaces: .None, name: "rock" }, "rock", line)
+}

@@ -1,0 +1,190 @@
+/// Clips that move the parts and bones, and the bones themselves.
+namespace recipe
+
+/// How it goes on from a key to the next one: evenly, gently at both ends, or all at once.
+@derive(Copy)
+pub enum Ease { Linear, Smooth, Step }
+
+/// One moment of a track.
+@derive(Copy)
+pub struct Key { it: PoseMore, time: f64, value: f64, ease: Ease }
+
+/// What a bone or a part does at that moment, from where it was modelled.
+@derive(Copy)
+pub struct PoseMore {
+    /// Metres that it moves, degrees that it turns and factors that it grows.
+    shift: [f64; 3] = UNSET3
+    rotate: [f64; 3] = UNSET3
+    scale: [f64; 3] = UNSET3
+    /// For bones, in the place of rotate. The bone points at a place,
+    aim: [f64; 3] = UNSET3
+    /// or its front looks there,
+    look: [f64; 3] = UNSET3
+    /// or its tail goes there and the bone above bends along, with the joint toward `pole`.
+    reach: [f64; 3] = UNSET3
+    pole: [f64; 3] = UNSET3
+    /// Degrees about its own length, with aim and reach.
+    roll: f64 = UNSET
+    ease: Ease = .Linear
+}
+
+pub struct KeyMore { ease: Ease = .Linear }
+
+/// The joint's value at a time: degrees, or metres for a slider.
+pub fn key(time: f64, value: f64, o: KeyMore = KeyMore {}) -> Key { Key { it: PoseMore {}, time, value, ease: o.ease } }
+
+/// A free pose at a time: `pose(0.5, rotate: [0.0, 45.0, 0.0])`.
+pub fn pose(time: f64, o: PoseMore) -> Key { Key { it: o, time, value: UNSET, ease: o.ease } }
+
+/// What one part or bone does during a clip.
+pub struct Track { part: str, keys: Vec<Key> }
+
+pub fn track(part: str, keys: Vec<Key>) -> Track { Track { part: part.clone(), keys: keys.clone() } }
+
+pub struct ClipMore {
+    /// Without it, up to the last key.
+    seconds: f64 = UNSET
+    loops: bool = false
+}
+
+pub fn clip(name: str, tracks: Vec<Track>, o: ClipMore = ClipMore {}, @caller site: std.Site) needs { Recipe } {
+    let line = line_of("$site")
+    let what = "clip(\"$name\")"
+    label(name, "clip() name", line)
+    if tracks.len() == 0u64 { refuse("missing_argument", "$what needs at least one track.", "clip(\"open\", [track(\"lid\", [key(0.0, 0.0), key(1.0, 90.0)])])", line) }
+    let last = 0.0
+    let list: Vec<DocTrack> = []
+    for t in tracks {
+        let me = "$what track \"${t.part}\""
+        for other in list { if other.part == t.part { refuse("duplicate_name", "$what has two tracks for \"${t.part}\". Put all of its keys in one.", "", line) } }
+        if t.keys.len() == 0u64 { refuse("missing_argument", "$me has no keys.", "track(\"${t.part}\", [key(0.0, 0.0), key(1.0, 90.0)])", line) }
+        let keys: Vec<DocPoseKey> = []
+        let before = -1.0
+        for k in t.keys {
+            keys.push(key_doc(k, me, line))
+            if k.time <= before { refuse("out_of_range", "$me has a key at ${k.time} s, not after the one before it at $before s. Keys go in order of time.", "", line) }
+            before = k.time
+            if k.time > last { last = k.time }
+        }
+        list.push(DocTrack { part: t.part.clone(), keys })
+    }
+    let seconds = if given(o.seconds) { above(o.seconds, "$what seconds", line) } else { last }
+    if last > seconds { refuse("out_of_range", "$what lasts $seconds s but has a key at $last s.", "seconds: $last", line) }
+    if seconds <= 0.0 && tracks.len() != 0u64 { refuse("missing_argument", "$what needs seconds above 0, or a key later than 0.", "seconds: 1.0", line) }
+    Recipe.open { (mut b: Book) -> () =>
+        for i in 0u64..b.doc.clips.len() {
+            let c = b.doc.clips[i]
+            if c.name == name {
+                let first = match b.clip_lines[i] { .Some(n) => " on line $n", .None => "" }
+                b.refuse(Mistake { code: "duplicate_name", message: "There is already a clip called \"$name\", made$first. Clips need different names.", fix: "\"${name}_2\"", line })
+                return
+            }
+        }
+        b.doc.clips.push(DocClip { name: name.clone(), seconds, looping: o.loops, tracks: list.clone() })
+        b.clip_lines.push(line)
+    }
+}
+
+priv fn key_doc(k: Key, what: str, line: Option<u32>) -> DocPoseKey needs { Recipe } {
+    let o = k.it
+    let me = "$what at ${k.time} s"
+    let _ = at_least_0(k.time, "$what time", line)
+    let turning: Vec<str> = []
+    for (name, p) in [("rotate", o.rotate), ("aim", o.aim), ("look", o.look), ("reach", o.reach)] { if given(p[0]) { turning.push(name.clone()) } }
+    if turning.len() > 1u64 {
+        refuse("extra_argument", "$me has both ${turning[0]} and ${turning[1]}. A bone takes one of rotate, aim, look, reach at a time.", "Leave out ${turning[1]}", line)
+    }
+    let reaches = given(o.reach[0])
+    if given(o.pole[0]) && !reaches {
+        refuse("missing_argument", "$me has a pole, which says which way the joint bends in a reach, so it needs reach.", "pose(1.0, reach: [0.1, 1.2, -0.3], pole: RIGHT)", line)
+    }
+    if given(o.roll) && !reaches && !given(o.aim[0]) {
+        refuse("missing_argument", "$me has a roll, which turns a bone about its length, so it needs aim or reach.", "pose(1.0, aim: [0.0, 1.2, -1.0], roll: 90.0)", line)
+    }
+    if !given(k.value) && !given(o.shift[0]) && !given(o.scale[0]) && turning.len() == 0u64 {
+        refuse("missing_argument", "$me moves nothing. Give shift, rotate, scale, aim, look or reach, or a joint's value with key().", "key(${k.time}, 45.0)", line)
+    }
+    if given(o.scale[0]) && (o.scale[0] == 0.0 || o.scale[1] == 0.0 || o.scale[2] == 0.0) { refuse("out_of_range", "$me has a scale of 0, which leaves nothing.", "scale: [0.01, 0.01, 0.01]", line) }
+    DocPoseKey {
+        time: k.time + 0.0, value: option(k.value), move_by: option3(o.shift), rotate: option3(o.rotate), scale: option3(o.scale)
+        aim: option3(o.aim), look: option3(o.look), reach: option3(o.reach), pole: if given(o.pole[0]) { .Some(way_of(o.pole, "$me pole", line)) } else { .None }
+        roll: option(o.roll), ease: match k.ease { .Linear => "", .Smooth => "smooth", .Step => "step" }
+    }
+}
+
+// Bones.
+
+pub struct Bone { name: str, tail: [f64; 3], more: BoneMore }
+
+pub struct BoneMore {
+    /// Without it, where the parent ends.
+    head: [f64; 3] = UNSET3
+    parent: str = ""
+    /// How far it pulls the skin along.
+    radius: f64 = UNSET
+    /// Two of them, `name_right` as given and `name_left`. What hangs on a pair is one too.
+    mirror: bool = false
+}
+
+pub fn bone(name: str, tail: [f64; 3], o: BoneMore) -> Bone { Bone { name: name.clone(), tail, more: o.clone() } }
+
+priv fn tail_of(bones: Vec<DocBone>, name: str) -> Option<[f64; 3]> {
+    for d in bones { if d.name == name { return .Some(d.tail) } }
+    .None
+}
+
+priv fn bone_doc(name: str, parent: str, head: [f64; 3], tail: [f64; 3], radius: Option<f64>) -> DocBone {
+    DocBone { name: name.clone(), parent: if parent.is_empty() { .None } else { .Some(parent.clone()) }, head: plain(head), tail: plain(tail), radius }
+}
+
+pub struct RigMore { skin: Vec<str> = [] }
+
+/// The bones, parents first. `skin` names the parts that bend with them.
+pub fn rig(bones: Vec<Bone>, o: RigMore = RigMore {}, @caller site: std.Site) needs { Recipe } {
+    let line = line_of("$site")
+    let out: Vec<DocBone> = []
+    let pairs: Vec<str> = []
+    if bones.len() == 0u64 { refuse("missing_argument", "rig() needs at least one bone.", "rig([bone(\"spine\", [0.0, 1.4, 0.0], head: [0.0, 1.0, 0.0])])", line) }
+    for b in bones {
+        let me = "rig() bone \"${b.name}\""
+        label(b.name, "bone() name", line)
+        if tail_of(out, b.name) is .Some(_) || holds(pairs, b.name) { refuse("duplicate_name", "rig() has two bones called \"${b.name}\".", "\"${b.name}_2\"", line); continue }
+        let paired = holds(pairs, b.more.parent)
+        let start = tail_of(out, if paired { "${b.more.parent}_right" } else { b.more.parent })
+        if !b.more.parent.is_empty() && start is .None {
+            let names: Vec<str> = pairs.clone()
+            for d in out { names.push(d.name.clone()) }
+            refuse("unknown_part", "$me has the parent \"${b.more.parent}\", which is not listed before it.", did_you_mean(b.more.parent, names), line)
+        }
+        let tail = sound3(b.tail, "$me tail", line)
+        let head = if given(b.more.head[0]) { sound3(b.more.head, "$me head", line) } else {
+            match start {
+                .Some(p) => p
+                .None => {
+                    if b.more.parent.is_empty() { refuse("missing_argument", "$me needs a head, or a parent whose tail it starts from.", "bone(\"${b.name}\", [0.0, 1.4, 0.0], head: [0.0, 1.0, 0.0])", line) }
+                    plus(tail, UP)
+                }
+            }
+        }
+        if distance(head, tail) < 1.0e-6 { refuse("out_of_range", "$me has no length.", "", line) }
+        let radius: Option<f64> = if given(b.more.radius) { option(at_least_0(b.more.radius, "$me radius", line)) } else { .None }
+        if !b.more.mirror && !paired { out.push(bone_doc(b.name, b.more.parent, head, tail, radius)); continue }
+        pairs.push(b.name.clone())
+        for (side, x) in [("right", 1.0f64), ("left", -1.0f64)] {
+            let full = "${b.name}_$side"
+            if tail_of(out, full) is .Some(_) { refuse("duplicate_name", "rig() has two bones called \"$full\".", "\"${b.name}_2\"", line) }
+            let up = if paired { "${b.more.parent}_$side" } else { b.more.parent.clone() }
+            out.push(bone_doc(full, up, [head[0] * x, head[1], head[2]], [tail[0] * x, tail[1], tail[2]], radius))
+        }
+    }
+    Recipe.open { (mut b: Book) -> () =>
+        if b.doc.rig is .Some(_) { b.refuse(twice("rig", b.rig_line, line)); return }
+        b.doc.rig = .Some(DocRig { bones: out.clone(), skin: o.skin.clone(), rigid: Map.new<str, str>() })
+        b.rig_line = line
+    }
+}
+
+priv fn twice(call: str, first: Option<u32>, line: Option<u32>) -> Mistake {
+    let at = match first { .Some(n) => " on line $n", .None => "" }
+    Mistake { code: "duplicate_name", message: "$call() was already called$at. Put everything in one call.", line }
+}

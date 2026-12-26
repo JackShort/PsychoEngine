@@ -1,31 +1,54 @@
-// Pure-Venom 3D Modeler Recipe converted from `plugins/modeler/recipes/tree.psy` (`caps: []`, `@deterministic`).
 // An old bare tree on a mossy bank: a leaning trunk, roots that grip two rocks.
 
-@derive(Copy, Eq, Show)
-pub struct RecipeParams {
-    pub height: f32
-    pub seed: f32
+/// Branches fork once. Every fork is thinner than what carries it.
+fn branch(crown: [f64; 3], angle: f64, long: f64, w: f64) -> [Shape; 2] needs { Recipe } {
+    let start: [f64; 3] = [crown[0], crown[1] - 0.12, crown[2]]
+    let fork = plus(start, polar(long * 0.5, angle + 6.0, y: long * 0.5))
+    [
+        limb([start, plus(start, polar(long * 0.25, angle, y: long * 0.2)), fork, plus(start, polar(long * 0.85, angle - 14.0, y: long * 1.05))], [w, w * 0.8, w * 0.6, w * 0.28]),
+        limb([fork, plus(start, polar(long * 0.8, angle + 26.0, y: long * 0.68)), plus(start, polar(long * 1.1, angle + 40.0, y: long * 0.95))], [w * 0.55, w * 0.42, w * 0.25]),
+    ]
 }
 
-priv fn push_recipe_spec(mut out: std.bytes.Bytes) {
-    out.push_str("{\"recipe\":\"tree\",\"sourcePath\":\"plugins/modeler/recipes/tree.venom\",\"paramSchema\":{\"height\":{\"value\":3,\"min\":2.2,\"max\":3.8,\"about\":\"to the crown\"},\"seed\":{\"value\":5,\"min\":1,\"max\":9,\"about\":\"another tree of the same kind\"}")
-    out.push_str("},\"materials\":[{\"name\":\"bark\",\"base\":\"wood\",\"color\":\"#64503d\",\"roughness\":0.95},{\"name\":\"stone\",\"base\":{\"color\":\"#8d897f\"}},{\"name\":\"moss\",\"base\":\"fabric\",\"color\":\"#5c6b35\",\"roughness\":1}],\"partCount\":0,\"parts\":[],\"joint")
-    out.push_str("s\":[],\"annotations\":[]}")
-}
+pub fn model() needs { Recipe } {
+    let height = param("height", 3.0, min: 2.2, max: 3.8, about: "to the crown")
+    let seed = param("seed", 5.0, min: 1.0, max: 9.0, about: "another tree of the same kind").to_u32()
+    let bark = material("bark", .Wood, color: "#64503d", roughness: 0.95)
+    let stone = material("stone", .Stone, color: "#8d897f")
+    let moss = material("moss", .Fabric, color: "#5c6b35", roughness: 1.0)
+    let r = random("$seed")
 
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let p = RecipeParams {
-        height: (cur.f64_or("height", 3.0f64) catch { _ => 3.0f64 }).to_f32()
-        seed: (cur.f64_or("seed", 5.0f64) catch { _ => 5.0f64 }).to_f32()
+    // The trunk leans one way and comes back, so the crown stays over the roots.
+    let lean = r.between(0.05, 0.1) * height / 3.0
+    let spine: Vec<[f64; 3]> = [[0.0, -0.05, 0.0], [lean * 0.6, height * 0.2, 0.02], [-lean * 0.4, height * 0.45, 0.05], [lean * 0.7, height * 0.72, 0.0]]
+    let wood: Vec<Shape> = [limb(spine, [0.27, 0.19, 0.165, 0.13])]
+
+    // Each root leaves the trunk high, bends down and thins out under the ground.
+    for i in 0..6 {
+        let angle = i.to_f64() * 60.0 + r.between(-12.0, 12.0)
+        let reach = r.between(0.75, 0.95)
+        let w = r.between(0.085, 0.115)
+        let bent = angle + r.between(-10.0, 10.0)
+        let end = angle + r.between(-18.0, 18.0)
+        wood.push(limb([
+            polar(0.08, angle, y: 0.45), polar(0.30, angle, y: 0.14),
+            polar(reach * 0.65, bent, y: 0.03), polar(reach + 0.12, end, y: -0.12),
+        ], [w * 1.15, w, w * 0.75, w * 0.5]))
     }
-    let bounds = Vec3.splat(p.height)
-    let half = bounds * 0.5f32
-    let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("{\"recipe\":\"tree\",\"params\":{\"height\":${p.height},\"seed\":${p.seed}},\"bounds\":[${bounds.x},${bounds.y},${bounds.z}],\"halfExtents\":[${half.x},${half.y},${half.z}],\"spec\":")
-    push_recipe_spec(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    for i in 0..3 {
+        let angle = i.to_f64() * 120.0 + r.between(-20.0, 20.0)
+        for b in branch(spine[3], angle, height * r.between(0.3, 0.36), 0.105) { wood.push(b) }
+    }
+    let grown = blend(wood, 0.1).displace(0.014, 0.08 * (if height > 3.0 { height / 3.0 } else { 1.0 }), relief: .Ridged, along: 6.0, detail: 2, seed: seed).reduce(26000)
+
+    // A low bank, wider than the roots, with a flat underside.
+    let bank = ellipsoid(2.9, 0.44, 2.7).displace(0.05, 0.5, seed: seed).reduce(5000).slice([0.0, 0.0, 0.0], UP)
+    part("ground", bank.paint(moss))
+    part("tree", grown.shift([0.0, 0.21, 0.0]).slice([0.0, 0.02, 0.0], UP).paint(bark), touches: ["ground", "rocks"])
+    part("rocks", [
+        rock(0.55, 0.42, 0.45, seed: seed, worn: 0.4).turn(.Y, 30.0).center_at(polar(0.86, 30.0, y: 0.24)).paint(stone),
+        rock(0.32, 0.24, 0.3, seed: seed + 1u32, worn: 0.4).center_at(polar(1.02, 62.0, y: 0.17)).paint(stone),
+        rock(0.4, 0.3, 0.34, seed: seed + 2u32, worn: 0.5).center_at(polar(0.95, 215.0, y: 0.18)).paint(stone),
+    ], touches: ["ground", "tree"])
+    budget(triangles: 45000, materials: 3)
 }

@@ -1,0 +1,182 @@
+/// What holds for the whole model: its parameters, what it may cost and how it is finished.
+namespace recipe
+
+pub struct ParamMore { min: f64 = UNSET, max: f64 = UNSET, about: str = "" }
+
+/// A number that the caller may choose. It gives back the chosen one, or `value`.
+pub fn param(name: str, value: f64, o: ParamMore = ParamMore {}, @caller site: std.Site) -> f64 needs { Recipe } {
+    let line = line_of("$site")
+    let spec = DocParam { value: number_value(value), min: option(o.min), max: option(o.max), about: o.about.clone() }
+    let out = value
+    match asked_param(name, spec, line) {
+        .None => {}
+        .Some(.Number { value: n }) => {
+            let given_one = (try std.num.parse_f64(n.text)).ok() ?? value
+            if below(given_one, o.min) || below(o.max, given_one) {
+                let near = if below(given_one, o.min) { o.min } else { o.max }
+                refuse("param_out_of_range", "Parameter $name was set to $given_one. It allows ${bound(o.min)} to ${bound(o.max)}.", "$name=$near", .None)
+            } else { out = given_one }
+        }
+        .Some(other) => wrong_param(name, other, "number", "$value")
+    }
+    if below(value, o.min) || below(o.max, value) {
+        refuse("param_out_of_range", "param(\"$name\") has the default $value. It allows ${bound(o.min)} to ${bound(o.max)}.", "", line)
+    }
+    out
+}
+
+priv fn below(a: f64, b: f64) -> bool { given(a) && given(b) && a < b }
+
+priv fn bound(n: f64) -> str { if given(n) { "$n" } else { "anything" } }
+
+pub struct WordMore { options: Vec<str> = [], about: str = "" }
+
+/// A word that the caller may choose, such as a color.
+pub fn param_word(name: str, value: str, o: WordMore = WordMore {}, @caller site: std.Site) -> str needs { Recipe } {
+    let line = line_of("$site")
+    let options: Vec<std.json.Value> = []
+    for w in o.options { options.push(text_value(w)) }
+    if o.options.len() != 0u64 && !holds(o.options, value) { refuse("param_out_of_range", "param_word(\"$name\") has the default \"$value\", which is not one of its options ${listed(o.options)}.", "", line) }
+    let spec = DocParam { value: text_value(value), options, about: o.about.clone() }
+    match asked_param(name, spec, line) {
+        .None => value.clone()
+        .Some(.Str { value: w }) => {
+            if o.options.len() == 0u64 || holds(o.options, w) { return w.clone() }
+            refuse("param_out_of_range", "Parameter $name was set to \"$w\". It must be one of ${listed(o.options)}.", "$name=${o.options[0]}", .None)
+            value.clone()
+        }
+        .Some(other) => { wrong_param(name, other, "text", "\"$value\""); value.clone() }
+    }
+}
+
+pub struct FlagMore { about: str = "" }
+
+pub fn param_flag(name: str, value: bool, o: FlagMore = FlagMore {}, @caller site: std.Site) -> bool needs { Recipe } {
+    match asked_param(name, DocParam { value: .Bool { value }, about: o.about.clone() }, line_of("$site")) {
+        .None => value
+        .Some(.Bool { value: chosen }) => chosen
+        .Some(other) => { wrong_param(name, other, "true or false", "$value"); value }
+    }
+}
+
+priv fn wrong_param(name: str, got: std.json.Value, wants: str, normal: str) needs { Recipe } {
+    refuse("wrong_type", "Parameter $name was set to ${std.json.encode(got)}. It needs a $wants, like its default $normal.", "$name=$normal", .None)
+}
+
+/// Write a parameter down and give what the caller asked for.
+priv fn asked_param(name: str, spec: DocParam, line: Option<u32>) -> Option<std.json.Value> needs { Recipe } {
+    label(name, "param() name", line)
+    let out: Option<std.json.Value> = .None
+    Recipe.open { (mut b: Book) -> () =>
+        if b.doc.params.contains(name) { b.refuse(Mistake { code: "duplicate_name", message: "There is already a parameter called \"$name\".", fix: "\"${name}_2\"", line }); return }
+        out = b.given.lookup(name)
+        let it = spec.clone()
+        if out is .Some(v) { it.value = v.clone() }
+        let _ = b.doc.params.insert(name.clone(), it)
+    }
+    out
+}
+
+pub struct BudgetMore {
+    triangles: u32 = 0
+    materials: u32 = 0
+    /// Metres that the whole model takes up.
+    size: [f64; 3] = UNSET3
+    /// It is held in the hand, so it may be as fine as something seen from close by.
+    held: bool = false
+}
+
+/// What the model may cost, and how large it is meant to be. The build says where it differs.
+pub fn budget(o: BudgetMore, @caller site: std.Site) needs { Recipe } {
+    let line = line_of("$site")
+    if given(o.size[0]) { for n in o.size { let _ = above(n, "budget() size", line) } }
+    let it = DocBudget { triangles: some_u32(o.triangles), materials: some_u32(o.materials), size: option3(o.size), held: if o.held { .Some(true) } else { .None } }
+    Recipe.open { (mut b: Book) -> () =>
+        if b.budget_line is .Some(first) { b.refuse(twice("budget", first, line)); return }
+        b.budget_line = .Some(line)
+        b.doc.budget = it
+    }
+}
+
+/// How sharp the pictures of one part are, as a factor.
+pub struct Detail { part: str, times: f64 }
+
+pub fn detail(part: str, times: f64) -> Detail { Detail { part: part.clone(), times } }
+
+/// A cheaper version for when the model is small on the screen.
+pub struct FarMore {
+    /// Metres that it may be off. Whichever is met first ends the version.
+    error: f64 = UNSET
+    /// Bake the finest version into pictures of its own, 512, 1024 or 2048 texels along a side.
+    maps: u32 = 0
+    /// A single skin around everything.
+    shell: bool = false
+}
+
+pub struct Far { triangles: u32, more: FarMore }
+
+pub fn far(triangles: u32, o: FarMore = FarMore {}) -> Far { Far { triangles, more: o.clone() } }
+
+pub struct FinishMore {
+    /// Texels along a side of the pictures: 256, 512, 1024, 2048 or 4096.
+    atlas: u32 = 0
+    /// For every material that says none of its own.
+    wear: f64 = UNSET
+    dirt: f64 = UNSET
+    /// Off, the materials stay without pictures.
+    bake: bool = true
+    /// Pictures that repeat over large flat surfaces, instead of one for each place.
+    repeat: bool = false
+    /// Pack edges, corners and hollows as pictures for the game's materials. The widths are metres.
+    masks: bool = false
+    edges: f64 = UNSET
+    corners: f64 = UNSET
+    cavities: f64 = UNSET
+    detail: Vec<Detail> = []
+    /// Cheaper versions, finest first. Without it the build chooses them.
+    levels: Vec<Far> = []
+}
+
+pub fn finish(o: FinishMore, @caller site: std.Site) needs { Recipe } {
+    let line = line_of("$site")
+    let s = no_settings()
+    if o.atlas != 0u32 {
+        if o.atlas != 256u32 && o.atlas != 512u32 && o.atlas != 1024u32 && o.atlas != 2048u32 && o.atlas != 4096u32 {
+            refuse("unknown_value", "finish() atlas is ${o.atlas}. It needs 256, 512, 1024, 2048 or 4096.", "atlas: 1024", line)
+        }
+        s.put("atlas", number_value(o.atlas.to_f64()))
+    }
+    s.share("wear", o.wear, "finish()", line)
+    s.share("dirt", o.dirt, "finish()", line)
+    if !o.bake { s.put("bake", .Bool { value: false }) }
+    if o.repeat { s.put("repeat", .Bool { value: true }) }
+    let widths = no_settings()
+    for (name, n) in [("edges", o.edges), ("corners", o.corners), ("cavities", o.cavities)] {
+        if given(n) { widths.put(name, number_value(within(n, 0.0002, 0.5, "finish() $name", line))) }
+    }
+    if widths.it.len() != 0u64 { s.put("masks", value_of(widths)) } else if o.masks { s.put("masks", .Bool { value: true }) }
+    if o.detail.len() != 0u64 {
+        let list = no_settings()
+        for d in o.detail { list.put(d.part, number_value(within(d.times, 0.01, 16.0, "finish() detail ${d.part}", line))) }
+        s.put("detail", value_of(list))
+    }
+    if o.levels.len() != 0u64 {
+        let list: Vec<std.json.Value> = []
+        for l in o.levels {
+            let one = no_settings()
+            if l.triangles != 0u32 { one.put("triangles", number_value(within(l.triangles.to_f64(), 4.0, 1.0e8, "far() triangles", line))) }
+            if given(l.more.error) { one.put("error", number_value(above(l.more.error, "far() error", line))) }
+            if l.more.maps != 0u32 { one.put("maps", number_value(l.more.maps.to_f64())) }
+            if l.more.shell { one.put("shell", .Bool { value: true }) }
+            if one.it.len() == 0u64 { refuse("missing_argument", "far() needs a number of triangles or an error.", "far(2000)", line) }
+            list.push(value_of(one))
+        }
+        s.put("levels", list_value(list))
+    }
+    Recipe.open { (mut b: Book) -> () =>
+        if b.finish_line is .Some(first) { b.refuse(twice("finish", first, line)); return }
+        b.finish_line = .Some(line)
+        b.doc.finish = s.it.clone()
+        for d in o.detail { b.details.push(Named { name: d.part.clone(), by: "", line }) }
+    }
+}

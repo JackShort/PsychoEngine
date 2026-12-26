@@ -1,25 +1,9 @@
-/// `Doc`: what a recipe returns, a flat, serializable description with no meshes. Every operation
-/// names earlier operations by index, so the document is a graph in evaluation order. Its JSON form
-/// is version 1 of the modeler's document: the same recipe gives the same text in every build of
-/// the engine, and `pe_modeler.doc_tests` holds it to that.
+/// Reading a recipe's document (`recipe.Doc`) and refusing what the kernel cannot build.
 namespace pe_modeler
-
-pub const DOC_VERSION: u32 = 1u32
-pub const HOME_MARK: str = "#home"
-pub const MAX_DOC_NODES: u64 = 50_000u64
-pub const MAX_DOC_PARTS: u64 = 4_096u64
-pub const MAX_NAME_LEN: u64 = 128u64
-
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
-pub enum Axis {
-    X
-    Y
-    Z
-}
 
 @inline
 @deterministic
-pub fn Axis.vector(a: Axis) -> DVec3 {
+pub fn axis_vector(a: recipe.Axis) -> DVec3 {
     match a {
         .X => DVec3.X
         .Y => DVec3.Y
@@ -27,659 +11,12 @@ pub fn Axis.vector(a: Axis) -> DVec3 {
     }
 }
 
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
-pub enum Relief {
-    Soft
-    Ridged
-    Plates
-}
-
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
-pub enum JointKind {
-    Hinge
-    Slider
-    Spin
-    Ball
-    Screw
-}
-
-pub fn JointKind.name(k: JointKind) -> str {
-    match k {
-        .Hinge => "hinge"
-        .Slider => "slider"
-        .Spin => "spin"
-        .Ball => "ball"
-        .Screw => "screw"
+/// Read a document, or say what in it is wrong and where.
+pub fn parse_doc(text: str) -> recipe.Doc fails { Fault } {
+    std.json.decode<recipe.Doc>(text) catch {
+        bad => fail Fault.new("bad_document", "The document is not valid: ${bad.format_in(text)}.")
+            .with_fix("Return what the recipe language makes, without changing its text.")
     }
-}
-
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
-pub enum Sign {
-    Stripe
-    Hazard
-    Arrow
-    Warning
-    Circle
-    Panel
-    Screw
-    Vent
-}
-
-@inline
-@deterministic
-pub fn Sign.aspect(s: Sign) -> f32 {
-    match s {
-        .Stripe | .Hazard => 6.0f32
-        .Arrow => 0.6f32
-        .Panel | .Vent => 1.5f32
-        _ => 1.0f32
-    }
-}
-
-@inline
-@deterministic
-pub fn Sign.default_depth(s: Sign, width: f32, height: f32) -> f32 {
-    let small = if width < height { width } else { height }
-    match s {
-        .Panel => pe_math.f32_clamp(small * 0.02f32, 0.0003f32, 0.002f32)
-        .Screw => small * 0.09f32
-        .Vent => pe_math.f32_clamp(small * 0.08f32, 0.0005f32, 0.01f32)
-        _ => 0.0f32
-    }
-}
-
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
-pub enum ColliderKind {
-    Auto
-    Box
-    Sphere
-    Capsule
-    Hull
-    Hulls
-    None
-}
-
-// ============================================================================
-// Profiles, Paths, Sections, Anchors, EdgeQueries, Layouts
-// ============================================================================
-
-/// A piece of an outline. `name` is for the surface this edge makes in a solid.
-@derive(std.Json) @std.Json(tag: "to", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
-pub enum Segment2 {
-    Line { end: [f64; 2], @std.Json(omit_empty) name: Option<str> }
-    /// Through a point on the arc.
-    Arc { through: [f64; 2], end: [f64; 2], @std.Json(omit_empty) name: Option<str> }
-    /// One control point is quadratic, two are cubic.
-    Curve { controls: Vec<[f64; 2]>, end: [f64; 2], @std.Json(omit_empty) name: Option<str> }
-}
-
-/// The outline that another outline changes: always exactly one.
-pub struct ProfileOf { pub it: Vec<Profile> }
-
-/// Outlines that are joined, or that cut another.
-pub struct ProfileList { pub items: Vec<Profile> }
-
-@inline
-pub fn ProfileOf.new(move of: Profile) -> ProfileOf { ProfileOf { it: [move of] } }
-
-/// A closed outline in two dimensions, with holes where it has them.
-@derive(std.Json) @std.Json(tag: "kind", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
-pub enum Profile {
-    Rect { size: [f64; 2], round: f64 = 0.0 }
-    Circle { radius: f64, segments: Option<u32> }
-    Ellipse { radii: [f64; 2], segments: Option<u32> }
-    /// Stands on a flat side. `radius` reaches the corners.
-    Ngon { sides: u32, radius: f64, round: f64 = 0.0 }
-    /// The first point is straight up.
-    Star { points: u32, outer: f64, inner: f64 }
-    /// A rectangle with fully round ends. `length` includes them.
-    Slot { length: f64, width: f64 }
-    /// Involute teeth. `radius` reaches the tips and `bore` is a radius too.
-    Gear { teeth: u32, radius: f64, depth: f64, bore: f64 = 0.0 }
-    Polygon { points: Vec<[f64; 2]>, holes: Vec<Vec<[f64; 2]>> = [] }
-    /// Straight and curved segments, closed back to the start.
-    Outline { start: [f64; 2], segments: Vec<Segment2> }
-    /// Grow, or shrink when negative.
-    Offset { of: ProfileOf, by: f64, round: bool = false }
-    /// Round every corner sharper than 5 degrees.
-    Rounded { of: ProfileOf, radius: f64 }
-    Moved { of: ProfileOf, by: [f64; 2] = [0.0, 0.0], rotate: f64 = 0.0, scale: f64 = 1.0, @std.Json(omit_empty) stretch: Option<[f64; 2]> }
-    Union { items: ProfileList }
-    Cut { from: ProfileOf, tools: ProfileList }
-    Intersect { items: ProfileList }
-}
-
-/// Written as the outline itself.
-impl std.Json for ProfileOf {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.it[0], mut out, mut at) }
-    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
-        ProfileOf { it: [std.Json.from_json_at<Profile>(bytes, mut at, depth)?] }
-    }
-    fn absent() -> Self fails { std.json.Bad } { ProfileOf { it: [] } }
-}
-
-/// Written as a list of outlines.
-impl std.Json for ProfileList {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.items, mut out, mut at) }
-    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
-        ProfileList { items: std.Json.from_json_at<Vec<Profile>>(bytes, mut at, depth)? }
-    }
-    fn absent() -> Self fails { std.json.Bad } { ProfileList { items: [] } }
-}
-
-@derive(std.Json) @std.Json(tag: "kind", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
-pub enum Path3 {
-    /// Straight runs. `round` bends each corner with that radius.
-    Line { points: Vec<[f64; 3]>, closed: bool = false, round: f64 = 0.0 }
-    /// A smooth curve through every point.
-    Spline { points: Vec<[f64; 3]>, closed: bool = false }
-    /// Centred, right-handed. Negative `turns` make it left-handed.
-    Helix { radius: f64, pitch: f64, turns: f64, axis: Axis = Axis.Y }
-}
-
-@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct LoftSection {
-    pub profile: Profile
-    pub at: [f64; 3]
-    pub rotate: [f64; 3] = [0.0, 0.0, 0.0]
-    pub scale: f64 = 1.0
-}
-
-/// A point with a direction on a shape. `at` is `top`, `bottom`, `front`, `back`, `left`, `right`
-/// or `center` of the bounds, a mark, or a surface name. `uv` slides across it from 0 to 1.
-@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct Anchor {
-    /// The shape it belongs to. None reads `point` in model space.
-    @std.Json(omit_empty) pub of: Option<u32>
-    pub at: str = ""
-    @std.Json(omit_empty) pub uv: Option<[f64; 2]>
-    @std.Json(omit_empty) pub point: Option<[f64; 3]>
-    @std.Json(omit_empty) pub normal: Option<[f64; 3]>
-    /// The placed assembly that this spot moved along with. Everything above, and the axis of a
-    /// joint here, is as it was before the assembly moved.
-    @std.Json(omit_empty) pub home: Option<u32>
-}
-
-pub fn Anchor.at_face(of: Option<u32>, at: str) -> Anchor {
-    Anchor { of, at: at.clone(), uv: .None, point: .None, normal: .None, home: .None }
-}
-
-pub fn Anchor.at_point(point: [f64; 3], normal: [f64; 3]) -> Anchor {
-    Anchor { of: .None, at: "", uv: .None, point: .Some(point), normal: .Some(normal), home: .None }
-}
-
-pub fn Anchor.clone_anchor(a: Anchor) -> Anchor {
-    Anchor { of: a.of, at: a.at.clone(), uv: a.uv, point: a.point, normal: a.normal, home: a.home }
-}
-
-/// Every given field must hold.
-@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct EdgeRule {
-    @std.Json(omit_empty) pub between: Option<[str; 2]>
-    @std.Json(omit_empty) pub of: Option<str>
-    @std.Json(omit_empty) pub convex: Option<bool>
-    @std.Json(omit_empty) pub axis: Option<Axis>
-    /// Degrees between the two faces' normals. A box edge is 90.
-    @std.Json(omit_empty) pub angle: Option<[f64; 2]>
-    @std.Json(omit_empty) pub longer: Option<f64>
-    @std.Json(omit_empty) pub min: Option<[f64; 3]>
-    @std.Json(omit_empty) pub max: Option<[f64; 3]>
-    @std.Json(omit_empty, rename: "not") pub not_query: Option<EdgeNot>
-}
-
-/// The query that an edge must not match: always exactly one.
-pub struct EdgeNot { pub it: Vec<EdgeQuery> }
-
-pub fn EdgeRule.empty() -> EdgeRule {
-    EdgeRule {
-        between: .None, of: .None, convex: .None, axis: .None,
-        angle: .None, longer: .None, min: .None, max: .None,
-        not_query: .None,
-    }
-}
-
-/// `"top"`, `{between: ["top", "bore.side"]}` or a list of either.
-pub enum EdgeQuery {
-    /// `all`, `convex`, `concave`, `vertical`, `horizontal`, or a surface.
-    Word(str)
-    Any(Vec<EdgeQuery>)
-    Rule(EdgeRule)
-}
-
-/// The first byte of the JSON value at `at`, or 0 at the end of the text.
-@inline
-priv fn json_first(bytes: [u8], at: u64) -> u8 {
-    let p = std.json.skip_ws(bytes, at)
-    if p < bytes.len() { bytes[p] } else { 0u8 }
-}
-
-/// Written as the word, the list or the rule itself.
-impl std.Json for EdgeQuery {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        match x {
-            .Word(word) => std.Json.to_json(word, mut out, mut at)
-            .Any(list) => std.Json.to_json(list, mut out, mut at)
-            .Rule(rule) => std.Json.to_json(rule, mut out, mut at)
-        }
-    }
-    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
-        match json_first(bytes, at) {
-            '[' => .Any(std.Json.from_json_at<Vec<EdgeQuery>>(bytes, mut at, depth)?)
-            '{' => .Rule(std.Json.from_json_at<EdgeRule>(bytes, mut at, depth)?)
-            _ => .Word(std.Json.from_json_at<str>(bytes, mut at, depth)?)
-        }
-    }
-    fn absent() -> Self fails { std.json.Bad } { .Word("") }
-}
-
-impl std.Json for EdgeNot {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.it[0], mut out, mut at) }
-    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
-        EdgeNot { it: [std.Json.from_json_at<EdgeQuery>(bytes, mut at, depth)?] }
-    }
-    fn absent() -> Self fails { std.json.Bad } { EdgeNot { it: [] } }
-}
-
-/// Lengthens bumps.
-@derive(Copy)
-pub enum Stretch {
-    /// So many times, along the limb or edge that the surface belongs to.
-    Along(f64)
-    /// By a factor for each axis.
-    Axes([f64; 3])
-}
-
-/// Written as the number or the three factors.
-impl std.Json for Stretch {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        match x {
-            .Along(times) => std.Json.to_json(times, mut out, mut at)
-            .Axes(by) => std.Json.to_json(by, mut out, mut at)
-        }
-    }
-    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
-        if json_first(bytes, at) == '[' { .Axes(std.Json.from_json_at<[f64; 3]>(bytes, mut at, depth)?) }
-        else { .Along(std.Json.from_json_at<f64>(bytes, mut at, depth)?) }
-    }
-    fn absent() -> Self fails { std.json.Bad } { .Axes([1.0, 1.0, 1.0]) }
-}
-
-/// Scaled and turned about the origin, then moved.
-@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct PlaceItem {
-    pub move_by: [f64; 3] = [0.0, 0.0, 0.0]
-    pub rotate: [f64; 3] = [0.0, 0.0, 0.0]
-    pub scale: [f64; 3] = [1.0, 1.0, 1.0]
-}
-
-pub fn PlaceItem.identity() -> PlaceItem {
-    PlaceItem { move_by: [0.0, 0.0, 0.0], rotate: [0.0, 0.0, 0.0], scale: [1.0, 1.0, 1.0] }
-}
-
-@derive(std.Json) @std.Json(tag: "kind", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
-pub enum ArrayLayout {
-    /// `count` copies including the original.
-    Line { count: u32, step: [f64; 3] }
-    Ring { count: u32, axis: Axis = Axis.Y, center: [f64; 3] = [0.0, 0.0, 0.0], angle: f64 = 360.0 }
-    /// `centered` puts the middle of the grid on the original.
-    Grid { counts: [u32; 3], step: [f64; 3], centered: bool = false }
-    /// One copy for each place, and none besides.
-    Places { places: Vec<PlaceItem> }
-}
-
-// ============================================================================
-// Operations DAG (`Op`, `Node`)
-// ============================================================================
-
-/// Angles in degrees, lengths in metres. Every solid is centred on its own origin unless the
-/// operation says otherwise.
-@derive(std.Json) @std.Json(tag: "op", rename_all: "camelCase", rename_all_fields: "camelCase", deny_unknown_fields)
-pub enum Op {
-    // Solids. Surfaces: box and wedge name all six sides, round shapes name `side`, `top` and
-    // `bottom` along their own axis.
-    Box { size: [f64; 3], round: f64 = 0.0, segments: Option<u32> }
-    /// `top` is the radius at the +axis end. Zero makes a cone.
-    Cylinder { radius: f64, top: Option<f64>, height: f64, axis: Axis = Axis.Y, segments: Option<u32> }
-    Tube { radius: f64, wall: f64, height: f64, axis: Axis = Axis.Y, segments: Option<u32> }
-    Sphere { radius: f64, segments: Option<u32> }
-    /// `height` includes both caps.
-    Capsule { radius: f64, height: f64, axis: Axis = Axis.Y, segments: Option<u32> }
-    Torus { radius: f64, tube: f64, axis: Axis = Axis.Y, segments: Option<u32> }
-    /// Full height at the back, falling to `lip` at the front. `top` is the slope. Without a lip
-    /// there is no `front`.
-    Wedge { size: [f64; 3], lip: f64 = 0.0 }
-    /// Closed polygon faces, counter-clockwise from outside. `names` has the surface of each face,
-    /// or one name for all of them. Edges that turn by more than `crease` degrees are hard.
-    Mesh { points: Vec<[f64; 3]>, faces: Vec<Vec<u32>>, names: Vec<str> = [], @std.Json(omit_empty) crease: Option<f64> }
-
-    // Solids from outlines. The outline lies in XZ for Y, XY for Z and ZY for X, so an extrusion
-    // always grows along its axis. Walls split into `side.0`, `side.1`... at corners.
-    /// `taper` scales the far end. `twist` is counter-clockwise seen from there, in `segments`
-    /// layers.
-    Extrude { profile: Profile, height: f64, axis: Axis = Axis.Y, taper: f64 = 1.0, twist: f64 = 0.0, segments: Option<u32> }
-    /// The outline is [distance from axis, position along axis]. Flat ends are `top` and `bottom`,
-    /// the rest `side` or `side.N`. Part turns add `start` and `end`.
-    Revolve { profile: Profile, axis: Axis = Axis.Y, angle: f64 = 360.0, segments: Option<u32> }
-    /// Looking along the path, the outline's first coordinate points right and its second up. On a
-    /// helix they point away from the axis and along it. Ends are `start` and `end`. `scale` is at
-    /// evenly spaced stations along the path.
-    Sweep { profile: Profile, path: Path3, scale: Vec<f64> = [], twist: f64 = 0.0, segments: Option<u32> }
-    /// Outlines lie flat in XZ, then turn and move. The upper end is `top`. `segments` counts the
-    /// steps between two sections.
-    Loft { sections: Vec<LoftSection>, smooth: bool = false, segments: Option<u32> }
-
-    // Combinations. Surfaces keep their names. Tool surfaces gain `label.`.
-    Union { items: Vec<u32> }
-    Cut { from: u32, tools: Vec<u32>, label: Option<str> }
-    Intersect { items: Vec<u32> }
-    Hull { items: Vec<u32> }
-    /// Cut by a plane and cap it. Keeps the side the normal points to.
-    Slice { of: u32, point: [f64; 3], normal: [f64; 3], label: Option<str> }
-
-    // Modifiers.
-    /// `width` is the distance from the edge to each side of the bevel. One segment is a chamfer.
-    /// `shape` is 0 for a chamfer, 1 for a round, and scoops inward below 0. `fit` narrows a bevel
-    /// that does not fit, down to this share of `width`; without it that is a fault.
-    Bevel { of: u32, edges: EdgeQuery, width: f64, segments: Option<u32>, shape: Option<f64>, @std.Json(omit_empty) fit: Option<f64> }
-    /// Hollow a solid with walls of one thickness, open at named surfaces.
-    Shell { of: u32, wall: f64, open: Vec<str> = [] }
-    /// `hold` is the share of the length whose cross-section stays in place, 0 for the low end.
-    Bend { of: u32, axis: Axis, angle: f64, toward: Option<[f64; 3]>, hold: f64 = 0.5 }
-    Twist { of: u32, axis: Axis, angle: f64 }
-    Taper { of: u32, axis: Axis, scale: f64 }
-    /// `hold` counts the levels that `keep` stays sharp for. None keeps it sharp for good.
-    Subdivide { of: u32, levels: u32, keep: Option<EdgeQuery>, hold: Option<f64> }
-    /// At most this many triangles, evenly shaped and denser on tight curves.
-    Reduce { of: u32, triangles: u32 }
-    /// Seeded bumps along the surface's normals, up to `by` high and deep and about `size` apart,
-    /// in `detail` layers, each half as large as the one before.
-    Displace { of: u32, by: f64, size: f64, relief: Relief = Relief.Soft, seed: u32 = 0, detail: Option<u32>, stretch: Stretch = Stretch.Axes([1.0, 1.0, 1.0]) }
-    /// Organic union. `radius` is how far neighbours melt into each other.
-    Blend { items: Vec<u32>, radius: f64, cell: Option<f64>, minus: Vec<u32> = [] }
-
-    // Placement.
-    /// Scale, then turn about X, then Y, then Z, around `pivot`, then move.
-    Transform {
-        of: u32
-        move_by: [f64; 3] = [0.0, 0.0, 0.0]
-        rotate: [f64; 3] = [0.0, 0.0, 0.0]
-        scale: [f64; 3] = [1.0, 1.0, 1.0]
-        pivot: [f64; 3] = [0.0, 0.0, 0.0]
-    }
-    /// Put anchor `from` of `of` onto anchor `to`. `offset` runs along the target's u and v. `face`
-    /// turns the shape so the two anchors face each other; otherwise it only slides. `contact`
-    /// then slides it along the target's normal until the two shapes really touch, however their
-    /// bounds compare, and `gap` counts from there. `tilt` leans it over to the target's own
-    /// surface under its middle.
-    Place {
-        of: u32
-        from: Anchor
-        to: Anchor
-        gap: f64 = 0.0
-        offset: [f64; 2] = [0.0, 0.0]
-        spin: f64 = 0.0
-        face: bool = false
-        contact: bool = false
-        @std.Json(omit_empty) tilt: Option<bool>
-    }
-    /// `both` keeps the original too.
-    Mirror { of: u32, axis: Axis, at: f64 = 0.0, both: bool = true }
-    Array { of: u32, layout: ArrayLayout }
-
-    // Naming.
-    /// `bare` leaves surfaces alone that already have a material. `grain` is the way wood runs;
-    /// none follows the longest side.
-    Paint { of: u32, material: u32, surfaces: Option<str>, @std.Json(omit_empty) bare: Option<bool>, @std.Json(omit_empty) grain: Option<Axis> }
-    Rename { of: u32, surfaces: Option<str>, name: str }
-    /// Shapes kept side by side without joining their insides. Stands for an assembly while it is
-    /// placed, never for the material of a part.
-    Group { items: Vec<u32> }
-    /// Move `of` the way the assembly `to` was moved since it was made. Its mark [[HOME_MARK]]
-    /// remembers where it started.
-    Follow { of: u32, to: u32 }
-    /// Stand an upright shape between two places: its origin on `from`, and +Y toward `to`. Its
-    /// front stays in front as far as that allows.
-    Reach { of: u32, from: Anchor, to: Anchor }
-    /// Add a named anchor to a shape.
-    Mark { of: u32, name: str, point: [f64; 3], normal: [f64; 3] }
-}
-
-pub struct Node {
-    pub op: Op
-    /// Recipe line, for messages. Never part of the hash.
-    pub line: Option<u32>
-}
-
-/// Written as the operation with `line` beside its own fields.
-impl std.Json for Node {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        std.Json.to_json(x.op, mut out, mut at)
-        let .Some(line) = x.line else { return }
-        // Over the closing brace.
-        at -= 1u64
-        std.json.put(mut out, mut at, ",\"line\":$line}")
-    }
-    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
-        let whole = std.Json.from_json_at<Map<str, std.json.Value>>(bytes, mut at, depth)?
-        let line: Option<u32> = match whole.remove("line") {
-            .Some(value) => std.json.decode<Option<u32>>(std.json.encode(value))?
-            .None => .None
-        }
-        Node { op: std.json.decode<Op>(std.json.encode(whole))?, line }
-    }
-    fn absent() -> Self fails { std.json.Bad } { Node { op: .Union { items: [] }, line: .None } }
-}
-
-/// Every upstream node index referenced by `op`.
-@deterministic
-pub fn Op.inputs(op: Op) -> Vec<u32> {
-    let out = Vec.new<u32>()
-    match op {
-        .Union { items } | .Intersect { items } | .Hull { items } | .Group { items } => {
-            for i in 0u64..items.len() { out.push(items[i]) }
-        }
-        .Blend { items, minus, .. } => {
-            for i in 0u64..items.len() { out.push(items[i]) }
-            for i in 0u64..minus.len() { out.push(minus[i]) }
-        }
-        .Follow { of, to } => { out.push(of); out.push(to) }
-        .Cut { from, tools, .. } => {
-            out.push(from)
-            for i in 0u64..tools.len() { out.push(tools[i]) }
-        }
-        .Place { of, from, to, .. } | .Reach { of, from, to } => {
-            out.push(of)
-            if from.of is .Some(r) { out.push(r) }
-            if from.home is .Some(r) { out.push(r) }
-            if to.of is .Some(r) { out.push(r) }
-            if to.home is .Some(r) { out.push(r) }
-        }
-        .Slice { of, .. } | .Bevel { of, .. } | .Shell { of, .. }
-        | .Bend { of, .. } | .Twist { of, .. } | .Taper { of, .. }
-        | .Subdivide { of, .. } | .Reduce { of, .. } | .Displace { of, .. }
-        | .Transform { of, .. } | .Mirror { of, .. } | .Array { of, .. }
-        | .Paint { of, .. } | .Rename { of, .. } | .Mark { of, .. } => {
-            out.push(of)
-        }
-        _ => {}
-    }
-    out
-}
-
-// ============================================================================
-// Parts, Joints, Sockets, Decals, Colliders, Materials, Clips, Rig, Budget
-// ============================================================================
-
-/// A declared parameter with the value used for this document.
-@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct DocParam {
-    pub value: std.json.Value
-    @std.Json(omit_empty) pub min: Option<f64> = .None
-    @std.Json(omit_empty) pub max: Option<f64> = .None
-    @std.Json(omit_empty) pub options: Vec<std.json.Value> = []
-    @std.Json(omit_empty) pub about: str = ""
-}
-
-/// Turns or slides a part. `axis` is in model space, and `pivot` becomes the part's origin.
-@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct DocJoint {
-    pub kind: JointKind
-    pub axis: [f64; 3]
-    pub pivot: Anchor
-    /// Degrees for a hinge, a ball and a screw, metres for a slider.
-    @std.Json(omit_empty) pub limits: Option<[f64; 2]> = .None
-    /// For a screw: metres along the axis for one turn. Below 0 is a left-hand thread.
-    @std.Json(omit_empty) pub pitch: Option<f64> = .None
-    /// Another joint that this one moves with.
-    @std.Json(omit_empty) pub follows: Option<DocFollows> = .None
-    /// Extra settings passed to the physics joint, such as `motorSpeed`.
-    @std.Json(omit_empty) pub physics: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
-}
-
-@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct DocSocket {
-    pub name: str
-    pub anchor: Anchor
-    @std.Json(omit_empty) pub accepts: Vec<str> = []
-}
-
-/// Something drawn on a part. One of `text`, `sign` and `image` says what.
-@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct DocDecal {
-    pub anchor: Anchor
-    @std.Json(omit_empty) pub text: Option<str> = .None
-    @std.Json(omit_empty) pub sign: Option<Sign> = .None
-    /// The name of a PNG file handed over with the document.
-    @std.Json(omit_empty) pub image: Option<str> = .None
-    /// Width and height. A width of 0 follows from the height.
-    pub size: [f64; 2] = [0.0, 0.0]
-    /// Right and up from the anchor, as seen from outside.
-    pub offset: [f64; 2] = [0.0, 0.0]
-    /// Degrees, counterclockwise as seen from outside.
-    pub angle: f64 = 0.0
-    /// How far it sinks into the surface. Below 0 it stands out.
-    @std.Json(omit_empty) pub depth: Option<f64> = .None
-    @std.Json(omit_empty) pub color: Option<str> = .None
-    @std.Json(omit_empty) pub glow: Option<str> = .None
-    @std.Json(omit_empty) pub strength: Option<f64> = .None
-}
-
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct DocCollider {
-    pub kind: ColliderKind = ColliderKind.Auto
-    /// A simpler shape to use instead of the part itself.
-    @std.Json(omit_empty) pub node: Option<u32> = .None
-}
-
-/// The pieces that a coat lays over a part.
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
-pub enum CoatKind { Feathers, Down, Fur, Scales, Shingles, Leaves, Straw }
-
-/// A direction, and the place where it holds. Without one it holds everywhere.
-@derive(Copy, std.Json) @std.Json(deny_unknown_fields)
-pub struct CoatWay {
-    @std.Json(omit_empty) pub at: Option<[f64; 3]> = .None
-    pub way: [f64; 3]
-}
-
-/// The name of a surface, or a shape around some of the body.
-pub enum CoatRegion {
-    Named(str)
-    Inside(u32)
-}
-
-/// Written as the name or the shape's index itself.
-impl std.Json for CoatRegion {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        match x {
-            .Named(name) => std.Json.to_json(name, mut out, mut at)
-            .Inside(node) => std.Json.to_json(node, mut out, mut at)
-        }
-    }
-    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
-        if json_first(bytes, at) == '"' { .Named(std.Json.from_json_at<str>(bytes, mut at, depth)?) }
-        else { .Inside(std.Json.from_json_at<u32>(bytes, mut at, depth)?) }
-    }
-    fn absent() -> Self fails { std.json.Bad } { .Named("") }
-}
-
-/// Feathers, fur and the like that grow on the finished shape. Angles in degrees, lengths in
-/// metres.
-@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct DocCoat {
-    @std.Json(omit_empty) pub kind: Option<CoatKind> = .None
-    /// A shape to lay instead. It lies on the ground with its front as the tip.
-    @std.Json(omit_empty) pub piece: Option<u32> = .None
-    @std.Json(omit_empty) pub length: Option<f64> = .None
-    @std.Json(omit_empty) pub width: Option<f64> = .None
-    /// How many pieces lie over one another.
-    @std.Json(omit_empty) pub cover: Option<f64> = .None
-    /// How far a piece stands up at its root, and how far it turns down again on its way to the
-    /// tip.
-    @std.Json(omit_empty) pub lift: Option<f64> = .None
-    @std.Json(omit_empty) pub bend: Option<f64> = .None
-    /// Which way the tips point, near some places or everywhere.
-    @std.Json(omit_empty) pub flow: Vec<CoatWay> = []
-    /// Along the limbs of the body instead.
-    @std.Json(omit_empty) pub along: Option<bool> = .None
-    @std.Json(omit_empty) pub on: Vec<CoatRegion> = []
-    @std.Json(omit_empty) pub bare: Vec<CoatRegion> = []
-    /// How much pieces differ, from 0 to 1.
-    @std.Json(omit_empty) pub vary: Option<f64> = .None
-    /// Instead of the paint below, and what the tips fade to.
-    @std.Json(omit_empty) pub color: Option<str> = .None
-    @std.Json(omit_empty) pub tip: Option<str> = .None
-    @std.Json(omit_empty) pub roughness: Option<f64> = .None
-    @std.Json(omit_empty) pub triangles: Option<u64> = .None
-    @std.Json(omit_empty) pub seed: Option<u32> = .None
-}
-
-@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct DocPart {
-    pub name: str
-    pub node: u32
-    @std.Json(omit_empty) pub parent: Option<str> = .None
-    @std.Json(omit_empty) pub material: Option<u32> = .None
-    @std.Json(omit_empty) pub joint: Option<DocJoint> = .None
-    /// Instead of a joint: the part stays between two places. Its `parent` has the first one.
-    @std.Json(omit_empty) pub reach: Option<DocReach> = .None
-    @std.Json(omit_empty) pub sockets: Vec<DocSocket> = []
-    /// Lettering, signs and small fittings drawn into the texture.
-    @std.Json(omit_empty) pub decals: Vec<DocDecal> = []
-    @std.Json(omit_empty) pub coats: Vec<DocCoat> = []
-    @std.Json(omit_empty) pub colliders: Vec<DocCollider> = []
-    /// Overlaps with these parts are intended, such as a pin in its hole.
-    @std.Json(omit_empty) pub touches: Vec<str> = []
-    /// Kilograms at the size it was modelled. None weighs it by its volume.
-    @std.Json(omit_empty) pub mass: Option<f64> = .None
-}
-
-/// `settings` holds the preset's options. The rest is what the engine draws beyond a plain
-/// surface, see [[Shading]].
-@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct DocMaterial {
-    pub name: str = ""
-    @std.Json(omit_empty) pub preset: Option<str> = .None
-    @std.Json(omit_empty) pub settings: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
-    @std.Json(omit_empty) pub shading: Option<Shading> = .None
-    @std.Json(omit_empty) pub anisotropy: Option<Anisotropy> = .None
-    /// The ID of a material that belongs to the project. The engine draws that one, so nothing else
-    /// may be set here.
-    @std.Json(omit_empty) pub shared: Option<str> = .None
-}
-
-/// The family the engine draws it with.
-pub fn DocMaterial.family(m: DocMaterial) -> ShadingFamily {
-    if m.shading is .Some(shading) { return shading.family }
-    if m.preset is .Some(preset) { if preset == "glass" { return .Glass } }
-    .Standard
 }
 
 /// The settings that a material of the family `eye` takes. Its picture is drawn whole, so nothing
@@ -687,8 +24,8 @@ pub fn DocMaterial.family(m: DocMaterial) -> ShadingFamily {
 priv const EYE_SETTINGS: [str; 5] = ["color", "iris", "gaze", "pupil", "roughness"]
 
 /// Refuse a surface the engine would refuse.
-pub fn DocMaterial.check(m: DocMaterial) fails { Fault } {
-    if m.name.is_empty() || m.name.len > MAX_NAME_LEN {
+pub fn check_material(m: recipe.DocMaterial) fails { Fault } {
+    if m.name.is_empty() || m.name.len > recipe.MAX_NAME_LEN {
         fail Fault.new("bad_name", "Material name `${brief(m.name, 64u64)}` is empty or too long.")
             .with_fix("Use a short name like \"steel\" or \"oak\".")
     }
@@ -699,7 +36,7 @@ pub fn DocMaterial.check(m: DocMaterial) fails { Fault } {
                 .with_fix("Leave out `shared`, or everything beside it.")
         }
     }
-    if m.shading is .Some(shading) { shading.check(m.name)? }
+    if m.shading is .Some(shading) { check_shading(shading, m.name)? }
     let eye = m.family() == .Eye
     if !eye {
         for key in ["iris", "gaze", "pupil"] {
@@ -725,168 +62,7 @@ pub fn DocMaterial.check(m: DocMaterial) fails { Fault } {
                 .with_fix("material(\"eye\", { iris: \"#4a7a9c\", shading: { family: \"eye\" } })")
         }
     }
-    if m.anisotropy is .Some(a) { a.check(m.name, m.family())? }
-}
-
-/// Convert sRGB `[0, 1]` component to linear light.
-@inline
-@deterministic
-pub fn srgb_to_linear_f32(x: f32) -> f32 {
-    if x <= 0.04045f32 { x / 12.92f32 } else { std.f32.pow((x + 0.055f32) / 1.055f32, 2.4f32) }
-}
-
-/// Convert 24-bit sRGB hex (`0xRRGGBB`) to linear RGB `[f32; 3]`.
-@deterministic
-pub fn hex_u32_to_linear(rgb: u32) -> [f32; 3] {
-    [
-        srgb_to_linear_f32(((rgb >> 16u32) & 255u32).to_f32() / 255.0f32),
-        srgb_to_linear_f32(((rgb >> 8u32) & 255u32).to_f32() / 255.0f32),
-        srgb_to_linear_f32((rgb & 255u32).to_f32() / 255.0f32),
-    ]
-}
-
-@deterministic
-priv fn hex_nibble(b: u8) -> Option<u32> {
-    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
-    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
-    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
-    .None
-}
-
-/// Parse `"#rrggbb"` (or `"rrggbb"`) hex color string into linear RGB `[f32; 3]`.
-@deterministic
-pub fn parse_hex_color(s: str) -> Option<[f32; 3]> {
-    let bytes: [u8] = s
-    let off: u64 = if !bytes.is_empty() && bytes[0u64] == 35u8 { 1u64 } else { 0u64 }
-    if bytes.len() - off != 6u64 { return .None }
-    let v: u32 = 0u32
-    for i in 0u64..6u64 {
-        let .Some(nib) = hex_nibble(bytes[off + i]) else { return .None }
-        v = (v << 4u32) | nib
-    }
-    .Some(hex_u32_to_linear(v))
-}
-
-/// `value` is the joint's: degrees for a hinge, metres for a slider.
-@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct DocPoseKey {
-    pub time: f64 = 0.0
-    @std.Json(omit_empty) pub value: Option<f64> = .None
-    @std.Json(omit_empty) pub move_by: Option<[f64; 3]> = .None
-    @std.Json(omit_empty) pub rotate: Option<[f64; 3]> = .None
-    @std.Json(omit_empty) pub scale: Option<[f64; 3]> = .None
-    /// Instead of `rotate`, for a bone. Its tail points at this place in the model.
-    @std.Json(omit_empty) pub aim: Option<[f64; 3]> = .None
-    /// Its front turns to this place, upright.
-    @std.Json(omit_empty) pub look: Option<[f64; 3]> = .None
-    /// Its tail touches this place, and its parent turns with it.
-    @std.Json(omit_empty) pub reach: Option<[f64; 3]> = .None
-    /// The way the joint between the two goes in a reach.
-    @std.Json(omit_empty) pub pole: Option<[f64; 3]> = .None
-    /// Degrees about the bone's length, with `aim` or `reach`.
-    @std.Json(omit_empty) pub roll: Option<f64> = .None
-    /// `linear`, `smooth` or `step` toward the next key.
-    @std.Json(omit_empty) pub ease: str = ""
-}
-
-/// Moves one part, or in a rigged model one bone, in its joint's own units or freely.
-@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct DocTrack {
-    pub part: str
-    pub keys: Vec<DocPoseKey>
-}
-
-@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct DocClip {
-    pub name: str
-    pub seconds: f64
-    pub looping: bool = false
-    pub tracks: Vec<DocTrack>
-}
-
-@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct DocBone {
-    pub name: str
-    @std.Json(omit_empty) pub parent: Option<str> = .None
-    pub head: [f64; 3]
-    pub tail: [f64; 3]
-    /// Influence radius. None fits it to the surface, and zero bends no skin.
-    @std.Json(omit_empty) pub radius: Option<f64> = .None
-}
-
-/// A skeleton for organic models. Bones are listed parents first.
-@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct DocRig {
-    pub bones: Vec<DocBone> = []
-    /// Parts to deform. Empty deforms every part without a joint.
-    pub skin: Vec<str> = []
-    /// Hard parts that move with one bone and do not bend, by part. Naming a pair (`arm` for
-    /// `arm_right` and `arm_left`) splits the part at x = 0.
-    @std.Json(omit_empty) pub rigid: Map<str, str> = Map.new<str, str>()
-}
-
-/// Limits that turn into warnings when a build exceeds them.
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct DocBudget {
-    @std.Json(omit_empty) pub triangles: Option<u32> = .None
-    @std.Json(omit_empty) pub materials: Option<u32> = .None
-    /// Expected overall size in metres, to catch unit mistakes.
-    @std.Json(omit_empty) pub size: Option<[f64; 3]> = .None
-    /// Held, hung or mounted, so it need not stand on the ground. Unset, a socket for a hand says
-    /// so.
-    @std.Json(omit_empty) pub held: Option<bool> = .None
-}
-
-pub fn DocBudget.empty() -> DocBudget {
-    DocBudget { triangles: .None, materials: .None, size: .None, held: .None }
-}
-
-@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
-pub struct Doc {
-    pub version: u32 = 0
-    /// Declared parameters with the values used for this document.
-    @std.Json(omit_empty) pub params: Map<str, DocParam> = Map.new<str, DocParam>()
-    pub nodes: Vec<Node> = []
-    pub parts: Vec<DocPart> = []
-    @std.Json(omit_empty) pub materials: Vec<DocMaterial> = []
-    @std.Json(omit_empty) pub clips: Vec<DocClip> = []
-    @std.Json(omit_empty) pub rig: Option<DocRig> = .None
-    pub budget: DocBudget = DocBudget.empty()
-    /// Surface treatment for the whole model: atlas size, wear, baking.
-    @std.Json(omit_empty) pub finish: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
-}
-
-pub fn Doc.empty() -> Doc {
-    Doc {
-        version: DOC_VERSION
-        params: Map.new<str, DocParam>()
-        nodes: [], parts: [], materials: [], clips: []
-        rig: .None
-        budget: DocBudget.empty()
-        finish: Map.new<str, std.json.Value>()
-    }
-}
-
-/// Read a document, or say what in it is wrong and where.
-pub fn Doc.parse(text: str) -> Doc fails { Fault } {
-    std.json.decode<Doc>(text) catch {
-        bad => fail Fault.new("bad_document", "The document is not valid: ${bad.format_in(text)}.")
-            .with_fix("Return what the recipe language makes, without changing its text.")
-    }
-}
-
-pub fn Doc.is_held(doc: Doc) -> bool {
-    if doc.budget.held is .Some(h) { return h }
-    for pi in 0u64..doc.parts.len() {
-        let socks = doc.parts[pi].sockets.view_of()
-        for si in 0u64..socks.len() {
-            let acc = socks[si].accepts.view_of()
-            for ai in 0u64..acc.len() {
-                if acc[ai] == "hand" { return true }
-            }
-        }
-    }
-    false
+    if m.anisotropy is .Some(a) { check_anisotropy(a, m.name, m.family())? }
 }
 
 /// Strictly verify document invariants before evaluation (mirrors `recipe/verify.rs`):
@@ -894,15 +70,15 @@ pub fn Doc.is_held(doc: Doc) -> bool {
 /// - Valid part, collider, socket, joint, and material references
 /// - Bounded names, node counts, part counts, and masses
 @deterministic
-pub fn verify_doc(doc: Doc) fails { Fault } {
-    if doc.version != DOC_VERSION {
+pub fn verify_doc(doc: recipe.Doc) fails { Fault } {
+    if doc.version != recipe.DOC_VERSION {
         fail Fault.new("recipe_internal", "Unsupported document version ${doc.version}.")
     }
-    if doc.nodes.len() > MAX_DOC_NODES {
-        fail Fault.new("too_many_nodes", "Document has ${doc.nodes.len()} nodes (limit ${MAX_DOC_NODES}).")
+    if doc.nodes.len() > recipe.MAX_DOC_NODES {
+        fail Fault.new("too_many_nodes", "Document has ${doc.nodes.len()} nodes (limit ${recipe.MAX_DOC_NODES}).")
     }
-    if doc.parts.len() > MAX_DOC_PARTS {
-        fail Fault.new("too_many_parts", "Document has ${doc.parts.len()} parts (limit ${MAX_DOC_PARTS}).")
+    if doc.parts.len() > recipe.MAX_DOC_PARTS {
+        fail Fault.new("too_many_parts", "Document has ${doc.parts.len()} parts (limit ${recipe.MAX_DOC_PARTS}).")
     }
     let n_nodes = doc.nodes.len()
     for i in 0u64..n_nodes {
@@ -917,13 +93,13 @@ pub fn verify_doc(doc: Doc) fails { Fault } {
         }
     }
     for mi in 0u64..doc.materials.len() {
-        doc.materials[mi].check()?
+        check_material(doc.materials[mi])?
     }
     let part_names = std.BTreeSet.new<str>()
     for pi in 0u64..doc.parts.len() {
         let pname = doc.parts[pi].name
-        if pname.is_empty() || pname.len > MAX_NAME_LEN {
-            fail Fault.new("bad_name", "Part name `${brief(pname, 64u64)}` is empty or longer than ${MAX_NAME_LEN} bytes.")
+        if pname.is_empty() || pname.len > recipe.MAX_NAME_LEN {
+            fail Fault.new("bad_name", "Part name `${brief(pname, 64u64)}` is empty or longer than ${recipe.MAX_NAME_LEN} bytes.")
                 .with_fix("Use a concise identifier like \"body\" or \"lid\".")
         }
         if part_names.contains(pname) {
@@ -1000,6 +176,83 @@ pub fn verify_doc(doc: Doc) fails { Fault } {
                     fail Fault.new("recipe_internal", "Reach `to` on `${pname}` references missing node ${r}.")
                 }
             }
+        }
+    }
+}
+
+priv fn check_unit_range(mat_name: str, key: str, value: Option<f64>, lo: f64, hi: f64) fails { Fault } {
+    if value is .Some(v) {
+        if !std.f64.is_finite(v) || v < lo || v > hi {
+            let clamped = if v > hi { hi } else { lo }
+            fail Fault.new(
+                "out_of_range",
+                "Material `${mat_name}`: shading.${key} is ${v}. It needs a number from ${lo} to ${hi}.",
+            ).with_fix("${key}: ${clamped}")
+        }
+    }
+}
+
+priv fn check_rgb_range(mat_name: str, key: str, value: Option<[f64; 3]>) fails { Fault } {
+    if value is .Some(rgb) {
+        for i in 0u64..3u64 {
+            check_unit_range(mat_name, key, .Some(rgb[i]), 0.0, 1.0)?
+        }
+    }
+}
+
+pub fn check_shading(s: recipe.Shading, name: str) fails { Fault } {
+    if s.iris is .Some(_) && s.family != .Eye {
+        fail Fault.new("unknown_option", "Material `${name}`: shading.iris is only for family \"eye\".").with_fix("shading: { family: \"eye\" }")
+    }
+    if s.depth is .Some(_) && s.family != .Eye {
+        fail Fault.new("unknown_option", "Material `${name}`: shading.depth is only for family \"eye\".").with_fix("shading: { family: \"eye\" }")
+    }
+    if s.skin_specular is .Some(_) && s.family != .Skin {
+        fail Fault.new("unknown_option", "Material `${name}`: shading.skinSpecular is only for family \"skin\".").with_fix("shading: { family: \"skin\" }")
+    }
+    check_unit_range(name, "weight", s.weight, 0.0, 1.0)?
+    check_unit_range(name, "roughness", s.roughness, 0.0, 1.0)?
+    check_unit_range(name, "ior", s.ior, 1.0, 2.5)?
+    check_unit_range(name, "iris", s.iris, 0.05, 0.5)?
+    check_unit_range(name, "depth", s.depth, 0.0, 1.0)?
+    check_unit_range(name, "skinSpecular", s.skin_specular, 0.0, 1.0)?
+    check_unit_range(name, "displacementScale", s.displacement_scale, 0.0, 0.25)?
+    check_unit_range(name, "displacementFrequency", s.displacement_frequency, 0.5, 32.0)?
+    if s.coat is .Some(c) {
+        check_unit_range(name, "coat.weight", c.weight, 0.0, 1.0)?
+        check_unit_range(name, "coat.roughness", c.roughness, 0.0, 1.0)?
+        check_unit_range(name, "coat.ior", c.ior, 1.0, 2.5)?
+        check_unit_range(name, "coat.normalScale", c.normal_scale, 0.0, 1.0)?
+        check_rgb_range(name, "coat.tint", c.tint)?
+    }
+    if s.sheen is .Some(sh) {
+        check_unit_range(name, "sheen.weight", sh.weight, 0.0, 1.0)?
+        check_unit_range(name, "sheen.roughness", sh.roughness, 0.0, 1.0)?
+        check_rgb_range(name, "sheen.color", sh.color)?
+    }
+    if s.blend_mask is .Some(b) {
+        check_unit_range(name, "blendMask.contrast", b.contrast, 0.0, 1.0)?
+        check_unit_range(name, "blendMask.slopeBias", b.slope_bias, -1.0, 1.0)?
+        check_unit_range(name, "blendMask.slopeSharpness", b.slope_sharpness, 0.0, 1.0)?
+        check_unit_range(name, "blendMask.heightBias", b.height_bias, -1.0, 1.0)?
+    }
+}
+
+pub fn check_anisotropy(a: recipe.Anisotropy, name: str, family: recipe.ShadingFamily) fails { Fault } {
+    if !family.brushed() {
+        fail Fault.new(
+            "unknown_option",
+            "Material `${name}`: anisotropy shows on standard and clearcoat, not on ${family.name()}.",
+        ).with_fix("Remove anisotropy or use shading family \"standard\".")
+    }
+    if a.strength is .Some(st) {
+        if !std.f64.is_finite(st) || st < 0.0 || st > 1.0 {
+            fail Fault.new("out_of_range", "Material `${name}`: anisotropy.strength must be in [0, 1].")
+        }
+    }
+    if a.rotation is .Some(r) {
+        if !std.f64.is_finite(r) {
+            fail Fault.new("not_a_number", "Material `${name}`: anisotropy.rotation must be finite radians.")
         }
     }
 }

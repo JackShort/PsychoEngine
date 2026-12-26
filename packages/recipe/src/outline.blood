@@ -1,0 +1,224 @@
+/// Outlines in two dimensions, to extrude, revolve, sweep and loft, and the paths to sweep along.
+/// An outline never changes: every method gives a new one.
+namespace recipe
+
+@derive(Copy)
+pub struct Outline { index: u32 }
+
+/// A path in space.
+@derive(Copy)
+pub struct Route { index: u32 }
+
+priv fn drawn(it: Profile) -> Outline needs { Recipe } {
+    let index = 0u32
+    Recipe.open { (mut b: Book) -> () => index = keep(mut b.outlines, it) }
+    Outline { index }
+}
+
+priv fn routed(it: Path3) -> Route needs { Recipe } {
+    let index = 0u32
+    Recipe.open { (mut b: Book) -> () => index = keep(mut b.routes, it) }
+    Route { index }
+}
+
+fn Outline.form(p: Outline) -> Profile needs { Recipe } {
+    let out: Profile = .Circle { radius: 1.0, segments: .None }
+    Recipe.open { (mut b: Book) -> () => out = b.outlines[p.index.to_u64()].clone() }
+    out
+}
+
+fn Route.form(p: Route) -> Path3 needs { Recipe } {
+    let out: Path3 = .Line { points: [] }
+    Recipe.open { (mut b: Book) -> () => out = b.routes[p.index.to_u64()].clone() }
+    out
+}
+
+priv fn forms(list: Vec<Outline>) -> Vec<Profile> needs { Recipe } {
+    let out: Vec<Profile> = []
+    for p in list { out.push(p.form()) }
+    out
+}
+
+priv fn above2(v: f64, what: str, site: str) -> f64 needs { Recipe } { above(v, what, line_of(site)) }
+
+pub struct RectMore { round: f64 = 0.0 }
+
+pub fn rect(width: f64, height: f64, o: RectMore = RectMore {}, @caller site: std.Site) -> Outline needs { Recipe } {
+    let line = line_of("$site")
+    drawn(.Rect { size: [above(width, "rect() width", line), above(height, "rect() height", line)], round: at_least_0(o.round, "rect() round", line) })
+}
+
+/// `segments` is how many straight pieces a round line has. 0 chooses by its size.
+pub struct RoundMore { segments: u32 = 0 }
+
+pub fn circle(radius: f64, o: RoundMore = RoundMore {}, @caller site: std.Site) -> Outline needs { Recipe } {
+    drawn(.Circle { radius: above2(radius, "circle() radius", "$site"), segments: some_u32(o.segments) })
+}
+
+pub fn ellipse(x: f64, y: f64, o: RoundMore = RoundMore {}, @caller site: std.Site) -> Outline needs { Recipe } {
+    drawn(.Ellipse { radii: [above2(x, "ellipse() x", "$site"), above2(y, "ellipse() y", "$site")], segments: some_u32(o.segments) })
+}
+
+/// Stands on a flat side. `radius` reaches the corners.
+pub fn ngon(sides: u32, radius: f64, o: RectMore = RectMore {}, @caller site: std.Site) -> Outline needs { Recipe } {
+    let line = line_of("$site")
+    let n = within(sides.to_f64(), 3.0, 256.0, "ngon() sides", line).to_u32()
+    drawn(.Ngon { sides: n, radius: above(radius, "ngon() radius", line), round: at_least_0(o.round, "ngon() round", line) })
+}
+
+/// The first point is straight up.
+pub fn star(points: u32, outer: f64, inner: f64, @caller site: std.Site) -> Outline needs { Recipe } {
+    let line = line_of("$site")
+    let n = within(points.to_f64(), 2.0, 256.0, "star() points", line).to_u32()
+    let (far, close) = (above(outer, "star() outer", line), above(inner, "star() inner", line))
+    if close >= far { refuse("out_of_range", "star() inner is $close. It must be less than outer, which is $far.", "star(5, 0.3, 0.15)", line) }
+    drawn(.Star { points: n, outer: far, inner: close })
+}
+
+/// A rectangle with round ends. `length` includes them.
+pub fn slot(length: f64, width: f64, @caller site: std.Site) -> Outline needs { Recipe } {
+    let line = line_of("$site")
+    let (long, wide) = (above(length, "slot() length", line), above(width, "slot() width", line))
+    if long < wide {
+        refuse("out_of_range", "slot() length $long is shorter than its width $wide. Length includes the round ends.", "slot($wide, $long).turn(90.0)", line)
+    }
+    drawn(.Slot { length: long, width: wide })
+}
+
+pub struct GearMore { bore: f64 = 0.0 }
+
+/// `radius` reaches the tips of the teeth, which are `depth` high. `bore` is the radius of a hole.
+pub fn gear(teeth: u32, radius: f64, depth: f64, o: GearMore = GearMore {}, @caller site: std.Site) -> Outline needs { Recipe } {
+    let line = line_of("$site")
+    let n = within(teeth.to_f64(), 3.0, 512.0, "gear() teeth", line).to_u32()
+    let (r, d) = (above(radius, "gear() radius", line), above(depth, "gear() depth", line))
+    if d >= r || o.bore >= r - d {
+        refuse("out_of_range", "gear() teeth and bore do not fit: radius $r, depth $d, bore ${o.bore}. Depth plus bore must stay below radius.", "gear(16, 0.3, 0.05, bore: 0.08)", line)
+    }
+    drawn(.Gear { teeth: n, radius: r, depth: d, bore: at_least_0(o.bore, "gear() bore", line) })
+}
+
+pub struct PolygonMore { holes: Vec<Vec<[f64; 2]>> = [] }
+
+/// Straight lines from point to point, closed back to the first.
+pub fn polygon(points: Vec<[f64; 2]>, o: PolygonMore = PolygonMore {}, @caller site: std.Site) -> Outline needs { Recipe } {
+    let line = line_of("$site")
+    if points.len() < 3u64 { refuse("wrong_type", "polygon() needs at least 3 points, but the list has ${points.len()}.", "polygon([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])", line) }
+    drawn(.Polygon { points: sound_points(points, "polygon() points", line), holes: o.holes.clone() })
+}
+
+priv fn sound_points(points: Vec<[f64; 2]>, what: str, line: Option<u32>) -> Vec<[f64; 2]> needs { Recipe } {
+    let out: Vec<[f64; 2]> = []
+    for i in 0u64..points.len() { let p = points[i]; out.push([sound(p[0], "$what[$i] x", line), sound(p[1], "$what[$i] y", line)]) }
+    out
+}
+
+/// A straight line to a point, as a step of [[outline]].
+pub fn to(end: [f64; 2]) -> Segment2 { .Line { end, name: .None } }
+
+/// A round line through one point to another.
+pub fn arc(through: [f64; 2], end: [f64; 2]) -> Segment2 { .Arc { through, end, name: .None } }
+
+/// A curve drawn toward one or two control points.
+pub fn curve(controls: Vec<[f64; 2]>, end: [f64; 2]) -> Segment2 { .Curve { controls: controls.clone(), end, name: .None } }
+
+/// The same step with a name for the surface that it makes, for `paint`, `at` and `bevel`.
+pub fn edge(name: str, step: Segment2, @caller site: std.Site) -> Segment2 needs { Recipe } {
+    let line = line_of("$site")
+    label(name, "edge() name", line)
+    if holds(["top", "bottom", "side", "hole", "start", "end"], name) {
+        refuse("bad_name", "edge() cannot be called \"$name\", because solids already use that name for a face of their own.", "edge(\"${name}_face\", to([0.1, 0.2]))", line)
+    }
+    match step {
+        .Line { end, .. } => .Line { end, name: .Some(name.clone()) }
+        .Arc { through, end, .. } => .Arc { through, end, name: .Some(name.clone()) }
+        .Curve { controls, end, .. } => .Curve { controls: controls.clone(), end, name: .Some(name.clone()) }
+    }
+}
+
+/// Lines, arcs and curves from `start` on. It closes itself.
+pub fn outline(start: [f64; 2], steps: Vec<Segment2>, @caller site: std.Site) -> Outline needs { Recipe } {
+    let line = line_of("$site")
+    if steps.len() < 2u64 {
+        refuse("wrong_type", "outline() needs a start and at least 2 steps, but has ${steps.len()}.", "outline([0.0, 0.0], [to([1.0, 0.0]), arc([1.2, 0.5], [1.0, 1.0])])", line)
+    }
+    for step in steps {
+        let .Curve { controls, .. } = step else { continue }
+        if controls.len() == 0u64 || controls.len() > 2u64 {
+            refuse("out_of_range", "curve() takes one or two control points, not ${controls.len()}.", "curve([[0.2, 0.5], [0.8, 0.5]], [1.0, 0.0])", line)
+        }
+    }
+    drawn(.Outline { start: [sound(start[0], "outline() start x", line), sound(start[1], "outline() start y", line)], segments: steps.clone() })
+}
+
+pub struct OffsetMore { round: bool = false }
+
+/// Grow by so much, or shrink below 0.
+pub fn Outline.offset(p: Outline, by: f64, o: OffsetMore = OffsetMore {}, @caller site: std.Site) -> Outline needs { Recipe } {
+    drawn(.Offset { of: ProfileOf.new(p.form()), by: sound(by, "offset() by", line_of("$site")), round: o.round })
+}
+
+/// Round every corner.
+pub fn Outline.round(p: Outline, radius: f64, @caller site: std.Site) -> Outline needs { Recipe } {
+    drawn(.Rounded { of: ProfileOf.new(p.form()), radius: above2(radius, "round() radius", "$site") })
+}
+
+pub fn Outline.shift(p: Outline, by: [f64; 2]) -> Outline needs { Recipe } {
+    drawn(.Moved { of: ProfileOf.new(p.form()), by: [by[0] + 0.0, by[1] + 0.0], stretch: .None })
+}
+
+/// Counterclockwise, in degrees.
+pub fn Outline.turn(p: Outline, angle: f64) -> Outline needs { Recipe } { drawn(.Moved { of: ProfileOf.new(p.form()), rotate: angle + 0.0, stretch: .None }) }
+
+pub fn Outline.scale(p: Outline, by: f64, @caller site: std.Site) -> Outline needs { Recipe } {
+    drawn(.Moved { of: ProfileOf.new(p.form()), scale: above2(by, "scale() by", "$site"), stretch: .None })
+}
+
+pub fn Outline.stretch(p: Outline, by: [f64; 2], @caller site: std.Site) -> Outline needs { Recipe } {
+    let line = line_of("$site")
+    drawn(.Moved { of: ProfileOf.new(p.form()), stretch: .Some([above(by[0], "stretch() x", line), above(by[1], "stretch() y", line)]) })
+}
+
+priv fn with_first(p: Outline, more: Vec<Outline>) -> ProfileList needs { Recipe } {
+    let items: Vec<Profile> = [p.form()]
+    for m in more { items.push(m.form()) }
+    ProfileList { items }
+}
+
+pub fn Outline.add(p: Outline, others: Vec<Outline>) -> Outline needs { Recipe } { drawn(.Union { items: with_first(p, others) }) }
+
+pub fn Outline.cut(p: Outline, holes: Vec<Outline>) -> Outline needs { Recipe } {
+    drawn(.Cut { from: ProfileOf.new(p.form()), tools: ProfileList { items: forms(holes) } })
+}
+
+pub fn Outline.intersect(p: Outline, others: Vec<Outline>) -> Outline needs { Recipe } { drawn(.Intersect { items: with_first(p, others) }) }
+
+priv fn sound_path(points: Vec<[f64; 3]>, what: str, line: Option<u32>) -> Vec<[f64; 3]> needs { Recipe } {
+    if points.len() < 2u64 { refuse("wrong_type", "$what needs at least 2 points, but the list has ${points.len()}.", "$what([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]])", line) }
+    let out: Vec<[f64; 3]> = []
+    for i in 0u64..points.len() { let p = points[i]; out.push(sound3(p, "$what points[$i]", line)) }
+    out
+}
+
+pub struct LineMore { round: f64 = 0.0, closed: bool = false }
+
+/// Straight runs through the points. `round` bends each corner with that radius.
+pub fn line(points: Vec<[f64; 3]>, o: LineMore = LineMore {}, @caller site: std.Site) -> Route needs { Recipe } {
+    let at = line_of("$site")
+    routed(.Line { points: sound_path(points, "line()", at), closed: o.closed, round: at_least_0(o.round, "line() round", at) })
+}
+
+pub struct SplineMore { closed: bool = false }
+
+/// A smooth curve through every point.
+pub fn spline(points: Vec<[f64; 3]>, o: SplineMore = SplineMore {}, @caller site: std.Site) -> Route needs { Recipe } {
+    routed(.Spline { points: sound_path(points, "spline()", line_of("$site")), closed: o.closed })
+}
+
+pub struct HelixMore { axis: Axis = .Y }
+
+/// `pitch` is the way along the axis for one turn.
+pub fn helix(radius: f64, pitch: f64, turns: f64, o: HelixMore = HelixMore {}, @caller site: std.Site) -> Route needs { Recipe } {
+    let line = line_of("$site")
+    routed(.Helix { radius: above(radius, "helix() radius", line), pitch: sound(pitch, "helix() pitch", line), turns: above(turns, "helix() turns", line), axis: o.axis })
+}

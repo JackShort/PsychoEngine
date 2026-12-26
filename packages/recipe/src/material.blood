@@ -1,0 +1,384 @@
+/// Materials: a preset with its settings, layers over it, and what the engine draws beyond a plain
+/// surface.
+namespace recipe
+
+/// A material of this model, for `paint` and `part`.
+@derive(Copy)
+pub struct Material { index: u32 = NO }
+
+/// `Plain` is one flat color: `color`, else one that a word of the name says (`red_door`), else grey.
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub enum Preset {
+    Plain, Steel, Stainless, Gunmetal, Iron, Aluminium, Titanium, Chrome, Silver, Brass, Bronze, Copper, Gold, Rust
+    Paint, Plastic, Rubber, Carbon, Wood, Oak, Walnut, Leather, Fabric, Glass, Ceramic, Concrete, Stone, Brick, Skin
+    Bone, Plaster, Rooftile, Foliage
+}
+
+/// The preset of a name, for a [[param_word]] that chooses one: `preset(metal)`.
+pub fn preset(name: str, @caller site: std.Site) -> Preset needs { Recipe } {
+    if (try std.json.decode<Preset>("\"$name\"")).ok() is .Some(it) { return it }
+    refuse("unknown_value", "preset(\"$name\"): there is no such preset. There is ${listed(preset_names())}.", did_you_mean(name, preset_names()), line_of("$site"))
+    .Plain
+}
+
+priv fn preset_names() -> Vec<str> {
+    [
+        "plain", "steel", "stainless", "gunmetal", "iron", "aluminium", "titanium", "chrome", "silver", "brass", "bronze", "copper", "gold", "rust", "paint"
+        "plastic", "rubber", "carbon", "wood", "oak", "walnut", "leather", "fabric", "glass", "ceramic", "concrete", "stone", "brick", "skin", "bone", "plaster"
+        "rooftile", "foliage"
+    ]
+}
+
+/// Fine relief in the picture, without triangles.
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub enum Grain { Smooth, Cast, Sand, Hammered }
+
+/// Where an eye looks.
+@derive(Copy)
+pub enum Gaze { Unset, Front, Out, At([f64; 3]) }
+
+pub struct MaterialMore {
+    /// Colors are `"#8a5a2b"`.
+    color: str = ""
+    roughness: f64 = UNSET
+    metallic: f64 = UNSET
+    /// 0 is new, 0.4 used and 0.8 derelict. Wear bares edges and dirt fills corners.
+    wear: f64 = UNSET
+    dirt: f64 = UNSET
+    opacity: f64 = UNSET
+    /// Off, it casts none.
+    shadow: bool = true
+    glow: str = ""
+    /// How bright the glow is.
+    strength: f64 = UNSET
+    /// Size of the pattern.
+    scale: f64 = UNSET
+    seed: u32 = 0
+    relief: Grain = .Smooth
+    /// The color between bricks.
+    mortar: str = ""
+    /// For the family eye.
+    iris: str = ""
+    pupil: f64 = UNSET
+    gaze: Gaze = .Unset
+    layers: Vec<Layer> = []
+    surface: Surface = Surface {}
+    /// How much it shines along one way, from 0 to 1, and that way in radians.
+    brushed: f64 = UNSET
+    brushed_turn: f64 = UNSET
+}
+
+priv fn number_value(n: f64) -> std.json.Value { .Number { value: std.json.Number { text: "${n + 0.0}" } } }
+
+priv fn text_value(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+/// Settings in the form of the document.
+struct Settings { it: Map<str, std.json.Value> }
+
+priv fn no_settings() -> Settings { Settings { it: Map.new<str, std.json.Value>() } }
+
+fn Settings.put(mut s: Settings, key: str, value: std.json.Value) { let _ = s.it.insert(key.clone(), value.clone()) }
+
+/// A number from 0 to 1, if it was given.
+fn Settings.share(mut s: Settings, key: str, v: f64, what: str, line: Option<u32>) needs { Recipe } {
+    if given(v) { s.put(key, number_value(within(v, 0.0, 1.0, "$what $key", line))) }
+}
+
+fn Settings.color(mut s: Settings, key: str, v: str, what: str, line: Option<u32>) needs { Recipe } {
+    if !v.is_empty() { s.put(key, text_value(color_of(v, "$what $key", line))) }
+}
+
+priv fn value_of(s: Settings) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for (k, v) in s.it.entries() { keys.push(k.clone()); values.push(v.clone()) }
+    .Object { keys, values }
+}
+
+priv fn list_value(list: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for v in list { items.push(v.clone()) }
+    .List { items }
+}
+
+priv fn camel<T: std.Json>(word: T) -> str { let quoted = std.json.encode(word); quoted[1..quoted.len() - 1u64].clone() }
+
+/// Name a material and say what it is. The same name twice is a mistake: keep the first in a `let`.
+pub fn material(name: str, preset: Preset, o: MaterialMore = MaterialMore {}, @caller site: std.Site) -> Material needs { Recipe } {
+    let line = line_of("$site")
+    let what = "material(\"$name\")"
+    label(name, "material() name", line)
+    let s = no_settings()
+    s.color("color", o.color, what, line)
+    s.color("mortar", o.mortar, what, line)
+    s.color("iris", o.iris, what, line)
+    if given(o.pupil) { s.put("pupil", number_value(within(o.pupil, 0.05, 0.95, "$what pupil", line))) }
+    match o.gaze {
+        .Unset => {}
+        .Front => s.put("gaze", text_value("front"))
+        .Out => s.put("gaze", text_value("out"))
+        .At(p) => s.put("gaze", list_value([number_value(p[0]), number_value(p[1]), number_value(p[2])]))
+    }
+    s.share("roughness", o.roughness, what, line)
+    s.share("metallic", o.metallic, what, line)
+    s.share("wear", o.wear, what, line)
+    s.share("dirt", o.dirt, what, line)
+    s.share("opacity", o.opacity, what, line)
+    if !o.shadow { s.put("shadow", .Bool { value: false }) }
+    s.color("glow", o.glow, what, line)
+    if given(o.strength) { s.put("strength", number_value(at_least_0(o.strength, "$what strength", line))) }
+    if given(o.scale) { s.put("scale", number_value(above(o.scale, "$what scale", line))) }
+    if o.seed != 0u32 { s.put("seed", number_value(o.seed.to_f64())) }
+    if o.relief != .Smooth { s.put("relief", text_value(camel(o.relief))) }
+    if o.layers.len() != 0u64 { s.put("layers", list_value(layer_values(o.layers, what, line))) }
+    let family: ShadingFamily = match o.surface.it { .Some(it) => it.family, .None => if preset == .Glass { .Glass } else { .Standard } }
+    if family != .Eye && (!o.iris.is_empty() || given(o.pupil) || !(o.gaze is .Unset)) {
+        refuse("unknown_option", "$what has iris, pupil or gaze, which are for eyes only.", "material(\"eye\", .Plain, iris: \"#4a7a9c\", surface: surface(.Eye))", line)
+    }
+    if !o.mortar.is_empty() && preset != .Brick { refuse("unknown_option", "$what has mortar, the color between bricks, without the preset .Brick.", "", line) }
+    let brushed = given(o.brushed) || given(o.brushed_turn)
+    if brushed && !family.brushed() {
+        refuse("unknown_option", "$what is brushed, which shows on the families standard and clearcoat, not on ${family.name()}.", "", line)
+    }
+    add_material(DocMaterial {
+        name: name.clone(), preset: if preset == .Plain { .None } else { .Some(camel(preset)) }, settings: s.it, shading: o.surface.it.clone()
+        anisotropy: if brushed {
+            .Some(Anisotropy {
+                strength: if given(o.brushed) { option(within(o.brushed, 0.0, 1.0, "$what brushed", line)) } else { .None }
+                rotation: if given(o.brushed_turn) { option(within(o.brushed_turn, -6.2832, 6.2832, "$what brushed_turn", line)) } else { .None }
+            })
+        } else { .None }
+    }, line)
+}
+
+/// A material that belongs to the project, by its ID. The engine draws that one.
+pub fn shared_material(name: str, id: str, @caller site: std.Site) -> Material needs { Recipe } {
+    let line = line_of("$site")
+    label(name, "shared_material() name", line)
+    add_material(DocMaterial { name: name.clone(), shared: .Some(id.clone()) }, line)
+}
+
+priv fn add_material(it: DocMaterial, line: Option<u32>) -> Material needs { Recipe } {
+    let index = 0u32
+    Recipe.open { (mut b: Book) -> () =>
+        for m in b.doc.materials {
+            if m.name == it.name {
+                b.refuse(Mistake { code: "duplicate_name", message: "There is already a material called \"${it.name}\". Materials need different names.", fix: "\"${it.name}_2\"", line })
+                return
+            }
+        }
+        if b.doc.materials.len() >= MOST_MATERIALS {
+            b.refuse(Mistake { code: "too_many_materials", message: "A model has at most $MOST_MATERIALS materials. Use one again by keeping it in a let.", line })
+            return
+        }
+        index = b.doc.materials.len().to_u32()
+        b.doc.materials.push(it.clone())
+    }
+    Material { index }
+}
+
+/// What the engine draws beyond a plain surface. Colors here are light from 0 to 1.
+@derive(Copy)
+pub struct Surface { it: Option<Shading> = .None }
+
+pub struct SurfaceMore {
+    weight: f64 = UNSET
+    roughness: f64 = UNSET
+    ior: f64 = UNSET
+    /// For eyes: how much of the ball the iris takes, and how deep it lies.
+    iris: f64 = UNSET
+    depth: f64 = UNSET
+    /// For skin.
+    skin_specular: f64 = UNSET
+    coat: ClearCoat = ClearCoat {}
+    sheen: Sheen = Sheen {}
+    blend: Blend = Blend {}
+    displacement_scale: f64 = UNSET
+    displacement_frequency: f64 = UNSET
+}
+
+/// A clear layer on top.
+pub struct ClearCoat { weight: f64 = UNSET, roughness: f64 = UNSET, ior: f64 = UNSET, tint: [f64; 3] = UNSET3, normal_scale: f64 = UNSET }
+
+/// The soft shine of cloth.
+pub struct Sheen { weight: f64 = UNSET, roughness: f64 = UNSET, color: [f64; 3] = UNSET3 }
+
+/// How the layers of a surface go over into each other.
+pub struct Blend { mode: Option<BlendMode> = .None, contrast: f64 = UNSET, slope_bias: f64 = UNSET, slope_sharpness: f64 = UNSET, height_bias: f64 = UNSET }
+
+priv fn light_of(c: [f64; 3], what: str, line: Option<u32>) -> Option<[f64; 3]> needs { Recipe } {
+    if !given(c[0]) { return .None }
+    for v in c { let _ = within(v, 0.0, 1.0, "surface() $what", line) }
+    .Some(plain(c))
+}
+
+/// `surface(.Skin, weight: 0.6)`.
+pub fn surface(family: ShadingFamily, o: SurfaceMore = SurfaceMore {}, @caller site: std.Site) -> Surface needs { Recipe } {
+    let line = line_of("$site")
+    if family != .Eye && (given(o.iris) || given(o.depth)) { refuse("unknown_option", "surface() iris and depth are for the family .Eye only.", "surface(.Eye, iris: 0.2)", line) }
+    if family != .Skin && given(o.skin_specular) { refuse("unknown_option", "surface() skin_specular is for the family .Skin only.", "surface(.Skin, skin_specular: 0.5)", line) }
+    let (c, h, b) = (o.coat.clone(), o.sheen.clone(), o.blend.clone())
+    let coat = CoatSlab {
+        weight: within_option(c.weight, 0.0, 1.0, "surface() coat weight", line), roughness: within_option(c.roughness, 0.0, 1.0, "surface() coat roughness", line)
+        ior: within_option(c.ior, 1.0, 2.5, "surface() coat ior", line), tint: light_of(c.tint, "coat tint", line), normal_scale: within_option(c.normal_scale, 0.0, 1.0, "surface() coat normal_scale", line)
+    }
+    let sheen = SheenSlab { weight: within_option(h.weight, 0.0, 1.0, "surface() sheen weight", line), roughness: within_option(h.roughness, 0.0, 1.0, "surface() sheen roughness", line), color: light_of(h.color, "sheen color", line) }
+    let mask = BlendMask {
+        mode: b.mode, contrast: within_option(b.contrast, 0.0, 1.0, "surface() blend contrast", line), slope_bias: within_option(b.slope_bias, -1.0, 1.0, "surface() blend slope_bias", line)
+        slope_sharpness: within_option(b.slope_sharpness, 0.0, 1.0, "surface() blend slope_sharpness", line), height_bias: within_option(b.height_bias, -1.0, 1.0, "surface() blend height_bias", line)
+    }
+    Surface { it: .Some(Shading {
+        family, weight: within_option(o.weight, 0.0, 1.0, "surface() weight", line), roughness: within_option(o.roughness, 0.0, 1.0, "surface() roughness", line)
+        ior: within_option(o.ior, 1.0, 2.5, "surface() ior", line), iris: within_option(o.iris, 0.05, 0.5, "surface() iris", line), depth: within_option(o.depth, 0.0, 1.0, "surface() depth", line)
+        skin_specular: within_option(o.skin_specular, 0.0, 1.0, "surface() skin_specular", line)
+        coat: if coat == CoatSlab.default() { .None } else { .Some(coat) }
+        sheen: if sheen == SheenSlab.default() { .None } else { .Some(sheen) }
+        blend_mask: if mask == BlendMask.default() { .None } else { .Some(mask) }
+        displacement_scale: within_option(o.displacement_scale, 0.0, 0.25, "surface() displacement_scale", line)
+        displacement_frequency: within_option(o.displacement_frequency, 0.5, 32.0, "surface() displacement_frequency", line)
+    }) }
+}
+
+// Layers, and the masks that say where they lie.
+
+/// A coat of something over a material.
+@derive(Copy)
+pub struct Layer { index: u32 }
+
+priv struct LayerSpec { name: str, more: LayerMore }
+
+pub struct LayerMore {
+    preset: Preset = .Plain
+    color: str = ""
+    roughness: f64 = UNSET
+    metallic: f64 = UNSET
+    relief: Grain = .Smooth
+    scale: f64 = UNSET
+    seed: u32 = 0
+    wear: f64 = UNSET
+    /// Only there, and not there.
+    on: Vec<Mask> = []
+    except: Vec<Mask> = []
+    /// How much of its place it covers, how soft its rim is and how uneven it lies.
+    amount: f64 = UNSET
+    soft: f64 = UNSET
+    uneven: f64 = UNSET
+    /// Metres, up to 0.01.
+    thick: f64 = UNSET
+}
+
+pub fn layer(name: str, o: LayerMore) -> Layer needs { Recipe } {
+    let index = 0u32
+    Recipe.open { (mut b: Book) -> () => index = keep(mut b.layers, LayerSpec { name: name.clone(), more: o.clone() }) }
+    Layer { index }
+}
+
+/// A place on a surface. Widths are metres.
+@derive(Copy)
+pub struct Mask { index: u32 }
+
+priv struct MaskSpec { kind: str, fields: Settings, part: str }
+
+priv fn masked(it: MaskSpec) -> Mask needs { Recipe } {
+    let index = 0u32
+    Recipe.open { (mut b: Book) -> () => index = keep(mut b.masks, it) }
+    Mask { index }
+}
+
+pub struct MaskMore { strength: f64 = UNSET, width: f64 = UNSET }
+
+priv fn mask(kind: str, width: f64, strength: f64, line: Option<u32>) -> MaskSpec needs { Recipe } {
+    let fields = no_settings()
+    if given(width) { fields.put("width", number_value(within(width, 0.0002, 0.5, "$kind width", line))) }
+    fields.share("strength", strength, kind, line)
+    MaskSpec { kind: kind.clone(), fields, part: "" }
+}
+
+/// Along edges that stick out.
+pub fn on_edges(width: f64, o: MaskMore = MaskMore {}, @caller site: std.Site) -> Mask needs { Recipe } { masked(mask("edges", width, o.strength, line_of("$site"))) }
+
+/// Along corners that go in.
+pub fn on_corners(width: f64, o: MaskMore = MaskMore {}, @caller site: std.Site) -> Mask needs { Recipe } { masked(mask("corners", width, o.strength, line_of("$site"))) }
+
+/// In hollows of that width.
+pub fn on_cavities(width: f64, o: MaskMore = MaskMore {}, @caller site: std.Site) -> Mask needs { Recipe } { masked(mask("cavities", width, o.strength, line_of("$site"))) }
+
+/// Below a height above the ground.
+pub fn on_below(height: f64, o: MaskMore = MaskMore {}, @caller site: std.Site) -> Mask needs { Recipe } {
+    let m = mask("height", o.width, o.strength, line_of("$site"))
+    m.fields.put("below", number_value(height))
+    masked(m)
+}
+
+pub fn on_above(height: f64, o: MaskMore = MaskMore {}, @caller site: std.Site) -> Mask needs { Recipe } {
+    let m = mask("height", o.width, o.strength, line_of("$site"))
+    m.fields.put("above", number_value(height))
+    masked(m)
+}
+
+pub struct SlopeMore { angle: f64 = UNSET, strength: f64 = UNSET }
+
+/// Where the surface looks along `way`, give or take `angle` degrees.
+pub fn on_slope(way: [f64; 3], o: SlopeMore = SlopeMore {}, @caller site: std.Site) -> Mask needs { Recipe } {
+    let line = line_of("$site")
+    let m = mask("slope", UNSET, o.strength, line)
+    let d = way_of(way, "on_slope() way", line)
+    m.fields.put("way", list_value([number_value(d[0]), number_value(d[1]), number_value(d[2])]))
+    if given(o.angle) { m.fields.put("angle", number_value(within(o.angle, 1.0, 180.0, "on_slope() angle", line))) }
+    masked(m)
+}
+
+/// Close to another part, by its name.
+pub fn on_near(part: str, o: MaskMore = MaskMore {}, @caller site: std.Site) -> Mask needs { Recipe } {
+    let line = line_of("$site")
+    let m = mask("near", o.width, o.strength, line)
+    m.fields.put("part", text_value(part))
+    m.part = part.clone()
+    masked(m)
+}
+
+priv fn mask_value(masks: Vec<Mask>, what: str, line: Option<u32>) -> std.json.Value needs { Recipe } {
+    let out = no_settings()
+    let list: Vec<MaskSpec> = []
+    Recipe.open { (mut b: Book) -> () => for m in masks { list.push(b.masks[m.index.to_u64()].clone()) } }
+    for m in list {
+        if out.it.contains(m.kind) { refuse("duplicate_name", "$what has two masks for ${m.kind}. Give one.", "", line) }
+        out.put(m.kind, value_of(m.fields))
+        if !m.part.is_empty() { Recipe.open { (mut b: Book) -> () => b.near.push(Named { name: m.part.clone(), by: "$what near", line }) } }
+    }
+    value_of(out)
+}
+
+priv fn layer_values(layers: Vec<Layer>, what: str, line: Option<u32>) -> Vec<std.json.Value> needs { Recipe } {
+    if layers.len() > 6u64 { refuse("too_many_layers", "$what has ${layers.len()} layers. The limit is 6. Merge layers that lie in the same places.", "", line) }
+    let out: Vec<std.json.Value> = []
+    let names: Vec<str> = []
+    let list: Vec<LayerSpec> = []
+    Recipe.open { (mut b: Book) -> () => for l in layers { list.push(b.layers[l.index.to_u64()].clone()) } }
+    for l in list {
+        let (o, me) = (l.more, "$what layer \"${l.name}\"")
+        label(l.name, "$what layer", line)
+        if l.name == "base" || holds(names, l.name) { refuse("duplicate_name", "$me has a name that is taken.", "\"${l.name}_2\"", line) }
+        names.push(l.name.clone())
+        let s = no_settings()
+        s.put("name", text_value(l.name))
+        if o.preset == .Glass { refuse("unknown_value", "$me cannot be glass.", "preset: .Paint", line) }
+        if o.preset != .Plain { s.put("preset", text_value(camel(o.preset))) }
+        s.color("color", o.color, me, line)
+        s.share("roughness", o.roughness, me, line)
+        s.share("metallic", o.metallic, me, line)
+        if s.it.len() == 1u64 { refuse("missing_argument", "$me needs a preset or a color.", "layer(\"coat\", preset: .Paint, color: \"#2f5d8a\", except: [on_edges(mm(6.0))])", line) }
+        if o.relief != .Smooth { s.put("relief", text_value(camel(o.relief))) }
+        if given(o.scale) { s.put("scale", number_value(above(o.scale, "$me scale", line))) }
+        if o.seed != 0u32 { s.put("seed", number_value(o.seed.to_f64())) }
+        s.share("wear", o.wear, me, line)
+        if o.on.len() != 0u64 { s.put("on", mask_value(o.on, me, line)) }
+        if o.except.len() != 0u64 { s.put("except", mask_value(o.except, me, line)) }
+        s.share("amount", o.amount, me, line)
+        s.share("soft", o.soft, me, line)
+        s.share("uneven", o.uneven, me, line)
+        if given(o.thick) { s.put("thick", number_value(within(o.thick, 0.0, 0.01, "$me thick", line))) }
+        out.push(value_of(s))
+    }
+    out
+}

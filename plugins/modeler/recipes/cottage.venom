@@ -1,40 +1,419 @@
-// Pure-Venom 3D Modeler Recipe converted from `plugins/modeler/recipes/cottage.psy` (`caps: []`, `@deterministic`).
 // A timber-framed cottage with a tiled roof, a brick chimney and one room to walk into.
 // The door side is the front, -Z. The chimney stands on the right gable, +X.
+const WALL: f64 = 0.2
+const BASE: f64 = 0.55          // plinth height
+const FLOOR: f64 = 0.16         // the floor inside
+const EAVE: f64 = 2.6           // top of the walls, where the roof rests
+const DOOR_X: f64 = -1.15
+const DOOR_WIDE: f64 = 0.98
+const DOOR_HIGH: f64 = 2.12
+const OVER: f64 = 0.32          // roof past the walls, at the eaves
+const VERGE: f64 = 0.3          // and at the gables
+const BAY: f64 = 0.75           // half the dormer over the door
+const BAY_EAVE: f64 = 3.36
+const SOLE: f64 = 0.63
+const PLATE: f64 = 2.5
+const THICK: f64 = 0.05         // boards under the tiles
+const TILE_WIDE: f64 = 0.236
+const TILE_LONG: f64 = 0.37
+const TILE_THICK: f64 = 0.024
 
-@derive(Copy, Eq, Show)
-pub struct RecipeParams {
-    pub length: f32
-    pub depth: f32
-    pub pitch: f32
-    pub open: f32
+@derive(Copy)
+struct Look { plaster: Material, timber: Material, boards: Material, stone: Material, brick: Material, clay: [Material; 3], iron: Material, glass: Material }
+
+/// Half the walls and what the roof's pitch gives.
+@derive(Copy)
+struct Size { l: f64, d: f64, pitch: f64, tan: f64, cos: f64, sin: f64, ridge: f64, bay_top: f64 }
+
+/// An opening or a window: its middle, width, height and how many lights.
+struct Window { x: f64, y: f64, w: f64, h: f64, lights: u32 }
+
+/// Walls are outlines drawn as x and height, stood up at -Z and turned to their side.
+fn slab(points: Vec<[f64; 2]>, windows: Vec<Window>, holes: Vec<Window>, out: f64) -> Shape needs { Recipe } {
+    let face = polygon(points)
+    for w in windows { face = face.cut([rect(w.w, w.h).shift([w.x, w.y])]) }
+    for w in holes { face = face.cut([rect(w.w, w.h).shift([w.x, w.y])]) }
+    extrude(face, WALL, axis: .Z).shift([0.0, 0.0, -out + WALL / 2.0])
 }
 
-priv fn push_recipe_spec(mut out: std.bytes.Bytes) {
-    out.push_str("{\"recipe\":\"cottage\",\"sourcePath\":\"plugins/modeler/recipes/cottage.venom\",\"paramSchema\":{\"length\":{\"value\":6,\"min\":5.6,\"max\":8,\"about\":\"outside of the walls, gable to gable\"},\"depth\":{\"value\":4.4,\"min\":4,\"max\":5.2},\"pitch")
-    out.push_str("\":{\"value\":50,\"min\":42,\"max\":56,\"about\":\"of the roof, in degrees\"},\"open\":{\"value\":95,\"min\":60,\"max\":110,\"about\":\"degrees the door opens\"}},\"materials\":[{\"name\":\"plaster\",\"base\":{\"color\":\"#e8dbbd\",\"wear\":0,\"dirt\":0.22}},")
-    out.push_str("{\"name\":\"timber\",\"base\":\"oak\",\"color\":\"#4b3626\",\"roughness\":0.85,\"wear\":0.3},{\"name\":\"boards\",\"base\":\"wood\",\"color\":\"#8c6a45\",\"roughness\":0.8},{\"name\":\"stone\",\"base\":{\"color\":\"#8f897b\",\"dirt\":0.35}},{\"name\":\"brick\",\"base")
-    out.push_str("\":{\"color\":\"#8e4a35\",\"dirt\":0.3}},{\"name\":\"clay_0\",\"base\":\"ceramic\",\"color\":\"#a4573a\",\"roughness\":0.85,\"dirt\":0.3},{\"name\":\"clay_1\",\"base\":\"ceramic\",\"color\":\"#8d4630\",\"roughness\":0.85,\"dirt\":0.3},{\"name\":\"clay_2\",\"base\":")
-    out.push_str("\"ceramic\",\"color\":\"#b66b47\",\"roughness\":0.85,\"dirt\":0.3},{\"name\":\"paint\",\"base\":{\"color\":\"#2c6f6d\",\"roughness\":0.55,\"wear\":0.35}},{\"name\":\"iron\",\"base\":{\"color\":\"#2f2f31\",\"roughness\":0.6}},{\"name\":\"leaf\",\"base\":\"fabric\",")
-    out.push_str("\"color\":\"#4f7a35\",\"roughness\":0.8},{\"name\":\"bloom\",\"base\":{\"color\":\"#c8374a\",\"roughness\":0.7}},{\"name\":\"lamplight\",\"base\":{\"color\":\"#ffd89a\",\"glow\":\"#ffb34d\",\"strength\":2}},{\"name\":\"soot\",\"base\":{\"color\":\"#1c1917\",\"rough")
-    out.push_str("ness\":1}},{\"name\":\"glass\",\"base\":{\"color\":\"#bcd0c8\",\"opacity\":0.35}}],\"partCount\":0,\"parts\":[],\"joints\":[],\"annotations\":[]}")
+/// Timbers go from [x, y] to [x, y] on a wall and stand proud of the plaster.
+fn beam(mut vary: Random, a: [f64; 2], b: [f64; 2], wide: f64, out: f64) -> Shape needs { Recipe } {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1])
+    let deep = 0.1 + vary.between(-0.004, 0.006)      // no two lie quite level
+    box(wide * vary.between(0.94, 1.06), std.f64.sqrt(dx * dx + dy * dy), deep).bevel("all", mm(9.0), segments: 1)
+        .turn(.Z, -deg(std.f64.atan2(dx, dy))).shift([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, 0.05 - out])
 }
 
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let p = RecipeParams {
-        length: (cur.f64_or("length", 6.0f64) catch { _ => 6.0f64 }).to_f32()
-        depth: (cur.f64_or("depth", 4.4f64) catch { _ => 4.4f64 }).to_f32()
-        pitch: (cur.f64_or("pitch", 50.0f64) catch { _ => 50.0f64 }).to_f32()
-        open: (cur.f64_or("open", 95.0f64) catch { _ => 95.0f64 }).to_f32()
+fn posts(mut vary: Random, mut list: Vec<Shape>, xs: [f64], low: f64, high: f64) needs { Recipe } {
+    for x in xs { list.push(beam(mut vary, [x, low], [x, high], 0.17, 0.03)) }
+}
+
+/// A curved brace, cut from a bent branch.
+fn brace(a: [f64; 2], b: [f64; 2], sag: f64) -> Shape needs { Recipe } {
+    let drop = if sag < 0.0 { -sag } else { sag }
+    let bent = spline([[a[0], a[1], 0.012], [(a[0] + b[0]) / 2.0 + sag, (a[1] + b[1]) / 2.0 - drop, 0.012], [b[0], b[1], 0.012]])
+    sweep(rect(0.08, 0.15).round(mm(8.0)), bent)
+}
+
+/// A window: oak frame, mullions, leaded panes and a sill. Centred on its opening.
+fn window(look: Look, w: f64, h: f64, lights: u32) -> Shape needs { Recipe } {
+    let n = lights.to_f64()
+    let jamb = cm(6.0)
+    let (pane, tall) = ((w - jamb * (n + 1.0)) / n, h - jamb * 2.0)
+    let frame: Vec<Shape> = []
+    let nets: Vec<Shape> = []
+    let panes: Vec<Shape> = []
+    let bar = box(mm(9.0), h * 2.0, mm(9.0))
+    let lead: Vec<Shape> = []
+    for k in -4i32..5i32 {
+        let x = k.to_f64() * cm(15.0)
+        lead.push(bar.turn(.Z, 38.0).shift([x, 0.0, 0.0])); lead.push(bar.turn(.Z, -38.0).shift([x, 0.0, 0.0]))
     }
-    let bounds = Vec3.new(p.length, p.depth, p.pitch)
-    let half = bounds * 0.5f32
-    let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("{\"recipe\":\"cottage\",\"params\":{\"length\":${p.length},\"depth\":${p.depth},\"pitch\":${p.pitch},\"open\":${p.open}},\"bounds\":[${bounds.x},${bounds.y},${bounds.z}],\"halfExtents\":[${half.x},${half.y},${half.z}],\"spec\":")
-    push_recipe_spec(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    let net = union(lead).intersect(box(pane + cm(1.0), tall + cm(1.0), 1.0))
+    // Posts between two rails, each with its own grain.
+    for i in 0u32..lights + 1u32 {
+        let x = -w / 2.0 + jamb + pane / 2.0 + (pane + jamb) * i.to_f64()
+        let (wider, off) = if i == 0u32 { (cm(1.0), cm(0.5)) } else if i == lights { (cm(1.0), -cm(0.5)) } else { (0.0f64, 0.0f64) }
+        frame.push(box(jamb + wider, tall, 0.13).shift([x - (pane + jamb) / 2.0 - off, 0.0, 0.0]).paint(look.timber, grain: .Some(.Y)))
+        if i == lights { continue }
+        nets.push(net.shift([x, 0.0, 0.0]).paint(look.iron))
+        panes.push(box(pane + cm(1.0), tall + cm(1.0), mm(4.0)).shift([x, 0.0, mm(1.0)]).paint(look.glass))
+    }
+    frame.push(box(w + cm(2.0), jamb + cm(1.0), 0.13).shift([0.0, (tall + jamb + cm(1.0)) / 2.0, 0.0]).paint(look.timber, grain: .Some(.X)).mirror(.Y))
+    let sill = box(w + cm(14.0), cm(5.0), cm(16.0)).bevel("all", mm(8.0)).turn(.X, 6.0).center_at([0.0, -h / 2.0 - cm(1.5), -cm(9.0)])
+    let all: Vec<Shape> = [union(frame).bevel("all", mm(5.0), fit: 0.25)]
+    for s in nets { all.push(s) }
+    for s in panes { all.push(s) }
+    all.push(sill.paint(look.timber))
+    union(all)
+}
+
+/// Every side of the house: outline, windows and timbers, `turn` degrees around.
+struct Side { out: f64, turn: f64, outline: Vec<[f64; 2]>, windows: Vec<Window>, holes: Vec<Window>, timbers: Vec<Shape> }
+
+fn side(look: Look, s: Side) -> Vec<Shape> needs { Recipe } {
+    let all: Vec<Shape> = [slab(s.outline, s.windows, s.holes, s.out).paint(look.plaster), union(s.timbers).shift([0.0, 0.0, -s.out]).paint(look.timber)]
+    for w in s.windows { all.push(window(look, w.w, w.h, w.lights).shift([w.x, w.y, -s.out + cm(6.0)])) }
+    let turned: Vec<Shape> = []
+    for one in all { turned.push(one.turn(.Y, s.turn)) }
+    turned
+}
+
+fn gable(look: Look, mut vary: Random, z: Size, turn: f64, windows: Vec<Window>, more: Vec<Shape>) -> Vec<Shape> needs { Recipe } {
+    let d = z.d
+    let t: Vec<Shape> = [beam(mut vary, [-d, SOLE], [d, SOLE], 0.17, 0.03), beam(mut vary, [-d, PLATE], [d, PLATE], 0.2, 0.05)]
+    posts(mut vary, mut t, [-d + 0.1, d - 0.1], BASE, EAVE)
+    t.push(beam(mut vary, [-d + 0.05, EAVE - 0.03], [0.03, z.ridge - 0.12], 0.17, 0.03))
+    t.push(beam(mut vary, [d - 0.05, EAVE - 0.03], [-0.03, z.ridge - 0.12], 0.17, 0.03))
+    t.push(beam(mut vary, [-1.05, 3.72], [1.05, 3.72], 0.14, 0.03))
+    t.push(beam(mut vary, [0.0, 3.72], [0.0, z.ridge - 0.1], 0.14, 0.03))
+    for one in more { t.push(one) }
+    side(look, Side { out: z.l, turn, outline: [[-d, BASE], [d, BASE], [d, EAVE], [0.0, z.ridge], [-d, EAVE]], windows: windows.clone(), holes: [], timbers: t })
+}
+
+/// Rough stones laid in a course of the length `long` twice, `out` from the middle. `gap` stays free.
+fn course(mut vary: Random, long: f64, out: f64, turn: f64, y: f64, h: f64, gap: [f64; 2]) -> Shape needs { Recipe } {
+    let all: Vec<Shape> = []
+    let x = -long
+    while x < long - 0.05 {
+        let rest = long - x
+        let w = if rest < 0.62 { rest } else { vary.between(0.3, 0.5) }
+        let mid = x + w / 2.0
+        if !(mid + w / 2.0 > gap[0] && mid - w / 2.0 < gap[1]) {
+            let edge_width = mm(vary.between(14.0, 24.0))
+            let tilt = vary.between(-1.0, 1.0)
+            all.push(box(w - mm(12.0), h - mm(12.0), 0.16).bevel("all", edge_width, segments: 2).turn(.Z, tilt).shift([mid, y, -out + vary.between(-0.012, 0.012)]))
+        }
+        x += w
+    }
+    union(all).turn(.Y, turn)
+}
+
+/// Which tiles something stands in the way of, by their x and how far down the slope they lie.
+enum Trim { Nothing, Stack, StackAndBay }
+
+fn in_the_way(trim: Trim, z: Size, x: f64, s: f64) -> bool {
+    let stack = x > z.l - 0.12 && s < 0.45 / z.cos + 0.3
+    let away = if x < DOOR_X { DOOR_X - x } else { x - DOOR_X }
+    match trim {
+        .Nothing => false
+        .Stack => stack
+        .StackAndBay => stack || (away < BAY + 0.15 && z.ridge - s * z.sin < z.bay_top + 0.5)
+    }
+}
+
+/// One tile in three clays, laid by the hundred, each a little crooked. A slope is laid flat with its
+/// ridge at z = 0 and the eaves at -Z. Only the tiles in the way of `tool` are cut, which costs far less.
+fn tiles(look: Look, z: Size, seed: u32, a: f64, b: f64, long: f64, trim: Trim, tool: Option<Shape>) -> Vec<Shape> needs { Recipe } {
+    let show = 0.27
+    let (hw, hl) = (TILE_WIDE / 2.0, TILE_LONG / 2.0)
+    let tile = extrude(polygon([[-hw + mm(3.0), hl], [-hw + mm(3.0), -hl + 0.05], [-hw + 0.045, -hl], [hw - 0.045, -hl], [hw - mm(3.0), -hl + 0.05], [hw - mm(3.0), hl]]), TILE_THICK)
+    let tilt = deg(std.f64.asin(TILE_THICK / show))            // each tile rests on the one below
+    let stock: Vec<Shape> = []
+    for i in [0u64, 0u64, 0u64, 1u64, 1u64, 2u64] { stock.push(tile.turn(.X, tilt + 0.1).paint(look.clay[i])) }
+    let rows = std.f64.round((long + 0.05 - TILE_LONG) / show)
+    let lap = (long + 0.05 - TILE_LONG) / rows
+    let across = std.f64.round((b - a) / TILE_WIDE)
+    let wide = (b - a) / across
+    let (free, cut): (Vec<PlaceItem>, Vec<PlaceItem>) = ([], [])
+    for r in 0u32..rows.to_u32() + 1u32 {
+        for c in 0u32..across.to_u32() + 1u32 {
+            let shift: f64 = if r % 2u32 == 1u32 { 0.0 } else { 0.5 }        // joints never line up between rows
+            if c == across.to_u32() && shift == 0.0 { continue }
+            let at = a + wide * (c.to_f64() + shift)
+            let x = if at < a + wide / 2.0 { a + wide / 2.0 } else if at > b - wide / 2.0 { b - wide / 2.0 } else { at }
+            let down = -(long + 0.05 - r.to_f64() * lap - TILE_LONG / 2.0)
+            let place = copy_at([x, THICK + TILE_THICK * 0.9 + mm(2.5), down])
+            if in_the_way(trim, z, x, -down) { cut.push(place) } else { free.push(place) }
+        }
+    }
+    let shake: [f64; 3] = [0.0, mm(2.5), mm(9.0)]
+    let laid = scatter(stock, free, seed: seed, turn: [0.8, 1.6, 0.0], shift: shake)
+    let .Some(t) = tool else { return [laid] }
+    [laid, scatter(stock, cut, seed: seed + 1u32, turn: [0.8, 1.6, 0.0], shift: shake).cut(t, label: "trim")]
+}
+
+/// Tips a slope that lies flat down to its pitch.
+fn tip(z: Size, shapes: Vec<Shape>, top: f64) -> Shape needs { Recipe } { union(shapes).turn(.X, -z.pitch).shift([0.0, top, 0.0]) }
+
+/// The dormer's inside, as a prism through the front slope. Tiles and boards stop at it.
+fn prism(z: Size, half: f64, up: f64, a: f64, b: f64) -> Shape needs { Recipe } {
+    let top = z.bay_top + up
+    let five = polygon([[-half, 1.0], [half, 1.0], [half, top - half * z.tan], [0.0, top], [-half, top - half * z.tan]])
+    extrude(five.shift([DOOR_X, 0.0]), b - a, axis: .Z).shift([0.0, 0.0, (a + b) / 2.0])
+}
+
+/// What stands over the front slope.
+fn over_slope(z: Size, shape: Shape, up: f64) -> Shape needs { Recipe } { shape.slice([0.0, z.ridge + up / z.cos, 0.0], [0.0, z.cos, -z.sin]) }
+
+/// Ridge tiles from x = a to x = b.
+fn crest(look: Look, mut vary: Random, a: f64, b: f64) -> Shape needs { Recipe } {
+    let half = tube(0.135, 0.024, 0.36, axis: .X).slice([0.0, 0.0, 0.0], UP)
+    let n = std.f64.round((b - a) / 0.33)
+    let all: Vec<Shape> = []
+    for i in 0u32..n.to_u32() {
+        let size = vary.between(0.97, 1.04)
+        let clay = look.clay[vary.pick([0u64, 1u64, 1u64])]
+        all.push(half.scale(size).turn(.Z, 2.5).shift([a + (b - a) * (i.to_f64() + 0.5) / n, 0.0, 0.0]).paint(clay))
+    }
+    union(all)
+}
+
+fn barge(run: f64, at: f64) -> Shape needs { Recipe } { box(0.05, 0.2, run).bevel("all", mm(6.0)).center_at([at, 0.0, -run / 2.0 + 0.02]) }
+
+/// A box from one corner to the other.
+fn solid_box(a: [f64; 3], b: [f64; 3]) -> Shape needs { Recipe } { box(b[0] - a[0], b[1] - a[1], b[2] - a[2]).center_at(mix(a, b, 0.5)) }
+
+fn other_side(s: Shape) -> Shape needs { Recipe } { s.mirror(.Z, both: false) }
+
+pub fn model() needs { Recipe } {
+    let length = param("length", 6.0, min: 5.6, max: 8.0, about: "outside of the walls, gable to gable")
+    let depth = param("depth", 4.4, min: 4.0, max: 5.2)
+    let pitch = param("pitch", 50.0, min: 42.0, max: 56.0, about: "of the roof, in degrees")
+    let open = param("open", 95.0, min: 60.0, max: 110.0, about: "degrees the door opens")
+    let plaster = material("plaster", .Plaster, color: "#e8dbbd", wear: 0.0, dirt: 0.22)
+    let timber = material("timber", .Oak, color: "#4b3626", roughness: 0.85, wear: 0.3)
+    let boards = material("boards", .Wood, color: "#8c6a45", roughness: 0.8)
+    let stone = material("stone", .Stone, color: "#8f897b", dirt: 0.35)
+    let brick = material("brick", .Brick, color: "#8e4a35", dirt: 0.3)
+    let clay = [
+        material("clay_0", .Ceramic, color: "#a4573a", roughness: 0.85, dirt: 0.3), material("clay_1", .Ceramic, color: "#8d4630", roughness: 0.85, dirt: 0.3)
+        material("clay_2", .Ceramic, color: "#b66b47", roughness: 0.85, dirt: 0.3)
+    ]
+    let paint = material("paint", .Paint, color: "#2c6f6d", roughness: 0.55, wear: 0.35)
+    let iron = material("iron", .Iron, color: "#2f2f31", roughness: 0.6)
+    let leaf = material("leaf", .Fabric, color: "#4f7a35", roughness: 0.8)
+    let bloom = material("bloom", .Plain, color: "#c8374a", roughness: 0.7)
+    let lamp = material("lamplight", .Plain, color: "#ffd89a", glow: "#ffb34d", strength: 2.0)
+    let soot = material("soot", .Plain, color: "#1c1917", roughness: 1.0)
+    let glass = material("glass", .Glass, color: "#bcd0c8", opacity: 0.35)
+    let look = Look { plaster, timber, boards, stone, brick, clay, iron, glass }
+
+    let vary = random("7")
+    let (l, d) = (length / 2.0, depth / 2.0)
+    let a = pitch * std.f64.PI / 180.0
+    let (tan, cos, sin) = (std.f64.tan(a), std.f64.cos(a), std.f64.sin(a))
+    let ridge = EAVE + d * tan
+    let bay_top = BAY_EAVE + BAY * tan
+    let z = Size { l, d, pitch, tan, cos, sin, ridge, bay_top }
+
+    // The fireplace opening, cut through plinth, gable and chimney breast.
+    let fire = box(1.3, 0.95, 1.1).center_at([l - 0.05, FLOOR + 0.12 + 0.475, 0.0]).paint(soot)
+
+    // Braces start and end inside other timbers. One that stops in the plaster looks painted on.
+    let (left, right) = (DOOR_X - DOOR_WIDE / 2.0 - 0.08, DOOR_X + DOOR_WIDE / 2.0 + 0.08)
+    let head = FLOOR + DOOR_HIGH + 0.09
+    let t: Vec<Shape> = [beam(mut vary, [-l, SOLE], [left, SOLE], 0.17, 0.03), beam(mut vary, [right, SOLE], [l, SOLE], 0.17, 0.03), beam(mut vary, [-l, PLATE], [l, PLATE], 0.18, 0.045)]
+    posts(mut vary, mut t, [-l + 0.1, l - 0.1, 0.4, 2.2], BASE, EAVE)
+    posts(mut vary, mut t, [left, right], FLOOR - 0.02, EAVE)
+    t.push(beam(mut vary, [left, head], [right, head], 0.16, 0.05))
+    t.push(beam(mut vary, [0.4, 1.06], [2.2, 1.06], 0.12, 0.03))
+    t.push(beam(mut vary, [-l, 1.06], [left, 1.06], 0.12, 0.03))
+    posts(mut vary, mut t, [1.3], BASE, 1.06)
+    t.push(brace([2.2, 1.6], [2.9, 0.68], 0.1)); t.push(brace([-0.56, 0.68], [0.4, 2.0], 0.14))
+    posts(mut vary, mut t, [DOOR_X - BAY + 0.07, DOOR_X + BAY - 0.07], EAVE, BAY_EAVE + 0.06)
+    t.push(beam(mut vary, [DOOR_X - BAY, 2.7], [DOOR_X + BAY, 2.7], 0.1, 0.03))
+    t.push(beam(mut vary, [DOOR_X - 0.52, BAY_EAVE + 0.28], [DOOR_X + 0.52, BAY_EAVE + 0.28], 0.12, 0.03))
+    t.push(beam(mut vary, [DOOR_X, BAY_EAVE + 0.3], [DOOR_X, bay_top - 0.05], 0.12, 0.03))
+    let front = side(look, Side {
+        out: d, turn: 0.0
+        outline: [[-l, BASE], [l, BASE], [l, EAVE], [DOOR_X + BAY, EAVE], [DOOR_X + BAY, BAY_EAVE], [DOOR_X, bay_top], [DOOR_X - BAY, BAY_EAVE], [DOOR_X - BAY, EAVE], [-l, EAVE]]
+        windows: [Window { x: 1.3, y: 1.62, w: 1.5, h: 0.95, lights: 3 }, Window { x: -2.38, y: 1.62, w: 0.55, h: 0.95, lights: 1 }, Window { x: DOOR_X, y: 3.17, w: 0.84, h: 0.8, lights: 2 }]
+        holes: [Window { x: DOOR_X, y: DOOR_HIGH / 2.0 + FLOOR, w: DOOR_WIDE, h: DOOR_HIGH, lights: 0 }]
+        timbers: t
+    })
+    let more: Vec<Shape> = []
+    posts(mut vary, mut more, [-0.68, 0.68], BASE, EAVE)
+    more.push(beam(mut vary, [-0.68, 1.06], [0.68, 1.06], 0.12, 0.03))
+    more.push(brace([-2.1, 0.7], [-0.7, 2.35], -0.16)); more.push(brace([2.1, 0.7], [0.7, 2.35], 0.16))
+    more.push(beam(mut vary, [-0.42, EAVE], [-0.42, 3.7], 0.13, 0.03)); more.push(beam(mut vary, [0.42, EAVE], [0.42, 3.7], 0.13, 0.03))
+    let west = gable(look, mut vary, z, 90.0, [Window { x: 0.0, y: 1.62, w: 1.1, h: 0.95, lights: 2 }, Window { x: 0.0, y: 3.17, w: 0.6, h: 0.72, lights: 1 }], more)
+    let more_east: Vec<Shape> = []
+    posts(mut vary, mut more_east, [-1.0, 1.0], BASE, EAVE)
+    more_east.push(brace([-2.1, 0.7], [-1.0, 2.35], -0.14)); more_east.push(brace([2.1, 0.7], [1.0, 2.35], 0.14))
+    let east = gable(look, mut vary, z, -90.0, [], more_east)
+    let t: Vec<Shape> = [beam(mut vary, [-l, SOLE], [l, SOLE], 0.17, 0.03), beam(mut vary, [-l, PLATE], [l, PLATE], 0.18, 0.045)]
+    posts(mut vary, mut t, [-l + 0.1, l - 0.1, -1.88, -0.52, 0.9], BASE, EAVE)
+    t.push(beam(mut vary, [-1.88, 1.06], [-0.52, 1.06], 0.12, 0.03)); t.push(beam(mut vary, [-0.52, 1.5], [l, 1.5], 0.12, 0.03))
+    t.push(brace([-2.9, 0.7], [-1.9, 2.35], -0.16)); t.push(brace([2.9, 0.7], [1.85, 1.5], 0.1))
+    let north = side(look, Side { out: d, turn: 180.0, outline: [[-l, BASE], [l, BASE], [l, EAVE], [-l, EAVE]], windows: [Window { x: -1.2, y: 1.62, w: 1.1, h: 0.95, lights: 2 }], holes: [], timbers: t })
+
+    // Plinth: a core with rough stones laid in two courses around it.
+    let core = box(l * 2.0, BASE, d * 2.0).cut(box(l * 2.0 - 0.5, 2.0, d * 2.0 - 0.5)).on(ground()).cut(box(DOOR_WIDE, 1.0, 2.0).center_at([DOOR_X, FLOOR + 0.5, -d]))
+    let stones: Vec<Shape> = [core]
+    let (door_gap, no_gap): ([f64; 2], [f64; 2]) = ([left - 0.05, right + 0.05], [99.0, -99.0])
+    for (y, h) in [(0.15f64, 0.3f64), (0.42f64, 0.25f64)] {
+        stones.push(course(mut vary, l + 0.05, d, 0.0, y, h, door_gap)); stones.push(course(mut vary, l + 0.05, d, 180.0, y, h, no_gap))
+        stones.push(course(mut vary, d - 0.02, l, 90.0, y, h, no_gap)); stones.push(course(mut vary, d - 0.02, l, -90.0, y, h, no_gap))
+    }
+    let plinth = union(stones).paint(stone).cut(fire, label: "fire")
+    let step = box(1.5, FLOOR - 0.02, 0.62).bevel("all", mm(20.0), segments: 2).on(ground()).shift([DOOR_X, 0.0, -d - 0.25]).paint(stone)
+
+    // Roof.
+    let long = (d + OVER) / cos
+    let eaves = l + VERGE
+    let deck = box(eaves * 2.0, THICK, long).center_at([0.0, THICK / 2.0, -long / 2.0]).paint(boards)
+    let hole = prism(z, BAY - 0.02, 0.0, -d - 1.0, 0.0)
+    let stack = box(0.64, 9.0, 0.9).center_at([l + 0.34, 6.0, 0.0])     // the chimney, where it passes the roof
+    // Tools that stand in the house, turned into the frame of a slope that lies flat.
+    let both_tools = union([stack, hole]).shift([0.0, -ridge, 0.0]).turn(.X, pitch)
+    let front_tiles = tip(z, tiles(look, z, 3, -eaves, eaves, long, .StackAndBay, .Some(both_tools)), ridge)
+    let back_tiles = other_side(tip(z, tiles(look, z, 5, -eaves, eaves, long, .Stack, .Some(stack.shift([0.0, -ridge, 0.0]).turn(.X, pitch))), ridge))
+    let cap = crest(look, mut vary, -eaves, eaves).shift([0.0, ridge + 0.02, 0.0])
+
+    // The dormer: cheeks and lining, two small slopes and their own ridge.
+    let shell = over_slope(z, prism(z, BAY, 0.0, -d + 0.1, 0.2).cut(prism(z, BAY - 0.11, -0.03, -9.0, 9.0)), THICK / 2.0).paint(look.plaster)
+    let (bay_long, bay_from) = ((BAY + 0.2) / cos, -0.34f64)
+    let slope: Vec<Shape> = [box(d - bay_from, THICK, bay_long).center_at([(d + bay_from) / 2.0, THICK / 2.0, -bay_long / 2.0]).paint(boards)]
+    for one in tiles(look, z, 7, bay_from, d, bay_long, .Nothing, .None) { slope.push(one) }
+    let small = tip(z, slope, 0.0)
+    // Laid with its ridge along X, turned to run front to back. Local x = 0 is the front wall.
+    let bay_roof = over_slope(z, union([small, other_side(small), crest(look, mut vary, bay_from, d).shift([0.0, 0.02, 0.0])]).turn(.Y, -90.0).shift([DOOR_X, bay_top, -d]), THICK)
+    // Bargeboards along each gable, and rafters inside.
+    let verges = tip(z, [barge(long, eaves - 0.03).mirror(.X)], ridge).mirror(.Z).paint(timber)
+    let bay_verge = tip(z, [barge(bay_long, 0.0)], 0.0).mirror(.Z).turn(.Y, -90.0).shift([DOOR_X, bay_top, -d + bay_from + 0.03]).paint(timber)
+    let rafters: Vec<Shape> = []
+    let run = long - OVER / cos
+    for i in 0..5 { rafters.push(tip(z, [box(0.09, 0.13, run).center_at([-l + 0.2 + (l * 2.0 - 0.4) * (i.to_f64() + 0.5) / 5.0, -0.05, -run / 2.0])], ridge)) }
+    let pairs = union(rafters)
+    let inside = union([pairs.cut(prism(z, BAY - 0.02, 0.0, -9.0, 0.0)), other_side(pairs), box(l * 2.0 - 0.2, 0.18, 0.1).center_at([0.0, ridge - 0.12, 0.0])]).paint(timber)
+    let bare = deck.turn(.X, -pitch).shift([0.0, ridge, 0.0])
+    let roof = union([union([bare.cut(hole, label: "bay"), other_side(bare), cap, verges]).cut(stack, label: "stack"), front_tiles, back_tiles])
+
+    // Chimney: a wide breast outside the gable, sloping shoulders, a stack and two pots.
+    let top = ridge + 0.75
+    let breast = extrude(polygon([[-0.95, 0.5], [0.95, 0.5], [0.95, 2.1], [0.45, 2.85], [0.45, top], [-0.45, top], [-0.45, 2.85], [-0.95, 2.1]]), 0.74, axis: .Z)
+        .turn(.Y, 90.0).center_at([l + 0.31, (0.5 + top) / 2.0, 0.0]).bevel("vertical", mm(8.0), fit: 0.25)
+    let masonry: Vec<Shape> = [breast]
+    for (w, y) in [(0.08f64, top - 0.2), (0.16f64, top - 0.12), (0.06f64, top - 0.03)] { masonry.push(box(0.74 + w, 0.08, 0.9 + w).bevel("all", mm(10.0), segments: 1).center_at([l + 0.31, y, 0.0])) }
+    masonry.push(loft([section(rect(0.4, 1.7), 0.0), section(rect(0.3, 0.8), 1.6)]).center_at([l - WALL - 0.17, 2.6, 0.0]))
+    masonry.push(box(0.42, 1.68, 1.7).center_at([l - WALL - 0.19, FLOOR + 0.83, 0.0]))
+    let chimney = union(masonry).paint(brick).cut(fire, label: "fire")
+    let shoulder = box(0.8, 0.06, 0.98).bevel("all", mm(10.0)).turn(.X, -deg(std.f64.atan2(0.75, 0.5))).center_at([l + 0.32, 2.5, -0.73]).mirror(.Z)
+    let pot = revolve(polygon([[0.0, 0.0], [0.13, 0.0], [0.12, 0.05], [0.1, 0.1], [0.095, 0.3], [0.12, 0.33], [0.12, 0.37], [0.085, 0.37], [0.085, 0.2], [0.0, 0.2]])).center_at([l + 0.31, top + 0.18, 0.21]).mirror(.Z)
+    let footing = box(0.9, BASE + 0.02, 2.06).bevel("all", mm(22.0), segments: 2).center_at([l + 0.34, BASE / 2.0 + 0.01, 0.0])
+    let hearth = union([footing.cut(fire, label: "fire"), box(1.3, 0.12, 1.5).bevel("all", mm(12.0)).center_at([l - 0.32, FLOOR + 0.05, 0.0]), shoulder]).paint(stone)
+    let mantel = box(0.5, 0.2, 1.8).bevel("all", mm(12.0)).center_at([l - WALL - 0.2, FLOOR + 1.17, 0.0]).paint(timber)
+    let log = cylinder(0.055, 0.6, axis: .Z).bevel("all", mm(8.0))
+    let logs = union([log.center_at([l - 0.02, 0.32, 0.0]), log.center_at([l + 0.12, 0.32, 0.02]).turn(.Y, 3.0), log.scale(0.95).center_at([l + 0.05, 0.41, 0.0])]).paint(timber)
+
+    // Inside: a boarded floor and three tie beams.
+    let plank = (l * 2.0 - WALL * 2.0) / 2.0
+    let boarding: Vec<Shape> = []
+    for i in 0u32..20u32 {
+        let w = (d * 2.0 - WALL * 2.0) / 20.0
+        let (cut, at) = (if i % 2u32 == 1u32 { 0.7f64 } else { -0.5f64 }, -d + WALL + w * (i.to_f64() + 0.5))
+        for (a, b) in [(-plank, cut), (cut, plank)] {
+            boarding.push(box(b - a - mm(4.0), 0.04, w - mm(5.0)).bevel("top", mm(4.0), segments: 1).center_at([(a + b) / 2.0, FLOOR - 0.02 + vary.between(-0.002, 0.002), at]))
+        }
+    }
+    let earth = box(l * 2.0 - 0.3, FLOOR - 0.03, d * 2.0 - 0.3).on(ground()).paint(stone)
+    let ties = box(0.18, 0.2, d * 2.0 - 0.2).bevel("all", mm(12.0)).row(3, [l * 2.0 / 3.4, 0.0, 0.0]).center_at([0.0, EAVE - 0.06, 0.0]).paint(timber)
+
+    // A flower box under the long window and a lantern beside the door.
+    let trough = box(1.4, 0.18, 0.2).bevel("all", mm(8.0)).cut(box(1.32, 0.1, 0.13).shift([0.0, 0.08, 0.0]), label: "soil").center_at([1.3, 1.0, -d - 0.13]).paint(paint).paint(soot, on: "soil")
+    let clumps: Vec<Shape> = []
+    for seed in 1u32..4u32 { clumps.push(ellipsoid(0.26, 0.2, 0.2).displace(0.04, 0.06, relief: .Ridged, seed: seed, detail: 2).reduce(260)) }
+    let petals = extrude(star(5, 0.03, 0.017), mm(12.0), taper: 1.3)
+    let flowers: Vec<Shape> = []
+    for i in 0u64..6u64 {
+        let c: [f64; 3] = [1.3 - 0.55 + i.to_f64() * 0.22, 1.12 + vary.between(-0.01, 0.03), -d - 0.14]
+        let plant: Vec<Shape> = [clumps[i % 3u64].turn(.Y, if i > 2u64 { 180.0 } else { 0.0 }).center_at(c).paint(leaf)]
+        for _ in 0..5 {
+            let one = petals.turn(.X, vary.between(-70.0, -10.0)).turn(.Y, vary.between(-40.0, 40.0))
+            plant.push(one.shift([c[0] + vary.between(-0.1, 0.1), c[1] + vary.between(0.02, 0.1), c[2] - vary.between(0.045, 0.085)]).paint(bloom))
+        }
+        flowers.push(union(plant))
+    }
+    let arm = sweep(circle(0.009), spline([[0.0, 0.0, 0.0], [0.0, 0.05, -0.08], [0.0, 0.03, -0.19], [0.0, -0.02, -0.2]]))
+    let cage = box(0.11, 0.17, 0.11).cut(box(0.08, 0.13, 1.0), label: "pane").cut(box(1.0, 0.13, 0.08), label: "pane")
+        .add([cylinder(0.095, 0.07, top: 0.02, segments: 4).turn(.Y, 45.0).shift([0.0, 0.115, 0.0]), box(0.13, 0.015, 0.13).shift([0.0, -0.085, 0.0])])
+    let hang: [f64; 3] = [0.0, -0.16, -0.2]
+    let lantern = union([arm.paint(look.iron), box(0.05, 0.16, 0.012).paint(look.iron), cage.shift(hang).paint(look.iron), box(0.085, 0.135, 0.085).shift(hang).paint(lamp)]).shift([right + 0.02, 1.95, -d - 0.032])
+
+    // People collide with plain boxes, a finger apart. Boxes that overlap would melt into one hull,
+    // and the doorway would be closed.
+    let (apart, wall_top) = (0.01f64, EAVE - 0.06)
+    let (xl, xr) = (DOOR_X - DOOR_WIDE / 2.0, DOOR_X + DOOR_WIDE / 2.0)
+    let solid: Vec<Shape> = [
+        solid_box([-l, 0.0, -d], [l, FLOOR - apart, d]), solid_box([DOOR_X - 0.75, 0.0, -d - 0.56], [DOOR_X + 0.75, FLOOR - 0.02, -d - apart]),
+        solid_box([-l, FLOOR, -d], [xl, wall_top, -d + WALL]), solid_box([xr, FLOOR, -d], [l, wall_top, -d + WALL]),
+        solid_box([xl + apart, FLOOR + DOOR_HIGH, -d], [xr - apart, wall_top, -d + WALL]), solid_box([-l, FLOOR, d - WALL], [l, wall_top, d]),
+    ]
+    for x in [-l, l - WALL] { solid.push(solid_box([x, FLOOR, -d + WALL + apart], [x + WALL, wall_top, d - WALL - apart])) }
+    solid.push(solid_box([l + apart, 0.0, -0.9], [l + 0.68, top, 0.9])); solid.push(solid_box([l - 0.6, FLOOR, -0.85], [l - WALL - apart, 1.8, 0.85]))
+    let walls: Vec<Shape> = []
+    for one in front { walls.push(one) }
+    for one in west { walls.push(one) }
+    for one in east { walls.push(one.cut(fire, label: "fire")) }
+    for one in north { walls.push(one) }
+    for one in [plinth, step, earth, union(boarding).paint(boards), ties, chimney, hearth, mantel, logs, pot.paint(look.clay[1]), trough] { walls.push(one) }
+    for one in flowers { walls.push(one) }
+    walls.push(lantern)
+    part("walls", walls, collider: .Shapes(solid))
+    let slab_over = solid_box([-eaves, -0.02, -long], [l, 0.1, -0.04]).turn(.X, -pitch).shift([0.0, ridge, 0.0])
+    part("roof", [roof, shell, bay_roof, bay_verge, inside], parent: "walls", touches: ["walls"], collider: .Shapes([slab_over.stretch([1.0, 1.0, 1.0]), slab_over.stretch([1.0, 1.0, -1.0])]))
+
+    // The door swings out on two strap hinges. Its pivot stands proud of the frame, so the leaf clears the post.
+    let (lw, lh) = (DOOR_WIDE - mm(26.0), DOOR_HIGH - mm(24.0))
+    let planks: Vec<Shape> = []
+    for i in 0u32..5u32 {
+        let one = box(lw / 5.0 - mm(3.0), lh - (if i % 2u32 == 1u32 { mm(4.0) } else { 0.0 }), 0.045).bevel("all", mm(5.0), segments: 1)
+        planks.push(one.shift([-lw / 2.0 + lw / 5.0 * (i.to_f64() + 0.5), 0.0, vary.between(-0.002, 0.002)]))
+    }
+    let ledges = box(lw - 0.06, 0.13, 0.035).bevel("all", mm(6.0)).shift([0.0, 0.72, 0.036]).mirror(.Y)
+    planks.push(box(lw - 0.02, lh - 0.02, 0.02).shift([0.0, 0.0, 0.012]))
+    let strap = extrude(outline([0.0, -0.028], [
+        to([0.5, -0.018]), curve([[0.6, -0.05], [0.66, 0.0]], [0.7, 0.0]), curve([[0.66, 0.0], [0.6, 0.05]], [0.5, 0.018]), to([0.0, 0.028]),
+    ]), mm(9.0), axis: .Z).bevel("convex", mm(2.0)).shift([-lw / 2.0 + 0.33 + 0.02, 0.0, -0.026])
+    let nails = sphere(mm(9.0)).stretch([1.0, 1.0, 0.5]).row(3, [0.17, 0.0, 0.0]).shift([-lw / 2.0 + 0.1, 0.0, -0.031])
+    let barrel = cylinder(0.013, 0.09).bevel("all", mm(2.0)).shift([-lw / 2.0, 0.0, -0.03])
+    let ironwork = union([strap, nails, barrel, box(0.04, 0.05, 0.016).shift([-lw / 2.0 + 0.012, 0.0, -0.028])]).shift([0.0, 0.72, 0.0]).mirror(.Y)
+    let ring = torus(0.045, 0.007, axis: .Z).shift([lw / 2.0 - 0.1, -0.08, -0.04])
+    let boss = box(0.05, 0.13, 0.014).bevel("all", mm(4.0)).add(sphere(0.014).shift([0.0, 0.02, -0.012])).shift([lw / 2.0 - 0.1, -0.055, -0.026])
+    let door = union([union(planks).paint(paint), ledges.paint(paint), union([ironwork, ring, boss]).paint(look.iron)]).shift([DOOR_X, FLOOR + DOOR_HIGH / 2.0 + mm(2.0), -d - 0.015])
+    part("door", door, parent: "walls", collider: .Box, joint: hinge(UP, point([DOOR_X - lw / 2.0, FLOOR + DOOR_HIGH / 2.0, -d - 0.045]), limits: [0.0, open]))
+    clip("open_door", [track("door", [key(0.0, 0.0, ease: .Smooth), key(1.4, open)])], seconds: 1.4)
+    finish(detail: [detail("door", 2.0)])
+    budget(triangles: 90000, size: [7.1, 6.4, 5.7])
 }

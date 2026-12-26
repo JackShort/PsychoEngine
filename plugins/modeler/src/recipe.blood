@@ -76,7 +76,7 @@ pub fn validate_call_options(
 
 /// Scale a 2D `Profile` independently along `[x, y]`, validating positive factors (`8f2bfbf2e`).
 @deterministic
-pub fn profile_scale_xy(move of: Profile, by: [f64; 2]) -> Profile fails { Fault } {
+pub fn profile_scale_xy(move of: recipe.Profile, by: [f64; 2]) -> recipe.Profile fails { Fault } {
     for i in 0u64..2u64 {
         if !std.f64.is_finite(by[i]) || by[i] <= 0.0 {
             fail Fault.new(
@@ -85,12 +85,12 @@ pub fn profile_scale_xy(move of: Profile, by: [f64; 2]) -> Profile fails { Fault
             ).with_fix(OUTLINE_SCALE_EXAMPLE)
         }
     }
-    .Moved { of: ProfileOf.new(move of), by: [0.0, 0.0], rotate: 0.0, scale: 1.0, stretch: .Some(by) }
+    .Moved { of: recipe.ProfileOf.new(move of), by: [0.0, 0.0], rotate: 0.0, scale: 1.0, stretch: .Some(by) }
 }
 
 /// Outcome of a metered recipe run: document, logs, and exact deterministic fuel consumed.
 pub struct RecipeRun {
-    pub doc: Doc
+    pub doc: recipe.Doc
     pub logs: Vec<str>
     pub fuel_consumed: u64
     pub memory_used: u64
@@ -100,7 +100,7 @@ pub struct RecipeRun {
 /// on every operation (zero Psychoscript, zero FFI, Wasm32-clean!).
 pub struct RecipeBuilder {
     pub name: str
-    pub doc: Doc
+    pub doc: recipe.Doc
     pub logs: Vec<str>
     pub mem: std.fuel.MemoryBudget
 }
@@ -108,7 +108,7 @@ pub struct RecipeBuilder {
 pub fn RecipeBuilder.new(name: str, mem_limit_bytes: u64) -> RecipeBuilder {
     RecipeBuilder {
         name: name.clone()
-        doc: Doc.empty()
+        doc: recipe.Doc.empty()
         logs: Vec.new<str>()
         mem: std.fuel.MemoryBudget.new(mem_limit_bytes)
     }
@@ -126,13 +126,13 @@ priv fn RecipeBuilder.reserve(mut rb: RecipeBuilder, bytes: u64, fuel_cost: u64)
 }
 
 @deterministic
-pub fn RecipeBuilder.push_op(mut rb: RecipeBuilder, move op: Op, line: Option<u32>) -> u32 fails { Fault } {
+pub fn RecipeBuilder.push_op(mut rb: RecipeBuilder, move op: recipe.Op, line: Option<u32>) -> u32 fails { Fault } {
     rb.reserve(256u64, 5u64)?
-    if rb.doc.nodes.len() >= MAX_DOC_NODES {
-        fail Fault.new("too_many_nodes", "Recipe exceeded ${MAX_DOC_NODES} operations.")
+    if rb.doc.nodes.len() >= recipe.MAX_DOC_NODES {
+        fail Fault.new("too_many_nodes", "Recipe exceeded ${recipe.MAX_DOC_NODES} operations.")
     }
     let id = rb.doc.nodes.len().to_u32()
-    rb.doc.nodes.push(Node { op: move op, line })
+    rb.doc.nodes.push(recipe.Node { op: move op, line })
     id
 }
 
@@ -155,7 +155,7 @@ pub fn RecipeBuilder.param(mut rb: RecipeBuilder, name: str, value: f64, min: Op
     if max is .Some(hi) {
         if value > hi { fail Fault.new("out_of_range", "Parameter `${brief(name, 48u64)}` (${value}) is above max ${hi}.") }
     }
-    let _ = rb.doc.params.insert(brief(name, 128u64), DocParam { value: json_of(value), min, max, options: [], about: about.clone() })
+    let _ = rb.doc.params.insert(brief(name, 128u64), recipe.DocParam { value: json_of(value), min, max, options: [], about: about.clone() })
     value
 }
 
@@ -170,20 +170,20 @@ priv fn json_list(items: [std.json.Value]) -> std.json.Value {
 }
 
 /// A material of one colour (linear), without the engine's extra layers.
-pub fn plain_material(name: str, preset: str, color: [f32; 3], roughness: f32, metal: f32) -> DocMaterial {
+pub fn plain_material(name: str, preset: str, color: [f32; 3], roughness: f32, metal: f32) -> recipe.DocMaterial {
     let settings = Map.new<str, std.json.Value>()
     let _ = settings.insert("color", json_list([json_of(color[0u64].to_f64()), json_of(color[1u64].to_f64()), json_of(color[2u64].to_f64())]))
     let _ = settings.insert("roughness", json_of(roughness.to_f64()))
     let _ = settings.insert("metal", json_of(metal.to_f64()))
-    DocMaterial {
+    recipe.DocMaterial {
         name: name.clone(), preset: if preset.is_empty() { .None } else { .Some(preset.clone()) }
         settings: move settings, shading: .None, anisotropy: .None, shared: .None
     }
 }
 
-pub fn RecipeBuilder.material(mut rb: RecipeBuilder, move m: DocMaterial) -> u32 fails { Fault } {
+pub fn RecipeBuilder.material(mut rb: RecipeBuilder, move m: recipe.DocMaterial) -> u32 fails { Fault } {
     rb.reserve(256u64, 3u64)?
-    m.check()?
+    check_material(m)?
     let id = rb.doc.materials.len().to_u32()
     rb.doc.materials.push(move m)
     id
@@ -197,11 +197,11 @@ pub fn RecipeBuilder.add_wedge(mut rb: RecipeBuilder, size: [f64; 3], lip: f64) 
     rb.push_op(.Wedge { size, lip }, .None)?
 }
 
-pub fn RecipeBuilder.add_cylinder(mut rb: RecipeBuilder, radius: f64, top: Option<f64>, height: f64, axis: Axis, segments: Option<u32>) -> u32 fails { Fault } {
+pub fn RecipeBuilder.add_cylinder(mut rb: RecipeBuilder, radius: f64, top: Option<f64>, height: f64, axis: recipe.Axis, segments: Option<u32>) -> u32 fails { Fault } {
     rb.push_op(.Cylinder { radius, top, height, axis, segments }, .None)?
 }
 
-pub fn RecipeBuilder.add_tube(mut rb: RecipeBuilder, radius: f64, wall: f64, height: f64, axis: Axis, segments: Option<u32>) -> u32 fails { Fault } {
+pub fn RecipeBuilder.add_tube(mut rb: RecipeBuilder, radius: f64, wall: f64, height: f64, axis: recipe.Axis, segments: Option<u32>) -> u32 fails { Fault } {
     rb.push_op(.Tube { radius, wall, height, axis, segments }, .None)?
 }
 
@@ -209,23 +209,23 @@ pub fn RecipeBuilder.add_sphere(mut rb: RecipeBuilder, radius: f64, segments: Op
     rb.push_op(.Sphere { radius, segments }, .None)?
 }
 
-pub fn RecipeBuilder.add_capsule(mut rb: RecipeBuilder, radius: f64, height: f64, axis: Axis, segments: Option<u32>) -> u32 fails { Fault } {
+pub fn RecipeBuilder.add_capsule(mut rb: RecipeBuilder, radius: f64, height: f64, axis: recipe.Axis, segments: Option<u32>) -> u32 fails { Fault } {
     rb.push_op(.Capsule { radius, height, axis, segments }, .None)?
 }
 
-pub fn RecipeBuilder.add_torus(mut rb: RecipeBuilder, radius: f64, tube: f64, axis: Axis, segments: Option<u32>) -> u32 fails { Fault } {
+pub fn RecipeBuilder.add_torus(mut rb: RecipeBuilder, radius: f64, tube: f64, axis: recipe.Axis, segments: Option<u32>) -> u32 fails { Fault } {
     rb.push_op(.Torus { radius, tube, axis, segments }, .None)?
 }
 
-pub fn RecipeBuilder.add_extrude(mut rb: RecipeBuilder, move profile: Profile, height: f64, axis: Axis, taper: f64, twist: f64, segments: Option<u32>) -> u32 fails { Fault } {
+pub fn RecipeBuilder.add_extrude(mut rb: RecipeBuilder, move profile: recipe.Profile, height: f64, axis: recipe.Axis, taper: f64, twist: f64, segments: Option<u32>) -> u32 fails { Fault } {
     rb.push_op(.Extrude { profile: move profile, height, axis, taper, twist, segments }, .None)?
 }
 
-pub fn RecipeBuilder.add_revolve(mut rb: RecipeBuilder, move profile: Profile, axis: Axis, angle: f64, segments: Option<u32>) -> u32 fails { Fault } {
+pub fn RecipeBuilder.add_revolve(mut rb: RecipeBuilder, move profile: recipe.Profile, axis: recipe.Axis, angle: f64, segments: Option<u32>) -> u32 fails { Fault } {
     rb.push_op(.Revolve { profile: move profile, axis, angle, segments }, .None)?
 }
 
-pub fn RecipeBuilder.add_sweep(mut rb: RecipeBuilder, move profile: Profile, move path: Path3, move scale: Vec<f64>, twist: f64, segments: Option<u32>) -> u32 fails { Fault } {
+pub fn RecipeBuilder.add_sweep(mut rb: RecipeBuilder, move profile: recipe.Profile, move path: recipe.Path3, move scale: Vec<f64>, twist: f64, segments: Option<u32>) -> u32 fails { Fault } {
     rb.push_op(.Sweep { profile: move profile, path: move path, scale: move scale, twist, segments }, .None)?
 }
 
@@ -257,7 +257,7 @@ pub fn RecipeBuilder.add_slice(mut rb: RecipeBuilder, of: u32, point: [f64; 3], 
     rb.push_op(.Slice { of, point, normal, label: match label { .Some(s) => .Some(s.clone()), .None => .None } }, .None)?
 }
 
-pub fn RecipeBuilder.add_bevel(mut rb: RecipeBuilder, of: u32, move edges: EdgeQuery, width: f64, segments: Option<u32>) -> u32 fails { Fault } {
+pub fn RecipeBuilder.add_bevel(mut rb: RecipeBuilder, of: u32, move edges: recipe.EdgeQuery, width: f64, segments: Option<u32>) -> u32 fails { Fault } {
     rb.push_op(.Bevel { of, edges: move edges, width, segments, shape: .None, fit: .Some(0.5) }, .None)?
 }
 
@@ -271,7 +271,7 @@ pub fn RecipeBuilder.add_transform(mut rb: RecipeBuilder, of: u32, move_by: [f64
     rb.push_op(.Transform { of, move_by, rotate, scale, pivot: [0.0, 0.0, 0.0] }, .None)?
 }
 
-pub fn RecipeBuilder.add_mirror(mut rb: RecipeBuilder, of: u32, axis: Axis, at: f64, both: bool) -> u32 fails { Fault } {
+pub fn RecipeBuilder.add_mirror(mut rb: RecipeBuilder, of: u32, axis: recipe.Axis, at: f64, both: bool) -> u32 fails { Fault } {
     rb.push_op(.Mirror { of, axis, at, both }, .None)?
 }
 
@@ -285,22 +285,22 @@ pub fn RecipeBuilder.add_part(
     node: u32,
     parent: Option<str>,
     material: Option<u32>,
-    move joint: Option<DocJoint>,
+    move joint: Option<recipe.DocJoint>,
 ) fails { Fault } {
     rb.reserve(256u64, 3u64)?
-    if name.is_empty() || name.len > MAX_NAME_LEN {
+    if name.is_empty() || name.len > recipe.MAX_NAME_LEN {
         fail Fault.new("bad_name", "Part name `${brief(name, 64u64)}` is invalid.")
     }
-    rb.doc.parts.push(DocPart {
+    rb.doc.parts.push(recipe.DocPart {
         name: name.clone()
         node
         parent: match parent { .Some(p) => .Some(p.clone()), .None => .None }
         material
         joint: move joint
-        sockets: Vec.new<DocSocket>()
-        decals: Vec.new<DocDecal>()
-        coats: Vec.new<DocCoat>()
-        colliders: Vec.new<DocCollider>()
+        sockets: Vec.new<recipe.DocSocket>()
+        decals: Vec.new<recipe.DocDecal>()
+        coats: Vec.new<recipe.DocCoat>()
+        colliders: Vec.new<recipe.DocCollider>()
         touches: Vec.new<str>()
         mass: .None
         reach: .None
@@ -314,22 +314,22 @@ pub fn RecipeBuilder.add_reach_part(
     node: u32,
     parent: str,
     material: Option<u32>,
-    move reach: DocReach,
+    move reach: recipe.DocReach,
 ) fails { Fault } {
     rb.reserve(256u64, 3u64)?
-    if name.is_empty() || name.len > MAX_NAME_LEN {
+    if name.is_empty() || name.len > recipe.MAX_NAME_LEN {
         fail Fault.new("bad_name", "Part name `${brief(name, 64u64)}` is invalid.")
     }
-    rb.doc.parts.push(DocPart {
+    rb.doc.parts.push(recipe.DocPart {
         name: name.clone()
         node
         parent: .Some(parent.clone())
         material
         joint: .None
-        sockets: Vec.new<DocSocket>()
-        decals: Vec.new<DocDecal>()
-        coats: Vec.new<DocCoat>()
-        colliders: Vec.new<DocCollider>()
+        sockets: Vec.new<recipe.DocSocket>()
+        decals: Vec.new<recipe.DocDecal>()
+        coats: Vec.new<recipe.DocCoat>()
+        colliders: Vec.new<recipe.DocCollider>()
         touches: Vec.new<str>()
         mass: .None
         reach: .Some(move reach)
@@ -425,8 +425,8 @@ pub fn build_stock_recipe(mut rb: RecipeBuilder, preset: str, scale: f64) fails 
         let bands = rb.add_union([band_lo, band_hi])?
         rb.add_part("body", recessed, .None, .Some(wood), .None)?
         rb.add_part("bands", bands, .Some("body"), .Some(iron), .None)?
-        rb.doc.parts[0u64].decals.push(DocDecal {
-            anchor: Anchor.at_face(.Some(recessed), "front")
+        rb.doc.parts[0u64].decals.push(recipe.DocDecal {
+            anchor: recipe.Anchor.at_face(.Some(recessed), "front")
             text: .Some("FRAGILE")
             sign: .Some(.Hazard)
             size: [0.32 * sc, 0.10 * sc]
@@ -455,7 +455,7 @@ pub fn build_stock_recipe(mut rb: RecipeBuilder, preset: str, scale: f64) fails 
     if preset == "lantern" {
         let brass = rb.material(plain_material("brass", "metal", [0.76f32, 0.58f32, 0.24f32], 0.30f32, 0.92f32))?
         let glass_m = plain_material("glass", "glass", [0.95f32, 0.88f32, 0.72f32], 0.08f32, 0.0f32)
-        glass_m.shading = .Some(Shading.new(.Glass))
+        glass_m.shading = .Some(recipe.Shading.new(.Glass))
         let glass = rb.material(move glass_m)?
         let base = rb.add_cylinder(0.11 * sc, .Some(0.09 * sc), 0.05 * sc, .Y, .Some(16u32))?
         let base_p = rb.add_transform(base, [0.0, 0.025 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
@@ -468,16 +468,16 @@ pub fn build_stock_recipe(mut rb: RecipeBuilder, preset: str, scale: f64) fails 
         let door_p = rb.add_transform(door, [0.0, 0.14 * sc, -0.085 * sc], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
         rb.add_part("frame", frame, .None, .Some(brass), .None)?
         rb.add_part("globe", globe_p, .Some("frame"), .Some(glass), .None)?
-        rb.add_part("door", door_p, .Some("frame"), .Some(brass), .Some(DocJoint {
+        rb.add_part("door", door_p, .Some("frame"), .Some(brass), .Some(recipe.DocJoint {
             kind: .Hinge
             axis: [0.0, 1.0, 0.0]
-            pivot: Anchor.at_point([0.04 * sc, 0.14 * sc, -0.085 * sc], [0.0, 1.0, 0.0])
+            pivot: recipe.Anchor.at_point([0.04 * sc, 0.14 * sc, -0.085 * sc], [0.0, 1.0, 0.0])
             limits: .Some([0.0, 110.0])
             pitch: .None
         }))?
-        rb.doc.parts[0u64].sockets.push(DocSocket {
+        rb.doc.parts[0u64].sockets.push(recipe.DocSocket {
             name: "flame"
-            anchor: Anchor.at_point([0.0, 0.14 * sc, 0.0], [0.0, 1.0, 0.0])
+            anchor: recipe.Anchor.at_point([0.0, 0.14 * sc, 0.0], [0.0, 1.0, 0.0])
             accepts: Vec.new<str>()
         })
         rb.doc.parts[0u64].sockets[0u64].accepts.push("fire")
@@ -499,9 +499,9 @@ pub fn build_stock_recipe(mut rb: RecipeBuilder, preset: str, scale: f64) fails 
         rb.add_part("blade", metal_parts, .None, .Some(blade_m), .None)?
         rb.add_part("grip", grip_p, .Some("blade"), .Some(grip_m), .None)?
         rb.doc.parts[1u64].touches.push("blade")
-        rb.doc.parts[1u64].sockets.push(DocSocket {
+        rb.doc.parts[1u64].sockets.push(recipe.DocSocket {
             name: "grip"
-            anchor: Anchor.at_point([0.0, 0.11 * sc, 0.0], [0.0, 1.0, 0.0])
+            anchor: recipe.Anchor.at_point([0.0, 0.11 * sc, 0.0], [0.0, 1.0, 0.0])
             accepts: Vec.new<str>()
         })
         rb.doc.parts[1u64].sockets[0u64].accepts.push("hand")
@@ -515,10 +515,10 @@ pub fn build_stock_recipe(mut rb: RecipeBuilder, preset: str, scale: f64) fails 
         let lid_raw = rb.add_box([0.92 * sc, 0.12 * sc, 0.57 * sc], 0.0, .None)?
         let lid_up = rb.add_transform(lid_raw, [0.0, 0.51 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
         rb.add_part("box", box_hollow, .None, .Some(wood), .None)?
-        rb.add_part("lid", lid_up, .Some("box"), .Some(wood), .Some(DocJoint {
+        rb.add_part("lid", lid_up, .Some("box"), .Some(wood), .Some(recipe.DocJoint {
             kind: .Hinge
             axis: [1.0, 0.0, 0.0]
-            pivot: Anchor.at_point([0.0, 0.45 * sc, 0.275 * sc], [1.0, 0.0, 0.0])
+            pivot: recipe.Anchor.at_point([0.0, 0.45 * sc, 0.275 * sc], [1.0, 0.0, 0.0])
             limits: .Some([0.0, 105.0])
             pitch: .None
         }))?
@@ -547,17 +547,17 @@ pub fn build_stock_recipe(mut rb: RecipeBuilder, preset: str, scale: f64) fails 
         let barrel = rb.add_tube(0.055 * sc, 0.015 * sc, 0.75 * sc, .Z, .Some(16u32))?
         let barrel_p = rb.add_transform(barrel, [0.0, 0.58 * sc, -0.65 * sc], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
         rb.add_part("base", ped_p, .None, .Some(paint), .None)?
-        rb.add_part("yaw_head", head_p, .Some("base"), .Some(paint), .Some(DocJoint {
+        rb.add_part("yaw_head", head_p, .Some("base"), .Some(paint), .Some(recipe.DocJoint {
             kind: .Spin
             axis: [0.0, 1.0, 0.0]
-            pivot: Anchor.at_point([0.0, 0.4 * sc, 0.0], [0.0, 1.0, 0.0])
+            pivot: recipe.Anchor.at_point([0.0, 0.4 * sc, 0.0], [0.0, 1.0, 0.0])
             limits: .None
             pitch: .None
         }))?
-        rb.add_part("barrel", barrel_p, .Some("yaw_head"), .Some(steel), .Some(DocJoint {
+        rb.add_part("barrel", barrel_p, .Some("yaw_head"), .Some(steel), .Some(recipe.DocJoint {
             kind: .Hinge
             axis: [1.0, 0.0, 0.0]
-            pivot: Anchor.at_point([0.0, 0.58 * sc, -0.30 * sc], [1.0, 0.0, 0.0])
+            pivot: recipe.Anchor.at_point([0.0, 0.58 * sc, -0.30 * sc], [1.0, 0.0, 0.0])
             limits: .Some([-15.0, 45.0])
             pitch: .None
         }))?
@@ -572,17 +572,17 @@ pub fn build_stock_recipe(mut rb: RecipeBuilder, preset: str, scale: f64) fails 
         let wl = rb.add_transform(wheel, [0.0, 0.28 * sc, -0.45 * sc], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
         let wr = rb.add_transform(wheel, [0.0, 0.28 * sc, 0.45 * sc], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
         rb.add_part("bed", bed_p, .None, .Some(wood), .None)?
-        rb.add_part("wheel_left", wl, .Some("bed"), .Some(iron), .Some(DocJoint {
+        rb.add_part("wheel_left", wl, .Some("bed"), .Some(iron), .Some(recipe.DocJoint {
             kind: .Spin
             axis: [0.0, 0.0, 1.0]
-            pivot: Anchor.at_point([0.0, 0.28 * sc, -0.45 * sc], [0.0, 0.0, 1.0])
+            pivot: recipe.Anchor.at_point([0.0, 0.28 * sc, -0.45 * sc], [0.0, 0.0, 1.0])
             limits: .None
             pitch: .None
         }))?
-        rb.add_part("wheel_right", wr, .Some("bed"), .Some(iron), .Some(DocJoint {
+        rb.add_part("wheel_right", wr, .Some("bed"), .Some(iron), .Some(recipe.DocJoint {
             kind: .Spin
             axis: [0.0, 0.0, 1.0]
-            pivot: Anchor.at_point([0.0, 0.28 * sc, 0.45 * sc], [0.0, 0.0, 1.0])
+            pivot: recipe.Anchor.at_point([0.0, 0.28 * sc, 0.45 * sc], [0.0, 0.0, 1.0])
             limits: .None
             pitch: .None
         }))?

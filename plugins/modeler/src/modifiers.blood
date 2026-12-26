@@ -169,7 +169,7 @@ pub fn check_surface_query(solid: Solid, query: str, verb: str) fails { Fault } 
 
 /// Paint surfaces matching `surfaces` (or all surfaces when `None`).
 @deterministic
-pub fn mod_paint(of: Solid, material: u32, surfaces: Option<str>, bare: bool, grain: Option<Axis>) -> Solid {
+pub fn mod_paint(of: Solid, material: u32, surfaces: Option<str>, bare: bool, grain: Option<recipe.Axis>) -> Solid {
     let out = of.clone_solid()
     for i in 0u64..out.surfaces.len() {
         let hit = match surfaces {
@@ -180,7 +180,7 @@ pub fn mod_paint(of: Solid, material: u32, surfaces: Option<str>, bare: bool, gr
         if bare && out.surfaces[i].material is .Some(_) { continue }
         out.surfaces[i].material = .Some(material)
         if grain is .Some(ax) {
-            out.surfaces[i].grain = .Some(ax.vector())
+            out.surfaces[i].grain = .Some(axis_vector(ax))
         }
     }
     out
@@ -189,7 +189,7 @@ pub fn mod_paint(of: Solid, material: u32, surfaces: Option<str>, bare: bool, gr
 /// Checked paint matching `kernel/eval/build.rs`: fails with `unknown_surface` + facing directions
 /// when `surfaces` names no surface on `of` (`8f2bfbf2e`).
 @deterministic
-pub fn mod_paint_checked(of: Solid, material: u32, surfaces: Option<str>, bare: bool, grain: Option<Axis>) -> Solid fails { Fault } {
+pub fn mod_paint_checked(of: Solid, material: u32, surfaces: Option<str>, bare: bool, grain: Option<recipe.Axis>) -> Solid fails { Fault } {
     if surfaces is .Some(q) {
         check_surface_query(of, q, "paint")?
     }
@@ -240,13 +240,13 @@ pub fn mod_transform(of: Solid, move_by: [f64; 3], rotate: [f64; 3], scale: [f64
 
 /// Mirror solid across plane `axis = at`. When `both` is true, joins original and mirror via CSG union.
 @deterministic
-pub fn mod_mirror(of: Solid, axis: Axis, at: f64, both: bool) -> Solid fails { Fault } {
+pub fn mod_mirror(of: Solid, axis: recipe.Axis, at: f64, both: bool) -> Solid fails { Fault } {
     let sc = match axis {
         .X => DVec3.new(-1.0, 1.0, 1.0)
         .Y => DVec3.new(1.0, -1.0, 1.0)
         .Z => DVec3.new(1.0, 1.0, -1.0)
     }
-    let shift = axis.vector() * at
+    let shift = axis_vector(axis) * at
     let m = DAffine3.from_translation(shift).mul(DAffine3.from_scale(sc).mul(DAffine3.from_translation(-shift)))
     let mirrored = of.clone_solid()
     mirrored.transform(m)
@@ -261,7 +261,7 @@ pub fn mod_mirror(of: Solid, axis: Axis, at: f64, both: bool) -> Solid fails { F
 
 /// Replicate `of` according to `ArrayLayout` (`Line`, `Ring`, `Grid`, `Places`).
 @deterministic
-pub fn mod_array(of: Solid, layout: ArrayLayout) -> Solid fails { Fault } {
+pub fn mod_array(of: Solid, layout: recipe.ArrayLayout) -> Solid fails { Fault } {
     let out = Solid.empty()
     match layout {
         .Line { count, step } => {
@@ -290,7 +290,7 @@ pub fn mod_array(of: Solid, layout: ArrayLayout) -> Solid fails { Fault } {
             let denom = if full || count == 1u32 { count.to_f64() } else { (count - 1u32).to_f64() }
             for i in 0u32..count {
                 let rad = std.math.rad64(angle * i.to_f64() / denom)
-                let m = DAffine3.from_translation(ctr).mul(DAffine3.from_axis_angle(axis.vector(), rad).mul(DAffine3.from_translation(-ctr)))
+                let m = DAffine3.from_translation(ctr).mul(DAffine3.from_axis_angle(axis_vector(axis), rad).mul(DAffine3.from_translation(-ctr)))
                 let cp = of.clone_solid()
                 cp.transform(m)
                 out.append(cp)
@@ -344,7 +344,7 @@ pub fn mod_array(of: Solid, layout: ArrayLayout) -> Solid fails { Fault } {
 @deterministic
 pub fn mod_bevel(
     of: Solid,
-    query: EdgeQuery,
+    query: recipe.EdgeQuery,
     width: f64,
     segments: Option<u32>,
     shape: Option<f64>,
@@ -557,7 +557,7 @@ pub fn mod_shell(of: Solid, wall: f64, open: [str]) -> Solid fails { Fault } {
 
 /// Loop subdivision (`levels` in 1..=4), optionally preserving crease edges matching `keep`.
 @deterministic
-pub fn mod_subdivide(of: Solid, levels: u32, keep: Option<EdgeQuery>) -> Solid fails { Fault } {
+pub fn mod_subdivide(of: Solid, levels: u32, keep: Option<recipe.EdgeQuery>) -> Solid fails { Fault } {
     if levels == 0u32 || levels > 4u32 {
         fail Fault.new("out_of_range", "Subdivide levels ${levels} must be between 1 and 4.")
     }
@@ -842,7 +842,7 @@ pub fn value_noise_3d(p: DVec3, seed: u32) -> f64 {
 
 /// Seeded 3D procedural surface displacement (`Soft`, `Ridged`, `Plates`).
 @deterministic
-pub fn mod_displace(of: Solid, by: f64, size: f64, relief: Relief, seed: u32, detail: Option<u32>, stretch: [f64; 3]) -> Solid fails { Fault } {
+pub fn mod_displace(of: Solid, by: f64, size: f64, relief: recipe.Relief, seed: u32, detail: Option<u32>, stretch: [f64; 3]) -> Solid fails { Fault } {
     if !std.f64.is_finite(by) || !std.f64.is_finite(size) || size <= 1.0e-5 {
         fail Fault.new("bad_size", "Displace size must be positive and finite.")
     }
@@ -886,11 +886,11 @@ pub fn mod_displace(of: Solid, by: f64, size: f64, relief: Relief, seed: u32, de
 
 /// Non-linear space deformations: `bend`, `twist`, `taper`.
 @deterministic
-pub fn mod_twist(of: Solid, axis: Axis, angle_deg: f64) -> Solid fails { Fault } {
+pub fn mod_twist(of: Solid, axis: recipe.Axis, angle_deg: f64) -> Solid fails { Fault } {
     let .Some(b) = of.bounds() else { fail Fault.new("empty_input", "Cannot twist empty solid.") }
     let out = of.clone_solid()
     let ang_rad = std.math.rad64(angle_deg)
-    let ax = axis.vector()
+    let ax = axis_vector(axis)
     let lo = DVec3.dot(b.min, ax)
     let hi = DVec3.dot(b.max, ax)
     let span = unwrap.f64_max(hi - lo, 1.0e-9)
@@ -904,13 +904,13 @@ pub fn mod_twist(of: Solid, axis: Axis, angle_deg: f64) -> Solid fails { Fault }
 }
 
 @deterministic
-pub fn mod_taper(of: Solid, axis: Axis, scale: f64) -> Solid fails { Fault } {
+pub fn mod_taper(of: Solid, axis: recipe.Axis, scale: f64) -> Solid fails { Fault } {
     if !std.f64.is_finite(scale) || scale <= 0.0 {
         fail Fault.new("out_of_range", "Taper scale ${scale} must be positive.")
     }
     let .Some(b) = of.bounds() else { fail Fault.new("empty_input", "Cannot taper empty solid.") }
     let out = of.clone_solid()
-    let ax = axis.vector()
+    let ax = axis_vector(axis)
     let lo = DVec3.dot(b.min, ax)
     let hi = DVec3.dot(b.max, ax)
     let span = unwrap.f64_max(hi - lo, 1.0e-9)
@@ -927,11 +927,11 @@ pub fn mod_taper(of: Solid, axis: Axis, scale: f64) -> Solid fails { Fault } {
 }
 
 @deterministic
-pub fn mod_bend(of: Solid, axis: Axis, angle_deg: f64, toward: Option<[f64; 3]>, hold: f64) -> Solid fails { Fault } {
+pub fn mod_bend(of: Solid, axis: recipe.Axis, angle_deg: f64, toward: Option<[f64; 3]>, hold: f64) -> Solid fails { Fault } {
     if std.f64.abs(angle_deg) < 1.0e-6 { return of.clone_solid() }
     let .Some(b) = of.bounds() else { fail Fault.new("empty_input", "Cannot bend empty solid.") }
     let out = of.clone_solid()
-    let ax = axis.vector()
+    let ax = axis_vector(axis)
     let bend_dir_raw = match toward {
         .Some(v) => DVec3.new(v[0u64], v[1u64], v[2u64])
         .None => if axis == .X { DVec3.Z } else { DVec3.X }
@@ -966,7 +966,7 @@ pub fn mod_bend(of: Solid, axis: Axis, angle_deg: f64, toward: Option<[f64; 3]>,
 /// into a 3D frame `(origin, normal, right, up)`.
 @deterministic
 pub fn resolve_anchor(
-    anchor: Anchor,
+    anchor: recipe.Anchor,
     solids: [Solid],
     marks_by_node: [Vec<MarkFrame>],
     fallback_node: Option<u32>,

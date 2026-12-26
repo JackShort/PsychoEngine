@@ -1,31 +1,109 @@
-// Pure-Venom 3D Modeler Recipe converted from `plugins/modeler/recipes/sword.psy` (`caps: []`, `@deterministic`).
 // A hand-and-a-half sword that stands on its pommel, one edge to the front.
 // Along Y: pommel, grip, guard, blade. The blade is wide in Z and thin in X.
+const POMMEL: f64 = 0.052
+const GRIP: f64 = 0.2
+const GUARD: f64 = 0.02
+const OVAL: f64 = 0.8
 
-@derive(Copy, Eq, Show)
-pub struct RecipeParams {
-    pub length: f32
-}
-
-priv fn push_recipe_spec(mut out: std.bytes.Bytes) {
-    out.push_str("{\"recipe\":\"sword\",\"sourcePath\":\"plugins/modeler/recipes/sword.venom\",\"paramSchema\":{\"length\":{\"value\":0.86,\"min\":0.6,\"max\":1.05,\"about\":\"of the blade\"},\"metal\":{\"value\":\"brass\",\"options\":[\"brass\",\"bronze\",\"steel\",\"gold\"]")
-    out.push_str(",\"about\":\"guard and pommel\"},\"wrap\":{\"value\":\"#5a2a22\",\"about\":\"colour of the leather\"}},\"materials\":[{\"name\":\"blade\",\"base\":\"steel\",\"color\":\"#b9bec4\",\"roughness\":0.22,\"wear\":0.05,\"dirt\":0.05},{\"name\":\"fuller\",\"base\":\"st")
-    out.push_str("eel\",\"color\":\"#39424f\",\"roughness\":0.35,\"wear\":0,\"dirt\":0.1},{\"name\":\"fitting\",\"base\":\"brass\",\"color\":\"#a5854c\",\"roughness\":0.35,\"wear\":0.25,\"dirt\":0.35},{\"name\":\"leather\",\"base\":{\"color\":\"#5a2a22\",\"roughness\":0.7,\"wear\"")
-    out.push_str(":0.15}},{\"name\":\"wire\",\"base\":\"brass\",\"color\":\"#b8965a\",\"roughness\":0.3}],\"partCount\":0,\"parts\":[],\"joints\":[],\"annotations\":[]}")
-}
-
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let p = RecipeParams {
-        length: (cur.f64_or("length", 0.86f64) catch { _ => 0.86f64 }).to_f32()
+/// The blade's outline: `w` is half the width, `t` half the thickness, `f` half the width of the
+/// fuller and `d` its depth. Every one has the same points, so the loft is clean.
+fn blade_at(w: f64, t: f64, f: f64, d: f64) -> Outline needs { Recipe } {
+    let thin = t * 0.2
+    let e = if thin > mm(0.55) { thin } else { mm(0.55) }
+    let steps: Vec<Segment2> = []
+    for s in [1.0f64, -1.0f64] {
+        if s < 0.0 { steps.push(to([0.0, w])) }
+        steps.push(to([s * e, s * (mm(1.6) - w)]))
+        steps.push(to([s * t, -s * f]))
+        for k in [-0.6f64, 0.0f64, 0.6f64] { steps.push(edge("fuller", to([s * (t - d * (1.0 - k * k)), s * (f * k)]))) }
+        steps.push(edge("fuller", to([s * t, s * f])))
+        steps.push(to([s * e, s * (w - mm(1.6))]))
     }
-    let bounds = Vec3.splat(p.length)
-    let half = bounds * 0.5f32
-    let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("{\"recipe\":\"sword\",\"params\":{\"length\":${p.length}},\"bounds\":[${bounds.x},${bounds.y},${bounds.z}],\"halfExtents\":[${half.x},${half.y},${half.z}],\"spec\":")
-    push_recipe_spec(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    outline([0.0, -w], steps)
+}
+
+/// The grip's radius, from 0 at the top to 1 at the pommel.
+fn thick(s: f64) -> f64 {
+    let wide = if s * 1.15 < 1.0 { s * 1.15 } else { 1.0 }
+    mm(12.2 + 3.2 * std.f64.sin(std.f64.PI * wide) - 1.4 * s)
+}
+
+/// A line wound around the grip, `out` above it.
+fn winding(out: f64, start: f64, end: f64) -> Route needs { Recipe } {
+    let turns = 15.0
+    let points: Vec<[f64; 3]> = []
+    for n in 0u64..std.f64.ceil((end - start) * turns * 14.0 + 0.5 - 1.0e-9).to_u64() {
+        let i = n.to_f64()
+        let (s, a) = (start + i / (turns * 14.0), i * 360.0 / 14.0 * std.f64.PI / 180.0)
+        let r = thick(1.0 - s) + out
+        points.push([r * OVAL * std.f64.cos(a), POMMEL + GRIP * s, r * std.f64.sin(a)])
+    }
+    line(points)
+}
+
+fn ring_at(s: f64, r: f64) -> Shape needs { Recipe } {
+    torus(thick(1.0 - s) + mm(0.6), mm(r)).stretch([OVAL, 1.0, 1.0]).shift([0.0, POMMEL + GRIP * s, 0.0])
+}
+
+pub fn model() needs { Recipe } {
+    let long = param("length", 0.86, min: 0.6, max: 1.05, about: "of the blade")
+    let metal = param_word("metal", "brass", options: ["brass", "bronze", "steel", "gold"], about: "guard and pommel")
+    let wrap = param_word("wrap", "#5a2a22", about: "colour of the leather")
+    let steel = material("blade", .Steel, color: "#b9bec4", roughness: 0.22, wear: 0.05, dirt: 0.05)
+    let blued = material("fuller", .Steel, color: "#39424f", roughness: 0.35, wear: 0.0, dirt: 0.1)
+    let old = metal == "brass"
+    let fitting = material("fitting", preset(metal), color: if old { "#a5854c" } else { "" }, roughness: 0.35, wear: 0.25, dirt: 0.35)
+    let leather = material("leather", .Leather, color: wrap, roughness: 0.7, wear: 0.15)
+    let wire = material("wire", preset(metal), color: if old { "#b8965a" } else { "" }, roughness: 0.3)
+
+    let grip_top = POMMEL + GRIP
+    let shoulder = grip_top + GUARD
+
+    // Blade: one outline, lofted. Darkened, the fullers leave the bevels as the brightest thing on the sword.
+    let sections: Vec<Section> = []
+    for (share, w, t, f, d) in [
+        (0.0f64, 25.0f64, 3.2f64, 7.0f64, 1.5f64), (0.3f64, 22.8f64, 2.8f64, 6.0f64, 1.4f64), (0.6f64, 20.2f64, 2.4f64, 4.6f64, 1.1f64)
+        (0.68f64, 19.2f64, 2.3f64, 2.2f64, 0.35f64), (0.72f64, 18.6f64, 2.2f64, 0.5f64, 0.02f64), (0.88f64, 15.4f64, 1.8f64, 0.5f64, 0.02f64)
+        (0.95f64, 10.5f64, 1.5f64, 0.4f64, 0.02f64), (0.985f64, 4.8f64, 1.1f64, 0.3f64, 0.02f64), (1.0f64, 2.0f64, 0.9f64, 0.2f64, 0.01f64)
+    ] { sections.push(section(blade_at(mm(w), mm(t), mm(f), mm(d)), long * share)) }
+    let blade = loft(sections).shift([0.0, shoulder, 0.0])
+
+    // Guard.
+    let arm = sweep(rect(mm(13.0), mm(11.0), round: mm(2.5)), spline([[0.0, 0.0, 0.0], [0.0, 0.001, 0.04], [0.0, 0.009, 0.08], [0.0, 0.026, 0.108]]), scale: [1.0, 0.72])
+    let tip = sphere(mm(8.0)).stretch([0.9, 1.0, 1.0]).center_at([0.0, 0.028, 0.109])
+    let block = loft([section(rect(mm(24.0), mm(46.0), round: mm(5.0)), 0.0), section(rect(mm(28.0), mm(58.0), round: mm(7.0)), mm(9.0)), section(rect(mm(17.0), mm(54.0), round: mm(4.0)), mm(22.0))])
+    let guard = union([block, union([arm, tip]).shift([0.0, mm(10.0), 0.0]).mirror(.Z)]).shift([0.0, grip_top, 0.0])
+
+    // Grip: a waisted core with leather wound over cord.
+    let side: Vec<[f64; 2]> = [[0.0, 0.0]]
+    for i in 0..11 { let s = i.to_f64() / 10.0; side.push([thick(1.0 - s), GRIP * s]) }
+    side.push([0.0, GRIP])
+    let core = revolve(polygon(side)).stretch([OVAL, 1.0, 1.0]).shift([0.0, POMMEL, 0.0])
+    let cord = sweep(ellipse(mm(1.5), mm(1.5), segments: 6), winding(mm(0.2), 0.05, 0.95))
+    let rings = union([ring_at(0.02, 2.4), ring_at(0.98, 2.4), ring_at(0.52, 2.2), ring_at(0.5, 1.2), ring_at(0.54, 1.2)])
+
+    // Pommel: a wheel with a coin let into each face.
+    let r = mm(26.0)
+    let rim: Vec<[f64; 2]> = []
+    for p in [[0.0f64, -11.0], [15.0, -11.0], [17.0, -9.0], [23.0, -7.5], [26.0, -4.0], [26.0, 4.0], [23.0, 7.5], [17.0, 9.0], [15.0, 11.0], [0.0, 11.0]] { rim.push([mm(p[0]), mm(p[1])]) }
+    let dish = cylinder(mm(12.5), mm(4.0), axis: .X).shift([mm(11.0), 0.0, 0.0]).mirror(.X)
+    let wheel = revolve(polygon(rim), axis: .X, segments: 40).cut(dish, label: "dish")
+    let coin = extrude(star(8, mm(11.5), mm(5.0)), mm(3.0), axis: .X).shift([mm(9.0), 0.0, 0.0]).mirror(.X)
+    let neck = cylinder(mm(10.0), mm(10.0)).center_at([0.0, r * 2.0, 0.0])
+    let peen = box(mm(9.0), mm(6.0), mm(12.0)).bevel("bottom", mm(1.5))
+    let up: [f64; 3] = [0.0, r + mm(2.0), 0.0]
+    let pommel = union([wheel.shift(up), neck, peen.on(ground())])
+
+    let words = "LUX IN TENEBRIS"
+    part("sword", [
+        blade.paint(steel).paint(blued, on: "fuller"), guard.paint(fitting), pommel.paint(fitting), coin.shift(up).paint(steel),
+        core.paint(leather), cord.paint(leather), rings.paint(wire),
+    ], collider: .Hulls, decals: [
+        lettering(words, spot([mm(1.7), shoulder + 0.13, 0.0], RIGHT), mm(8.0), angle: 90.0, color: "#d9b768"),
+        lettering(words, spot([-mm(1.7), shoulder + 0.13, 0.0], LEFT), mm(8.0), angle: 90.0, color: "#d9b768"),
+    ], sockets: [
+        socket("grip", spot([0.0, POMMEL + GRIP * 0.7, 0.0], FRONT), accepts: ["hand"]),
+        socket("tip", spot([0.0, shoulder + long, 0.0], UP)),
+    ])
+    budget(triangles: 8000, size: [0.03, 1.15, 0.24])
 }

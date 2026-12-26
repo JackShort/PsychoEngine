@@ -1,0 +1,314 @@
+/// The end of a recipe: the checks that need all of it, and the document without leftovers.
+namespace recipe
+
+/// What the recipe made, once it has run.
+pub fn report() -> Report needs { Recipe } {
+    let out = Report {}
+    Recipe.open { (mut b: Book) -> () => out = b.close() }
+    out
+}
+
+pub fn Book.close(mut b: Book) -> Report {
+    b.check_names()
+    b.check_tree()
+    b.check_clips()
+    if b.mistakes.len() != 0u64 { return Report { mistakes: b.mistakes.clone(), notes: b.notes.clone() } }
+    let told: Vec<Option<u32>> = []
+    for line in b.stiff {
+        if told.contains(line) { continue }
+        told.push(line)
+        b.notes.push(Note { code: "assembly_fixed", message: "An assembly was changed or joined to other shapes here, so its pieces no longer move.", fix: "Pass it to part() by itself, after placing it.", line })
+    }
+    b.drop_unused()
+    b.parents_first()
+    Report { document: .Some(b.doc.clone()), notes: b.notes.clone() }
+}
+
+priv fn Book.part_names(b: Book) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in b.doc.parts { out.push(p.name.clone()) }
+    out
+}
+
+/// A part of that name, or one of `more`.
+priv fn Book.known(mut b: Book, name: str, what: str, line: Option<u32>, parts: Vec<str>, more: Vec<str>) {
+    if holds(parts, name) || holds(more, name) { return }
+    let all = parts.clone()
+    for m in more { all.push(m.clone()) }
+    let bones = if more.len() == 0u64 { "" } else { ", and the bones ${listed(more)}" }
+    b.refuse(Mistake { code: "unknown_part", message: "$what \"$name\", but no part has that name. The parts are ${listed(parts)}$bones.", fix: did_you_mean(name, all), line })
+}
+
+priv fn Book.check_names(mut b: Book) {
+    for key in b.given.keys_view() {
+        if b.doc.params.contains(key) { continue }
+        let names: Vec<str> = []
+        for k in b.doc.params.keys_view() { names.push(k.clone()) }
+        let has = if names.len() == 0u64 { "It has none." } else { "It has ${listed(names)}." }
+        b.refuse(Mistake { code: "unknown_param", message: "The recipe has no parameter \"$key\". $has", fix: did_you_mean(key, names) })
+    }
+    let parts = b.part_names()
+    if parts.len() == 0u64 {
+        b.refuse(Mistake { code: "no_parts", message: "The recipe made no parts, so there is nothing to build.", fix: "part(\"body\", box(1.0, 1.0, 1.0))" })
+        return
+    }
+    let none: Vec<str> = []
+    let every_p = b.doc.parts.clone()
+    for i in 0u64..every_p.len() {
+        let p = every_p[i]
+        let line = b.lines[i]
+        if p.parent is .Some(up) { b.known(up, "part(\"${p.name}\") has the parent", line, parts, none) }
+        for t in p.touches { b.known(t, "part(\"${p.name}\") touches", line, parts, none) }
+    }
+    for n in b.near.clone() { b.known(n.name, "${n.by} names the part", n.line, parts, none) }
+    for n in b.details.clone() { b.known(n.name, "finish() detail names", n.line, parts, none) }
+    let bones: Vec<str> = []
+    if b.doc.rig is .Some(rig) {
+        for s in rig.skin { b.known(s, "rig() skins", b.rig_line, parts, none) }
+        for one in rig.bones { bones.push(one.name.clone()) }
+    }
+    // A pair is named without its side, and splits the part down the middle.
+    for one in bones.clone() { if one.ends_with("_right") { bones.push(one[..one.len() - 6u64].clone()) } }
+    let rigid = Map.new<str, str>()
+    for r in b.rigid.clone() {
+        if bones.len() == 0u64 {
+            b.refuse(Mistake { code: "unknown_part", message: "part(\"${r.name}\") goes with the bone \"${r.by}\", but the recipe has no rig().", fix: "rig([bone(\"${r.by}\", [0.0, 0.3, 0.0], head: [0.0, 0.0, 0.0])])", line: r.line })
+        } else if !holds(bones, r.by) {
+            b.refuse(Mistake { code: "unknown_part", message: "part(\"${r.name}\") goes with the bone \"${r.by}\", which rig() does not have. It has ${listed(bones)}.", fix: did_you_mean(r.by, bones), line: r.line })
+        }
+        let _ = rigid.insert(r.name.clone(), r.by.clone())
+    }
+    if b.doc.rig is .Some(rig) { let one = rig.clone(); one.rigid = rigid; b.doc.rig = .Some(one) }
+}
+
+/// Parts cannot be each other's parents.
+priv fn Book.check_tree(mut b: Book) {
+    let every_p = b.doc.parts.clone()
+    for i in 0u64..every_p.len() {
+        let p = every_p[i]
+        let trail: Vec<str> = [p.name.clone()]
+        let up = p.parent.clone()
+        loop {
+            let .Some(name) = up else { break }
+            let ring = holds(trail, name)
+            trail.push(name.clone())
+            if ring {
+                let way = ""
+                for k in 0u64..trail.len() { let t = trail[k]; way = if k == 0u64 { t.clone() } else { "$way > $t" } }
+                b.refuse(Mistake { code: "parent_loop", message: "Parts cannot be each other's parents: $way.", fix: "parent: NOTHING on one of them", line: b.lines[i] })
+                return
+            }
+            up = .None
+            for q in b.doc.parts { if q.name == name { up = q.parent.clone(); break } }
+        }
+    }
+}
+
+priv fn Book.check_clips(mut b: Book) {
+    let parts = b.part_names()
+    let bones: Vec<str> = []
+    if b.doc.rig is .Some(rig) { for one in rig.bones { bones.push(one.name.clone()) } }
+    let every_c = b.doc.clips.clone()
+    for i in 0u64..every_c.len() {
+        let c = every_c[i]
+        let line = b.clip_lines[i]
+        for t in c.tracks {
+            b.known(t.part, "clip(\"${c.name}\") moves", line, parts, bones)
+            let joint: Option<DocJoint> = .None
+            for p in b.doc.parts { if p.name == t.part { joint = p.joint.clone(); break } }
+            let valued: Vec<f64> = []
+            for k in t.keys {
+                if (k.aim is .Some(_) || k.look is .Some(_) || k.reach is .Some(_)) && !holds(bones, t.part) {
+                    b.refuse(Mistake { code: "unknown_part", message: "clip(\"${c.name}\") aims \"${t.part}\", which is not a bone. Only bones of rig() take aim, look or reach.", fix: "pose(${k.time}, rotate: [0.0, 45.0, 0.0])", line })
+                }
+                if k.value is .Some(v) { valued.push(v) }
+            }
+            if valued.len() == 0u64 { continue }
+            let .Some(j) = joint else {
+                b.refuse(Mistake { code: "no_joint", message: "clip(\"${c.name}\") gives \"${t.part}\" a joint value, but it has no joint.", fix: "Use pose() with rotate, or give the part a joint", line })
+                continue
+            }
+            if j.limits is .Some(limits) {
+                let (low, high) = (limits[0], limits[1])
+                for v in valued {
+                    if v < low || v > high {
+                        let fix = if j.kind == .Ball { "lean: ${std.f64.abs(v)}" } else { "limits: [${if v < low { v } else { low }}, ${if v > high { v } else { high }}]" }
+                        b.refuse(Mistake { code: "out_of_range", message: "clip(\"${c.name}\") moves \"${t.part}\" to $v, outside its joint's limits $low to $high.", fix, line })
+                        break
+                    }
+                }
+            }
+            let (first, last) = (valued[0], valued[valued.len() - 1u64])
+            let spins = j.kind == .Spin
+            let turns = (last - first) / 360.0
+            if c.looping && first != last && !(spins && turns == std.f64.floor(turns)) {
+                b.notes.push(Note { code: "clip_jumps", message: "clip(\"${c.name}\") loops, but \"${t.part}\" starts at $first and ends at $last, so it will jump.", fix: "End on ${if spins { first + 360.0 } else { first }}.", parts: [t.part.clone()], line })
+            }
+        }
+    }
+}
+
+// Shapes that no part uses.
+
+priv fn mark_anchor(a: Anchor, mut used: Vec<bool>) {
+    if a.of is .Some(r) { used[r.to_u64()] = true }
+    if a.home is .Some(r) { used[r.to_u64()] = true }
+}
+
+priv fn mark_regions(list: Vec<CoatRegion>, mut used: Vec<bool>) {
+    for r in list { if r is .Inside(n) { used[n.to_u64()] = true } }
+}
+
+/// The shapes that parts refer to.
+priv fn Book.roots(b: Book) -> Vec<bool> {
+    let used: Vec<bool> = []
+    for _ in b.doc.nodes { used.push(false) }
+    for p in b.doc.parts {
+        used[p.node.to_u64()] = true
+        if p.joint is .Some(j) { mark_anchor(j.pivot, mut used) }
+        if p.reach is .Some(r) { mark_anchor(r.from, mut used); mark_anchor(r.to, mut used) }
+        for s in p.sockets { mark_anchor(s.anchor, mut used) }
+        for d in p.decals { mark_anchor(d.anchor, mut used) }
+        for c in p.coats {
+            if c.piece is .Some(n) { used[n.to_u64()] = true }
+            mark_regions(c.on, mut used)
+            mark_regions(c.bare, mut used)
+        }
+        for c in p.colliders { if c.node is .Some(n) { used[n.to_u64()] = true } }
+    }
+    used
+}
+
+priv fn Book.drop_unused(mut b: Book) {
+    let count = b.doc.nodes.len()
+    let used = b.roots()
+    let read: Vec<bool> = []
+    for _ in 0u64..count { read.push(false) }
+    for k in 0u64..count {
+        let i = count - 1u64 - k
+        for r in b.doc.nodes[i].op.inputs() {
+            read[r.to_u64()] = true
+            if used[i] { used[r.to_u64()] = true }
+        }
+    }
+    // A line inside a loop is one mistake, however often it runs.
+    let told: Vec<(Option<u32>, str)> = []
+    let to: Vec<u32> = []
+    let kept: Vec<Node> = []
+    for i in 0u64..count {
+        to.push(kept.len().to_u32())
+        if used[i] { kept.push(b.doc.nodes[i].clone()); continue }
+        if read[i] { continue }
+        let (line, call) = (b.doc.nodes[i].line, b.calls[i].clone())
+        let before = false
+        for (l, c) in told { if l == line && c == call { before = true; break } }
+        if before { continue }
+        told.push((line, call.clone()))
+        b.notes.push(unused_note(call, line))
+    }
+    if kept.len() == count { return }
+    for i in 0u64..kept.len() { kept[i] = Node { op: renumbered(kept[i].op, to), line: kept[i].line } }
+    b.doc.nodes = kept
+    let parts: Vec<DocPart> = []
+    for p in b.doc.parts { parts.push(renumbered_part(p, to)) }
+    b.doc.parts = parts
+}
+
+priv fn unused_note(call: str, line: Option<u32>) -> Note {
+    let makers = ["box", "cylinder", "tube", "sphere", "capsule", "torus", "wedge", "mesh", "extrude", "revolve", "sweep", "loft", "union", "hull", "blend", "scatter", "ellipsoid", "limb", "rock", "part", "assembly"]
+    if holds(makers, call) { return Note { code: "unused_shape", message: "The shape made by $call() is never used.", fix: "Add it to a part, or remove it.", line } }
+    Note { code: "unused_shape", message: "The result of .$call() is never used. Shapes do not change. Each method gives a new shape.", fix: "shape = shape.$call(...)", line }
+}
+
+priv fn moved_to(n: u32, to: Vec<u32>) -> u32 { to[n.to_u64()] }
+
+priv fn all_to(list: Vec<u32>, to: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in list { out.push(moved_to(n, to)) }
+    out
+}
+
+priv fn some_to(n: Option<u32>, to: Vec<u32>) -> Option<u32> { match n { .Some(r) => .Some(moved_to(r, to)), .None => .None } }
+
+priv fn anchor_to(a: Anchor, to: Vec<u32>) -> Anchor {
+    let out = a.clone()
+    out.of = some_to(a.of, to)
+    out.home = some_to(a.home, to)
+    out
+}
+
+priv fn regions_to(list: Vec<CoatRegion>, to: Vec<u32>) -> Vec<CoatRegion> {
+    let out: Vec<CoatRegion> = []
+    for r in list { out.push(match r { .Inside(n) => .Inside(moved_to(n, to)), .Named(s) => .Named(s.clone()) }) }
+    out
+}
+
+priv fn renumbered_part(p: DocPart, to: Vec<u32>) -> DocPart {
+    let out = p.clone()
+    out.node = moved_to(p.node, to)
+    if p.joint is .Some(j) { let one = j.clone(); one.pivot = anchor_to(j.pivot, to); out.joint = .Some(one) }
+    if p.reach is .Some(r) { out.reach = .Some(DocReach { on: r.on.clone(), from: anchor_to(r.from, to), to: anchor_to(r.to, to), stretch: r.stretch }) }
+    out.sockets = []
+    for s in p.sockets { out.sockets.push(DocSocket { name: s.name.clone(), anchor: anchor_to(s.anchor, to), accepts: s.accepts.clone() }) }
+    out.decals = []
+    for d in p.decals { let one = d.clone(); one.anchor = anchor_to(d.anchor, to); out.decals.push(one) }
+    out.coats = []
+    for c in p.coats { let one = c.clone(); one.piece = some_to(c.piece, to); one.on = regions_to(c.on, to); one.bare = regions_to(c.bare, to); out.coats.push(one) }
+    out.colliders = []
+    for c in p.colliders { out.colliders.push(DocCollider { kind: c.kind, node: some_to(c.node, to) }) }
+    out
+}
+
+/// The same step, reading its shapes under their new numbers.
+priv fn renumbered(op: Op, to: Vec<u32>) -> Op {
+    match op {
+        .Union { items } => .Union { items: all_to(items, to) }
+        .Intersect { items } => .Intersect { items: all_to(items, to) }
+        .Hull { items } => .Hull { items: all_to(items, to) }
+        .Group { items } => .Group { items: all_to(items, to) }
+        .Cut { from, tools, label } => .Cut { from: moved_to(from, to), tools: all_to(tools, to), label: label.clone() }
+        .Blend { items, radius, cell, minus } => .Blend { items: all_to(items, to), radius, cell, minus: all_to(minus, to) }
+        .Slice { of, point, normal, label } => .Slice { of: moved_to(of, to), point, normal, label: label.clone() }
+        .Bevel { of, edges, width, segments, shape, fit } => .Bevel { of: moved_to(of, to), edges: edges.clone(), width, segments, shape, fit }
+        .Shell { of, wall, open } => .Shell { of: moved_to(of, to), wall, open: open.clone() }
+        .Bend { of, axis, angle, toward, hold } => .Bend { of: moved_to(of, to), axis, angle, toward, hold }
+        .Twist { of, axis, angle } => .Twist { of: moved_to(of, to), axis, angle }
+        .Taper { of, axis, scale } => .Taper { of: moved_to(of, to), axis, scale }
+        .Subdivide { of, levels, keep, hold } => .Subdivide { of: moved_to(of, to), levels, keep: keep.clone(), hold }
+        .Reduce { of, triangles } => .Reduce { of: moved_to(of, to), triangles }
+        .Displace { of, by, size, relief, seed, detail, stretch } => .Displace { of: moved_to(of, to), by, size, relief, seed, detail, stretch }
+        .Transform { of, move_by, rotate, scale, pivot } => .Transform { of: moved_to(of, to), move_by, rotate, scale, pivot }
+        .Place { of, from, to: goal, gap, offset, spin, face, contact, tilt } => .Place { of: moved_to(of, to), from: anchor_to(from, to), to: anchor_to(goal, to), gap, offset, spin, face, contact, tilt }
+        .Mirror { of, axis, at, both } => .Mirror { of: moved_to(of, to), axis, at, both }
+        .Array { of, layout } => .Array { of: moved_to(of, to), layout: layout.clone() }
+        .Paint { of, material, surfaces, bare, grain } => .Paint { of: moved_to(of, to), material, surfaces: surfaces.clone(), bare, grain }
+        .Rename { of, surfaces, name } => .Rename { of: moved_to(of, to), surfaces: surfaces.clone(), name: name.clone() }
+        .Follow { of, to: goal } => .Follow { of: moved_to(of, to), to: moved_to(goal, to) }
+        .Reach { of, from, to: goal } => .Reach { of: moved_to(of, to), from: anchor_to(from, to), to: anchor_to(goal, to) }
+        .Mark { of, name, point, normal } => .Mark { of: moved_to(of, to), name: name.clone(), point, normal }
+        _ => op.clone()
+    }
+}
+
+priv fn without(list: Vec<DocPart>, at: u64) -> Vec<DocPart> {
+    let out: Vec<DocPart> = []
+    for i in 0u64..list.len() { if i != at { out.push(list[i].clone()) } }
+    out
+}
+
+/// Keep the recipe's order, except that a parent never follows its child.
+priv fn Book.parents_first(mut b: Book) {
+    let waiting = b.doc.parts.clone()
+    let done: Vec<DocPart> = []
+    while waiting.len() != 0u64 {
+        let ready = 0u64
+        for i in 0u64..waiting.len() {
+            let p = waiting[i]
+            let there = match p.parent { .None => true, .Some(up) => { let found = false; for d in done { if d.name == up { found = true; break } }; found } }
+            if there { ready = i; break }
+        }
+        done.push(waiting[ready].clone())
+        waiting = without(waiting, ready)
+    }
+    b.doc.parts = done
+}

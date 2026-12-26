@@ -1,0 +1,613 @@
+/// Parts are for what moves, and what others mount onto. A part has a name, a shape and where it
+/// hangs: on another part, by a joint, between two places, or on a bone.
+namespace recipe
+
+/// A finished part. Take a spot of it with `at`, or stand something on it.
+@derive(Copy)
+pub struct Part { index: u32 = NO, shape: Shape = Shape { node: 0u32 } }
+
+/// What `part` and `piece` say about one part.
+priv struct PartSpec {
+    name: str
+    shape: Shape
+    parent: str = ""
+    joint: JointSpec = JointSpec {}
+    reach: Reaching = Reaching {}
+    material: u32 = NO
+    sockets: Vec<SocketSpec> = []
+    colliders: Vec<DocCollider> = []
+    touches: Vec<str> = []
+    decals: Vec<DecalSpec> = []
+    coats: Vec<DocCoat> = []
+    mass: f64 = UNSET
+}
+
+/// Pieces that move against each other, placed as one shape.
+priv struct Moving { base: PartSpec, pieces: Vec<PartSpec>, start: u32 }
+
+// Joints.
+
+/// An extra setting of the physics joint: `setting("motorSpeed", 2.0)`.
+pub struct Setting { name: str, value: std.json.Value }
+
+pub fn setting<T: std.Json>(name: str, value: T) -> Setting { Setting { name: name.clone(), value: (try std.json.decode<std.json.Value>(std.json.encode(value))).ok() ?? .Null } }
+
+@derive(Copy)
+pub struct Joint { index: u32 = NO, near: u32 = NO }
+
+priv struct JointSpec {
+    kind: Option<JointKind> = .None
+    axis: [f64; 3] = UP
+    at: Place = Place { own: true, at: "center" }
+    limits: Option<[f64; 2]> = .None
+    pitch: Option<f64> = .None
+    follows: Option<DocFollows> = .None
+    physics: Vec<Setting> = []
+}
+
+priv fn jointed(it: JointSpec) -> Joint needs { Recipe } {
+    let index = 0u32
+    Recipe.open { (mut b: Book) -> () => index = keep(mut b.joints, it) }
+    Joint { index, near: it.at.near }
+}
+
+priv fn Joint.spec(j: Joint) -> JointSpec needs { Recipe } {
+    let out = JointSpec {}
+    if j.index != NO { Recipe.open { (mut b: Book) -> () => out = b.joints[j.index.to_u64()].clone() } }
+    out
+}
+
+pub struct JointMore {
+    /// Least and most, with 0 between them: the pose that the part is modelled in.
+    limits: [f64; 2] = UNSET2
+    /// The part or piece whose joint this one moves with: as far as that one does,
+    follows: str = ""
+    /// so many times as far, -1 the other way round,
+    times: f64 = UNSET
+    /// by pairs of its value and this one's, `[[0.0, 0.0], [90.0, 45.0]]`,
+    values: Vec<[f64; 2]> = []
+    /// or so that a part with a reach does not get longer.
+    keeps: str = ""
+    physics: Vec<Setting> = []
+}
+
+/// How a joint follows another one.
+priv fn follows_doc(o: JointMore, what: str, line: Option<u32>) -> Option<DocFollows> needs { Recipe } {
+    let ways: Vec<str> = []
+    if given(o.times) { ways.push("times") }
+    if o.values.len() != 0u64 { ways.push("values") }
+    if !o.keeps.is_empty() { ways.push("keeps") }
+    if o.follows.is_empty() {
+        if ways.len() != 0u64 { refuse("missing_argument", "$what has ${ways[0]}, which says how it follows another joint, but not which one.", "follows: \"lever\", ${ways[0]}: ...", line) }
+        return .None
+    }
+    if ways.len() > 1u64 { refuse("extra_argument", "$what has both ${ways[0]} and ${ways[1]}. One of them says how it follows \"${o.follows}\".", "Leave out ${ways[1]}", line) }
+    if o.values.len() == 1u64 { refuse("wrong_type", "$what values needs at least 2 pairs.", "values: [[0.0, 0.0], [90.0, 45.0]]", line) }
+    .Some(DocFollows { joint: o.follows.clone(), times: option(o.times), values: if o.values.len() == 0u64 { .None } else { .Some(o.values.clone()) }, keeps: text_option(o.keeps) })
+}
+
+priv fn joint(kind: JointKind, axis: [f64; 3], at: Place, o: JointMore, unit_name: str, line: Option<u32>) -> JointSpec needs { Recipe } {
+    let what = "${kind.name()}()"
+    let limits: Option<[f64; 2]> = .None
+    if given(o.limits[0]) {
+        let (low, high) = (o.limits[0] + 0.0, o.limits[1] + 0.0)
+        limits = .Some([low, high])
+        if low > high { refuse("out_of_range", "$what limits run from $low to $high $unit_name. The smaller number goes first.", "limits: [$high, $low]", line) }
+        else if low > 0.0 || high < 0.0 { refuse("out_of_range", "$what limits run from $low to $high $unit_name. They must include 0, the pose that the part is modelled in.", "", line) }
+        // The engine's hinges cannot count turns.
+        else if kind == .Hinge && high - low > 360.0 { refuse("out_of_range", "$what limits cover ${high - low} degrees. A hinge covers at most 360. Use spin() for something that turns freely.", "limits: [-180.0, 180.0]", line) }
+    }
+    JointSpec { kind: .Some(kind), axis: way_of(axis, "$what axis", line), at: at.clone(), limits, follows: follows_doc(o, what, line), physics: o.physics.clone() }
+}
+
+/// Turns about an axis, by degrees.
+pub fn hinge<W: Where>(axis: [f64; 3], at: W, o: JointMore = JointMore {}, @caller site: std.Site) -> Joint needs { Recipe } {
+    jointed(joint(.Hinge, axis, place_of(W.sought(at)), o, "degrees", line_of("$site")))
+}
+
+/// Slides along an axis, by metres.
+pub fn slider(axis: [f64; 3], o: JointMore = JointMore {}, @caller site: std.Site) -> Joint needs { Recipe } {
+    jointed(joint(.Slider, axis, Place { own: true, at: "center" }, o, "metres", line_of("$site")))
+}
+
+/// Turns round and round.
+pub fn spin(axis: [f64; 3], o: JointMore = JointMore {}, @caller site: std.Site) -> Joint needs { Recipe } {
+    jointed(joint(.Spin, axis, Place { own: true, at: "center" }, o, "degrees", line_of("$site")))
+}
+
+/// Turns, and moves `pitch` metres along the axis with each turn. It needs limits, in degrees.
+pub fn screw<W: Where>(axis: [f64; 3], at: W, pitch: f64, o: JointMore, @caller site: std.Site) -> Joint needs { Recipe } {
+    let line = line_of("$site")
+    let out = joint(.Screw, axis, place_of(W.sought(at)), o, "degrees of turn", line)
+    if !given(o.limits[0]) { refuse("missing_argument", "screw() needs limits, in degrees of turn.", "limits: [0.0, 1800.0]", line) }
+    if pitch == 0.0 { refuse("out_of_range", "screw() pitch is 0, so it would not move along its axis.", "spin(UP)", line) }
+    out.pitch = .Some(sound(pitch, "screw() pitch", line))
+    jointed(out)
+}
+
+/// Leans every way, up to `lean` degrees.
+pub struct BallMore { lean: f64 = UNSET, physics: Vec<Setting> = [] }
+
+pub fn ball<W: Where>(at: W, o: BallMore = BallMore {}, @caller site: std.Site) -> Joint needs { Recipe } {
+    let line = line_of("$site")
+    let out = joint(.Ball, UP, place_of(W.sought(at)), JointMore { physics: o.physics.clone() }, "degrees", line)
+    if given(o.lean) { let n = within(o.lean, 0.001, 180.0, "ball() lean", line); out.limits = .Some([-n, n]) }
+    jointed(out)
+}
+
+/// The same joint about another place.
+pub fn Joint.about<W: Where>(j: Joint, at: W) -> Joint needs { Recipe } {
+    let out = j.spec()
+    out.at = place_of(W.sought(at))
+    jointed(out)
+}
+
+/// A part that stays between two places on other parts, such as a ram or a chain.
+@derive(Copy)
+pub struct Reaching { it: Option<(Spot, Spot)> = .None, stretch: f64 = UNSET }
+
+pub struct ReachMore {
+    /// Grow with the distance. 0 draws a plain part longer, more repeats its pattern after so many
+    /// metres.
+    stretch: f64 = UNSET
+}
+
+pub fn reach(start: Spot, end: Spot, o: ReachMore = ReachMore {}, @caller site: std.Site) -> Reaching needs { Recipe } {
+    let line = line_of("$site")
+    if start.near == NO || end.near == NO {
+        refuse("wrong_type", "reach() needs two spots on other parts, so that it moves along with them.", "reach(boom.at(\"pin\"), stick.at(\"pin\"))", line)
+        return Reaching {}
+    }
+    if start.near == end.near { refuse("bad_value", "reach() goes between two places on the same part, so it has nothing to follow.", "Put one of the two places on another part", line) }
+    Reaching { it: .Some((start, end)), stretch: o.stretch }
+}
+
+// What parts carry.
+
+/// A place for other models: `socket("muzzle", "front")`.
+@derive(Copy)
+pub struct Socket { index: u32 }
+
+priv struct SocketSpec { name: str, at: Place, accepts: Vec<str> }
+
+pub struct SocketMore { accepts: Vec<str> = [] }
+
+pub fn socket<W: Where>(name: str, at: W, o: SocketMore = SocketMore {}, @caller site: std.Site) -> Socket needs { Recipe } {
+    label(name, "socket() name", line_of("$site"))
+    let (it, index) = (SocketSpec { name: name.clone(), at: place_of(W.sought(at)), accepts: o.accepts.clone() }, 0u32)
+    Recipe.open { (mut b: Book) -> () => index = keep(mut b.sockets, it) }
+    Socket { index }
+}
+
+/// What the physics uses for a part.
+pub enum Collider {
+    /// As the engine sees fit.
+    Auto
+    Box
+    Sphere
+    Capsule
+    Hull
+    Hulls
+    /// It touches nothing.
+    None
+    /// A simpler shape.
+    Is(Shape)
+    /// A hull, box or other kind around a simpler shape.
+    Around(ColliderKind, Shape)
+    /// Several simpler shapes that do not overlap: `.Shapes([a, b])`.
+    Shapes(Vec<Shape>)
+    /// Several of any kind.
+    Each(Vec<Collider>)
+}
+
+priv fn collider_docs(c: Collider, line: Option<u32>) -> Vec<DocCollider> needs { Recipe } {
+    match c {
+        .Auto => []
+        .Box => [DocCollider { kind: .Box }]
+        .Sphere => [DocCollider { kind: .Sphere }]
+        .Capsule => [DocCollider { kind: .Capsule }]
+        .Hull => [DocCollider { kind: .Hull }]
+        .Hulls => [DocCollider { kind: .Hulls }]
+        .None => [DocCollider { kind: .None }]
+        .Is(shape) => [DocCollider { kind: .Auto, node: .Some(fused(shape, line).node) }]
+        .Around(kind, shape) => [DocCollider { kind, node: .Some(fused(shape, line).node) }]
+        .Shapes(list) => {
+            let out: Vec<DocCollider> = []
+            for shape in list { out.push(DocCollider { kind: .Auto, node: .Some(fused(shape, line).node) }) }
+            out
+        }
+        .Each(list) => {
+            let out: Vec<DocCollider> = []
+            for one in list { for d in collider_docs(one, line) { out.push(d) } }
+            out
+        }
+    }
+}
+
+/// Something drawn on a part.
+@derive(Copy)
+pub struct Decal { index: u32 }
+
+priv struct DecalSpec { at: Place, it: DocDecal }
+
+priv fn stuck(it: DecalSpec) -> Decal needs { Recipe } {
+    let index = 0u32
+    Recipe.open { (mut b: Book) -> () => index = keep(mut b.decals, it) }
+    Decal { index }
+}
+
+pub struct DecalMore {
+    /// Metres. Without it, as wide as the height asks for.
+    width: f64 = 0.0
+    /// Right and up from the spot, as seen from outside.
+    offset: [f64; 2] = [0.0, 0.0]
+    /// Degrees, counterclockwise.
+    angle: f64 = 0.0
+    /// Metres that it is engraved. Below 0 it stands out.
+    depth: f64 = UNSET
+    color: str = ""
+    glow: str = ""
+    strength: f64 = UNSET
+}
+
+priv fn decal(at: Place, height: f64, o: DecalMore, what: str, line: Option<u32>) -> DecalSpec needs { Recipe } {
+    DecalSpec { at: at.clone(), it: DocDecal {
+        anchor: Anchor { of: .None, uv: .None, point: .None, normal: .None, home: .None }
+        size: [at_least_0(o.width, "$what width", line), above(height, "$what height", line)], offset: [o.offset[0] + 0.0, o.offset[1] + 0.0], angle: o.angle + 0.0
+        depth: option(o.depth), color: if o.color.is_empty() { .None } else { .Some(color_of(o.color, "$what color", line)) }
+        glow: if o.glow.is_empty() { .None } else { .Some(color_of(o.glow, "$what glow", line)) }, strength: option(o.strength)
+    } }
+}
+
+/// Letters, `height` metres high.
+pub fn lettering<W: Where>(text: str, at: W, height: f64, o: DecalMore = DecalMore {}, @caller site: std.Site) -> Decal needs { Recipe } {
+    let line = line_of("$site")
+    let out = decal(place_of(W.sought(at)), height, o, "lettering()", line)
+    if text.len() > 80u64 { refuse("out_of_range", "lettering() has ${text.len()} letters. It holds up to 80.", "", line) }
+    let b: [u8] = text
+    for c in b {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || holds_byte(" -.,:/+=!?#%&()'*<>_", c)) {
+            refuse("bad_letter", "lettering() has a letter that decals cannot draw. They draw A to Z, 0 to 9 and - . , : / + = ! ? # % & ( ) ' * < > _", "\"UNIT 07\"", line)
+            break
+        }
+    }
+    out.it.text = .Some(text.clone())
+    stuck(out)
+}
+
+priv fn holds_byte(text: str, c: u8) -> bool {
+    let b: [u8] = text
+    for x in b { if x == c { return true } }
+    false
+}
+
+/// A stripe, an arrow, a warning, a panel line, a screw or a vent.
+pub fn sign<W: Where>(sign: Sign, at: W, height: f64, o: DecalMore = DecalMore {}, @caller site: std.Site) -> Decal needs { Recipe } {
+    let out = decal(place_of(W.sought(at)), height, o, "sign()", line_of("$site"))
+    out.it.sign = .Some(sign)
+    stuck(out)
+}
+
+/// A PNG file that is handed over with the recipe.
+pub fn picture<W: Where>(file: str, at: W, height: f64, o: DecalMore = DecalMore {}, @caller site: std.Site) -> Decal needs { Recipe } {
+    let out = decal(place_of(W.sought(at)), height, o, "picture()", line_of("$site"))
+    out.it.image = .Some(file.clone())
+    stuck(out)
+}
+
+/// Feathers, fur and the like that grow on a finished part.
+@derive(Copy)
+pub struct Coat { index: u32 }
+
+priv fn coated(it: DocCoat) -> Coat needs { Recipe } {
+    let index = 0u32
+    Recipe.open { (mut b: Book) -> () => index = keep(mut b.coats, it) }
+    Coat { index }
+}
+
+pub struct CoatMore {
+    /// Metres.
+    length: f64 = UNSET
+    width: f64 = UNSET
+    /// How many lie over one another.
+    cover: f64 = UNSET
+    /// Degrees that a piece stands up at its root, and that it turns down again on its way.
+    lift: f64 = UNSET
+    bend: f64 = UNSET
+    /// The way the tips point: `flow: [toward(BACK)]`, `[toward_at([0.0, 1.0, 0.0], BACK), ...]`, or
+    /// [[flow_along]] a line of points.
+    flow: Vec<CoatWay> = []
+    /// Along the limbs instead.
+    along_limbs: bool = false
+    /// Where it grows, and where it does not: `[patch("top"), patch_inside(shape)]`.
+    on: Vec<CoatRegion> = []
+    bare: Vec<CoatRegion> = []
+    /// How much they differ, from 0 to 1.
+    vary: f64 = UNSET
+    /// Instead of the paint below, and what the tips fade to.
+    color: str = ""
+    tip: str = ""
+    roughness: f64 = UNSET
+    triangles: u64 = 0
+    seed: u32 = 0
+}
+
+pub fn toward(way: [f64; 3], @caller site: std.Site) -> CoatWay needs { Recipe } { CoatWay { way: way_of(way, "toward()", line_of("$site")) } }
+
+pub fn toward_at(at: [f64; 3], way: [f64; 3], @caller site: std.Site) -> CoatWay needs { Recipe } {
+    let line = line_of("$site")
+    CoatWay { at: .Some(sound3(at, "toward_at() at", line)), way: way_of(way, "toward_at() way", line) }
+}
+
+/// The tips follow a line of points.
+pub fn flow_along(points: Vec<[f64; 3]>, @caller site: std.Site) -> Vec<CoatWay> needs { Recipe } {
+    let line = line_of("$site")
+    let p = sound_path(points, "flow_along()", line)
+    let out: Vec<CoatWay> = []
+    // Each stretch of the line says where the tips go beside it.
+    for i in 1u64..p.len() {
+        let mid = times(plus(p[i], p[i - 1u64]), 0.5)
+        out.push(CoatWay { at: .Some([tidy(mid[0]), tidy(mid[1]), tidy(mid[2])]), way: way_of(minus(p[i], p[i - 1u64]), "flow_along() points", line) })
+    }
+    out
+}
+
+pub fn patch(surface: str) -> CoatRegion { .Named(surface.clone()) }
+
+pub fn patch_inside<S: Solids>(shape: S, @caller site: std.Site) -> CoatRegion needs { Recipe } {
+    let line = line_of("$site")
+    .Inside(fused(one_of(shape, "patch_inside", line), line).node)
+}
+
+priv fn coat_doc(o: CoatMore, line: Option<u32>) -> DocCoat needs { Recipe } {
+    DocCoat {
+        length: within_option(o.length, 0.0005, 10.0, "coat() length", line), width: within_option(o.width, 0.0005, 10.0, "coat() width", line), cover: within_option(o.cover, 0.1, 60.0, "coat() cover", line)
+        lift: within_option(o.lift, -30.0, 90.0, "coat() lift", line), bend: within_option(o.bend, -180.0, 180.0, "coat() bend", line), flow: o.flow.clone()
+        along: if o.along_limbs { .Some(true) } else { .None }, on: o.on.clone(), bare: o.bare.clone(), vary: within_option(o.vary, 0.0, 1.0, "coat() vary", line)
+        color: if o.color.is_empty() { .None } else { .Some(color_of(o.color, "coat() color", line)) }
+        tip: if o.tip.is_empty() { .None } else { .Some(color_of(o.tip, "coat() tip", line)) }
+        roughness: within_option(o.roughness, 0.0, 1.0, "coat() roughness", line), triangles: if o.triangles == 0u64 { .None } else { .Some(o.triangles) }, seed: some_u32(o.seed)
+    }
+}
+
+pub fn coat(kind: CoatKind, o: CoatMore = CoatMore {}, @caller site: std.Site) -> Coat needs { Recipe } {
+    let it = coat_doc(o, line_of("$site"))
+    it.kind = .Some(kind)
+    coated(it)
+}
+
+/// Laid from a shape of your own, which lies on the ground with its front as the tip.
+pub fn coat_of<S: Solids>(piece: S, o: CoatMore = CoatMore {}, @caller site: std.Site) -> Coat needs { Recipe } {
+    let line = line_of("$site")
+    let node = fused(one_of(piece, "coat_of", line), line).node
+    let it = coat_doc(o, line)
+    it.piece = .Some(node)
+    coated(it)
+}
+
+// Parts.
+
+pub struct PartMore {
+    /// Another part, by name. Without it: what it was placed on or hinged to. `NOTHING` for none.
+    parent: str = ""
+    joint: Joint = Joint {}
+    reach: Reaching = Reaching {}
+    material: Material = Material {}
+    sockets: Vec<Socket> = []
+    collider: Collider = .Auto
+    /// Parts it may overlap. What it sinks into is one already.
+    touches: Vec<str> = []
+    decals: Vec<Decal> = []
+    coats: Vec<Coat> = []
+    /// The bone that carries it whole.
+    bone: str = ""
+    /// Kilograms, if it is not solid material.
+    mass: f64 = UNSET
+}
+
+priv fn spec_of(name: str, shape: Shape, o: PartMore, what: str, line: Option<u32>) -> PartSpec needs { Recipe } {
+    let sockets: Vec<SocketSpec> = []
+    let decals: Vec<DecalSpec> = []
+    let coats: Vec<DocCoat> = []
+    Recipe.open { (mut b: Book) -> () =>
+        for s in o.sockets { sockets.push(b.sockets[s.index.to_u64()].clone()) }
+        for d in o.decals { decals.push(b.decals[d.index.to_u64()].clone()) }
+        for c in o.coats { coats.push(b.coats[c.index.to_u64()].clone()) }
+    }
+    if given(o.mass) && !(o.mass >= 0.001 && o.mass <= 1.0e6) {
+        refuse("out_of_range", "$what mass is ${o.mass}. It is what the part weighs in kilograms, from 0.001 to 1000000. Without it the part weighs what its material does.", "mass: 60.0", line)
+    }
+    PartSpec {
+        name: name.clone(), shape, parent: o.parent.clone(), joint: o.joint.spec(), reach: o.reach, material: o.material.index
+        sockets, colliders: collider_docs(o.collider, line), touches: o.touches.clone(), decals, coats, mass: o.mass
+    }
+}
+
+priv fn Book.part_name(b: Book, index: u32) -> str { if index == NO { "" } else { b.doc.parts[index.to_u64()].name.clone() } }
+
+/// Finish a shape as a part of the model.
+pub fn part<S: Solids>(name: str, shape: S, o: PartMore = PartMore {}, @caller site: std.Site) -> Part needs { Recipe } {
+    let line = line_of("$site")
+    let what = "part(\"$name\")"
+    label(name, "part() name", line)
+    let spec = spec_of(name, one_of(shape, "part", line), o, what, line)
+    let touches = spec.touches.clone()
+    if spec.reach.it is .Some((start, end)) {
+        if o.joint.index != NO || !o.parent.is_empty() || !o.bone.is_empty() {
+            refuse("bad_value", "$what has a reach and also a joint, a parent or a bone. A part that reaches hangs between its two places and moves with them.", "Leave out the joint, the parent and the bone", line)
+        }
+        if spec.shape.moving != NO { refuse("bad_value", "$what is an assembly, and only a shape that stays whole can reach between two places.", "Build the part from plain shapes", line) }
+        let node = emit(.Reach { of: spec.shape.node, from: resolved(place_of(.At(start)), 0u32, .None), to: resolved(place_of(.At(end)), 0u32, .None) }, "part", line)
+        spec.shape = Shape { node, near: start.near }
+        // It is fastened to both.
+        Recipe.open { (mut b: Book) -> () =>
+            for i in [start.near, end.near] { let n = b.part_name(i); if !holds(touches, n) { touches.push(n) } }
+        }
+    }
+    let shape = spec.shape
+    Recipe.open { (mut b: Book) -> () =>
+        let hung = if o.joint.index != NO && o.joint.near != NO { o.joint.near } else { shape.near }
+        spec.parent = if o.parent == NOTHING { "" } else if o.parent.is_empty() { b.part_name(hung) } else { o.parent.clone() }
+        // Sinking one part into another says that they are meant to overlap.
+        if shape.sunk && shape.near != NO { let n = b.part_name(shape.near); if !holds(touches, n) { touches.push(n) } }
+        if !o.bone.is_empty() { b.rigid.push(Named { name: name.clone(), by: o.bone.clone(), line }) }
+    }
+    spec.touches = touches
+    if spec.parent == name { refuse("unknown_part", "$what cannot be its own parent.", "parent: \"base\"", line) }
+    if !o.bone.is_empty() && (o.joint.index != NO || shape.moving != NO) {
+        refuse("bad_value", "$what has a bone and also a joint or pieces of its own. A bone can only carry a shape that stays whole.", "Leave out bone", line)
+    }
+    define(spec, .None, line)
+}
+
+priv fn resolved(s: Place, node: u32, home: Option<u32>) -> Anchor {
+    Anchor { of: if s.own { .Some(node) } else { s.of }, at: s.at.clone(), uv: s.uv, point: s.point, normal: s.normal, home }
+}
+
+priv fn followed(node: u32, home: Option<u32>, line: Option<u32>) -> u32 needs { Recipe } {
+    match home { .None => node, .Some(to) => emit(.Follow { of: node, to }, "follow", line) }
+}
+
+/// The sockets and decals of a part, about its shape as it was before `home` was placed.
+priv fn add_places(spec: PartSpec, home: Option<u32>, mut sockets: Vec<DocSocket>, mut decals: Vec<DocDecal>) {
+    for s in spec.sockets { sockets.push(DocSocket { name: s.name.clone(), anchor: resolved(s.at, spec.shape.node, home), accepts: s.accepts.clone() }) }
+    for d in spec.decals { let it = d.it.clone(); it.anchor = resolved(d.at, spec.shape.node, home); decals.push(it) }
+}
+
+/// What a piece of a part is called in the model.
+priv fn piece_name(part: str, piece: str) -> str { if piece == "base" || piece.is_empty() { part.clone() } else { "${part}_$piece" } }
+
+/// Write a part, and the pieces of an assembly as parts of their own. `spec` says where everything
+/// was before `home` was placed.
+priv fn define(spec: PartSpec, home: Option<u32>, line: Option<u32>) -> Part needs { Recipe } {
+    let moving: Option<Moving> = .None
+    if spec.shape.moving != NO { Recipe.open { (mut b: Book) -> () => moving = .Some(b.assemblies[spec.shape.moving.to_u64()].clone()) } }
+    let at_node = followed(spec.shape.node, home, line)
+    let own: Option<u32> = match moving { .Some(m) => if at_node == m.start { .None } else { .Some(at_node) }, .None => .None }
+    let sockets: Vec<DocSocket> = []
+    let decals: Vec<DocDecal> = []
+    add_places(spec, home, mut sockets, mut decals)
+    if moving is .Some(m) { add_places(m.base, own, mut sockets, mut decals) }
+    let colliders: Vec<DocCollider> = []
+    let (hulls, hulls_home) = if spec.colliders.len() == 0u64 && moving is .Some(m) { (m.base.colliders.clone(), own) } else { (spec.colliders.clone(), home) }
+    for c in hulls { colliders.push(DocCollider { kind: c.kind, node: match c.node { .Some(n) => .Some(followed(n, hulls_home, line)), .None => .None } }) }
+    let node = match moving { .Some(m) => followed(m.base.shape.node, own, line), .None => at_node }
+    let material = if spec.material != NO { spec.material } else { match moving { .Some(m) => m.base.material, .None => NO } }
+    let mass = if given(spec.mass) { spec.mass } else { match moving { .Some(m) => m.base.mass, .None => UNSET } }
+    let doc = DocPart {
+        name: spec.name.clone(), node, parent: if spec.parent.is_empty() { .None } else { .Some(spec.parent.clone()) }
+        material: if material == NO { .None } else { .Some(material) }, joint: joint_doc(spec.joint, spec.shape.node, home), reach: .None
+        sockets, decals, coats: spec.coats.clone(), colliders, touches: spec.touches.clone(), mass: option(mass)
+    }
+    let index = 0u32
+    Recipe.open { (mut b: Book) -> () =>
+        for i in 0u64..b.doc.parts.len() {
+            let p = b.doc.parts[i]
+            if p.name == doc.name {
+                let first = match b.lines[i] { .Some(n) => " on line $n", .None => "" }
+                b.refuse(Mistake { code: "duplicate_name", message: "There is already a part called \"${doc.name}\", made$first. Parts need different names.", fix: "part(\"${doc.name}_2\", ...)", part: doc.name.clone(), line })
+                index = i.to_u32()
+                return
+            }
+        }
+        if b.doc.parts.len() >= MOST_PARTS {
+            b.refuse(Mistake { code: "too_many_parts", message: "A model has at most $MOST_PARTS parts. Pieces that never move apart belong in one part.", fix: "part(\"rivets\", rivet.row(8, [0.1, 0.0, 0.0]))", line })
+            return
+        }
+        index = b.doc.parts.len().to_u32()
+        let whole = doc.clone()
+        if spec.reach.it is .Some((start, end)) {
+            whole.reach = .Some(DocReach { on: b.part_name(end.near), from: resolved(b.places[start.index.to_u64()], 0u32, .None), to: resolved(b.places[end.index.to_u64()], 0u32, .None), stretch: option(spec.reach.stretch) })
+        }
+        b.doc.parts.push(whole)
+        b.shapes.push(spec.shape)
+        b.lines.push(line)
+    }
+    if moving is .Some(m) {
+        let names: Vec<str> = []
+        for p in m.pieces { names.push(p.name.clone()) }
+        for p in m.pieces {
+            let one = p.clone()
+            one.name = piece_name(spec.name, p.name)
+            one.parent = piece_name(spec.name, p.parent)
+            one.touches = []
+            for t in p.touches { one.touches.push(piece_name(spec.name, t)) }
+            if one.joint.follows is .Some(its) {
+                let f = its.clone()
+                if holds(names, f.joint) { f.joint = piece_name(spec.name, f.joint) }
+                if f.keeps is .Some(k) { if holds(names, k) { f.keeps = .Some(piece_name(spec.name, k)) } }
+                one.joint.follows = .Some(f)
+            }
+            let _ = define(one, own, line)
+        }
+    }
+    // What a recipe holds on to, for spots and for parents.
+    let whole = if at_node == spec.shape.node { spec.shape } else { Shape { node: at_node, moving: spec.shape.moving } }
+    Recipe.open { (mut b: Book) -> () => if index.to_u64() < b.shapes.len() { b.shapes[index.to_u64()] = whole } }
+    Part { index, shape: whole }
+}
+
+priv fn joint_doc(j: JointSpec, node: u32, home: Option<u32>) -> Option<DocJoint> {
+    let .Some(kind) = j.kind else { return .None }
+    let physics = Map.new<str, std.json.Value>()
+    for s in j.physics { let _ = physics.insert(s.name.clone(), s.value.clone()) }
+    .Some(DocJoint { kind, axis: j.axis, pivot: resolved(j.at, node, home), limits: j.limits, pitch: j.pitch, follows: j.follows.clone(), physics })
+}
+
+/// A piece of a part that was an assembly: `door.piece("leaf")`.
+pub fn Part.piece(p: Part, name: str, @caller site: std.Site) -> Part needs { Recipe } {
+    let out = p
+    let line = line_of("$site")
+    Recipe.open { (mut b: Book) -> () =>
+        let full = "${b.part_name(p.index)}_$name"
+        for i in 0u64..b.doc.parts.len() { let q = b.doc.parts[i]; if q.name == full { out = Part { index: i.to_u32(), shape: b.shapes[i] }; return } }
+        b.refuse(Mistake { code: "unknown_part", message: "The part \"${b.part_name(p.index)}\" has no piece \"$name\".", line })
+    }
+    out
+}
+
+/// A piece of an [[assembly]].
+@derive(Copy)
+pub struct Piece { index: u32 }
+
+/// `parent` names another piece, listed before it, or `"base"`.
+pub fn piece<S: Solids>(name: str, shape: S, o: PartMore = PartMore {}, @caller site: std.Site) -> Piece needs { Recipe } {
+    let line = line_of("$site")
+    label(name, "piece() name", line)
+    if name == "base" { refuse("bad_name", "piece() cannot be called \"base\", which is what the pieces hang on.", "leaf", line) }
+    if o.reach.it is .Some(_) || o.coats.len() != 0u64 || !o.bone.is_empty() { refuse("unknown_option", "piece() takes no reach, coats or bone.", "Give them to a part", line) }
+    let it = spec_of(name, one_of(shape, "piece", line), o, "piece(\"$name\")", line)
+    let index = 0u32
+    Recipe.open { (mut b: Book) -> () => index = keep(mut b.pieces, it) }
+    Piece { index }
+}
+
+/// One shape of moving pieces. Place it, then `part("door", it)` makes `door` and `door_leaf`.
+/// Changing its form makes it one solid shape.
+pub fn assembly<S: Solids>(base: S, pieces: Vec<Piece>, o: PartMore = PartMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = line_of("$site")
+    let body = fused(one_of(base, "assembly", line), line)
+    let names: Vec<str> = ["base"]
+    let items: Vec<u32> = [body.node]
+    let specs: Vec<PartSpec> = []
+    Recipe.open { (mut b: Book) -> () => for p in pieces { specs.push(b.pieces[p.index.to_u64()].clone()) } }
+    if pieces.len() == 0u64 { refuse("missing_argument", "assembly() needs at least one piece.", "assembly(frame, [piece(\"leaf\", leaf, joint: hinge(UP, \"left\"))])", line) }
+    for p in specs {
+        let other = p.parent.clone()
+        if !other.is_empty() && !holds(names, other) {
+            refuse("unknown_part", "piece(\"${p.name}\") hangs on \"$other\", which is not a piece listed before it. There is ${listed(names)}.", did_you_mean(other, names), line)
+        }
+        if holds(names, p.name) { refuse("duplicate_name", "assembly() has two pieces called \"${p.name}\".", "\"${p.name}_2\"", line) }
+        names.push(p.name.clone())
+        items.push(p.shape.node)
+    }
+    let group = emit(.Group { items }, "assembly", line)
+    let start = emit(.Mark { of: group, name: HOME_MARK, point: [0.0, 0.0, 0.0], normal: UP }, "assembly", line)
+    let spec = spec_of("base", body, o, "assembly()", line)
+    let moving = 0u32
+    Recipe.open { (mut b: Book) -> () =>
+        moving = b.assemblies.len().to_u32()
+        b.assemblies.push(Moving { base: spec.clone(), pieces: specs.clone(), start })
+    }
+    Shape { node: start, near: body.near, sunk: body.sunk, moving }
+}

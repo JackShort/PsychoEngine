@@ -1,29 +1,64 @@
-// Pure-Venom 3D Modeler Recipe converted from `plugins/modeler/recipes/lamp.psy` (`caps: []`, `@deterministic`).
 // A sprung desk lamp. Joints are plain points, and rods run between them.
+struct Look { paint: Material, steel: Material }
 
-@derive(Copy, Eq, Show)
-pub struct RecipeParams {
-    pub reach: f32
+/// A pivot across the lamp, with a cap on each end.
+fn knuckle(at: [f64; 3], width: f64, look: Look) -> Shape needs { Recipe } {
+    let pin = cylinder(mm(9.0), width, axis: .X).bevel("all", mm(1.5))
+    let cap = cylinder(mm(13.0), mm(6.0), axis: .X).bevel("all", mm(2.0))
+    union([pin, cap.against(pin, "right"), cap.against(pin, "left")]).center_at(at).paint(look.steel)
 }
 
-priv fn push_recipe_spec(mut out: std.bytes.Bytes) {
-    out.push_str("{\"recipe\":\"lamp\",\"sourcePath\":\"plugins/modeler/recipes/lamp.venom\",\"paramSchema\":{\"reach\":{\"value\":0.36,\"min\":0.28,\"max\":0.6,\"about\":\"length of each arm in metres\"}},\"materials\":[{\"name\":\"enamel\",\"base\":\"paint\",\"color\":\"")
-    out.push_str("#2f5d50\",\"roughness\":0.35,\"wear\":0.2},{\"name\":\"steel\",\"base\":{\"roughness\":0.3}},{\"name\":\"rubber\"},{\"name\":\"bulb\",\"base\":\"plastic\",\"color\":\"#fff3d6\",\"glow\":\"#ffd9a0\",\"strength\":2}],\"partCount\":0,\"parts\":[],\"joints\":[],\"an")
-    out.push_str("notations\":[]}")
+/// Two parallel rods with a spring stretched between cross pins.
+fn arm(start: [f64; 3], end: [f64; 3], look: Look) -> Shape needs { Recipe } {
+    let rod = sweep(circle(mm(4.0)), line([start, end])).shift([mm(13.0), 0.0, 0.0]).mirror(.X)
+    let along = minus(end, start)
+    let coils = length(along) * 0.42
+    let spring = sweep(circle(mm(1.0)), helix(mm(5.0), coils / 22.0, 22.0)).center_at([0.0, 0.0, 0.0]).facing(along, side: "top").center_at(mix(start, end, 0.32))
+    let clamp = box(mm(34.0), mm(10.0), mm(12.0)).bevel("all", mm(2.0)).facing(along, side: "top").center_at(mix(start, end, 0.6))
+    let pin = cylinder(mm(2.5), mm(28.0), axis: .X)
+    union([rod, spring, pin.center_at(mix(start, end, 0.12)), pin.center_at(mix(start, end, 0.52))]).paint(look.steel).add(clamp.paint(look.paint))
 }
 
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let p = RecipeParams {
-        reach: (cur.f64_or("reach", 0.36f64) catch { _ => 0.36f64 }).to_f32()
-    }
-    let bounds = Vec3.splat(p.reach)
-    let half = bounds * 0.5f32
-    let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("{\"recipe\":\"lamp\",\"params\":{\"reach\":${p.reach}},\"bounds\":[${bounds.x},${bounds.y},${bounds.z}],\"halfExtents\":[${half.x},${half.y},${half.z}],\"spec\":")
-    push_recipe_spec(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+pub fn model() needs { Recipe } {
+    let reach = param("reach", 0.36, min: 0.28, max: 0.6, about: "length of each arm in metres")
+    let paint = material("enamel", .Paint, color: "#2f5d50", roughness: 0.35, wear: 0.2)
+    let steel = material("steel", .Steel, roughness: 0.3)
+    let black = material("rubber", .Rubber)
+    let light = material("bulb", .Plastic, color: "#fff3d6", glow: "#ffd9a0", strength: 2.0)
+    let look = Look { paint, steel }
+
+    let shoulder: [f64; 3] = [0.0, 0.085, 0.03]
+    let elbow = plus(shoulder, [0.0, reach * 0.94, reach * 0.34])
+    let wrist = plus(elbow, [0.0, reach * 0.5, -reach * 0.87])
+
+    let foot = revolve(outline([0.0, 0.0], [
+        to([0.095, 0.0]), arc([0.1, 0.004], [0.097, 0.012]), curve([[0.07, 0.03], [0.03, 0.03]], [0.022, 0.045]), to([0.0, 0.045]),
+    ])).paint(paint)
+    let pad = cylinder(0.09, mm(4.0)).under(foot, gap: -mm(2.0)).paint(black)
+    let fork = box(mm(46.0), mm(74.0), mm(20.0)).cut(box(mm(34.0), mm(60.0), mm(40.0)).shift([0.0, mm(26.0), 0.0]), label: "slot")
+        .bevel("vertical", mm(2.5)).center_at([0.0, shoulder[1] - mm(24.0), shoulder[2]]).paint(paint)
+    let button = cylinder(mm(9.0), mm(8.0)).bevel("top", mm(2.0)).on(foot, align: "front", inset: cm(3.0), gap: -mm(4.0)).paint(black)
+    let cable = sweep(circle(mm(3.0)), spline([[0.0, 0.008, 0.085], [0.0, 0.008, 0.13], [0.03, 0.004, 0.17], [0.09, 0.004, 0.19]])).paint(black)
+    // The foot hides a weight, so that the lamp stands with its arm out.
+    part("base", [foot, pad, fork, button, cable], collider: .Box, mass: 1.8)
+
+    part("lower_arm", [arm(shoulder, elbow, look), knuckle(shoulder, mm(50.0), look)], parent: "base", joint: hinge(RIGHT, point(shoulder), limits: [-40.0, 60.0]), touches: ["base"])
+    part("upper_arm", [arm(elbow, wrist, look), knuckle(elbow, mm(34.0), look)], parent: "lower_arm", joint: hinge(RIGHT, point(elbow), limits: [-60.0, 60.0]), touches: ["lower_arm"])
+
+    // The shade is drawn around its own pivot at [0, 0, 0], then aimed and moved.
+    let wall = mm(2.0)
+    let bell = revolve(outline([0.0, -0.02], [
+        to([0.028, -0.02]), curve([[0.034, -0.06], [0.045, -0.075]], [0.085, -0.14]), to([0.085 - wall, -0.14]),
+        curve([[0.043, -0.077], [0.032, -0.062]], [0.026, -0.024]), to([0.0, -0.024]),
+    ])).bevel("convex", mm(0.6))
+    let collar = cylinder(mm(20.0), mm(26.0)).bevel("top", mm(4.0)).shift([0.0, -mm(14.0), 0.0])
+    let bulb = union([sphere(0.026).shift([0.0, -0.085, 0.0]), cylinder(0.013, 0.05).shift([0.0, -0.048, 0.0])])
+    let head = union([bell.paint(paint), collar.paint(paint), bulb.paint(light)]).facing([0.0, -1.0, -0.55], side: "bottom").shift(wrist)
+    part("shade", [head, knuckle(wrist, mm(34.0), look)], parent: "upper_arm", joint: hinge(RIGHT, point(wrist), limits: [-60.0, 60.0]), touches: ["upper_arm"], sockets: [socket("light", point(wrist), accepts: ["light"])])
+
+    clip("nod", [
+        track("upper_arm", [key(0.0, 0.0, ease: .Smooth), key(1.0, -12.0, ease: .Smooth), key(2.0, 0.0)]),
+        track("shade", [key(0.0, 0.0, ease: .Smooth), key(0.6, 20.0, ease: .Smooth), key(2.0, 0.0)]),
+    ], seconds: 2.0, loops: true)
+    budget(triangles: 30000, size: [0.25, 0.7, 0.5])
 }

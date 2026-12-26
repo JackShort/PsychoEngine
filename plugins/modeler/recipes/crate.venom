@@ -1,36 +1,71 @@
-// Pure-Venom 3D Modeler Recipe converted from `plugins/modeler/recipes/crate.psy` (`caps: []`, `@deterministic`).
 // A shipping crate: framed panels around a core, with a lid that lifts off.
+struct Look { planks: Material, frame: Material, iron: Material }
 
-@derive(Copy, Eq, Show)
-pub struct RecipeParams {
-    pub width: f32
-    pub height: f32
-    pub depth: f32
+fn board() -> f64 { cm(2.0) }     // plank thickness
+fn rail() -> f64 { cm(8.0) }      // width of the frame boards
+fn proud() -> f64 { cm(2.5) }     // how far the frame stands off the planks
+
+/// One face of the crate, looking to the front. Reused for all four sides.
+fn panel(w: f64, h: f64, look: Look) -> Shape needs { Recipe } {
+    let (board, rail, proud) = (board(), rail(), proud())
+    let least = std.f64.floor(h / 0.14 + 0.5)
+    let count = if least < 3.0 { 3.0 } else { least }
+    let step = h / count
+    let wall = box(w, step - mm(4.0), board).bevel("all", mm(3.0)).row(count.to_u32(), [0.0, step, 0.0]).center_at([0.0, 0.0, 0.0]).paint(look.planks)
+    let across = box(w, rail, proud).bevel("all", mm(5.0))
+    let upright = box(rail, h - rail * 2.0, proud).bevel("all", mm(5.0))
+    let nail = sphere(mm(7.0)).stretch([1.0, 1.0, 0.5])
+    // The brace is a slanted board trimmed to the opening of the frame.
+    let (inside_w, inside_h) = (w - rail * 2.0, h - rail * 2.0)
+    let (x, y) = (inside_w / 2.0, inside_h / 2.0)
+    let slanted = polygon([[-x - rail, -y], [-x, -y - rail], [x + rail, y], [x, y + rail]])
+    let brace = extrude(slanted.intersect([rect(inside_w, inside_h)]), proud * 0.8, axis: .Z).bevel("all", mm(4.0))
+    let boards = union([
+        across.against(wall, "front", align: "top"),
+        across.against(wall, "front", align: "bottom"),
+        upright.against(wall, "front", align: "left"),
+        upright.against(wall, "front", align: "right"),
+        brace.against(wall, "front"),
+    ])
+    let nails = nail.grid([2, 2, 1], [w - rail, h - rail, 0.0], centered: true).shift([0.0, 0.0, -board / 2.0 - proud])
+    union([wall, boards.paint(look.frame), nails.paint(look.iron)])
 }
 
-priv fn push_recipe_spec(mut out: std.bytes.Bytes) {
-    out.push_str("{\"recipe\":\"crate\",\"sourcePath\":\"plugins/modeler/recipes/crate.venom\",\"paramSchema\":{\"width\":{\"value\":0.9,\"min\":0.4,\"max\":2,\"about\":\"side to side\"},\"height\":{\"value\":0.7,\"min\":0.3,\"max\":2,\"about\":\"floor to lid\"},\"depth\":{")
-    out.push_str("\"value\":0.7,\"min\":0.4,\"max\":2,\"about\":\"front to back\"}},\"materials\":[{\"name\":\"planks\",\"base\":\"wood\",\"color\":\"#a98457\",\"wear\":0.4,\"layers\":[{\"name\":\"grime\",\"color\":\"#2e261c\",\"roughness\":1,\"amount\":0.65,\"uneven\":0.7,\"on\":{")
-    out.push_str("\"corners\":{\"width\":0.02,\"strength\":0.9},\"height\":{\"below\":0.03,\"width\":0.12,\"strength\":0.7}}}]},{\"name\":\"frame\",\"base\":\"wood\",\"color\":\"#7d5c3a\",\"wear\":0.5,\"layers\":[{\"name\":\"grime\",\"color\":\"#2e261c\",\"roughness\":1,\"amount")
-    out.push_str("\":0.65,\"uneven\":0.7,\"on\":{\"corners\":{\"width\":0.02,\"strength\":0.9},\"height\":{\"below\":0.03,\"width\":0.12,\"strength\":0.7}}}]},{\"name\":\"nails\",\"base\":\"iron\",\"roughness\":0.6}],\"partCount\":2,\"parts\":[{\"name\":\"body\",\"kind\":\"shap")
-    out.push_str("e\",\"opsCount\":0,\"opts\":{\"collider\":\"box\",\"mass\":40.17999999999999}},{\"name\":\"lid\",\"kind\":\"union\",\"opsCount\":1,\"opts\":{\"joint\":{\"kind\":\"slider\",\"args\":[{\"axis\":\"y\",\"limits\":[0,0.5]}],\"ops\":[]},\"collider\":\"box\"}}],\"joints\"")
-    out.push_str(":[],\"annotations\":[]}")
-}
-
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let p = RecipeParams {
-        width: (cur.f64_or("width", 0.9f64) catch { _ => 0.9f64 }).to_f32()
-        height: (cur.f64_or("height", 0.7f64) catch { _ => 0.7f64 }).to_f32()
-        depth: (cur.f64_or("depth", 0.7f64) catch { _ => 0.7f64 }).to_f32()
+pub fn model() needs { Recipe } {
+    let width = param("width", 0.9, min: 0.4, max: 2.0, about: "side to side")
+    let height = param("height", 0.7, min: 0.3, max: 2.0, about: "floor to lid")
+    let depth = param("depth", 0.7, min: 0.4, max: 2.0, about: "front to back")
+    // Dirt that no broom reaches: in the corners between boards and by the floor.
+    let grime = layer("grime", color: "#2e261c", roughness: 1.0, amount: 0.65, uneven: 0.7, on: [on_corners(mm(20.0), strength: 0.9), on_below(0.03, width: 0.12, strength: 0.7)])
+    let look = Look {
+        planks: material("planks", .Wood, color: "#a98457", wear: 0.4, layers: [grime])
+        frame: material("frame", .Wood, color: "#7d5c3a", wear: 0.5, layers: [grime])
+        iron: material("nails", .Iron, roughness: 0.6)
     }
-    let bounds = Vec3.new(p.width, p.height, p.depth)
-    let half = bounds * 0.5f32
-    let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("{\"recipe\":\"crate\",\"params\":{\"width\":${p.width},\"height\":${p.height},\"depth\":${p.depth}},\"bounds\":[${bounds.x},${bounds.y},${bounds.z}],\"halfExtents\":[${half.x},${half.y},${half.z}],\"spec\":")
-    push_recipe_spec(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    let (board, rail, proud) = (board(), rail(), proud())
+
+    let foot = box(rail, cm(5.0), depth).bevel("all", mm(6.0)).row(2, [width - rail, 0.0, 0.0]).center_at([0.0, 0.0, 0.0]).on(ground()).paint(look.frame)
+    let skin = board + proud
+    let core = box(width - skin * 2.0, height, depth - skin * 2.0).on(foot).paint(look.planks)
+    let front = panel(width, height, look)
+    let side = panel(depth - skin * 2.0, height, look)
+    let walls = [
+        front.against(core, "front"),
+        front.facing(BACK).against(core, "back"),
+        side.facing(LEFT).against(core, "left"),
+        side.facing(RIGHT).against(core, "right"),
+    ]
+    // Drawn as one block, but hollow in truth: boards of 20 mm.
+    let body = part("body", (foot, core, walls), collider: .Box, mass: 14.0 * (2.0 * (width + depth) * height + width * depth))
+
+    let slats = 5.0
+    let slat = box(width / slats - mm(5.0), board, depth + cm(2.0)).bevel("all", mm(3.0)).row(5, [width / slats, 0.0, 0.0]).center_at([0.0, 0.0, 0.0])
+    let batten = box(width - cm(4.0), proud, rail).bevel("all", mm(5.0))
+    let lid = union([
+        slat.paint(look.planks),
+        batten.on(slat, align: "front", inset: cm(6.0)).paint(look.frame),
+        batten.on(slat, align: "back", inset: cm(6.0)).paint(look.frame),
+    ])
+    part("lid", lid.on(body), joint: slider(UP, limits: [0.0, 0.5]), collider: .Box)
+    budget(triangles: 20000, size: [1.0, 0.8, 0.8])
 }

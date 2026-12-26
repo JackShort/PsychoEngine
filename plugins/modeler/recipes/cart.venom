@@ -1,36 +1,61 @@
-// Pure-Venom 3D Modeler Recipe converted from `plugins/modeler/recipes/cart.psy` (`caps: []`, `@deterministic`).
 // A two-wheeled hand cart with spoked wheels that turn on an axle.
+pub fn model() needs { Recipe } {
+    let long = param("length", 1.3, min: 0.8, max: 2.0, about: "of the bed, front to back")
+    let wheel = param("wheel", 0.4, min: 0.25, max: 0.6, about: "wheel radius")
+    let spokes = param("spokes", 10.0, min: 6.0, max: 16.0).to_u32()
+    let wood = material("wood", .Wood, color: "#8f6b45", wear: 0.5)
+    let worn = material("oak", .Oak, color: "#6e4f33", wear: 0.6)
+    let iron = material("iron", .Iron, color: "#4a4a4c", roughness: 0.6, wear: 0.4)
 
-@derive(Copy, Eq, Show)
-pub struct RecipeParams {
-    pub length: f32
-    pub wheel: f32
-    pub spokes: f32
-}
+    let bed = 0.75          // width between the side boards
+    let board = cm(2.5)
+    let vary = random("4")  // small differences keep the planks from looking stamped
 
-priv fn push_recipe_spec(mut out: std.bytes.Bytes) {
-    out.push_str("{\"recipe\":\"cart\",\"sourcePath\":\"plugins/modeler/recipes/cart.venom\",\"paramSchema\":{\"length\":{\"value\":1.3,\"min\":0.8,\"max\":2,\"about\":\"of the bed, front to back\"},\"wheel\":{\"value\":0.4,\"min\":0.25,\"max\":0.6,\"about\":\"wheel radi")
-    out.push_str("us\"},\"spokes\":{\"value\":10,\"min\":6,\"max\":16}},\"materials\":[{\"name\":\"wood\",\"base\":{\"color\":\"#8f6b45\",\"wear\":0.5}},{\"name\":\"oak\",\"base\":{\"color\":\"#6e4f33\",\"wear\":0.6}},{\"name\":\"iron\",\"base\":{\"color\":\"#4a4a4c\",\"roughness\":0.")
-    out.push_str("6,\"wear\":0.4}}],\"partCount\":3,\"parts\":[{\"name\":\"body\",\"kind\":\"shape\",\"opsCount\":0,\"opts\":{\"collider\":\"hulls\"}},{\"name\":\"wheel_left\",\"kind\":\"union\",\"opsCount\":2,\"opts\":{\"parent\":{\"kind\":\"part_ref\",\"args\":[\"body\"],\"ops\":[]")
-    out.push_str("},\"joint\":{\"kind\":\"spin\",\"args\":[{\"axis\":\"x\"}],\"ops\":[]},\"touches\":[{\"kind\":\"part_ref\",\"args\":[\"body\"],\"ops\":[]}],\"collider\":\"hull\"}},{\"name\":\"wheel_right\",\"kind\":\"union\",\"opsCount\":2,\"opts\":{\"parent\":{\"kind\":\"part_ref\",")
-    out.push_str("\"args\":[\"body\"],\"ops\":[]},\"joint\":{\"kind\":\"spin\",\"args\":[{\"axis\":\"x\"}],\"ops\":[]},\"touches\":[{\"kind\":\"part_ref\",\"args\":[\"body\"],\"ops\":[]}],\"collider\":\"hull\"}}],\"joints\":[],\"annotations\":[{\"clip\":[\"roll\",{\"seconds\":2,\"loop")
-    out.push_str("\":true,\"tracks\":{\"wheel_left\":[[0,0],[2,-360]],\"wheel_right\":[[0,0],[2,-360]]}}]}]}")
-}
+    // Wheel: rim, iron tyre, tapered spokes and a turned hub, spinning about x.
+    let rim = tube(wheel - mm(8.0), cm(5.0), cm(5.5), axis: .X).bevel("all", mm(6.0))
+    let tyre = tube(wheel, mm(10.0), cm(6.0), axis: .X).bevel("convex", mm(3.0))
+    let spoke = cylinder(cm(2.0), wheel - cm(8.0), top: cm(1.5)).stretch([0.8, 1.0, 1.0]).on(point([0.0, cm(4.0), 0.0])).ring(spokes, axis: .X)
+    let hub = revolve(polygon([[0.0, -0.1], [0.045, -0.1], [0.05, -0.06], [0.075, -0.04], [0.075, 0.04], [0.05, 0.06], [0.045, 0.1], [0.0, 0.1]]), axis: .X).bevel("convex", mm(4.0))
+    let bands = tube(cm(5.6), cm(1.2), cm(2.0), axis: .X).bevel("convex", mm(2.0)).shift([cm(7.5), 0.0, 0.0]).mirror(.X)
+    let pinhead = cylinder(cm(2.6), cm(3.0), axis: .X).bevel("all", mm(5.0)).shift([cm(10.5), 0.0, 0.0]).mirror(.X)
+    let roller = union([rim.paint(worn), spoke.paint(wood), hub.paint(worn), union([tyre, bands, pinhead]).paint(iron)])
 
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let p = RecipeParams {
-        length: (cur.f64_or("length", 1.3f64) catch { _ => 1.3f64 }).to_f32()
-        wheel: (cur.f64_or("wheel", 0.4f64) catch { _ => 0.4f64 }).to_f32()
-        spokes: (cur.f64_or("spokes", 10.0f64) catch { _ => 10.0f64 }).to_f32()
+    // Bed: uneven planks on two long shafts that become the handles.
+    let spread = bed / 2.0 + cm(16.0)
+    let axle_height = wheel
+    let bent = line([[0.0, 0.0, long / 2.0], [0.0, 0.0, -long / 2.0], [0.0, cm(16.0), -long / 2.0 - 0.35], [0.0, cm(16.0), -long / 2.0 - 0.62]], round: 0.15)
+    let shaft = sweep(rect(cm(5.0), cm(6.0)).round(cm(1.0)), bent).center_at([bed / 2.0 - cm(8.0), 0.0, 0.0]).shift([0.0, axle_height + cm(14.0), -0.3]).mirror(.X)
+    let grip = cylinder(cm(2.0), bed - cm(12.0), axis: .X).bevel("all", mm(4.0)).against(shaft, "front", align: "top", gap: -cm(9.0), inset: cm(1.0))
+    let planks: Vec<Shape> = []
+    let w = long / 7.0
+    for i in 0..7 {
+        let plank = box(bed + vary.between(0.0, cm(3.0)), board, w - mm(6.0)).bevel("all", mm(4.0))
+        planks.push(plank.center_at([vary.between(-cm(0.6), cm(0.6)), 0.0, -long / 2.0 + w * (i.to_f64() + 0.5)]))
     }
-    let bounds = Vec3.new(p.length, p.wheel, p.spokes)
-    let half = bounds * 0.5f32
-    let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("{\"recipe\":\"cart\",\"params\":{\"length\":${p.length},\"wheel\":${p.wheel},\"spokes\":${p.spokes}},\"bounds\":[${bounds.x},${bounds.y},${bounds.z}],\"halfExtents\":[${half.x},${half.y},${half.z}],\"spec\":")
-    push_recipe_spec(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    let deck = union(planks).shift([0.0, axle_height + cm(17.0) + board / 2.0, 0.0])
+
+    // Sides: two boards on posts, and one across each end.
+    let rail = box(board, cm(11.0), long + cm(2.0)).bevel("all", mm(5.0))
+    let post = box(cm(4.5), cm(34.0), cm(5.0)).bevel("all", mm(6.0))
+    let studs = sphere(mm(9.0)).stretch([0.5, 1.0, 1.0]).grid([1, 2, 3], [0.0, cm(13.0), long / 2.0 - cm(6.0)], centered: true)
+    let wall = union([
+        rail.row(2, [0.0, cm(13.0), 0.0]).center_at([0.0, cm(13.0), 0.0]).paint(wood),
+        post.row(3, [0.0, 0.0, long / 2.0 - cm(6.0)]).center_at([cm(3.2), cm(9.0), 0.0]).paint(worn),
+        studs.center_at([-board / 2.0, cm(13.0), 0.0]).paint(iron),
+    ]).shift([bed / 2.0 + cm(1.5), axle_height + cm(17.0), 0.0]).mirror(.X)
+    let end = box(bed, cm(24.0), board).bevel("all", mm(5.0))
+    let axle = cylinder(cm(2.2), spread * 2.0 + cm(24.0), axis: .X).center_at([0.0, axle_height, 0.0])
+    let block = box(cm(9.0), cm(13.0), cm(16.0)).bevel("all", cm(1.0)).center_at([bed / 2.0 - cm(8.0), axle_height + cm(3.0), 0.0]).mirror(.X)
+    let leg = box(cm(5.0), axle_height + cm(10.0), cm(5.0)).taper(.Y, 1.3).bevel("vertical", mm(6.0)).on(point([bed / 2.0 - cm(8.0), 0.0, -long / 2.0 + cm(5.0)])).mirror(.X)
+
+    part("body", [
+        deck.paint(wood), shaft.paint(worn), grip.paint(worn), wall,
+        end.on(deck, align: "front").paint(wood), end.on(deck, align: "back").paint(wood),
+        block.paint(worn), leg.paint(worn), axle.paint(iron),
+    ], collider: .Hulls)
+    for (side, x) in [("left", -spread), ("right", spread)] {
+        part("wheel_$side", roller.center_at([x, axle_height, 0.0]), parent: "body", joint: spin(RIGHT), touches: ["body"], collider: .Hull)
+    }
+    clip("roll", [track("wheel_left", [key(0.0, 0.0), key(2.0, -360.0)]), track("wheel_right", [key(0.0, 0.0), key(2.0, -360.0)])], seconds: 2.0, loops: true)
+    budget(triangles: 60000, size: [1.4, 1.0, 2.2])
 }

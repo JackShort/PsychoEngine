@@ -1,0 +1,365 @@
+/// Placing shapes: by numbers, or against each other. Moving, turning and placing an assembly
+/// carries all of its pieces along.
+namespace recipe
+
+/// A place with a direction, on a shape or free in the model.
+@derive(Copy)
+pub struct Spot { index: u32, near: u32 = NO }
+
+priv struct Place {
+    /// On the shape that it is given for, by the name in `at`.
+    own: bool = false
+    of: Option<u32> = .None
+    at: str = ""
+    uv: Option<[f64; 2]> = .None
+    point: Option<[f64; 3]> = .None
+    normal: Option<[f64; 3]> = .None
+    /// The part it is on.
+    near: u32 = NO
+}
+
+priv fn spotted(it: Place) -> Spot needs { Recipe } {
+    let index = 0u32
+    Recipe.open { (mut b: Book) -> () => index = keep(mut b.places, it) }
+    Spot { index, near: it.near }
+}
+
+/// A free place in the model, looking along `normal`.
+pub fn spot(point: [f64; 3], normal: [f64; 3], @caller site: std.Site) -> Spot needs { Recipe } {
+    let line = line_of("$site")
+    spotted(Place { point: .Some(sound3(point, "spot() point", line)), normal: .Some(way_of(normal, "spot() normal", line)) })
+}
+
+/// A free place without a direction.
+pub fn point(at: [f64; 3], @caller site: std.Site) -> Spot needs { Recipe } {
+    spotted(Place { point: .Some(sound3(at, "point()", line_of("$site"))) })
+}
+
+/// The middle of the ground: `shape.on(ground())`.
+pub fn ground() -> Spot needs { Recipe } { spotted(Place { point: .Some([0.0, 0.0, 0.0]) }) }
+
+/// What says where: a spot, or the name of one on the shape that it is given for, such as `"top"`.
+pub trait Where { fn sought(x: Self) -> Sought }
+
+pub enum Sought { Own(str), At(Spot) }
+
+impl Where for Spot { fn sought(x: Self) -> Sought { .At(x) } }
+
+impl Where for str { fn sought(x: Self) -> Sought { .Own(x.clone()) } }
+
+priv fn place_of(it: Sought) -> Place needs { Recipe } {
+    match it {
+        .Own(name) => Place { own: true, at: name.clone() }
+        .At(spot) => {
+            let out = Place {}
+            Recipe.open { (mut b: Book) -> () => out = b.places[spot.index.to_u64()].clone() }
+            out
+        }
+    }
+}
+
+/// What a shape can stand on: a shape, a part or a spot.
+pub trait Target { fn target(x: Self) -> Aim }
+
+pub enum Aim { Whole(Shape), Of(Part), At(Spot) }
+
+impl Target for Shape { fn target(x: Self) -> Aim { .Whole(x) } }
+
+impl Target for Part { fn target(x: Self) -> Aim { .Of(x) } }
+
+impl Target for Spot { fn target(x: Self) -> Aim { .At(x) } }
+
+// By numbers. These go about the origin, so move last.
+
+priv fn moved(s: Shape, op: Op, call: str, line: Option<u32>) -> Shape needs { Recipe } {
+    Shape { node: emit(op, call, line), near: s.near, sunk: s.sunk, moving: s.moving }
+}
+
+pub fn Shape.shift(s: Shape, by: [f64; 3], @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = line_of("$site")
+    moved(s, .Transform { of: s.node, move_by: sound3(by, "shift()", line) }, "shift", line)
+}
+
+pub struct TurnMore { pivot: [f64; 3] = [0.0, 0.0, 0.0] }
+
+priv fn turned(s: Shape, by: [f64; 3], pivot: [f64; 3], call: str, line: Option<u32>) -> Shape needs { Recipe } {
+    for d in by { if !std.f64.is_finite(d) { refuse("not_a_number", "$call() got $d degrees.", "", line); return s } }
+    moved(s, .Transform { of: s.node, rotate: plain(by), pivot: sound3(pivot, "$call() pivot", line) }, call, line)
+}
+
+/// Degrees about an axis, counterclockwise as seen from its + end.
+pub fn Shape.turn(s: Shape, axis: Axis, angle: f64, o: TurnMore = TurnMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let by: [f64; 3] = match axis { .X => [angle, 0.0, 0.0], .Y => [0.0, angle, 0.0], .Z => [0.0, 0.0, angle] }
+    turned(s, by, o.pivot, "turn", line_of("$site"))
+}
+
+/// Degrees about x, then y, then z.
+pub fn Shape.rotate(s: Shape, by: [f64; 3], o: TurnMore = TurnMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    turned(s, by, o.pivot, "rotate", line_of("$site"))
+}
+
+/// A factor for each axis. Below 0 mirrors.
+pub fn Shape.stretch(s: Shape, by: [f64; 3], o: TurnMore = TurnMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = line_of("$site")
+    let whole = fused(s, line)
+    if by[0] == 0.0 || by[1] == 0.0 || by[2] == 0.0 { refuse("out_of_range", "stretch() by 0 leaves nothing.", "shape.stretch([1.0, 0.5, 1.0])", line) }
+    from_shape(whole, .Transform { of: whole.node, scale: sound3(by, "stretch()", line), pivot: sound3(o.pivot, "stretch() pivot", line) }, "stretch", line)
+}
+
+pub fn Shape.scale(s: Shape, by: f64, o: TurnMore = TurnMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = line_of("$site")
+    let whole = fused(s, line)
+    if by == 0.0 { refuse("out_of_range", "scale() by 0 leaves nothing.", "shape.scale(0.5)", line) }
+    from_shape(whole, .Transform { of: whole.node, scale: [by, by, by], pivot: sound3(o.pivot, "scale() pivot", line) }, "scale", line)
+}
+
+/// Turn it so that `side` looks along `direction`.
+pub struct FacingMore { side: str = "front" }
+
+pub fn Shape.facing(s: Shape, direction: [f64; 3], o: FacingMore = FacingMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = line_of("$site")
+    let d = way_of(direction, "facing() direction", line)
+    if !holds(SIDES, o.side) { refuse("unknown_value", "facing() side cannot be \"${o.side}\". Use ${listed(SIDES)}.", did_you_mean(o.side, SIDES), line) }
+    moved(s, .Transform { of: s.node, rotate: aimed(o.side, d) }, "facing", line)
+}
+
+priv fn aimed(side: str, d: [f64; 3]) -> [f64; 3] {
+    let (x, y, z) = (d[0], d[1], d[2])
+    let back = [-x, -y, -z]
+    if side == "back" { return [tidy(-deg(std.f64.asin(y))), tidy(deg(std.f64.atan2(x, z))), 0.0] }
+    if side == "right" { return [0.0, tidy(-deg(std.f64.asin(z))), tidy(deg(std.f64.atan2(y, x)))] }
+    if side == "left" { return aimed("right", back) }
+    if side == "bottom" { return aimed("top", back) }
+    if side == "top" {
+        if y < -0.999999 { return [180.0, 0.0, 0.0] }
+        // The shortest way over, so a rod that leans keeps its other sides in place.
+        let lean = std.f64.clamp(x * z / (1.0 + y), -1.0, 1.0)
+        return [
+            tidy(deg(std.f64.atan2(z, 1.0 - z * z / (1.0 + y)))),
+            tidy(deg(std.f64.asin(lean))),
+            tidy(deg(std.f64.atan2(-x, 1.0 - x * x / (1.0 + y)))),
+        ]
+    }
+    [tidy(deg(std.f64.asin(y))), tidy(deg(std.f64.atan2(-x, -z))), 0.0]
+}
+
+/// Put its centre at a point.
+pub fn Shape.center_at(s: Shape, at: [f64; 3], @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = line_of("$site")
+    let from_anchor = Anchor { of: .Some(s.node), at: "center", uv: .None, point: .None, normal: .None, home: .None }
+    let to_anchor = Anchor { of: .None, uv: .None, point: .Some(sound3(at, "center_at()", line)), normal: .None, home: .None }
+    moved(s, .Place { of: s.node, from: from_anchor, to: to_anchor, tilt: .None }, "center_at", line)
+}
+
+// Spots on a shape.
+
+pub struct AtMore {
+    /// An edge or a corner of the side: `"front"`, `"front left"`.
+    edge: str = ""
+    /// Or how far across it, from 0 to 1.
+    u: f64 = UNSET
+    v: f64 = UNSET
+}
+
+priv fn spot_on(s: Shape, at: str, o: AtMore, near: u32, line: Option<u32>) -> Spot needs { Recipe } {
+    let uv: Option<[f64; 2]> = if !o.edge.is_empty() { .Some(corners(at, words_of(o.edge), "at", line)) }
+        else if given(o.u) || given(o.v) { .Some([if given(o.u) { o.u } else { 0.5 }, if given(o.v) { o.v } else { 0.5 }]) }
+        else { .None }
+    spotted(Place { of: .Some(s.node), at: at.clone(), uv, near })
+}
+
+/// The spot in the middle of a side, at a mark or on a surface: `base.at("top", edge: "front")`.
+pub fn Shape.at(s: Shape, name: str, o: AtMore = AtMore {}, @caller site: std.Site) -> Spot needs { Recipe } {
+    spot_on(s, name, o, s.near, line_of("$site"))
+}
+
+pub fn Part.at(p: Part, name: str, o: AtMore = AtMore {}, @caller site: std.Site) -> Spot needs { Recipe } {
+    spot_on(p.shape, name, o, p.index, line_of("$site"))
+}
+
+priv fn opposite(side: str) -> str {
+    if side == "top" { "bottom" } else if side == "bottom" { "top" } else if side == "front" { "back" }
+    else if side == "back" { "front" } else if side == "left" { "right" } else if side == "right" { "left" } else { "" }
+}
+
+/// The directions that u and v run on each side.
+priv fn across(side: str) -> Option<[str; 2]> {
+    if side == "top" { .Some(["left", "back"]) } else if side == "bottom" { .Some(["right", "back"]) }
+    else if side == "front" { .Some(["left", "top"]) } else if side == "back" { .Some(["right", "top"]) }
+    else if side == "right" { .Some(["front", "top"]) } else if side == "left" { .Some(["back", "top"]) } else { .None }
+}
+
+/// `front left` on the top is a corner. Gives u and v from 0 to 1.
+priv fn corners(side: str, words: Vec<str>, call: str, line: Option<u32>) -> [f64; 2] needs { Recipe } {
+    let out: [f64; 2] = [0.5, 0.5]
+    let .Some(ways) = across(side) else {
+        refuse("out_of_range", "$call() can only align on a plain side such as \"top\", not on \"$side\".", "Use u and v from 0 to 1, or offset", line)
+        return out
+    }
+    for w in words {
+        let found = false
+        for i in 0u64..2u64 {
+            if ways[i] == w { out[i] = 1.0; found = true; break }
+            if opposite(ways[i]) == w { out[i] = 0.0; found = true; break }
+        }
+        if !found {
+            refuse("out_of_range", "$call(): the $side has no \"$w\" edge. Use ${ways[0]}, ${opposite(ways[0])}, ${ways[1]} or ${opposite(ways[1])}.", "\"${ways[1]}\"", line)
+        }
+    }
+    out
+}
+
+// Against each other.
+
+pub struct PlaceMore {
+    /// Room between the two. Below 0 it sinks in.
+    gap: f64 = 0.0
+    /// Edges that line up: `"left"` or `"front left"`.
+    align: str = ""
+    /// How far in from those edges.
+    inset: f64 = UNSET
+    /// Right and up, as seen from outside.
+    offset: [f64; 2] = [0.0, 0.0]
+    /// Degrees about the way it is placed.
+    spin: f64 = 0.0
+    /// Its own spot that goes there, if not the side that looks at the target.
+    by: str = ""
+    /// Only slide it to a spot, without turning it to stand out from there.
+    slide: bool = false
+    /// Stop where the two boxes around them meet, instead of where the shapes touch.
+    bounds: bool = false
+    /// Lean it over to the slope below.
+    tilt: bool = false
+}
+
+/// Slide or turn a shape so that its spot `start` meets `goal`.
+priv fn placed(s: Shape, start: str, goal: Place, near: u32, o: PlaceMore, turn: bool, call: str, line: Option<u32>) -> Shape needs { Recipe } {
+    let own = if o.by.is_empty() { start.clone() } else { o.by.clone() }
+    let to_uv = goal.uv
+    let from_uv: Option<[f64; 2]> = .None
+    let offset = [o.offset[0] + 0.0, o.offset[1] + 0.0]
+    if !o.align.is_empty() {
+        let words = words_of(o.align)
+        let there = corners(goal.at, words, call, line)
+        to_uv = .Some(there)
+        from_uv = .Some(corners(own, words, call, line))
+        if given(o.inset) && o.inset != 0.0 {
+            for i in 0u64..2u64 { offset[i] = (0.5 - there[i]) * 2.0 * o.inset + offset[i] }
+        }
+    } else if given(o.inset) {
+        refuse("missing_argument", "$call() inset moves in from aligned edges, so it needs align.", "align: \"front left\", inset: 0.05", line)
+    }
+    let solid_goal = goal.of is .Some(_)
+    let node = emit(.Place {
+        of: s.node
+        from: Anchor { of: .Some(s.node), at: own, uv: from_uv, point: .None, normal: .None, home: .None }
+        to: Anchor { of: goal.of, at: goal.at.clone(), uv: to_uv, point: goal.point, normal: goal.normal, home: .None }
+        gap: sound(o.gap, "$call() gap", line), offset, spin: o.spin + 0.0, face: turn && !o.slide
+        contact: solid_goal && !turn && !o.bounds
+        tilt: if solid_goal && o.tilt { .Some(true) } else { .None }
+    }, call, line)
+    if near == NO { Shape { node, near: s.near, sunk: s.sunk, moving: s.moving } }
+    else { Shape { node, near, sunk: o.gap < 0.0, moving: s.moving } }
+}
+
+/// The shape of a target, and the part that it is.
+priv fn solid_target<T: Target>(target: T, call: str, line: Option<u32>) -> (Shape, u32) needs { Recipe } {
+    match T.target(target) {
+        .Whole(shape) => (shape, NO)
+        .Of(part) => (part.shape, part.index)
+        .At(_) => {
+            refuse("wrong_type", "$call() needs a shape or a part, not a spot.", "shape.on(spot)", line)
+            (Shape { node: 0u32 }, NO)
+        }
+    }
+}
+
+/// Stand it on top of a shape or part, or on a spot, where it turns to stand out.
+pub fn Shape.on<T: Target>(s: Shape, target: T, o: PlaceMore = PlaceMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = line_of("$site")
+    let (goal, near, turn) = match T.target(target) {
+        .Whole(shape) => (Place { of: .Some(shape.node), at: "top" }, NO, false)
+        .Of(part) => (Place { of: .Some(part.shape.node), at: "top" }, part.index, false)
+        .At(spot) => (place_of(.At(spot)), spot.near, true)
+    }
+    placed(s, "bottom", goal, near, o, turn, "on", line)
+}
+
+/// Hang it below.
+pub fn Shape.under<T: Target>(s: Shape, target: T, o: PlaceMore = PlaceMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = line_of("$site")
+    let (shape, near) = solid_target(target, "under", line)
+    placed(s, "top", Place { of: .Some(shape.node), at: "bottom" }, near, o, false, "under", line)
+}
+
+/// Slide it against a side, `"front"` or a surface by name.
+pub fn Shape.against<T: Target>(s: Shape, target: T, side: str, o: PlaceMore = PlaceMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = line_of("$site")
+    let (shape, near) = solid_target(target, "against", line)
+    let other = opposite(side)
+    let start = if other.is_empty() { "bottom" } else { other.clone() }
+    placed(s, start, Place { of: .Some(shape.node), at: side.clone() }, near, o, other.is_empty(), "against", line)
+}
+
+/// Next to it, on the same floor.
+pub fn Shape.beside<T: Target>(s: Shape, target: T, side: str, o: PlaceMore = PlaceMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = line_of("$site")
+    if !holds(["left", "right", "front", "back"], side) {
+        refuse("unknown_value", "beside() side cannot be \"$side\". Use left, right, front or back.", did_you_mean(side, ["left", "right", "front", "back"]), line)
+        return s
+    }
+    let (shape, near) = solid_target(target, "beside", line)
+    let more = o.clone()
+    more.align = "bottom ${o.align}"
+    placed(s, opposite(side), Place { of: .Some(shape.node), at: side.clone() }, near, more, false, "beside", line)
+}
+
+/// One copy for [[scatter]]: its place, degrees about x, y and z, and factors.
+pub fn copy_at(at: [f64; 3], o: CopyMore = CopyMore {}) -> PlaceItem { PlaceItem { move_by: plain(at), rotate: o.turn, scale: o.scale } }
+
+pub struct CopyMore { turn: [f64; 3] = [0.0, 0.0, 0.0], scale: [f64; 3] = [1.0, 1.0, 1.0] }
+
+pub struct ScatterMore {
+    seed: u32 = 1
+    /// The most that each copy varies: degrees, metres and a share of its size.
+    turn: [f64; 3] = [0.0, 0.0, 0.0]
+    shift: [f64; 3] = [0.0, 0.0, 0.0]
+    scale: f64 = 0.0
+}
+
+/// To a millionth.
+priv fn near(n: f64) -> f64 { nearest_whole(n * 1.0e6) / 1.0e6 + 0.0 }
+
+/// One of the shapes at each place, a little different each time. A single step for each shape,
+/// however many copies.
+pub fn scatter<S: Solids>(shapes: S, places: Vec<PlaceItem>, o: ScatterMore = ScatterMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = line_of("$site")
+    let list = wholes(shapes, "scatter", line)
+    let r = random("scatter ${o.seed}")
+    let nodes: Vec<u32> = []
+    let lists: Vec<Vec<PlaceItem>> = []
+    for p in places {
+        // Always the same number of draws, so one option does not change another.
+        let which = list[std.f64.floor(r.next() * list.len().to_f64()).to_u64()].node
+        let d: Vec<f64> = []
+        for _ in 0u64..7u64 { d.push(r.next() * 2.0 - 1.0) }
+        let grow = 1.0 + d[6] * o.scale
+        let size = [near(p.scale[0] * grow), near(p.scale[1] * grow), near(p.scale[2] * grow)]
+        if size[0] == 0.0 || size[1] == 0.0 || size[2] == 0.0 { refuse("out_of_range", "scatter() scale by 0 leaves nothing.", "scale: 0.1", line) }
+        let slot = nodes.len()
+        for i in 0u64..nodes.len() { let n = nodes[i]; if n == which { slot = i; break } }
+        if slot == nodes.len() { nodes.push(which); lists.push([]) }
+        lists[slot].push(PlaceItem {
+            move_by: [near(p.move_by[0] + d[3] * o.shift[0]), near(p.move_by[1] + d[4] * o.shift[1]), near(p.move_by[2] + d[5] * o.shift[2])]
+            rotate: [near(p.rotate[0] + d[0] * o.turn[0]), near(p.rotate[1] + d[1] * o.turn[1]), near(p.rotate[2] + d[2] * o.turn[2])]
+            scale: size
+        })
+    }
+    if nodes.len() == 0u64 {
+        refuse("wrong_type", "scatter() got no places.", "scatter([a, b], [copy_at([0.0, 0.0, 0.0])])", line)
+        return list[0]
+    }
+    let made: Vec<u32> = []
+    for i in 0u64..nodes.len() { let n = nodes[i]; made.push(emit(.Array { of: n, layout: .Places { places: lists[i].clone() } }, "scatter", line)) }
+    if made.len() == 1u64 { Shape { node: made[0] } } else { new_shape(.Union { items: made }, "scatter", line) }
+}

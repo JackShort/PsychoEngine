@@ -1,31 +1,59 @@
-// Pure-Venom 3D Modeler Recipe converted from `plugins/modeler/recipes/lantern.psy` (`caps: []`, `@deterministic`).
 // A hanging iron lantern with six panes, a vented roof and a candle.
 
-@derive(Copy, Eq, Show)
-pub struct RecipeParams {
-    pub height: f32
-    pub sides: f32
+/// Regular outlines are turned so that one flat side faces the front.
+fn plan(sides: f64, r: f64) -> Outline needs { Recipe } {
+    let odd = sides / 2.0 != std.f64.floor(sides / 2.0)
+    ngon(sides.to_u32(), r).turn(if odd { 0.0 } else { 180.0 / sides })
 }
 
-priv fn push_recipe_spec(mut out: std.bytes.Bytes) {
-    out.push_str("{\"recipe\":\"lantern\",\"sourcePath\":\"plugins/modeler/recipes/lantern.venom\",\"paramSchema\":{\"height\":{\"value\":0.22,\"min\":0.15,\"max\":0.4,\"about\":\"of the glass\"},\"sides\":{\"value\":6,\"min\":4,\"max\":8},\"lit\":{\"value\":true,\"about\":")
-    out.push_str("\"light the candle\"}},\"materials\":[{\"name\":\"iron\",\"base\":{\"color\":\"#3a3836\",\"roughness\":0.6,\"wear\":0.4}},{\"name\":\"brass\",\"base\":{\"wear\":0.4}},{\"name\":\"glass\",\"base\":{\"color\":\"#e8d9a8\",\"opacity\":0.35,\"roughness\":0.15}},{\"n")
-    out.push_str("ame\":\"wax\",\"base\":\"ceramic\",\"color\":\"#efe3c2\",\"roughness\":0.6},{\"name\":\"flame\",\"base\":\"plastic\",\"color\":\"#ffc56b\",\"glow\":\"#ffb347\",\"strength\":4}],\"partCount\":0,\"parts\":[],\"joints\":[],\"annotations\":[]}")
-}
+pub fn model() needs { Recipe } {
+    let height = param("height", 0.22, min: 0.15, max: 0.4, about: "of the glass")
+    let sides = param("sides", 6.0, min: 4.0, max: 8.0)
+    let lit = param_flag("lit", true, about: "light the candle")
+    let iron = material("iron", .Iron, color: "#3a3836", roughness: 0.6, wear: 0.4)
+    let brass = material("brass", .Brass, wear: 0.4)
+    let glass = material("glass", .Glass, color: "#e8d9a8", opacity: 0.35, roughness: 0.15)
+    let wax = material("wax", .Ceramic, color: "#efe3c2", roughness: 0.6)
+    let flame = if lit { material("flame", .Plastic, color: "#ffc56b", glow: "#ffb347", strength: 4.0) } else { material("flame", .Plastic, color: "#2a2522") }
 
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let p = RecipeParams {
-        height: (cur.f64_or("height", 0.22f64) catch { _ => 0.22f64 }).to_f32()
-        sides: (cur.f64_or("sides", 6.0f64) catch { _ => 6.0f64 }).to_f32()
-    }
-    let bounds = Vec3.splat(p.height)
-    let half = bounds * 0.5f32
-    let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("{\"recipe\":\"lantern\",\"params\":{\"height\":${p.height},\"sides\":${p.sides}},\"bounds\":[${bounds.x},${bounds.y},${bounds.z}],\"halfExtents\":[${half.x},${half.y},${half.z}],\"spec\":")
-    push_recipe_spec(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    let count = sides.to_u32()
+    let radius = 0.085                         // to the corners of the glass
+    let half = 180.0 / sides                   // half the angle of one side
+    let (here, next) = (polar(radius, 0.0), polar(radius, half * 2.0))
+    let flat = length(mix(here, next, 0.5))
+    let pane_width = distance(here, next)
+
+    // Base: three steps, each smaller than the one below.
+    let foot = extrude(plan(sides, radius + cm(2.4)), mm(10.0)).bevel("all", mm(2.5)).on(point([0.0, mm(8.0), 0.0]))
+    let step = extrude(plan(sides, radius + cm(1.6)), mm(10.0)).bevel("top", mm(3.0)).on(foot)
+    let floor = extrude(plan(sides, radius + mm(9.0)), mm(8.0)).bevel("top", mm(2.0)).on(step)
+    let knob = sphere(mm(8.0)).on(ground()).shift(polar(radius + mm(6.0), half)).ring(count)
+    let glass_floor = mm(36.0)
+
+    // Cage: a post on every corner and a cross bar half way up each pane.
+    let post = box(mm(9.0), height, mm(9.0)).bevel("vertical", mm(2.0)).shift(polar(radius, half)).ring(count).on(floor)
+    let bar = box(pane_width, mm(5.0), mm(5.0)).bevel("all", mm(1.0)).shift([0.0, 0.0, -flat]).ring(count).shift([0.0, glass_floor + height * 0.6, 0.0])
+    let pane = box(pane_width, height, mm(2.0)).shift([0.0, 0.0, -flat]).ring(count).on(floor)
+
+    // Roof: a flared pyramid with a chimney, small vents and a ring to hang by.
+    let eave = extrude(plan(sides, radius + cm(2.0)), mm(8.0)).bevel("all", mm(2.5)).on(post)
+    let roof = loft([section(plan(sides, radius + cm(1.5)), 0.0), section(plan(sides, radius * 0.72), cm(4.5)), section(plan(sides, cm(3.4)), cm(8.0))]).on(eave)
+    let vents = box(mm(6.0), cm(1.6), 1.0).bevel("vertical", mm(2.5)).ring(4, angle: 180.0)
+    let chimney = tube(cm(3.0), mm(4.0), cm(3.2)).bevel("all", mm(1.0)).cut(vents, label: "vent").on(roof, gap: -mm(4.0))
+    let hat = revolve(outline([0.0, 0.0], [to([0.042, 0.0]), to([0.042, 0.004]), curve([[0.02, 0.012], [0.016, 0.02]], [0.009, 0.026]), to([0.0, 0.026])]))
+        .bevel(edges(angle: [45.0, 180.0]), mm(1.0)).on(chimney)
+    let eye = torus(mm(11.0), mm(3.0), axis: .Z).on(hat, gap: -mm(3.0))
+
+    let candle = cylinder(cm(2.0), height * 0.42).bevel("top", mm(4.0)).on(floor)
+    let wick = cylinder(mm(1.2), mm(12.0)).on(candle, gap: -mm(2.0))
+    let fire = revolve(outline([0.0, 0.0], [curve([[0.013, 0.004], [0.011, 0.02]], [0.0, 0.042]), to([0.0, 0.02])])).on(candle, gap: mm(5.0))
+    let dish = cylinder(cm(3.0), mm(6.0)).bevel("top", mm(2.0)).on(floor)
+
+    let cage = union([foot, step, floor, post, bar, eave, roof, chimney, hat, eye]).paint(iron)
+    part("body", [cage, knob.paint(brass), dish.paint(brass), pane.paint(glass), candle.paint(wax), wick.paint(iron), fire.paint(flame)],
+        collider: .Capsule, mass: 16.0 * height, sockets: [socket("flame", fire.at("center"), accepts: ["light"])])
+
+    part("ring", torus(cm(3.2), mm(3.5), axis: .X).on(eye, gap: -mm(8.0)).paint(iron), parent: "body", touches: ["body"], joint: hinge(RIGHT, eye.at("center"), limits: [-85.0, 85.0]))
+    clip("sway", [track("ring", [key(0.0, 0.0, ease: .Smooth), key(0.75, 8.0, ease: .Smooth), key(2.25, -8.0, ease: .Smooth), key(3.0, 0.0)])], seconds: 3.0, loops: true)
+    budget(triangles: 30000, size: [0.2, 0.5, 0.22])
 }

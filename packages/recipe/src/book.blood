@@ -1,0 +1,337 @@
+/// The book that a running recipe writes into. The functions of the language open it through the
+/// service [[Recipe]] and [[Book.close]] turns it into the document. A mistake is written down and
+/// the recipe goes on with a harmless value, so one run tells of every mistake it can find.
+namespace recipe
+
+/// An option that was not given. `mm(5.0)` can never be it.
+pub const UNSET: f64 = std.f64.NAN
+pub const UNSET2: [f64; 2] = [std.f64.NAN, std.f64.NAN]
+pub const UNSET3: [f64; 3] = [std.f64.NAN, std.f64.NAN, std.f64.NAN]
+
+/// The six ways, for `facing`, `slice` and the axis of a joint.
+pub const RIGHT: [f64; 3] = [1.0, 0.0, 0.0]
+pub const LEFT: [f64; 3] = [-1.0, 0.0, 0.0]
+pub const UP: [f64; 3] = [0.0, 1.0, 0.0]
+pub const DOWN: [f64; 3] = [0.0, -1.0, 0.0]
+pub const BACK: [f64; 3] = [0.0, 0.0, 1.0]
+pub const FRONT: [f64; 3] = [0.0, 0.0, -1.0]
+
+/// For `parent`: hangs on nothing, although it was placed on a part.
+pub const NOTHING: str = "-"
+
+priv const NO: u32 = std.u32.MAX
+priv const MOST_STEPS: u64 = 5000u64
+priv const MOST_PARTS: u64 = 512u64
+priv const MOST_MATERIALS: u64 = 64u64
+priv const MOST_MISTAKES: u64 = 12u64
+priv const SIDES: [str; 6] = ["top", "bottom", "front", "back", "left", "right"]
+
+/// What is wrong, on which line, and one change that would work.
+@derive(std.Json)
+pub struct Mistake {
+    pub code: str
+    pub message: str
+    @std.Json(omit_empty) pub fix: str = ""
+    @std.Json(omit_empty) pub part: str = ""
+    @std.Json(omit_empty) pub line: Option<u32> = .None
+}
+
+/// Something that builds, but is probably not meant.
+@derive(std.Json)
+pub struct Note {
+    pub code: str
+    pub message: str
+    @std.Json(omit_empty) pub fix: str = ""
+    @std.Json(omit_empty) pub parts: Vec<str> = []
+    @std.Json(omit_empty) pub line: Option<u32> = .None
+}
+
+/// What a recipe gives back: a document, or the mistakes that keep it from being one.
+@derive(std.Json)
+pub struct Report {
+    @std.Json(omit_empty) pub document: Option<Doc> = .None
+    @std.Json(omit_empty) pub mistakes: Vec<Mistake> = []
+    @std.Json(omit_empty) pub notes: Vec<Note> = []
+}
+
+/// A name that something in the recipe gave, to look at when every part is known.
+priv struct Named { name: str, by: str, line: Option<u32> }
+
+pub struct Book {
+    doc: Doc
+    /// The step that says the same, by its text.
+    seen: Map<str, u32>
+    /// The function that wrote each step.
+    calls: Vec<str>
+    mistakes: Vec<Mistake>
+    notes: Vec<Note>
+    /// The shape of each part, and the line that made it.
+    shapes: Vec<Shape>
+    lines: Vec<Option<u32>>
+    assemblies: Vec<Moving>
+    /// Values that the caller chose for parameters.
+    given: Map<str, std.json.Value>
+    near: Vec<Named>
+    rigid: Vec<Named>
+    clip_lines: Vec<Option<u32>>
+    rig_line: Option<u32>
+    budget_line: Option<Option<u32>>
+    finish_line: Option<Option<u32>>
+    details: Vec<Named>
+    stiff: Vec<Option<u32>>
+    /// What the handles of a recipe stand for. A handle is a number, so everything that a recipe
+    /// makes can be used again and again.
+    outlines: Vec<Profile>
+    routes: Vec<Path3>
+    places: Vec<Place>
+    layers: Vec<LayerSpec>
+    masks: Vec<MaskSpec>
+    joints: Vec<JointSpec>
+    sockets: Vec<SocketSpec>
+    decals: Vec<DecalSpec>
+    coats: Vec<DocCoat>
+    pieces: Vec<PartSpec>
+}
+
+/// Keep something for a handle.
+priv fn keep<T: std.Clone>(mut list: Vec<T>, it: T) -> u32 {
+    list.push(it.clone())
+    (list.len() - 1u64).to_u32()
+}
+
+pub fn Book.new(given: Map<str, std.json.Value>) -> Book {
+    Book {
+        doc: Doc.empty(), seen: Map.new<str, u32>(), calls: [], mistakes: [], notes: [], shapes: [], lines: []
+        assemblies: [], given: given.clone(), near: [], rigid: [], clip_lines: [], rig_line: .None
+        budget_line: .None, finish_line: .None, details: [], stiff: []
+        outlines: [], routes: [], places: [], layers: [], masks: [], joints: [], sockets: [], decals: [], coats: [], pieces: []
+    }
+}
+
+priv fn shared_book(given: Map<str, std.json.Value>) -> std.sync.Shared<std.sync.Mutex<Book>> { std.sync.Shared.new(std.sync.Mutex.new(Book.new(given))) }
+
+/// Everything a recipe does goes into one book.
+pub service Recipe {
+    fn open(f: (mut Book) -> ())
+}
+
+pub layer Recipe.Live(given: Map<str, std.json.Value>): Recipe {
+    let book: std.sync.Shared<std.sync.Mutex<Book>> = shared_book(given)
+    fn open(f: (mut Book) -> ()) { book.with_mutex { (mut b: Book) -> () => f(mut b) } }
+}
+
+/// The recipe's line in the place of a call, `file:line`.
+priv fn line_of(site: str) -> Option<u32> {
+    let .Some(i) = (try site.rfind(":")).ok() else { return .None }
+    (try std.num.parse_u32(site[i + 1u64..])).ok()
+}
+
+priv fn refuse(code: str, message: str, fix: str, line: Option<u32>) needs { Recipe } {
+    let it = Mistake { code: code.clone(), message: message.clone(), fix: fix.clone(), line }
+    Recipe.open { (mut b: Book) -> () => b.refuse(it) }
+}
+
+pub fn Book.refuse(mut b: Book, it: Mistake) {
+    // A mistake in a loop is one mistake.
+    for old in b.mistakes { if old.line == it.line && old.code == it.code { return } }
+    if b.mistakes.len() < MOST_MISTAKES { b.mistakes.push(it.clone()) }
+}
+
+/// Write a step, or find the one that says the same.
+pub fn Book.emit(mut b: Book, op: Op, call: str, line: Option<u32>) -> u32 {
+    let key = std.json.encode(op)
+    if b.seen.lookup(key) is .Some(i) { return i }
+    let i = b.doc.nodes.len()
+    if i >= MOST_STEPS {
+        b.refuse(Mistake {
+            code: "too_many_nodes"
+            message: "The recipe makes more than $MOST_STEPS different shapes. Repeat a finished shape with row(), ring(), grid() or scatter() instead of a loop."
+            fix: "rivet.row(20, [0.1, 0.0, 0.0])", line
+        })
+        return 0u32
+    }
+    b.doc.nodes.push(Node { op: op.clone(), line })
+    b.calls.push(call.clone())
+    let _ = b.seen.insert(key, i.to_u32())
+    i.to_u32()
+}
+
+priv fn emit(op: Op, call: str, line: Option<u32>) -> u32 needs { Recipe } {
+    let node = 0u32
+    Recipe.open { (mut b: Book) -> () => node = b.emit(op, call, line) }
+    node
+}
+
+/// Closest allowed word, for "did you mean".
+pub fn nearest(word: str, words: [str]) -> Option<str> {
+    let best: Option<str> = .None
+    let least = std.u64.MAX
+    let short: str = word[..std.text.floor_char_boundary(word, 80u64)].clone()
+    let a = std.text.ascii_lower_str(short)
+    for w in words {
+        let d = apart_words(a, std.text.ascii_lower_str(w))
+        let longer = if w.len() > a.len() { w.len() } else { a.len() }
+        if d <= 1u64 + longer / 3u64 && d < least { least = d; best = .Some(w.clone()) }
+    }
+    best
+}
+
+/// Levenshtein's distance: letters to change, add or drop.
+priv fn apart_words(a: [u8], b: [u8]) -> u64 {
+    let row: Vec<u64> = []
+    for j in 0u64..b.len() + 1u64 { row.push(j) }
+    for i in 0u64..a.len() {
+        let corner = row[0]
+        row[0] = i + 1u64
+        for j in 0u64..b.len() {
+            let above = row[j + 1u64]
+            let swap = corner + if a[i] == b[j] { 0u64 } else { 1u64 }
+            let step = 1u64 + if above < row[j] { above } else { row[j] }
+            row[j + 1u64] = if swap < step { swap } else { step }
+            corner = above
+        }
+    }
+    row[b.len()]
+}
+
+priv fn did_you_mean(word: str, words: [str]) -> str {
+    match nearest(word, words) { .Some(best) => "\"$best\"", .None => "" }
+}
+
+/// `a, b, c`.
+priv fn listed(words: [str]) -> str {
+    let out = ""
+    for i in 0u64..words.len() { let w = words[i]; out = if i == 0u64 { w.clone() } else { "$out, $w" } }
+    out
+}
+
+/// The words of `front left`.
+priv fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from_at = 0u64
+    let b: [u8] = text
+    for i in 0u64..b.len() + 1u64 {
+        if i == b.len() || b[i] == ' ' || b[i] == ',' {
+            if i > from_at { out.push(text[from_at..i].clone()) }
+            from_at = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn holds(words: [str], word: str) -> bool {
+    for w in words { if w == word { return true } }
+    false
+}
+
+// Numbers.
+
+/// Whole numbers are nearest up, as `floor(x + 0.5)` without its slip just below a half.
+priv fn nearest_whole(x: f64) -> f64 {
+    let low = std.f64.floor(x)
+    if x - low >= 0.5 { low + 1.0 } else { low }
+}
+
+/// Without the noise of the last digits, and never -0.
+priv fn tidy(n: f64) -> f64 { nearest_whole(n * 1.0e9) / 1.0e9 + 0.0 }
+
+priv fn given(n: f64) -> bool { !std.f64.is_nan(n) }
+
+priv fn option(n: f64) -> Option<f64> { if std.f64.is_nan(n) { .None } else { .Some(n + 0.0) } }
+
+priv fn text_option(s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(s.clone()) } }
+
+/// A number within bounds, if it was given.
+priv fn within_option(v: f64, least: f64, most: f64, what: str, line: Option<u32>) -> Option<f64> needs { Recipe } {
+    if given(v) { .Some(within(v, least, most, what, line)) } else { .None }
+}
+
+priv fn option3(p: [f64; 3]) -> Option<[f64; 3]> { if std.f64.is_nan(p[0]) { .None } else { .Some(plain(p)) } }
+
+priv fn plain(p: [f64; 3]) -> [f64; 3] { [p[0] + 0.0, p[1] + 0.0, p[2] + 0.0] }
+
+priv fn some_u32(n: u32) -> Option<u32> { if n == 0u32 { .None } else { .Some(n) } }
+
+/// Lengths are metres and stay within 10000.
+priv fn sound(v: f64, what: str, line: Option<u32>) -> f64 needs { Recipe } {
+    if std.f64.is_nan(v) {
+        refuse("not_a_number", "$what is NaN, the result of arithmetic without an answer, such as 0.0 / 0.0.", "", line)
+        return 1.0
+    }
+    if std.f64.abs(v) > 10000.0 {
+        refuse("out_of_range", "$what is $v. Lengths are metres and stay within 10000.", "mm(250.0) or 0.25", line)
+        return 1.0
+    }
+    v + 0.0
+}
+
+priv fn above(v: f64, what: str, line: Option<u32>) -> f64 needs { Recipe } {
+    let n = sound(v, what, line)
+    if n > 0.0 { return n }
+    refuse("out_of_range", "$what is $n. It needs a number above 0.", "", line)
+    1.0
+}
+
+priv fn at_least_0(v: f64, what: str, line: Option<u32>) -> f64 needs { Recipe } {
+    let n = sound(v, what, line)
+    if n >= 0.0 { return n }
+    refuse("out_of_range", "$what is $n. It needs a number of at least 0.", "", line)
+    0.0
+}
+
+priv fn within(v: f64, least: f64, most: f64, what: str, line: Option<u32>) -> f64 needs { Recipe } {
+    if v >= least && v <= most { return v + 0.0 }
+    refuse("out_of_range", "$what is $v. It needs a number from $least to $most.", "", line)
+    least
+}
+
+priv fn sound3(p: [f64; 3], what: str, line: Option<u32>) -> [f64; 3] needs { Recipe } {
+    [sound(p[0], "$what x", line), sound(p[1], "$what y", line), sound(p[2], "$what z", line)]
+}
+
+/// A direction of length 1.
+priv fn way_of(d: [f64; 3], what: str, line: Option<u32>) -> [f64; 3] needs { Recipe } {
+    let p = sound3(d, what, line)
+    let n = length(p)
+    if n < 1.0e-9 {
+        refuse("out_of_range", "$what is [0, 0, 0], which points nowhere.", "FRONT, UP or [0.0, 1.0, 1.0]", line)
+        return UP
+    }
+    [tidy(p[0] / n), tidy(p[1] / n), tidy(p[2] / n)]
+}
+
+/// Names start with a letter and use letters, digits, _ and -, up to 64.
+priv fn is_label(v: str) -> bool {
+    let b: [u8] = v
+    if b.len() == 0u64 || b.len() > 64u64 { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+        if !(letter || i > 0u64 && (c >= '0' && c <= '9' || c == '_' || c == '-')) { return false }
+    }
+    true
+}
+
+priv fn label(v: str, what: str, line: Option<u32>) needs { Recipe } {
+    if is_label(v) { return }
+    let short = v[..std.text.floor_char_boundary(v, 60u64)]
+    refuse("bad_name", "$what cannot be \"$short\". Names start with a letter and use letters, digits, _ and -, up to 64.", "arm_left", line)
+}
+
+priv fn is_hex(b: [u8]) -> bool {
+    for c in b { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') { return false } }
+    true
+}
+
+/// `#8a5a2b` or `#fff`, in small letters and six digits.
+priv fn color_of(v: str, what: str, line: Option<u32>) -> str needs { Recipe } {
+    let b: [u8] = v
+    if b.len() == 7u64 && b[0] == '#' && is_hex(b[1..]) { return std.text.ascii_lower_str(v) }
+    if b.len() == 4u64 && b[0] == '#' && is_hex(b[1..]) {
+        let full = "#${v[1..2]}${v[1..2]}${v[2..3]}${v[2..3]}${v[3..4]}${v[3..4]}"
+        return std.text.ascii_lower_str(full)
+    }
+    let fix = if b.len() == 6u64 && is_hex(b) { "\"#$v\"" } else { "\"#8a5a2b\"" }
+    refuse("wrong_type", "$what is \"$v\". It needs a color such as \"#8a5a2b\".", fix, line)
+    "#808080"
+}

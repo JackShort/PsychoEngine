@@ -1,34 +1,37 @@
-// Pure-Venom 3D Modeler Recipe converted from `plugins/modeler/recipes/barrel.psy` (`caps: []`, `@deterministic`).
 // A painted steel drum: worn to primer and steel at its edges, with dust on top.
 
-@derive(Copy, Eq, Show)
-pub struct RecipeParams {
-    pub height: f32
-    pub radius: f32
+/// A bung with a bar across it to turn it by.
+fn bung(size: f64) -> Shape needs { Recipe } {
+    let disc = cylinder(size, mm(10.0), top: size * 0.94).bevel("top", mm(1.5))
+    let bar = box(size * 0.5, mm(8.0), size * 1.5).bevel("top", mm(1.0)).shift([0.0, mm(6.0), 0.0])
+    union([disc, bar])
 }
 
-priv fn push_recipe_spec(mut out: std.bytes.Bytes) {
-    out.push_str("{\"recipe\":\"barrel\",\"sourcePath\":\"plugins/modeler/recipes/barrel.venom\",\"paramSchema\":{\"height\":{\"value\":0.88,\"min\":0.5,\"max\":1.2,\"about\":\"floor to rim\"},\"radius\":{\"value\":0.29,\"min\":0.2,\"max\":0.4,\"about\":\"without the hoo")
-    out.push_str("ps\"}},\"materials\":[{\"name\":\"drum\",\"base\":\"steel\",\"roughness\":0.5,\"wear\":0,\"dirt\":0.1,\"layers\":[{\"name\":\"primer\",\"preset\":\"paint\",\"color\":\"#8c8a80\",\"roughness\":0.8,\"except\":{\"edges\":{\"width\":0.009000000000000001,\"strength")
-    out.push_str("\":0.75}}},{\"name\":\"coat\",\"preset\":\"paint\",\"color\":\"#2c5f8f\",\"roughness\":0.42,\"except\":{\"edges\":{\"width\":0.014,\"strength\":0.85}}},{\"name\":\"dust\",\"color\":\"#a3967f\",\"roughness\":1,\"amount\":0.72,\"uneven\":0.6,\"on\":{\"slope\":\"to")
-    out.push_str("p\"}},{\"name\":\"grime\",\"color\":\"#3a3128\",\"roughness\":0.95,\"amount\":0.8,\"on\":{\"corners\":0.012,\"height\":{\"below\":0.03,\"width\":0.08}}}]},{\"name\":\"bung\",\"base\":\"stainless\",\"roughness\":0.4}],\"partCount\":1,\"parts\":[{\"name\":\"drum")
-    out.push_str("\",\"kind\":\"union\",\"opsCount\":0,\"opts\":{\"material\":\"drum\",\"collider\":\"hull\",\"mass\":20.039716882424717,\"decals\":[{\"sign\":\"warning\",\"at\":{\"kind\":\"spot\",\"args\":[[0,0.44,-0.29],\"front\"],\"ops\":[]},\"size\":0.13}]}}],\"joints\":[],\"")
-    out.push_str("annotations\":[]}")
-}
+pub fn model() needs { Recipe } {
+    let height = param("height", 0.88, min: 0.5, max: 1.2, about: "floor to rim")
+    let r = param("radius", 0.29, min: 0.2, max: 0.4, about: "without the hoops")
+    // Paint over primer over steel. Each coat is gone a little further from the
+    // edges than the one below it, so that primer shows around the bare steel.
+    let drum = material("drum", .Steel, roughness: 0.5, wear: 0.0, dirt: 0.1, layers: [
+        layer("primer", preset: .Paint, color: "#8c8a80", roughness: 0.8, except: [on_edges(mm(9.0), strength: 0.75)]),
+        layer("coat", preset: .Paint, color: "#2c5f8f", roughness: 0.42, except: [on_edges(mm(14.0), strength: 0.85)]),
+        layer("dust", color: "#a3967f", roughness: 1.0, amount: 0.72, uneven: 0.6, on: [on_slope(UP)]),
+        layer("grime", color: "#3a3128", roughness: 0.95, amount: 0.8, on: [on_corners(mm(12.0)), on_below(0.03, width: 0.08)]),
+    ])
+    let zinc = material("bung", .Stainless, roughness: 0.4)
 
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let p = RecipeParams {
-        height: (cur.f64_or("height", 0.88f64) catch { _ => 0.88f64 }).to_f32()
-        radius: (cur.f64_or("radius", 0.29f64) catch { _ => 0.29f64 }).to_f32()
+    let side: Vec<[f64; 2]> = [[0.0, mm(14.0)], [r - mm(6.0), mm(14.0)], [r - mm(6.0), 0.0], [r + mm(5.0), 0.0], [r + mm(5.0), mm(16.0)], [r, mm(20.0)]]
+    // Hoops pressed into the wall at one and two thirds, for rolling it.
+    for y in [height / 3.0, height * 2.0 / 3.0] {
+        for p in [[r, y - mm(22.0)], [r + mm(12.0), y - mm(6.0)], [r + mm(12.0), y + mm(6.0)], [r, y + mm(22.0)]] { side.push(p) }
     }
-    let bounds = Vec3.splat(p.height)
-    let half = bounds * 0.5f32
-    let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("{\"recipe\":\"barrel\",\"params\":{\"height\":${p.height},\"radius\":${p.radius}},\"bounds\":[${bounds.x},${bounds.y},${bounds.z}],\"halfExtents\":[${half.x},${half.y},${half.z}],\"spec\":")
-    push_recipe_spec(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    for p in [[r, height - mm(20.0)], [r + mm(5.0), height - mm(16.0)], [r + mm(5.0), height], [r - mm(6.0), height], [r - mm(6.0), height - mm(16.0)], [0.0, height - mm(16.0)]] { side.push(p) }
+    let body = revolve(polygon(side), segments: 64).bevel("convex", mm(2.5), fit: 0.25)
+    let lid = height - mm(16.0) - mm(1.0)
+    let large = bung(mm(32.0)).center_at([0.0, lid + mm(5.0), r * -0.62]).paint(zinc)
+    let small = bung(mm(18.0)).center_at([0.0, lid + mm(5.0), r * 0.66]).paint(zinc)
+    // Drawn solid, but empty in truth: 1.2 mm of steel all around.
+    let weight = 9.4 * 2.0 * std.f64.PI * r * (height + r)
+    part("drum", [body, large, small], material: drum, collider: .Hull, mass: weight, decals: [sign(.Warning, spot([0.0, height / 2.0, -r], FRONT), 0.13)])
+    budget(triangles: 12000, size: [0.65, 0.9, 0.65])
 }
