@@ -28,7 +28,8 @@ pub fn PluginTick.at(tick: u32, seed: u32, water_y: f32) -> PluginTick {
 
 /// What the plugins of a game tell each other. The state of a plugin answers for itself, and one that
 /// knows nothing says nothing. A set asks the states of its plugins in their order: the first that
-/// knows something answers, and all of them give their lights.
+/// knows something answers, and all of them give their lights. Water is the matter of one plugin: the
+/// first that has some answers alone, also where it says that there is none.
 pub trait PluginServices {
     /// Whether any plugin has water. Without one the physics uses the ground's own.
     fn has_water(_s: Self) -> bool { false }
@@ -90,7 +91,9 @@ pub trait WorldPlugin<S, O> {
     fn shift_frame(_p: Self, mut _state: S, _delta: [f32; 3]) fails { pe_plugin.PluginError } {}
 
     /// Makes again what the bytes of the state leave out. It comes once the bodies of the scene are
-    /// there, before the first tick, and again whenever a run goes back to a saved state.
+    /// there, before the first tick, and again when they get new numbers: a live edit has made them
+    /// anew, or the state was read from bytes. Going back within a run needs none, since that takes
+    /// out a copy of the state together with its bodies.
     fn refresh(_p: Self, mut _state: S, _terrain: Terrain, _physics: Physics) fails { pe_plugin.PluginError } {}
 
     /// Answers a question of a script and changes nothing.
@@ -121,8 +124,8 @@ pub trait WorldPlugin<S, O> {
 /// All plugins of a build with their states. The build writes the implementation.
 pub trait PluginSet {
     /// The set with the states that this game starts with, or everything that keeps it from
-    /// starting. `empty` has none.
-    fn start(empty: Self, project: Project, seed: u32, terrain: Terrain) -> Result<Self, Vec<Issue>>
+    /// starting. `like` only says which set is meant. Its states count for nothing.
+    fn start(like: Self, project: Project, seed: u32, terrain: Terrain) -> Result<Self, Vec<Issue>>
 
     /// A copy that shares nothing with this one
     fn duplicate(s: Self) -> Self
@@ -135,6 +138,10 @@ pub trait PluginSet {
 
     /// `refresh` of every active plugin, in their order
     fn refresh(mut s: Self, terrain: Terrain, physics: Physics) -> Result<(), str>
+
+    /// One tick of the physics, in the water of the first plugin that has some. Without one the
+    /// physics takes the ground's own, and that is another computation and not a flat field.
+    fn step_physics(s: Self, mut physics: Physics, terrain: Terrain, water_y: f32, tick: u32) -> Result<(), str>
 
     /// The bytes of all states by ID, for the text of the world's state
     fn states(s: Self) -> pe_plugin.PluginStateStore
@@ -316,10 +323,10 @@ pub struct NoPlugins {}
 impl PluginServices for NoPlugins {}
 
 impl PluginSet for NoPlugins {
-    fn start(empty: NoPlugins, project: Project, _seed: u32, _terrain: Terrain) -> Result<NoPlugins, Vec<Issue>> {
+    fn start(like: NoPlugins, project: Project, _seed: u32, _terrain: Terrain) -> Result<NoPlugins, Vec<Issue>> {
         let issues = Vec.new<Issue>()
         let _ = PluginRoll.new().order(project, mut issues)
-        if issues.is_empty() { .Ok(empty) } else { .Err(move issues) }
+        if issues.is_empty() { .Ok(like) } else { .Err(move issues) }
     }
 
     fn duplicate(s: NoPlugins) -> NoPlugins { s }
@@ -330,6 +337,10 @@ impl PluginSet for NoPlugins {
     ) -> Result<(), str> { .Ok(()) }
 
     fn refresh(mut _s: NoPlugins, _terrain: Terrain, _physics: Physics) -> Result<(), str> { .Ok(()) }
+
+    fn step_physics(_s: NoPlugins, mut physics: Physics, terrain: Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
 
     fn states(_s: NoPlugins) -> pe_plugin.PluginStateStore { pe_plugin.PluginStateStore.new() }
 

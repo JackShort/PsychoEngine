@@ -1,5 +1,5 @@
-/// Deterministic run container (`world.Run<M>`), input `Tape`, durable `Recording`,
-/// checkpoints, `save_snapshot`/`restore_snapshot`, `seek`, `fork`, and
+/// Deterministic run container (`world.Run<M, P>`: rules `M`, plugins `P`), input `Tape`, durable
+/// `Recording`, checkpoints, `save_snapshot`/`restore_snapshot`, `seek`, `fork`, and
 /// `hot_reload` — 100% pure Venom (`caps: []`, zero FFI).
 namespace world
 
@@ -56,8 +56,10 @@ pub fn Tape.at_tick(t: Tape, tick: u32) -> Vec<Command> {
 }
 
 /// Snapshot checkpoint used by `seek`, `save_snapshot`, and `restore_snapshot`.
-pub struct RunSnapshot {
+pub struct RunSnapshot<P> {
     pub state: SimState
+    /// The plugins at that tick, as they were and not as bytes
+    pub plugins: P
     /// The state of the rules at that tick
     pub rules: str
     pub event_count: u64
@@ -65,9 +67,10 @@ pub struct RunSnapshot {
     pub digest: str
 }
 
-pub fn RunSnapshot.clone_snap(sn: RunSnapshot) -> RunSnapshot {
+pub fn RunSnapshot.clone_snap<P: PluginSet>(sn: RunSnapshot<P>) -> RunSnapshot<P> {
     RunSnapshot {
         state: sn.state.clone_state()
+        plugins: PluginSet.duplicate(sn.plugins)
         rules: sn.rules.clone()
         event_count: sn.event_count
         receipt_count: sn.receipt_count
@@ -121,17 +124,23 @@ pub fn Recording.seal(mut r: Recording) {
     r.integrity = pe_codec.digest(b)
 }
 
-/// Authoritative deterministic simulation run parameterized over a pure-Venom `GameplayModule`.
-pub struct Run<M> {
+/// Authoritative deterministic simulation run parameterized over a pure-Venom `GameplayModule` and
+/// the plugins of the build (`plugin_contract.blood`). A build without any has `NoPlugins`.
+pub struct Run<M, P> {
     pub simulation: str
     pub state: SimState
     pub initial: SimState
     pub inputs: Tape
     pub events: Vec<SimEvent>
     pub receipts: Vec<Receipt>
-    pub cache: Vec<RunSnapshot>
+    pub cache: Vec<RunSnapshot<P>>
     pub module: M
     pub initial_module: M
+    pub plugins: P
+    pub initial_plugins: P
+    /// Whether its plugins were started (`Run.start`). A scene to look at has none, whatever its
+    /// project names.
+    is_game: bool
     pub template: Option<Project>
     pub script_code: Vec<u8>
     pub horizon: u32
@@ -139,7 +148,18 @@ pub struct Run<M> {
     exchange: ProgressExchange
 }
 
-pub fn Run.new<M: GameplayModule>(move initial_state: SimState, move module: M, simulation_id: str) -> Result<Run<M>, str> {
+/// A run without plugins
+pub fn Run.new<M: GameplayModule>(move initial_state: SimState, move module: M, simulation_id: str) -> Result<Run<M, NoPlugins>, str> {
+    Run.with_plugins(move initial_state, move module, NoPlugins {}, simulation_id)
+}
+
+/// A run with plugins that have started already
+pub fn Run.with_plugins<M: GameplayModule, P: PluginSet>(
+    move initial_state: SimState,
+    move module: M,
+    move plugins: P,
+    simulation_id: str,
+) -> Result<Run<M, P>, str> {
     let tag = module.abi_tag()
     let sim_hash_jb = JsonBuf.with_capacity(128u64)
     sim_hash_jb.push_str(simulation_id)
@@ -152,6 +172,7 @@ pub fn Run.new<M: GameplayModule>(move initial_state: SimState, move module: M, 
 
     let init_copy = initial_state.clone_state()
     let mod_copy = module.clone_module()
+    let set_copy = PluginSet.duplicate(plugins)
 
     let events = Vec.new<SimEvent>()
     events.push(SimEvent.new(0u32, "match.started", ""))
@@ -162,9 +183,12 @@ pub fn Run.new<M: GameplayModule>(move initial_state: SimState, move module: M, 
         inputs: Tape.new()
         events: move events
         receipts: Vec.new<Receipt>()
-        cache: Vec.new<RunSnapshot>()
+        cache: Vec.new<RunSnapshot<P>>()
         module: move module
         initial_module: move mod_copy
+        plugins: move plugins
+        initial_plugins: move set_copy
+        is_game: false
         template: .None
         script_code: Vec.new<u8>()
         horizon: 0u32
@@ -173,42 +197,79 @@ pub fn Run.new<M: GameplayModule>(move initial_state: SimState, move module: M, 
     })
 }
 
-/// Builds a `Run<M>` directly from an authored `Project` and its compiled script/source bytes,
+/// Builds a `Run` directly from an authored `Project` and its compiled script/source bytes,
 /// storing the authored `template` for live hand-editing `swap_scene` / `BakeSettled` (`8aa169cd5`)
-/// and script bytes for `mentions` (`342480d83`). It asks for nothing that a game needs, so a game
-/// starts with `Run.start`.
+/// and script bytes for `mentions` (`342480d83`). It asks for nothing that a game needs and starts no
+/// plugin, so a game starts with `Run.start`.
 pub fn Run.from_project<M: GameplayModule>(
     project: Project,
     script_source: str,
     move module: M,
-) -> Result<Run<M>, str> {
-    run_of(project, script_source, move module, project.game.seed)
+) -> Result<Run<M, NoPlugins>, str> {
+    run_of(project, script_source, move module, NoPlugins {}, project.game.seed)
 }
 
-/// Starts the game of a project. It needs what a scene to look at can do without: `game.play` with
-/// the state that the script starts with, and a camera.
+/// Starts the game of a project in a build without plugins. It needs what a scene to look at can do
+/// without: `game.play` with the state that the script starts with, and a camera. A project that names
+/// a plugin does not start.
 pub fn Run.start<M: GameplayModule>(
     project: Project,
     script_source: str,
     move module: M,
     seed: u32,
-) -> Result<Run<M>, str> {
+) -> Result<Run<M, NoPlugins>, str> {
+    match PluginSet.start(NoPlugins {}, project, seed, project.game.terrain_or_default()) {
+        .Ok(set) => start_of(project, script_source, move module, move set, seed)
+        .Err(issues) => .Err("${issues[0u64].path}: ${issues[0u64].message}")
+    }
+}
+
+/// The same in a build with plugins. `like` is any set of the build. The plugins start before the
+/// bodies are there and see them in their `refresh`. Everything that keeps one of them from starting
+/// comes back with its place.
+pub fn Run.start_with<M: GameplayModule, P: PluginSet>(
+    project: Project,
+    script_source: str,
+    move module: M,
+    like: P,
+    seed: u32,
+) -> Result<Run<M, P>, Vec<Issue>> {
+    match PluginSet.start(like, project, seed, project.game.terrain_or_default()) {
+        .Ok(set) => match start_of(project, script_source, move module, move set, seed) {
+            .Ok(run) => .Ok(move run)
+            .Err(why) => .Err([Issue { path: "game", message: why }])
+        }
+        .Err(issues) => .Err(move issues)
+    }
+}
+
+priv fn start_of<M: GameplayModule, P: PluginSet>(
+    project: Project,
+    script_source: str,
+    move module: M,
+    move plugins: P,
+    seed: u32,
+) -> Result<Run<M, P>, str> {
     let .Some(play) = project.game.play else { return .Err("project requires game.play") }
     let .Some(lens) = project.opening_lens() else { return .Err("a scripted world needs an opening Camera") }
     if !lens.is_valid() { return .Err("camera requires distinct eye and target and FOV 5–155 degrees") }
     if module.restore_state_json(play.state_json) is .Err(e) { return .Err(e.message()) }
-    run_of(project, script_source, move module, seed)
+    let run = run_of(project, script_source, move module, move plugins, seed)?
+    run.is_game = true
+    .Ok(move run)
 }
 
-priv fn run_of<M: GameplayModule>(
+priv fn run_of<M: GameplayModule, P: PluginSet>(
     project: Project,
     script_source: str,
     move module: M,
+    move plugins: P,
     seed: u32,
-) -> Result<Run<M>, str> {
+) -> Result<Run<M, P>, str> {
     let arc = Arcade.from_project(project)?
+    PluginSet.refresh(mut plugins, arc.terrain, arc.physics)?
     let sim = SimState.new(move arc, seed, project.game.tick_limit, 0u8)
-    let r = Run.new(move sim, move module, project.game.id)?
+    let r = Run.with_plugins(move sim, move module, move plugins, project.game.id)?
     r.template = .Some(project.clone_project())
     let sb: [u8] = script_source
     let code = Vec.with_capacity<u8>(sb.len())
@@ -219,7 +280,7 @@ priv fn run_of<M: GameplayModule>(
 
 /// Whether the scripts hold a word, such as the name of a field that only a
 /// script can set. Compiled scripts keep the names they use (`crates/world/src/run.rs::mentions`, `342480d83`).
-pub fn Run.mentions<M: GameplayModule>(r: Run<M>, word: str) -> bool {
+pub fn Run.mentions<M: GameplayModule, P: PluginSet>(r: Run<M, P>, word: str) -> bool {
     let wb: [u8] = word
     let wlen = wb.len()
     if wlen == 0u64 { return true }
@@ -237,14 +298,14 @@ pub fn Run.mentions<M: GameplayModule>(r: Run<M>, word: str) -> bool {
 }
 
 /// Returns a cloned copy of the current authored `Project` template if set.
-pub fn Run.template<M: GameplayModule>(r: Run<M>) -> Option<Project> {
+pub fn Run.template<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Option<Project> {
     match r.template {
         .Some(p) => .Some(p.clone_project())
         .None => .None
     }
 }
 
-pub fn Run.input<M: GameplayModule>(mut r: Run<M>, move cmd: Command) -> Result<u32, str> {
+pub fn Run.input<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move cmd: Command) -> Result<u32, str> {
     // A wrong input is refused here, since in its tick it would stop the game
     let _ = read_input(cmd.input_json)?
     if !valid_id(cmd.id) { return .Err("invalid_input_id") }
@@ -260,12 +321,12 @@ pub fn Run.input<M: GameplayModule>(mut r: Run<M>, move cmd: Command) -> Result<
     .Ok(t)
 }
 
-pub fn Run.step<M: GameplayModule>(mut r: Run<M>) -> Result<(), str> {
+pub fn Run.step<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(), str> {
     r.hand_progress()
     let next_tick = r.state.tick + 1u32
     let cmds = r.inputs.at_tick(next_tick)
     let live = next_tick > r.horizon
-    let st = r.state.step(cmds.view_of(), mut r.module, r.step_budget)?
+    let st = r.state.step(cmds.view_of(), mut r.module, mut r.plugins, r.step_budget)?
     for i in 0u64..st.events.len() {
         r.events.push(SimEvent.new(st.events[i].tick, st.events[i].kind, st.events[i].detail))
     }
@@ -280,7 +341,7 @@ pub fn Run.step<M: GameplayModule>(mut r: Run<M>) -> Result<(), str> {
     if r.state.tick % SNAP_INTERVAL == 0u32 {
         let sn = r.save_snapshot()
         if r.cache.len() >= SNAP_CAP {
-            let trimmed = Vec.with_capacity<RunSnapshot>(SNAP_CAP)
+            let trimmed = Vec.with_capacity<RunSnapshot<P>>(SNAP_CAP)
             for i in 1u64..r.cache.len() { trimmed.push(r.cache[i].clone_snap()) }
             r.cache = move trimmed
         }
@@ -289,7 +350,7 @@ pub fn Run.step<M: GameplayModule>(mut r: Run<M>) -> Result<(), str> {
     .Ok(())
 }
 
-pub fn Run.step_n<M: GameplayModule>(mut r: Run<M>, ticks: u32) -> Result<u32, str> {
+pub fn Run.step_n<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, ticks: u32) -> Result<u32, str> {
     for _ in 0u32..ticks {
         if !(r.state.result is .None) { break }
         r.step()?
@@ -297,25 +358,26 @@ pub fn Run.step_n<M: GameplayModule>(mut r: Run<M>, ticks: u32) -> Result<u32, s
     .Ok(r.state.tick)
 }
 
-/// The text of the whole state. The rules are asked for theirs here and in no tick.
-pub fn Run.snapshot_json<M: GameplayModule>(r: Run<M>) -> str {
-    r.state.snapshot_json(r.module.snapshot_state_json())
+/// The text of the whole state. The rules and the plugins are asked for theirs here and in no tick.
+pub fn Run.snapshot_json<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
+    r.state.snapshot_json(r.module.snapshot_state_json(), PluginSet.states(r.plugins))
 }
 
-pub fn Run.digest<M: GameplayModule>(r: Run<M>) -> str {
-    r.state.digest(r.module.snapshot_state_json())
+pub fn Run.digest<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
+    r.state.digest(r.module.snapshot_state_json(), PluginSet.states(r.plugins))
 }
 
 /// The first 64 bits of the digest
-pub fn Run.digest_u64<M: GameplayModule>(r: Run<M>) -> u64 {
+pub fn Run.digest_u64<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> u64 {
     digest_prefix_u64(r.digest())
 }
 
-pub fn Run.save_snapshot<M: GameplayModule>(r: Run<M>) -> RunSnapshot {
+pub fn Run.save_snapshot<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> RunSnapshot<P> {
     let rules = r.module.snapshot_state_json()
-    let digest = r.state.digest(rules)
+    let digest = r.state.digest(rules, PluginSet.states(r.plugins))
     RunSnapshot {
         state: r.state.clone_state()
+        plugins: PluginSet.duplicate(r.plugins)
         rules: move rules
         event_count: r.events.len()
         receipt_count: r.receipts.len()
@@ -323,13 +385,14 @@ pub fn Run.save_snapshot<M: GameplayModule>(r: Run<M>) -> RunSnapshot {
     }
 }
 
-pub fn Run.restore_snapshot<M: GameplayModule>(mut r: Run<M>, snap: RunSnapshot) -> Result<str, str> {
+pub fn Run.restore_snapshot<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, snap: RunSnapshot<P>) -> Result<str, str> {
     let restored_mod = r.module.clone_module()
     if restored_mod.restore_state_json(snap.rules) is .Err(e) {
         return .Err(e.message())
     }
     r.module = move restored_mod
     r.state = snap.state.clone_state()
+    r.plugins = PluginSet.duplicate(snap.plugins)
     if snap.event_count < r.events.len() {
         let ev = Vec.with_capacity<SimEvent>(snap.event_count)
         for i in 0u64..snap.event_count {
@@ -349,14 +412,14 @@ pub fn Run.restore_snapshot<M: GameplayModule>(mut r: Run<M>, snap: RunSnapshot)
 }
 
 /// Atomic hot-reload of the live gameplay module inside a running simulation.
-pub fn Run.hot_reload<M: GameplayModule>(mut r: Run<M>, move new_module: M) -> Result<(), ScriptError> {
+pub fn Run.hot_reload<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move new_module: M) -> Result<(), ScriptError> {
     let reloaded = hot_reload_module(r.module.clone_module(), move new_module)?
     r.module = move reloaded
     .Ok(())
 }
 
 /// Seeks deterministically to any tick `<= horizon` using the nearest checkpoint + exact replay.
-pub fn Run.seek<M: GameplayModule>(mut r: Run<M>, target_tick: u32) -> Result<str, str> {
+pub fn Run.seek<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, target_tick: u32) -> Result<str, str> {
     if target_tick > r.horizon { return .Err("seek_past_horizon") }
     if target_tick == r.state.tick { return .Ok(r.digest()) }
 
@@ -377,6 +440,7 @@ pub fn Run.seek<M: GameplayModule>(mut r: Run<M>, target_tick: u32) -> Result<st
         .None => {
             r.state = r.initial.clone_state()
             r.module = r.initial_module.clone_module()
+            r.plugins = PluginSet.duplicate(r.initial_plugins)
             r.events.clear()
             r.events.push(SimEvent.new(0u32, "match.started", ""))
             r.receipts.clear()
@@ -388,16 +452,20 @@ pub fn Run.seek<M: GameplayModule>(mut r: Run<M>, target_tick: u32) -> Result<st
     .Ok(r.digest())
 }
 
-/// Forks an independent deterministic `Run<M>` branched at `tick` (dropping future inputs after `tick`).
-pub fn Run.fork<M: GameplayModule>(mut r: Run<M>, tick: u32) -> Result<Run<M>, str> {
+/// Forks an independent deterministic `Run<M, P>` branched at `tick` (dropping future inputs after `tick`).
+pub fn Run.fork<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, tick: u32) -> Result<Run<M, P>, str> {
     let saved_tick = r.state.tick
     let _ = r.seek(tick)?
     let forked_state = r.state.clone_state()
     let forked_mod = r.module.clone_module()
     let forked_tape = r.inputs.clone_tape()
     forked_tape.cut(tick)
-    let child = Run.new(r.initial.clone_state(), r.initial_module.clone_module(), r.simulation)?
+    let child = Run.with_plugins(
+        r.initial.clone_state(), r.initial_module.clone_module(), PluginSet.duplicate(r.initial_plugins), r.simulation,
+    )?
     child.state = move forked_state
+    child.plugins = PluginSet.duplicate(r.plugins)
+    child.is_game = r.is_game
     child.module = move forked_mod
     child.inputs = move forked_tape
     child.template = r.template()
@@ -421,7 +489,7 @@ pub fn Run.fork<M: GameplayModule>(mut r: Run<M>, tick: u32) -> Result<Run<M>, s
     .Ok(move child)
 }
 
-pub fn Run.recording<M: GameplayModule>(r: Run<M>) -> Recording {
+pub fn Run.recording<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Recording {
     let cmds = Vec.new<Command>()
     for i in 0u64..r.inputs.commands.len() {
         if r.inputs.commands[i].tick <= r.state.tick {
@@ -442,7 +510,7 @@ pub fn Run.recording<M: GameplayModule>(r: Run<M>) -> Recording {
     rec
 }
 
-pub fn Run.count_events<M: GameplayModule>(r: Run<M>, kind: str) -> u64 {
+pub fn Run.count_events<M: GameplayModule, P: PluginSet>(r: Run<M, P>, kind: str) -> u64 {
     let n: u64 = 0u64
     for i in 0u64..r.events.len() {
         if r.events[i].kind == kind { n += 1u64 }
@@ -451,6 +519,6 @@ pub fn Run.count_events<M: GameplayModule>(r: Run<M>, kind: str) -> u64 {
 }
 
 /// Budget telemetry JSON including world-edge warnings (`eb89a7473`).
-pub fn Run.budget_telemetry_json<M: GameplayModule>(r: Run<M>, budgets: ResolvedBudgets) -> str {
+pub fn Run.budget_telemetry_json<M: GameplayModule, P: PluginSet>(r: Run<M, P>, budgets: ResolvedBudgets) -> str {
     r.state.play.telemetry.to_json(budgets)
 }

@@ -56,9 +56,9 @@ pub fn SimState.clone_state(s: SimState) -> SimState {
 }
 
 /// The text of the whole state, with its parts in the order of `main`. Two versions that hold the
-/// same state give the same text and so the same digest. `rules` is the state of the module. A run has
-/// both: `Run.snapshot_json`.
-pub fn SimState.snapshot_json(s: SimState, rules: str) -> str {
+/// same state give the same text and so the same digest. `rules` is the state of the module, `plugins`
+/// are those of the plugins. A run has all three: `Run.snapshot_json`.
+pub fn SimState.snapshot_json(s: SimState, rules: str, plugins: pe_plugin.PluginStateStore) -> str {
     let jb = JsonBuf.with_capacity(4096u64)
     jb.push_raw("{\"tick\":")
     jb.push_u64(s.tick.to_u64())
@@ -87,26 +87,27 @@ pub fn SimState.snapshot_json(s: SimState, rules: str) -> str {
         }
     }
     jb.push_raw(",\"play\":")
-    s.play.append_snapshot_json(rules, mut jb)
+    s.play.append_snapshot_json(rules, plugins, mut jb)
     jb.push_raw(",\"orders\":")
     jb.push_u64(s.orders.to_u64())
     jb.push_byte(125u8)
     jb.into_str()
 }
 
-/// Full 64-hex-char BLAKE3 digest of `SimState` with the state of the rules.
-pub fn SimState.digest(s: SimState, rules: str) -> str {
-    let txt = s.snapshot_json(rules)
+/// Full 64-hex-char BLAKE3 digest of `SimState` with the states of the rules and the plugins.
+pub fn SimState.digest(s: SimState, rules: str, plugins: pe_plugin.PluginStateStore) -> str {
+    let txt = s.snapshot_json(rules, plugins)
     let b: [u8] = txt
     pe_codec.digest(b)
 }
 
-/// Atomic single-tick simulation step: stages BOTH `Arcade` AND `module` so any `ScriptError`
-/// (e.g. `BudgetExceeded`, `PoolExhausted`) leaves live state and module 100% rolled back!
-pub fn SimState.step<M: GameplayModule>(
+/// Atomic single-tick simulation step: stages `Arcade`, `module` AND `plugins` so any `ScriptError`
+/// (e.g. `BudgetExceeded`, `PoolExhausted`) or a plugin that fails leaves all three rolled back!
+pub fn SimState.step<M: GameplayModule, P: PluginSet>(
     mut s: SimState,
     commands: [Command],
     mut module: M,
+    mut plugins: P,
     max_steps: u64,
 ) -> Result<SimStep, str> {
     if !(s.result is .None) {
@@ -115,15 +116,17 @@ pub fn SimState.step<M: GameplayModule>(
     let next_tick = s.tick + 1u32
     let staged_play = s.play.clone_arcade()
     let staged_mod = module.clone_module()
+    let staged_set = PluginSet.duplicate(plugins)
     let events = Vec.new<SimEvent>()
     let receipts = Vec.new<Receipt>()
     let finish = staged_play.step_tick(
-        mut staged_mod, next_tick, s.player, s.seed, commands, max_steps, mut events, mut receipts,
+        mut staged_mod, mut staged_set, next_tick, s.player, s.seed, commands, max_steps, mut events, mut receipts,
     )?
     let progress = staged_play.progress.take_returned()
     // Commit barrier: only after all pure-Venom hooks & physics succeeded without error.
     s.play = move staged_play
     module = move staged_mod
+    plugins = move staged_set
     s.tick = next_tick
     s.orders += commands.len().to_u32()
     if finish is .Some(me) {

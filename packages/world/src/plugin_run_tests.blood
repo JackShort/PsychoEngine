@@ -1,0 +1,276 @@
+/// Plugins in a running game (`run.blood`, `arcade.blood`). Three small plugins did the same on `main`:
+/// the digests and the diary are from there.
+namespace world
+
+priv const PLUGGED_GAME: str = r#"{"schema":1,"id":"plugged","name":"Plugged","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat"},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":@CONFIGS}"#
+
+priv const PLUGGED_SCENE: str = r#"{"schema":1,"scene":"main","entities":[
+{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}}@BODIES
+]}"#
+
+priv const PLUGGED_CRATE: str = r#",{"id":"crate","name":"crate","components":{"Transform":{"translation":[0,4,0]},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[0.5,0.5,0.5]}}}}"#
+
+priv fn ball(id: str, x: str) -> str {
+    let body = r#""Body":{"kind":"dynamic","shape":{"type":"sphere","radius":0.5}}"#
+    ",{\"id\":\"${id}\",\"name\":\"${id}\",\"components\":{\"Transform\":{\"translation\":[${x},5,0]},${body}}}"
+}
+
+/// The bodies that `UnitsSim` pushes
+priv fn pair(left_x: str) -> str { "${ball("left", left_x)}${ball("right", "2")}" }
+
+priv fn plugged(configs: str, bodies: str) -> Project {
+    let texts = ProjectTexts.new(PLUGGED_GAME.replace("@CONFIGS", configs))
+    let _ = texts.scenes.insert("main", PLUGGED_SCENE.replace("@BODIES", bodies))
+    let _ = texts.scripts.insert("game", "")
+    let r = read_project(texts)
+    r.project.clone_project()
+}
+
+priv fn units_game() -> Project { plugged(r#"{"units":{"push":2},"tide":{}}"#, pair("-2")) }
+
+// --- A set that writes down what each hook finds, and changes something in each of them.
+
+struct Notebook { text: str }
+
+/// The height of the crate, first its body's and then its pose's, as the bits of the number
+priv fn Notebook.note(mut s: Notebook, name: str, tick: u32, physics: Physics, poses: pe_codec.SortedMap<ActorPose>) {
+    let body = match physics.pose("crate") { .Some(p) => p.translation[1u64].to_bits(), .None => 0u32 }
+    let pose = match poses.get_view("crate") { .Some(p) => p.at.translation[1u64].to_bits(), .None => 0u32 }
+    s.text = "${s.text}${name}${tick} ${body} ${pose}\n"
+}
+
+impl PluginSet for Notebook {
+    fn start(_like: Notebook, _project: Project, _seed: u32, _terrain: Terrain) -> Result<Notebook, Vec<Issue>> { .Ok(Notebook { text: "" }) }
+
+    fn duplicate(s: Notebook) -> Notebook { Notebook { text: s.text.clone() } }
+
+    fn run(
+        mut s: Notebook, phase: pe_plugin.SimPhase, at: PluginTick, _terrain: Terrain,
+        mut physics: Physics, mut poses: pe_codec.SortedMap<ActorPose>,
+    ) -> Result<(), str> {
+        match phase {
+            .PrePhysics => {
+                s.note("a", at.tick, physics, poses)
+                if at.tick == 3u32 { physics.apply("crate", .Velocity { v: [1.0f32, 0.0f32, 0.0f32] })? }
+            }
+            .Animation => {
+                s.note("b", at.tick, physics, poses)
+                if at.tick == 4u32 {
+                    let now: Option<ActorPose> = match poses.get_view("crate") { .Some(p) => .Some(p.clone_pose()), .None => .None }
+                    let .Some(pose) = move now else { return .Err("the crate has no pose") }
+                    pose.opacity = 0.5f32
+                    let _ = poses.insert("crate", move pose)
+                }
+            }
+            .PostPhysics => {
+                s.note("c", at.tick, physics, poses)
+                if at.tick == 5u32 { physics.apply("crate", .Velocity { v: [0.0f32, 3.0f32, 0.0f32] })? }
+            }
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut _s: Notebook, _terrain: Terrain, _physics: Physics) -> Result<(), str> { .Ok(()) }
+
+    fn step_physics(_s: Notebook, mut physics: Physics, terrain: Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: Notebook) -> pe_plugin.PluginStateStore {
+        let bytes: [u8] = s.text
+        let own = Vec.with_capacity<u8>(bytes.len())
+        for i in 0u64..bytes.len() { own.push(bytes[i]) }
+        let out = pe_plugin.PluginStateStore.new()
+        out.put_bytes("diary", move own)
+        out
+    }
+
+    fn query(
+        _s: Notebook, id: str, _method: str, _args_json: str, _at: PluginTick, _terrain: Terrain,
+        _physics: Physics, _poses: pe_codec.SortedMap<ActorPose>,
+    ) -> Result<str, str> { .Err("inactive plugin ${id}") }
+
+    fn query_rows(
+        _s: Notebook, id: str, _method: str, _args_json: str, _at: PluginTick, _terrain: Terrain,
+        _physics: Physics, _poses: pe_codec.SortedMap<ActorPose>,
+    ) -> Result<PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    /// Writes a line whose mark is the method, and answers with the length of the diary.
+    fn command(
+        mut s: Notebook, _id: str, method: str, _args_json: str, at: PluginTick, _terrain: Terrain,
+        mut physics: Physics, mut poses: pe_codec.SortedMap<ActorPose>,
+    ) -> Result<str, str> {
+        s.note(method, at.tick, physics, poses)
+        .Ok("${s.text.len()}")
+    }
+}
+
+/// The first eight ticks of `main`. In the second one the script puts the crate at a height of 5.
+priv const DIARY: str = r#"a1 1082130432 1082130432
+b1 1082124716 1082124716
+c1 1082124716 1082124716
+a2 1084227584 1084227584
+b2 1084219012 1084219012
+c2 1084219012 1084219012
+a3 1084219012 1084219012
+b3 1084216154 1084216154
+c3 1084216154 1084216154
+a4 1084216154 1084216154
+b4 1084207582 1084207582
+c4 1084207582 1084207582
+a5 1084207582 1084207582
+b5 1084193296 1084193296
+c5 1084193296 1084193296
+a6 1084193296 1084193296
+b6 1084295296 1084295296
+c6 1084295296 1084295296
+a7 1084295296 1084295296
+b7 1084391582 1084391582
+c7 1084391582 1084391582
+a8 1084391582 1084391582
+b8 1084482152 1084482152
+c8 1084482152 1084482152
+"#
+
+priv const DIARY_DIGESTS: [str; 9] = [
+    "face9102a3178cc30b409361f1028470fa1889897a815a1e6f98e3d522e54401",
+    "0825f5dff1cf223aa999e56ec5c294a644b66385eeb6a8087aec8df9ad5a3d79",
+    "2598dc4e5921c957ab914971e44354039904e0bdca5f6b44dc9e85b778088f3a",
+    "8267b6eef95818800d5fae590e45b095ff31e62ec7381b1ee8ff106d577237e4",
+    "dcdbbd8ab4e0442d67ff1950587150a9d1d92c07fbb897b62daa0e4a24b82ec9",
+    "7f87c7f5725b1223316eb9f51b522a0ed758ae5c962f53ec615ce48ce2014d72",
+    "d92af79f5f4e746c3a3f260613d5fc411cd2a0f2f414c456b6d0224c843a24ea",
+    "077fe02afd808a5e0997f9680df32f9034dac71d878e485b01884df663aa4990",
+    "afc27ebb39c55134284ff8fbf3c29de1a84c2e8644134ae426299ea959263de6",
+]
+
+/// A tick of that game. `telling` also lets the script tell the diary to write a line.
+priv fn diary_tick(mut run: Run<StillModule, Notebook>, telling: bool) {
+    if run.state.tick == 1u32 {
+        let c = ActorChange.none()
+        c.translation = .Some([0.0f32, 5.0f32, 0.0f32])
+        let .Some(crate) = run.state.play.sdk.find_actor("crate") else { assert false; return }
+        assert run.state.play.wish_actor(crate, move c) is .Ok(_)
+        if telling { assert run.state.play.wish_plugin("world", "one", "diary", "x", "{}") is .Ok(_) }
+    }
+    assert run.step() is .Ok(_)
+}
+
+test "every hook of a plugin runs where main runs it" {
+    let game = plugged(r#"{"diary":{}}"#, PLUGGED_CRATE)
+    let .Ok(run) = Run.start_with(game, "", StillModule.new(), Notebook { text: "" }, 1u32) else { assert false; return }
+    std.test.assert_eq("tick 0", run.digest(), DIARY_DIGESTS[0u64])
+    for tick in 1u32..3u32 {
+        diary_tick(mut run, false)
+        std.test.assert_eq("tick ${tick}", run.digest(), DIARY_DIGESTS[tick.to_u64()])
+    }
+    let second = run.save_snapshot()
+    // The second time from a copy of tick 2, which holds the plugins as they were
+    for again in 0u32..2u32 {
+        for tick in 3u32..9u32 {
+            diary_tick(mut run, false)
+            std.test.assert_eq("tick ${tick}, time ${again}", run.digest(), DIARY_DIGESTS[tick.to_u64()])
+        }
+        std.test.assert_eq("time ${again}", run.plugins.text, DIARY)
+        assert run.restore_snapshot(second) == .Ok(DIARY_DIGESTS[2u64].clone())
+    }
+    // At the very start nothing is written yet
+    assert run.seek(0u32) == .Ok(DIARY_DIGESTS[0u64].clone())
+}
+
+test "a script tells a plugin something and hears the answer one tick later" {
+    let game = plugged(r#"{"diary":{}}"#, PLUGGED_CRATE)
+    let .Ok(run) = Run.start_with(game, "", StillModule.new(), Notebook { text: "" }, 1u32) else { assert false; return }
+    diary_tick(mut run, true)
+    diary_tick(mut run, true)
+    // On main too the line stands before those of its tick and has the crate where tick 1 left it
+    let told = "c1 1082124716 1082124716\nx2 1082124716 1082124716\na2 1084227584 1084227584\n"
+    assert run.plugins.text.contains(told)
+    assert run.state.play.plugin_answer("world", "one") == .Some("100")
+    assert run.state.play.plugin_answer("world", "two") is .None
+    assert run.snapshot_json().contains(",\"pluginAnswers\":[[\"world\",\"one\",100]]")
+
+    diary_tick(mut run, true)
+    assert run.state.play.plugin_answer("world", "one") is .None
+
+    assert run.state.play.wish_plugin("world", "one", "diary", "x", "{}") is .Ok(_)
+    assert run.state.play.wish_plugin("world", "one", "diary", "y", "{}") == .Err("duplicate query world/one")
+}
+
+/// Two units that a plugin pushes, in a tide that rises. The physics takes its water from the plugin,
+/// which the state says (`waterTick`). The units have no `buoyancy`, so the water does not lift them.
+priv const UNITS_DIGESTS: [str; 9] = [
+    "0a3d5593f5afd549a324659d89b0a66837f2f47958945f393f7fefae19e0bd6c",
+    "0104355d994fb36bb2bdc88f3f68965951cbe683058a8b8159f6603e94c60fde",
+    "2b0c1cb78f2e6075f94f4d6de8a760b3ec2cd903dec60c2d7c7dcf47f503b62f",
+    "159dfccf66b6854c7b210734a6138d1e869a87b9b7734c129eb2b9ca47af8e68",
+    "a02b742b7ade234eab9973f78d6172d7556d4456d94f6c5691f35630c33d8b6c",
+    "3d18606a9cccfbfb32e8e240416ec69dec8b4125c2f9a0eeb3fa8be1d7d8fe92",
+    "3cf771294c3fb0b3716bf81d3cfc2cc50127a567045f9483fb57383a2842b4e9",
+    "71b1c7c5466c3f126fe1c3ade0b499da06289a0dcc058e8a207629f799c3f688",
+    "3f0718db8d890c007db079c3787a0124430ff3833ca55ddc4e3711b997fbc227",
+]
+
+test "plugins of other packages play a game as on main" {
+    let .Ok(run) = Run.start_with(units_game(), "", StillModule.new(), Linked.new(), 1u32) else { assert false; return }
+    std.test.assert_eq("tick 0", run.digest(), UNITS_DIGESTS[0u64])
+    for tick in 1u32..9u32 {
+        assert run.step() is .Ok(_)
+        std.test.assert_eq("tick ${tick}", run.digest(), UNITS_DIGESTS[tick.to_u64()])
+    }
+    assert run.snapshot_json().contains("\"play\":{\"nativeStates\":{\"tide\":\"CA==\",\"units\":\"EA==\"},\"state\":{}")
+    assert run.seek(2u32) == .Ok(UNITS_DIGESTS[2u64].clone())
+    assert run.seek(8u32) == .Ok(UNITS_DIGESTS[8u64].clone())
+
+    // A branch has plugins of its own
+    let .Ok(branch) = run.fork(3u32) else { assert false; return }
+    assert branch.digest() == UNITS_DIGESTS[3u64]
+    assert branch.step() is .Ok(_)
+    assert branch.digest() == UNITS_DIGESTS[4u64] && run.digest() == UNITS_DIGESTS[8u64]
+}
+
+test "a plugin that fails stops the tick and leaves nothing behind" {
+    let .Ok(run) = Run.start_with(units_game(), "", StillModule.new(), Linked.new(), 1u32) else { assert false; return }
+    assert run.step() is .Ok(_)
+    let before = run.digest()
+    // The first command has already lowered the tide when the second one fails
+    assert run.state.play.wish_plugin("world", "one", "tide", "drain", "{}") is .Ok(_)
+    assert run.state.play.wish_plugin("world", "two", "tide", "sing", "{}") is .Ok(_)
+    let failed = run.step()
+    assert failed is .Err(why) && why.starts_with("tide.sing: ")
+    assert run.digest() == before && run.state.tick == 1u32
+    assert run.plugins.tide is .Some(t) && t.level == 1.0f32
+}
+
+test "a live edit keeps what the plugins know, or is refused" {
+    let .Ok(run) = Run.start_with(units_game(), "", StillModule.new(), Linked.new(), 1u32) else { assert false; return }
+    assert run.step_n(3u32) is .Ok(_)
+    // One more body before the others, so that all of them get other numbers
+    let next = plugged(r#"{"units":{"push":2},"tide":{}}"#, "${ball("extra", "9")}${pair("-7")}")
+    assert run.swap_scene(next, .Preserve) is .Ok(_)
+    assert PluginSet.states(run.plugins).to_base64_json() == "{\"tide\":\"Aw==\",\"units\":\"Bg==\"}"
+    assert run.step() is .Ok(_)
+    for (id, push) in [("extra", 0.0f32), ("left", 2.0f32), ("right", 2.0f32)] {
+        assert run.state.play.physics.pose(id) is .Some(p) && p.velocity[0u64] == push
+    }
+
+    let before = run.digest()
+    let lonely = plugged(r#"{"units":{"push":2},"tide":{}}"#, ball("left", "-2"))
+    assert run.swap_scene(lonely, .Preserve) is .Err(why) && why.starts_with("plugin units.refresh: ")
+    let wrong = plugged(r#"{"units":{"push":"far"},"tide":{}}"#, pair("-2"))
+    assert run.swap_scene(wrong, .Preserve) is .Err(what) && what.starts_with("game.pluginConfigs.units: the plugin did not start: ")
+    assert run.digest() == before
+}
+
+test "a game that names a plugin does not start without it" {
+    let game = plugged(r#"{"crowds":{},"units":{"push":"far"}}"#, PLUGGED_CRATE)
+    let alone = Run.start(game, "", StillModule.new(), 1u32)
+    assert alone is .Err(why) && why == "game.pluginConfigs.crowds: this build has no plugin of that name"
+    let linked = Run.start_with(game, "", StillModule.new(), Linked.new(), 1u32)
+    assert linked is .Err(issues) && issues.len() == 2u64 && issues[0u64].path == "game.pluginConfigs.crowds"
+        && issues[1u64].path == "game.pluginConfigs.units"
+
+    // Its scene can still be looked at and edited
+    let .Ok(scene) = Run.from_project(game, "", StillModule.new()) else { assert false; return }
+    assert scene.swap_scene(game, .Preserve) is .Ok(_)
+}
