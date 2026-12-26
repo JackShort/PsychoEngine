@@ -6,7 +6,7 @@
 ///    domain authoring ops (scene/prefab/scatter/assets/materials+MLB1/levels/audio/anim/UI+PUI/kits/shelf/library/collection).
 /// 3. MCP JSON-RPC 2.0 server (`initialize`, `tools/list`, `tools/call`, `resources/*`, `prompts/*`,
 ///    batching, error codes), registered custom `pe_plugin.AuthorPlugin` + `Grant` matrix enforcement,
-///    daemon framing transport, HTTP/1.1 framing, `pe.ffi.net-tls` config, and leased `JobQueue`.
+///    daemon framing transport, HTTP/1.1 framing, `pe.ffi.net-tls` config, and `JobQueue`.
 /// 4. Metered authoring via `std.fuel.run_metered` + `MemoryBudget` (verifying trap + atomic
 ///    store rollback!) AND live `pe-script` `.venom` compile, `dlopen`, BLAKE3 cache-hit,
 ///    `v1 -> v2` hot-reload, ABI rejection, and fault rollback against an in-memory project!
@@ -367,7 +367,7 @@ test "mcp_jsonrpc_end_to_end_with_author_plugin_grant_enforcement_and_transport"
     let bad_json = match mcp.handle_raw(mut svc, "{not-valid-json") { .Some(r) => r, .None => { assert false; return } }
     assert bad_json.contains("-32700")
 
-    // 8. Daemon envelope framing + Windows pipe/SDDL + HTTP/1.1 framing + TLS endpoint + Leased JobQueue
+    // 8. Daemon envelope framing + Windows pipe/SDDL + HTTP/1.1 framing + TLS endpoint + JobQueue
     let req_env = "{\"api\":1,\"id\":\"req-1\",\"actor\":\"local\",\"op\":\"capabilities\",\"args\":{}}"
     let framed = match encode_framed_line(req_env) { .Ok(b) => move b, .Err(_) => { assert false; return } }
     let (decoded_line, consumed) = match decode_framed_line(framed.view_of()) { .Ok(.Some(x)) => move x, _ => { assert false; return } }
@@ -384,12 +384,11 @@ test "mcp_jsonrpc_end_to_end_with_author_plugin_grant_enforcement_and_transport"
     let (tls_addr, tls_cfg) = local_tls_daemon_endpoint(8443u16, true)
     assert tls_addr.port == 8443u16 && tls_cfg.require_client_auth == 1u32
 
-    // Leased job queue lifecycle
+    // Job queue lifecycle (`jobs_tests.blood` has the rest)
     let job = match svc.jobs.enqueue("local", rw_sid, "r_0", "build.create", "{}") { .Ok(j) => move j, .Err(_) => { assert false; return } }
-    let lease = match svc.jobs.acquire_lease(job.id) { .Ok(l) => l, .Err(_) => { assert false; return } }
-    assert svc.jobs.report_progress(job.id, lease, 50u32) is .Ok(())
-    assert svc.jobs.report_progress(job.id, "wrong_lease", 75u32) is .Err(EngineFault { code: "lease_lost", .. })
-    assert svc.jobs.complete_job(job.id, lease, "{\"build\":\"ok\"}") is .Ok(_)
+    assert svc.jobs.begin_job(job.id) is .Ok(_)
+    assert svc.jobs.report_progress(job.id, "{\"done\":1,\"total\":2}") is .Ok(())
+    assert svc.jobs.complete_job(job.id, "{\"build\":\"ok\"}") is .Ok(_)
 }
 
 // ---------------------------------------------------------------------------
