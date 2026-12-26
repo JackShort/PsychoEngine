@@ -5,6 +5,7 @@
 #include <string.h>
 
 #if defined(_WIN32)
+#include <malloc.h>
 #include <windows.h>
 #else
 #include <dlfcn.h>
@@ -229,23 +230,120 @@ static int stopped(PeScriptGame* g) {
 
 /* A script that calls itself without an end reaches the guard page below the stack long before its steps are
    used up. The thread goes on in the script's own library then, in a function that stops it as any other fault
-   does, on a part of the stack that holds only the calls to give up. All other faults go to whoever handled
-   them before. Windows has no such exit yet: there the program ends. */
+   does. All other faults go to whoever handled them before. */
 
-#if !defined(_WIN32)
-static struct sigaction before_segv, before_bus;
-static pthread_once_t guard_once = PTHREAD_ONCE_INIT;
 static _Thread_local const TooDeep* volatile inside;
-static _Thread_local uintptr_t stack_low;
+static _Thread_local volatile int fell;
 
 static void too_deep(void) {
     const TooDeep* stop = inside;
     inside = NULL;
+    fell = 1;
     stop->code(0, stop->env);
     abort(); /* it does not come back */
 }
 
-/* Go on in `too_deep` with the stack at `sp`. The answer is whether this machine is known. */
+#if defined(_WIN32)
+/* What Windows keeps of a full stack: for a call to the system that has to end first, for the handler and for
+   `too_deep`. */
+#define ROOM_TO_STOP (64u << 10)
+
+static INIT_ONCE guard_once = INIT_ONCE_STATIC_INIT;
+static _Thread_local int guarded;
+/* The library whose script runs. */
+static _Thread_local void* inside_lib;
+/* Nothing can run here. A call to the system that returns to this place gives the thread back to the handler,
+   and `back` is where it would have gone on. */
+static const unsigned char landing[16] = {0};
+static _Thread_local DWORD64 back;
+
+#if defined(_M_X64) || defined(__x86_64__)
+static int in_script(DWORD64 at) {
+    PVOID base = NULL;
+    return RtlPcToFileHeader((PVOID)(uintptr_t)at, &base) != NULL && base == inside_lib;
+}
+
+/* Give up the innermost call of `c`. */
+static void leave(CONTEXT* c) {
+    DWORD64 base = 0, frame = 0;
+    PVOID data = NULL;
+    PRUNTIME_FUNCTION known = RtlLookupFunctionEntry(c->Rip, &base, NULL);
+    if (known) {
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c->Rip, known, c, &data, &frame, NULL);
+        return;
+    }
+    c->Rip = *(const DWORD64*)(uintptr_t)c->Rsp;
+    c->Rsp += 8;
+}
+
+/* A call to the system may hold a lock, such as that of the memory, and would keep it for ever if it were given
+   up. So it ends first, and only then the script stops. The answer is whether `c` is in such a call. */
+static int let_it_end(const CONTEXT* c) {
+    CONTEXT up = *c;
+    if (in_script(up.Rip)) return 0;
+    for (int i = 0; i < 64; i++) {
+        leave(&up);
+        if (!in_script(up.Rip)) continue;
+        DWORD64* returns_to = (DWORD64*)(uintptr_t)(up.Rsp - 8);
+        if (*returns_to != up.Rip) return 0;
+        back = up.Rip;
+        *returns_to = (DWORD64)(uintptr_t)landing;
+        return 1;
+    }
+    return 0;
+}
+
+/* Go on in `too_deep` as if the code at `c` had called it. The way out of a fault may walk back over all calls,
+   so none of them may get lost. */
+static LONG stop_at(CONTEXT* c) {
+    c->Rsp -= 8;
+    *(DWORD64*)(uintptr_t)c->Rsp = c->Rip;
+    c->Rip = (DWORD64)(uintptr_t)too_deep;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+#endif
+
+static LONG CALLBACK on_fault(EXCEPTION_POINTERS* fault) {
+#if defined(_M_X64) || defined(__x86_64__)
+    CONTEXT* c = fault->ContextRecord;
+    if (!inside) return EXCEPTION_CONTINUE_SEARCH;
+    if (back && c->Rip == (DWORD64)(uintptr_t)landing) {
+        c->Rip = back;
+        return stop_at(c);
+    }
+    if (fault->ExceptionRecord->ExceptionCode != EXCEPTION_STACK_OVERFLOW || back) return EXCEPTION_CONTINUE_SEARCH;
+    if (let_it_end(c)) return EXCEPTION_CONTINUE_EXECUTION;
+    /* The call that found no room may be half made. The one before it is whole. */
+    do leave(c); while (c->Rsp & 15);
+    return stop_at(c);
+#else
+    (void)fault;
+    return EXCEPTION_CONTINUE_SEARCH;
+#endif
+}
+
+static BOOL CALLBACK install_guard(PINIT_ONCE once, PVOID with, PVOID* out) {
+    (void)once, (void)with, (void)out;
+    return AddVectoredExceptionHandler(1, on_fault) != NULL;
+}
+
+static void guard_thread(void) {
+    if (guarded) return;
+    guarded = 1;
+    InitOnceExecuteOnce(&guard_once, install_guard, NULL, NULL);
+    ULONG room = 0;
+    if (SetThreadStackGuarantee(&room) && room < ROOM_TO_STOP) {
+        room = ROOM_TO_STOP;
+        SetThreadStackGuarantee(&room);
+    }
+}
+#else
+static struct sigaction before_segv, before_bus;
+static pthread_once_t guard_once = PTHREAD_ONCE_INIT;
+static _Thread_local uintptr_t stack_low;
+
+/* Go on in `too_deep` with the stack at `sp`, which overwrites only calls that are given up. The answer is
+   whether this machine is known. */
 static int go_on(void* context, uintptr_t sp) {
     ucontext_t* c = context;
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -358,13 +456,18 @@ static uint64_t game_make(uint64_t game) {
 
 static int64_t game_enter(uint64_t game, uint64_t live, const void* lent) {
     PeScriptGame* g = (PeScriptGame*)(uintptr_t)game;
-#if !defined(_WIN32)
     guard_thread();
-    inside = &g->stop;
+#if defined(_WIN32)
+    inside_lib = g->lib;
+    back = 0;
 #endif
+    fell = 0;
+    inside = &g->stop;
     int64_t code = g->enter(live, lent);
-#if !defined(_WIN32)
     inside = NULL;
+#if defined(_WIN32)
+    /* Windows warns of a full stack once. Without this, the next time ends the program. */
+    if (fell) _resetstkoflw();
 #endif
     return stopped(g) ? -PE_SCRIPT_STATUS_TRAPPED : code;
 }
