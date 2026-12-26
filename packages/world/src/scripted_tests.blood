@@ -194,7 +194,7 @@ priv fn yard_of(game: str, scene: str) -> Project {
     r.project.clone_project()
 }
 
-/// What the scene says of the actors that scripts drive. The reader of projects does not keep all of it.
+/// What the scene says of the actors that scripts drive
 priv fn yard_drivers() -> pe_codec.SortedMap<str> {
     let all = pe_codec.SortedMap.new<str>()
     let _ = all.insert("crate", r#"{"components":{"counter":{}},"bindings":{"move":{"module":"motion"}}}"#)
@@ -533,6 +533,22 @@ test "an actor from a pool comes where the script wants it and leaves again" {
     // The next one begins where the project put it, not where the last one was.
     assert r.state.play.physics.pose("ball") is .Some(again) && again.enabled && again.translation[0u64] == 5.0f32
     assert r.state.play.poses.id_of("ball") is .Some(next) && next.generation == 2u32
+}
+
+test "scripts find the parts of a prefab by their path in it" {
+    let parts = "{\"id\":\"knob\",\"name\":\"handle\",\"parent\":\"ball\",\"components\":{\"Transform\":{\"translation\":[0,1,0]},\"Visual\":{\"kind\":\"box\",\"color\":\"#ffffff\"}}}"
+    let copy = "\"instances\":{\"ball\":{\"prefab\":\"toy\",\"original\":{},\"nodes\":{\"\":\"ball\",\"top/grip\":\"knob\"}}}"
+    let scene = YARD_SCENE.replace("{\"id\":\"lamp\"", "${parts},\n{\"id\":\"lamp\"").replace("\n]}", "\n],${copy}}")
+    let project = yard_of(YARD_GAME, scene)
+    assert project.scene.instances.len() == 1u64
+    let issues: Vec<Issue> = []
+    let made = script_plan(project, project.game.terrain_or_default(), [], yard_drivers(), mut issues)
+    std.test.assert_eq("the plan", all_reasons(issues), "")
+    let .Some(plan) = move made else { assert false; return }
+    let .Some(knob) = plan.names.get_cloned("knob") else { assert false; return }
+    let .Some(keys) = plan.keys.get_view("ball") else { assert false; return }
+    // By its path and by its name, but not by the empty path, which is the ball itself.
+    assert keys.len() == 2u64 && keys.get_cloned("top/grip") == .Some(knob) && keys.get_cloned("handle") == .Some(knob)
 }
 
 test "a tick that its scripts cannot finish leaves the world as it was" {
