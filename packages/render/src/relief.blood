@@ -1,0 +1,206 @@
+/// Terrain heights and surface shares that probe rays meet, around the player.
+///
+/// One metre between samples within 64 metres, and five metres within 320,
+/// which is what the wide probe grid and its rays reach. The wide samples are
+/// taken a few rows a frame, so walking never costs a long frame.
+///
+/// Port of `crates/render/src/lighting/relief.rs`. Three things that it reads have no type in
+/// Venom: the cells of a streamed world, a plugin's water, and the surfaces that a terrain is
+/// painted with. The first two are options here that can only be none, and the third is a flag.
+namespace pe_render
+
+/// Samples along one side of a square, and in all of it.
+pub const RELIEF_SIDE: u64 = 129u64
+pub const RELIEF_CELLS: u64 = RELIEF_SIDE * RELIEF_SIDE
+/// Words of the whole buffer: the near and the wide heights, then the near and the wide shares.
+/// They lie at `FLOOR_WORDS_OFFSET` in the light list.
+pub const RELIEF_WORDS: u64 = 4u64 * RELIEF_CELLS
+pub const RELIEF_WIDE_STEP: f32 = 5.0f32
+/// Rows of a square that are taken in one frame.
+pub const RELIEF_ROWS: u64 = 8u64
+
+/// Taken from the height of a sample whose cell of ground is missing. The
+/// rays add it back (`floor_sample` in trace.wgsl), so heights beside a
+/// hole stay true and no slope appears in front of the walls below it.
+pub const OPEN_GROUND: f32 = 65536.0f32
+
+/// Words to write at `offset`, counted from `FLOOR_WORDS_OFFSET`.
+pub struct ReliefPart {
+    pub offset: u64
+    pub values: Vec<f32>
+}
+
+/// Samples of one square: heights, and the shares of the surfaces at every
+/// sample, of which ground without layers only has the path.
+priv struct ReliefSquare {
+    heights: Vec<f32> = Vec.new<f32>()
+    shares: Vec<f32> = Vec.new<f32>()
+}
+
+/// A square that is to lie around `origin`, while it is `under_way`.
+priv struct ReliefNext {
+    under_way: bool = false
+    origin: [f32; 2] = [0.0f32; 2]
+    square: ReliefSquare = ReliefSquare {}
+}
+
+/// Where the ground of a streamed world is in the frame: the cell of the origin, the layer
+/// that is shown, and the metres along a cell.
+@derive(Copy, Eq, Show)
+pub struct StreamedAt {
+    pub origin: [i32; 3]
+    pub layer: i32
+    pub size: u32
+}
+
+/// Origins of both sample squares.
+pub struct Relief {
+    pub near: [f32; 2]
+    pub wide: [f32; 2]
+    /// The near and the wide square on their way.
+    next: [ReliefNext; 2]
+    /// Origin and layer of the streamed ground in the squares.
+    shown: Option<StreamedAt>
+}
+
+/// Where samples from the cells of a streamed world have their place. No function makes one, as
+/// `rows` could not read it.
+pub struct StreamedGround { place: bool }
+/// The same for the water of a plugin.
+pub struct PluginWater { place: bool }
+
+/// What the samples are taken from, beside the terrain.
+pub struct ReliefGround {
+    pub water_y: f32
+    /// Whether the terrain has surfaces of its own.
+    pub painted: bool
+    pub water: Option<PluginWater> = Option.None
+    pub cells: Option<StreamedGround> = Option.None
+}
+
+/// Five bits for each of four shares, as a whole number.
+priv fn packed_shares(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    (share_bits(a) | (share_bits(b) << 5u32) | (share_bits(c) << 10u32) | (share_bits(d) << 15u32)).to_f32()
+}
+
+@inline
+priv fn share_bits(v: f32) -> u32 { std.f32.round(pe_math.f32_clamp(v, 0.0f32, 1.0f32) * 31.0f32).to_u32() }
+
+/// Take rows `from..to` of the square around `origin`.
+priv fn ReliefGround.rows(g: ReliefGround, terrain: world.Terrain, origin: [f32; 2], step: f32, from: u64, to: u64, mut out: ReliefSquare) {
+    let half = (RELIEF_SIDE / 2u64).to_f32()
+    out.heights.reserve((to - from) * RELIEF_SIDE)
+    out.shares.reserve((to - from) * RELIEF_SIDE)
+    for j in from..to {
+        let z = origin[1] + (j.to_f32() - half) * step
+        for i in 0u64..RELIEF_SIDE {
+            let x = origin[0] + (i.to_f32() - half) * step
+            let y = if terrain.form is .Void { -1000.0f32 } else { terrain.height(x, z) }
+            // A sample also says whether the cell that starts at it lies in a hole.
+            let open = terrain.hole(x + 0.5f32 * step, z + 0.5f32 * step)
+            out.heights.push(if open { y - OPEN_GROUND } else { y })
+            // Region weights share the height index. Updating a material
+            // only replaces its mean albedo in the frame uniform.
+            let trail = 1.0f32 - world.terrain_smooth(0.05f32, 1.08f32, terrain.road(x, z) * 0.79f32)
+            if !g.painted {
+                out.shares.push(packed_shares(trail, 0.0f32, 0.0f32, 0.0f32))
+                continue
+            }
+            let sand = terrain.sand(y, g.water_y, world.terrain_noise(x * 0.09f32, z * 0.09f32))
+            let cliff = 1.0f32 - world.terrain_smooth(0.54f32, 0.92f32, terrain.normal(x, z).y)
+            let patch = world.terrain_smooth(0.18f32, 0.83f32, world.terrain_noise(x * 0.073f32, z * 0.073f32))
+            out.shares.push(packed_shares(trail, sand, cliff, patch))
+        }
+    }
+}
+
+/// The buffer's parts that a finished square fills. `wide` is 0 or 1.
+priv fn push_parts(mut out: Vec<ReliefPart>, move square: ReliefSquare, wide: u64) {
+    let ReliefSquare { heights, shares } = square
+    out.push(ReliefPart { offset: wide * RELIEF_CELLS, values: move heights })
+    out.push(ReliefPart { offset: (2u64 + wide) * RELIEF_CELLS, values: move shares })
+}
+
+/// Both squares around the origin, and the whole buffer's content.
+pub fn Relief.new(terrain: world.Terrain, ground: ReliefGround) -> (Relief, Vec<f32>) {
+    let near = ReliefSquare {}
+    let wide = ReliefSquare {}
+    ground.rows(terrain, [0.0f32; 2], 1.0f32, 0u64, RELIEF_SIDE, mut near)
+    ground.rows(terrain, [0.0f32; 2], RELIEF_WIDE_STEP, 0u64, RELIEF_SIDE, mut wide)
+    let all = Vec.with_capacity<f32>(RELIEF_WORDS)
+    all.append_copy(near.heights)
+    all.append_copy(wide.heights)
+    all.append_copy(near.shares)
+    all.append_copy(wide.shares)
+    (Relief { near: [0.0f32; 2], wide: [0.0f32; 2], next: [ReliefNext {}, ReliefNext {}], shown: .None }, all)
+}
+
+/// Move the squares along with the origin of a streamed world. Answers
+/// whether it now shows the ground of another layer.
+pub fn Relief.settle(mut r: Relief, streamed: Option<StreamedAt>) -> bool {
+    let before = r.shown
+    r.shown = streamed
+    if before is .Some(from) && streamed is .Some(now) {
+        if from.origin == now.origin && from.layer == now.layer { return false }
+        if from.layer == now.layer && from.origin[1] == now.origin[1] {
+            let by = [cells_between(from.origin[0], now.origin[0], now.size), cells_between(from.origin[2], now.origin[2], now.size)]
+            r.near = [r.near[0] + by[0], r.near[1] + by[1]]
+            r.wide = [r.wide[0] + by[0], r.wide[1] + by[1]]
+            for k in 0u64..2u64 {
+                let o = r.next[k].origin
+                r.next[k].origin = [o[0] + by[0], o[1] + by[1]]
+            }
+            return false
+        }
+    }
+    if before is .None && streamed is .None { return false }
+    r.forget()
+    before is .Some(_)
+}
+
+/// Metres from one cell to another.
+priv fn cells_between(from: i32, to: i32, size: u32) -> f32 { ((from.to_i64() - to.to_i64()) * size.to_i64()).to_f32() }
+
+/// The squares lie nowhere, so that both are taken anew.
+pub fn Relief.forget(mut r: Relief) {
+    let nowhere = std.f32.from_bits(0x7f80_0000u32)
+    r.near = [nowhere; 2]
+    r.wide = [nowhere; 2]
+    r.next = [ReliefNext {}, ReliefNext {}]
+}
+
+/// The larger of the distances from `focus` along x and z.
+@inline
+priv fn away_from(focus: pe_math.Vec3, o: [f32; 2]) -> f32 { pe_math.f32_max(std.f32.abs(focus.x - o[0]), std.f32.abs(focus.z - o[1])) }
+
+/// Move the squares after `focus` and answer with what to upload. `now`
+/// takes all rows at once, for a film or the first frame.
+pub fn Relief.follow(mut r: Relief, focus: pe_math.Vec3, terrain: world.Terrain, ground: ReliefGround, now: bool) -> Vec<ReliefPart> {
+    let out: Vec<ReliefPart> = []
+    // Points of a streamed world's lattice cost more than terrain, so its
+    // near rows are spread as well.
+    let once = now || ground.cells is .None
+    if follow_square(mut r.near, mut r.next[0], focus, terrain, ground, 1.0f32, 16.0f32, 32.0f32, once) is .Some(square) { push_parts(mut out, move square, 0u64) }
+    if follow_square(mut r.wide, mut r.next[1], focus, terrain, ground, RELIEF_WIDE_STEP, 20.0f32, 40.0f32, now) is .Some(square) { push_parts(mut out, move square, 1u64) }
+    out
+}
+
+/// Take rows for the square that lies at `origin`, if `focus` is `start` metres from its middle.
+/// Squares lie on a lattice of `grid` metres. Answers with one that has all its rows.
+priv fn follow_square(mut origin: [f32; 2], mut next: ReliefNext, focus: pe_math.Vec3, terrain: world.Terrain, ground: ReliefGround, step: f32, grid: f32, start: f32, once: bool) -> Option<ReliefSquare> {
+    let away = away_from(focus, origin)
+    // A jump leaves the old square of no use.
+    let jumped = away > 4.0f32 * start
+    if next.under_way && away_from(focus, next.origin) > 2.0f32 * start { next = ReliefNext {} }
+    if !next.under_way {
+        if !(away >= start) { return .None }
+        next = ReliefNext { under_way: true, origin: [std.f32.round(focus.x / grid) * grid, std.f32.round(focus.z / grid) * grid] }
+    }
+    let from = next.square.heights.len() / RELIEF_SIDE
+    let to = if once || jumped { RELIEF_SIDE } else { std.num.min(from + RELIEF_ROWS, RELIEF_SIDE) }
+    ground.rows(terrain, next.origin, step, from, to, mut next.square)
+    if to < RELIEF_SIDE { return .None }
+    let ready = std.mem.replace(mut next, ReliefNext {})
+    origin = ready.origin
+    .Some(move ready.square)
+}

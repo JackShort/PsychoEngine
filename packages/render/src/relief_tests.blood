@@ -1,0 +1,145 @@
+/// The digests here come from runs of `crates/render/src/lighting/relief.rs` at commit 01d63e8e on
+/// the same input.
+namespace pe_render
+
+priv fn bare_ground() -> ReliefGround { ReliefGround { water_y: 0.0f32, painted: false } }
+
+priv fn some_hills() -> world.Terrain {
+    let hills = world.Terrain.default()
+    hills.form = .Hills
+    hills.elevation = 30.0f32
+    hills.relief = 8.0f32
+    hills.wavelength = 60.0f32
+    hills.paths = [world.Trail { points: [[-30.0f32, 0.0f32], [30.0f32, 0.0f32]], width: 6.0f32 }]
+    hills
+}
+
+test "samples record terrain heights and surface shares" {
+    let terrain = some_hills()
+    let ground = bare_ground()
+    let (_, bare) = Relief.new(terrain, ground)
+    // The path runs from west to east through the middle.
+    let paths = 2u64 * RELIEF_CELLS
+    assert bare[paths + 64u64 * RELIEF_SIDE + 64u64] == 31.0f32
+    assert bare[paths + 70u64 * RELIEF_SIDE + 64u64] == 0.0f32
+    assert bare[paths + 64u64 * RELIEF_SIDE + 10u64] == 0.0f32
+    for i in 0u64..RELIEF_CELLS {
+        let (x, z) = ((i % RELIEF_SIDE).to_f32() - 64.0f32, (i / RELIEF_SIDE).to_f32() - 64.0f32)
+        assert bare[i] == terrain.height(x, z)
+    }
+    ground.painted = true
+    let (_, shares) = Relief.new(terrain, ground)
+    assert shares.len() == RELIEF_WORDS
+    assert shares.view_of()[..paths] == bare.view_of()[..paths]
+    for i in paths..RELIEF_WORDS { assert shares[i].to_u32() & 31u32 == bare[i].to_u32() }
+}
+
+test "the shaders find the ground behind the light list" {
+    assert WGSL_TRACE.contains("const FLOOR_WORDS:u32=${FLOOR_WORDS_OFFSET}u;")
+    assert WGSL_TRACE.contains("const FLOOR_CELLS:u32=${RELIEF_CELLS}u;")
+}
+
+test "a walk moves the wide square over several frames and a jump at once" {
+    let terrain = world.Terrain.default()
+    let ground = bare_ground()
+    let (r, all) = Relief.new(terrain, ground)
+    let middle = 64u64 * RELIEF_SIDE + 64u64
+    assert all[RELIEF_CELLS + middle] == terrain.height(0.0f32, 0.0f32)
+    assert all[RELIEF_CELLS + middle + 1u64] == terrain.height(RELIEF_WIDE_STEP, 0.0f32)
+    let frames = 0u64
+    let p = pe_math.vec3(41.0f32, 0.0f32, 3.0f32)
+    while r.wide == [0.0f32; 2] {
+        for part in r.follow(p, terrain, ground, false) {
+            if part.offset == RELIEF_CELLS { assert part.values[middle] == terrain.height(40.0f32, 0.0f32) }
+        }
+        frames += 1u64
+    }
+    assert frames == (RELIEF_SIDE + RELIEF_ROWS - 1u64) / RELIEF_ROWS
+    assert r.wide == [40.0f32, 0.0f32]
+    assert r.follow(p, terrain, ground, false).is_empty()
+    let parts = r.follow(pe_math.vec3(900.0f32, 0.0f32, 0.0f32), terrain, ground, false)
+    let places: Vec<u64> = [v.offset / RELIEF_CELLS for v in parts]
+    let expected: Vec<u64> = [0u64, 2u64, 1u64, 3u64]
+    assert places == expected
+    assert r.near == [896.0f32, 0.0f32] && r.wide == [900.0f32, 0.0f32]
+}
+
+test "squares stay where they are in the world when its origin moves" {
+    let terrain = some_hills()
+    let ground = bare_ground()
+    let (r, _) = Relief.new(terrain, ground)
+    assert !r.settle(.None)
+    // The first cells take the place of a world without any, and both squares are taken anew.
+    let at = StreamedAt { origin: [0i32, 0i32, 0i32], layer: 0i32, size: 32u32 }
+    assert !r.settle(.Some(at))
+    assert r.follow(pe_math.Vec3.zero(), terrain, ground, true).len() == 4u64
+    assert r.near == [0.0f32; 2] && r.wide == [0.0f32; 2]
+    // The wide one is under way to another place while the origin moves.
+    assert r.follow(pe_math.vec3(41.0f32, 0.0f32, 3.0f32), terrain, ground, false).len() == 2u64
+    at.origin = [3i32, 0i32, -2i32]
+    assert !r.settle(.Some(at))
+    assert r.near == [-48.0f32, 64.0f32] && r.wide == [-96.0f32, 64.0f32]
+    assert r.next[1].under_way && r.next[1].origin == [-56.0f32, 64.0f32]
+    assert !r.settle(.Some(at))
+    // Under another layer everything is taken at once.
+    at.layer = 1i32
+    assert r.settle(.Some(at)) && !r.settle(.Some(at))
+    assert r.follow(pe_math.Vec3.zero(), terrain, ground, false).len() == 4u64
+    at.origin[1] = 1i32
+    assert r.settle(.Some(at)) && r.settle(.None) && !r.settle(.None)
+}
+
+/// Grounds of all forms but the valley, and whether they are painted. The valley's heights go
+/// through the library's sine, whose last bits are other ones than in Rust.
+priv fn some_lands() -> Vec<(world.Terrain, ReliefGround)> {
+    let hills = some_hills()
+    hills.seed = 5u32
+    hills.paths = [
+        world.Trail { points: [[-30.0f32, 0.0f32], [30.0f32, 0.0f32], [44.0f32, 71.0f32]], width: 6.0f32 },
+        world.Trail { points: [[-90.0f32, -300.0f32], [10.0f32, 260.0f32]], width: 9.0f32 },
+    ]
+    let island = world.Terrain.default()
+    island.form = .Island
+    island.water = .Sea
+    island.elevation = 3.0f32
+    island.relief = 6.0f32
+    island.wavelength = 45.0f32
+    island.seed = 11u32
+    island.radius = [150.0f32, 120.0f32]
+    island.shore = 25.0f32
+    let void = world.Terrain.default()
+    void.form = .Void
+    [
+        (world.Terrain.default(), ReliefGround { water_y: 0.4f32, painted: false }),
+        (move hills, ReliefGround { water_y: 0.4f32, painted: true }),
+        (move island, ReliefGround { water_y: 0.4f32, painted: true }),
+        (move void, ReliefGround { water_y: 0.4f32, painted: false }),
+    ]
+}
+
+/// The squares at the start, and all that a walk and a ride take from there.
+priv fn walked_relief(terrain: world.Terrain, ground: ReliefGround) -> (u64, u64) {
+    let (r, words) = Relief.new(terrain, ground)
+    let all = 0u64
+    for v in words { all = grid_fold(all, std.f32.to_bits(v).to_u64()) }
+    let first = all
+    for i in 0u32..260u32 {
+        let x = if i < 200u32 { i.to_f32() * 1.3f32 } else { 700.0f32 + (i - 200u32).to_f32() * 7.0f32 }
+        for p in r.follow(pe_math.vec3(x, 3.0f32, i.to_f32() * -0.7f32), terrain, ground, i == 230u32) {
+            all = grid_fold(all, p.offset)
+            for v in p.values { all = grid_fold(all, std.f32.to_bits(v).to_u64()) }
+        }
+        for v in [r.near[0], r.near[1], r.wide[0], r.wide[1]] { all = grid_fold(all, std.f32.to_bits(v).to_u64()) }
+    }
+    (first, all)
+}
+
+test "a walk over every ground takes the samples of the other engine" {
+    let expected = [
+        (0u64, 13478615837497106204u64), (15013191020527067984u64, 18437103442457764660u64),
+        (8052218578236447071u64, 4763772413938046623u64), (13186090940827173874u64, 13541397208166374971u64),
+    ]
+    let lands = some_lands()
+    assert lands.len() == 4u64
+    for i in 0u64..4u64 { assert walked_relief(lands[i].0, lands[i].1) == expected[i] }
+}
