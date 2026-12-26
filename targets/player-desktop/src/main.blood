@@ -69,10 +69,12 @@ needs {
     let devices = DeviceInput.new(walking_plan(), window.seen.flags & pe.ffi.sdl3.SEEN_FOCUSED != 0u32)
     let drawn = true
     let mode_error = ""
+    let clock = FrameClock.start(std.perf.now_ns())
     while running {
         // The screen sets the pace of a frame that is drawn. Without one nobody would.
         let ev_n = pe.ffi.sdl3.Sdl3Raw.poll_events(mut events, if drawn { 0i32 } else { WINDOW_HIDDEN_WAIT_MS })
         let now = std.perf.now_ns()
+        clock.mark(CPU_EVENT_WAIT, now)
         for i in 0u64..ev_n.to_u64() {
             let ev = events[i]
             if !devices.is_bound(ev) && window.takes(ev, now) { continue }
@@ -93,7 +95,9 @@ needs {
             if !mode_error.is_empty() { std.sys.Stdio.eprintln("player-desktop: ${mode_error}") }
         }
 
-        // Until this window plays a project, the controls move the camera.
+        clock.mark(CPU_EVENTS, std.perf.now_ns())
+
+        // No game is there to take the controls, so they move the camera.
         let _ = devices.read_pads(false)
         let controls = devices.offer(true, false, false)
         eye[0u64] = eye[0u64] + (controls.held.get_cloned("moveX") ?? 0.0).to_f32() * dt * 4.0f32
@@ -109,20 +113,18 @@ needs {
         }
         let atmo_s = pe_plugin.AtmosphereField.sample(sim.atmosphere, pe_math.Vec3.new(0.0f32, 5.0f32, 0.0f32), t_sec)
 
+        clock.mark(CPU_UPDATE, std.perf.now_ns())
         drawn = if window.is_hidden() { false } else { backend.window_image(window.seen.pixel_w, window.seen.pixel_h)? }
+        clock.mark(CPU_ACQUIRE, std.perf.now_ns())
         if !drawn {
+            clock = FrameClock.start(std.perf.now_ns())
             if cli.max_frames > 0u32 && frame >= cli.max_frames { break }
             continue
         }
         let _rep = backend.render_surface_frame(eye, water_h + 0.35f32, atmo_s.sun_strength + 1.15f32, t_sec)?
-        let spans: [GpuPassSpan; 4] = [
-            GpuPassSpan { from_tick: 5u64, to_tick: 45u64, part: 4u64 },   // forward
-            GpuPassSpan { from_tick: 45u64, to_tick: 95u64, part: 6u64 },  // atmosphere
-            GpuPassSpan { from_tick: 95u64, to_tick: 150u64, part: 20u64 },// transparent (water)
-            GpuPassSpan { from_tick: 150u64, to_tick: 180u64, part: 9u64 },// transfer
-        ]
-        let gpu_row = split_gpu_parts(frame, 0u64, 190u64, spans, 0.01f32)
-        ft.record_frame(frame, 16.667f64, 0.35f64, 0.15f64, 0.70f64, 0.20f64, 0.10f64, move gpu_row)
+        clock.mark(CPU_PRESENT, std.perf.now_ns())
+        ft.record_measured(frame, frame_target_ms(window.seen.refresh_hz), clock)
+        clock = FrameClock.start(std.perf.now_ns())
 
         if cli.max_frames > 0u32 && frame >= cli.max_frames {
             break
@@ -174,6 +176,16 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     std.sys.Stdio.write_out("project_png=${to}\n")?
                     return 0u8
                 }
+                .Err(why) => {
+                    std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+                    return 1u8
+                }
+            }
+        }
+
+        if cli.play is .Some(root) {
+            match play_project(root, cli) {
+                .Ok(_) => return 0u8
                 .Err(why) => {
                     std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
                     return 1u8
