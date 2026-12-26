@@ -125,6 +125,36 @@ fn tower(traits: Value) -> Town {
 }
 
 #[test]
+fn queued_holes_sleep_until_a_body_slot_opens() {
+    let mut t = tower(json!({}));
+    let field = Field { mode: FieldMode::Crumble, point: [94., 22., 56.], extent: [1.; 3], ..Default::default() };
+    t.with(|s, ctx| s.wrecks.submit_field(ctx, Some("house"), field)).unwrap();
+    for _ in 0..60 {
+        t.tick += 1;
+        t.with(|s, ctx| s.wrecks.before(ctx, 0)).unwrap();
+        t.with(|s, ctx| s.wrecks.after(ctx)).unwrap();
+    }
+    let prior = t.wrecks().clone();
+    let w = &prior.live["house"];
+    assert!(!w.moves() && !w.holes.is_empty());
+    let save = prior.save();
+    t.with(|s, ctx| s.wrecks.before(ctx, 0)).unwrap();
+    t.with(|s, ctx| s.wrecks.after(ctx)).unwrap();
+    assert!(w.shares(&t.wrecks().live["house"]));
+    assert_eq!(t.wrecks().save(), save);
+
+    // Restoring into a fresh physics world must recover the broken collider
+    // even though the wake queue still cannot advance.
+    t.physics = tower(json!({})).physics;
+    t.with(|s, ctx| s.wrecks.before(ctx, 0)).unwrap();
+    assert_eq!(t.physics.piece_owner("house"), Some("house"));
+    assert!(w.shares(&t.wrecks().live["house"]));
+    t.with(|s, ctx| s.wrecks.before(ctx, 1)).unwrap();
+    assert!(t.wrecks().live["house"].holes.is_empty());
+    assert_eq!(prior.save(), save);
+}
+
+#[test]
 fn unchanged_rubble_keeps_its_collider_across_reshapes() {
     let mut t = tower(json!({}));
     let crumble = |t: &mut Town, x| {

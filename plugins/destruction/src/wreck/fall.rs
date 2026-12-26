@@ -337,14 +337,26 @@ impl Wreck {
         }
         if self.falling {
             // The lowest pieces give way one after the other, and all above comes down on them.
+            let mut needs_support = false;
             for i in 0..count {
-                if self.stands(i) && self.is_anchored(&t, i) && !t.parts[i].low {
+                if !self.stands(i) {
+                    continue;
+                }
+                if !self.is_anchored(&t, i) {
+                    needs_support = true;
+                } else if !t.parts[i].low {
                     if s.roll(i, 8) < 0.22 {
                         self.cut.extend(&t.touch[i]);
                         self.crumble(s, i, Motion::STILL, 0.);
                     }
                     self.unsure = true;
                 }
+            }
+            // Every remaining piece has a direct path to ground. No weight
+            // passes through a join and no unsupported lump can detach.
+            if !needs_support {
+                self.change();
+                return;
             }
         }
         // Each support pass visits the same joins repeatedly. Expand the sorted
@@ -543,7 +555,9 @@ impl Wreck {
                 woken.insert(i);
             }
         }
-        self.holes.clear();
+        // The previous tick may still own a long queue. Release our reference
+        // instead of copying all the entries just to clear them.
+        self.holes = Lent::default();
         // What still hangs together comes along.
         let mut open: Vec<u32> = woken.iter().copied().collect();
         while let Some(i) = open.pop() {
@@ -991,6 +1005,9 @@ impl Wrecks {
             }
             self.fields.retain(|sf| ctx.tick < sf.end);
         }
+        if self.live.is_empty() {
+            return Ok(());
+        }
         let union_handled = self.settle_unions(ctx);
         let defs = self.defs.clone();
         // Every model looks after itself which of its pieces still hold.
@@ -1011,15 +1028,17 @@ impl Wrecks {
             w.settle(&mut Scene { id, def, base: *base, terrain, tick, log });
         });
         due.into_iter().for_each(|(.., log)| self.log.append(log));
-        // The state before keeps its models as they were, and copying those that are about to change
-        // takes the most time here.
-        let moving = |(id, w): &(&String, &mut Lent<Wreck>)| {
-            !self.playbacks.contains_key(*id) && (w.reshape || !w.groups.is_empty() || !w.holes.is_empty())
-        };
-        let mut moving: Vec<_> = self.live.iter_mut().filter(moving).map(|(_, w)| w).collect();
-        world::parallel::par_for_each_mut_dynamic(&mut moving, 2, |_, w| {
-            let _: &mut Wreck = w;
-        });
+        // Copy moving models in parallel where possible. With one worker the
+        // loop below can detach each model on demand, without an extra pass.
+        if world::parallel::worker_count(self.live.len(), 2) > 1 {
+            let mut moving: Vec<_> = self.live.iter_mut()
+                .filter(|(id, w)| !self.playbacks.contains_key(*id) && (w.reshape || !w.groups.is_empty()))
+                .map(|(_, w)| w)
+                .collect();
+            world::parallel::par_for_each_mut_dynamic(&mut moving, 2, |_, w| {
+                let _: &mut Wreck = w;
+            });
+        }
         let mut solid: usize = self.live.values().flat_map(|w| &w.groups).filter(|g| g.solid).count();
         let mut changed = vec![];
         let mut known = Along::new(&defs);
@@ -1028,16 +1047,26 @@ impl Wrecks {
             if self.playbacks.contains_key(id) {
                 continue;
             }
-            let Some(def) = known.get(id) else { continue };
-            let stale = shared.broken
-                && def.traits.collision
-                && (shared.reshape || ctx.physics.piece_owner(id).is_none() && ctx.physics.body(id).is_some());
-            if !stale && !shared.reshape && shared.groups.is_empty() && shared.holes.is_empty() {
+            // A hole can wake a piece only when there is room for its body.
+            // Keep the queue shared even if a whole level runs with zero slots.
+            // Earlier models can consume or free slots, so test the live count.
+            let room = most.saturating_sub(solid);
+            let active = shared.reshape || !shared.groups.is_empty() || (room > 0 && !shared.holes.is_empty());
+            let stale = shared.broken && (shared.reshape || ctx.physics.piece_owner(id).is_none() && ctx.physics.body(id).is_some());
+            if !active && !stale {
                 continue;
             }
+            let Some(def) = known.get(id) else { continue };
             let Some(base) = poses.get(id).map(placement_of) else { continue };
+            if !active {
+                // The physics world was replaced, but the model did not change.
+                if def.traits.collision {
+                    changed.push((id.as_str(), def, base, &**shared));
+                }
+                continue;
+            }
             let w = &mut **shared;
-            w.wake(&mut Scene { id, def, base, terrain, tick, log: &mut self.log }, most.saturating_sub(solid));
+            w.wake(&mut Scene { id, def, base, terrain, tick, log: &mut self.log }, room);
             let mut groups = std::mem::take(&mut w.groups);
             for g in &mut groups {
                 let out = || (Vec3::from_array(g.at.t) - Vec3::from_array(g.pivot)).length() >= def.table.pitch * 0.8;
@@ -1066,9 +1095,12 @@ impl Wrecks {
             w.groups = groups;
             // A piece that woke leaves a hole.
             let reshape = std::mem::take(&mut w.reshape);
-            if stale || reshape && w.broken && def.traits.collision {
+            if (stale || reshape && w.broken) && def.traits.collision {
                 changed.push((id.as_str(), def, base, &*w));
             }
+        }
+        if changed.is_empty() {
+            return Ok(());
         }
         let physics = &*ctx.physics;
         let bodies = world::parallel::par_map_indexed(&changed, 2, |_, (id, def, _, w)| {
@@ -1177,7 +1209,7 @@ impl Wrecks {
     pub fn after_with_config(&mut self, ctx: &mut TickCtx<'_>, min_impact_floor: f32, couple_ocean: bool) -> Result<()> {
         self.external_impacts(ctx, min_impact_floor);
         let active = self.live.iter().any(|(id, w)| {
-            w.moves() || !w.rest_age.is_empty() && self.defs.get(id).is_some_and(|d| d.traits.remove_after_ticks > 0)
+            w.moves() || self.removes_sleepers && !w.rest_age.is_empty() && self.defs.get(id).is_some_and(|d| d.traits.remove_after_ticks > 0)
         });
         if !active {
             self.tick_caches(ctx);
@@ -1192,10 +1224,14 @@ impl Wrecks {
         let mut known = Along::new(&defs);
         let mut poses = Along::new(ctx.poses);
         for (id, w) in &mut self.live {
+            let moving = w.moves();
+            if !moving && (!self.removes_sleepers || w.rest_age.is_empty()) {
+                continue;
+            }
             let Some(def) = known.get(id) else { continue };
             let removal_ticks = def.traits.remove_after_ticks;
             let has_removal = removal_ticks > 0 && !w.rest_age.is_empty();
-            if !w.moves() && !has_removal {
+            if !moving && !has_removal {
                 continue;
             }
             let Some(base) = poses.get(id).map(placement_of) else { continue };

@@ -182,7 +182,7 @@ struct Wreck {
     reshape: bool,
     /// Middles and reaches of what gave way, until what lay on it has fallen after it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    holes: Vec<([f32; 3], f32)>,
+    holes: Lent<Vec<([f32; 3], f32)>>,
     /// Runtime anchor overrides from Anchor Fields (`true` = pinned, `false` = released).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     anchors: BTreeMap<u32, bool>,
@@ -190,6 +190,10 @@ struct Wreck {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     rest_age: Lent<BTreeMap<u32, u32>>,
     cause: u32,
+    /// Whether the pieces or heaps are still changing after the last group landed.
+    /// A settled model can stay in the scene for thousands of ticks.
+    #[serde(skip)]
+    changing: OnceLock<bool>,
     #[serde(skip)]
     still: OnceLock<Arc<[Mat4]>>,
 }
@@ -210,9 +214,10 @@ impl Wreck {
         self.anchors.get(&(part as u32)).copied().unwrap_or(t.parts[part].foot)
     }
     fn moves(&self) -> bool {
-        !self.groups.is_empty()
-            || self.place.iter().any(|p| matches!(p, Place::Crumbles(_)))
-            || self.heaps.iter().any(|h| h.shows != h.holds || h.shows != h.showed)
+        !self.groups.is_empty() || *self.changing.get_or_init(|| {
+            self.place.iter().any(|p| matches!(p, Place::Crumbles(_)))
+                || self.heaps.iter().any(|h| h.shows != h.holds || h.shows != h.showed)
+        })
     }
     /// The share of the health that is left.
     fn left(&self, t: &Table) -> f32 {
@@ -433,6 +438,8 @@ const MAX_WRECK_FIELDS: usize = 64;
 #[derive(Clone, Default)]
 pub struct Wrecks {
     defs: Arc<BTreeMap<String, Def>>,
+    /// Only projects with removal timers need to revisit sleeping pieces.
+    removes_sleepers: bool,
     live: BTreeMap<String, Lent<Wreck>>,
     log: Log,
     fields: Vec<ScheduledField>,
@@ -506,7 +513,8 @@ impl Wrecks {
                 defs.insert(e.id.clone(), def);
             }
         }
-        Ok(Self { defs: Arc::new(defs), unions, ..Default::default() })
+        let removes_sleepers = defs.values().any(|def| def.traits.remove_after_ticks > 0);
+        Ok(Self { defs: Arc::new(defs), removes_sleepers, unions, ..Default::default() })
     }
     /// What is wrong with the breakable entities, as entity and message.
     pub fn check(project: &Project) -> Vec<(String, String)> {
@@ -774,6 +782,7 @@ impl Wrecks {
 impl Wreck {
     fn change(&mut self) {
         self.version = self.version.wrapping_add(1);
+        self.changing.take();
         self.still = OnceLock::new();
     }
 }
