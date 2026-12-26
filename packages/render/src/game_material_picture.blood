@@ -15,25 +15,38 @@ priv struct WornPiece {
 
 /// The numbers of `Models.placed` in the order in which `Crowd.new` puts them on the card.
 priv fn crowd_order(m: Models) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for i in 0u32..m.meshes.len().to_u32() {
-        for throws in [true, false] {
-            for j in 0u64..m.placed.len() { if m.placed[j].mesh == i && m.placed[j].casts == throws { out.push(j) } }
-        }
+    let key = |i: u64| -> [u32; 6] {
+        let p = m.placed[i]
+        let part = p.part ?? [0u32; 2]
+        [p.look.program.index().to_u32(), if p.look.holes { 1u32 } else { 0u32 }, p.mesh, part[0u64], part[1u64], if p.casts { 0u32 } else { 1u32 }]
     }
+    let out: Vec<u64> = []
+    for i in 0u64..m.placed.len() { if (m.placed[i].part ?? [0u32, m.meshes[m.placed[i].mesh.to_u64()].indices.len().to_u32()])[1u64] > 0u32 { out.push(i) } }
+    out.sort_by(|a: u64, b: u64| {
+        let (x, y) = (key(a), key(b))
+        for i in 0u64..6u64 { if x[i] != y[i] { return x[i].cmp(y[i]) } }
+        std.Ordering.Equal
+    })
     out
 }
 
 /// The indices of all models as `Crowd.new` packs them, in a buffer that shaders may read too.
-priv fn shared_indices(mut k: Keeper, m: Models) -> pe_gpu_abi.Buffer fails { KeepError, pe_gpu_abi.AbiError } {
+priv fn shared_indices(mut k: Keeper, m: Models, order: [u64], draws: [Run]) -> pe_gpu_abi.Buffer fails { KeepError, pe_gpu_abi.AbiError } {
     let (all, wanted) = (Vec.new<art.ModelVertex>(), Vec.new<u32>())
+    let (bases, given) = (Vec.with_capacity<u32>(m.meshes.len()), Vec.filled<bool>(m.meshes.len(), false))
+    for i in 0u64..m.placed.len() { given[m.placed[i].mesh.to_u64()] = true }
     for i in 0u64..m.meshes.len() {
-        let base = all.len().to_u32()
+        bases.push(all.len().to_u32())
+        if !given[i] { continue }
         let vertices = Vec.with_capacity<art.ModelVertex>(m.meshes[i].vertices.len())
         vertices.append_copy(m.meshes[i].vertices)
         art.pack_snap(mut vertices)
         all.append_copy(vertices)
-        for j in 0u64..m.meshes[i].indices.len() { wanted.push(base + m.meshes[i].indices[j]) }
+    }
+    for i in 0u64..draws.len() {
+        let one = m.placed[order[draws[i].objects[0u64].to_u64()]]
+        let first = (one.part ?? [0u32; 2])[0u64]
+        for j in first..first + draws[i].part[1u64] { wanted.push(bases[one.mesh.to_u64()] + m.meshes[one.mesh.to_u64()].indices[j.to_u64()]) }
     }
     let (_, packed) = art.pack_card(all.view_of(), wanted.view_of())
     let bytes = Vec.with_capacity<u8>(packed.len() * 4u64)
@@ -57,19 +70,20 @@ pub fn draw_material_picture(mut k: Keeper, p: Picture, l: world.MaterialLibrary
     let table = GameMaterialTable.new(mut k, l, "", 1u64 << 27u64)?
     table.begin_frame(MaterialMoves {}, worn, no_layer)
     let pieces: Vec<WornPiece> = []
-    let bare: Vec<[u32; 4]> = []
+    let bare: Vec<Run> = []
     let order = crowd_order(p.models)
     for d in t.crowd.draws {
-        for object in d[2u64]..d[2u64] + d[3u64] {
-            let draw = [d[0u64], d[1u64], object, 1u32]
+        for object in d.objects[0u64]..d.objects[0u64] + d.objects[1u64] {
+            let draw = [d.part[0u64], d.part[1u64], object, 1u32]
+            let plain = Run { part: d.part, objects: [object, 1u32], program: d.program, holes: d.holes }
             let id = worn[order[object.to_u64()]]
             let (own, words) = (l.resolve(id), table.slot(id, .None, no_layer))
             let .Some(m) = own else {
-                bare.push(draw)
+                bare.push(plain)
                 continue
             }
             let .Some(slot) = words else {
-                bare.push(draw)
+                bare.push(plain)
                 continue
             }
             let (row, cutoff) = (Vec.new<u8>(), Vec.new<u8>())
@@ -120,7 +134,7 @@ pub fn draw_material_picture(mut k: Keeper, p: Picture, l: world.MaterialLibrary
         let starts = Vec.new<u8>()
         push_words(mut starts, note_starts(order.len().to_u32(), once_drawn.view_of(), []).view_of())
         let buffer = k.filled(.Geometry, "where the triangles of objects start", gpu.BUF_STORAGE, starts.view_of())?
-        let made = SurfaceNotes.new(mut k, size, c.depth, buffer, shared_indices(mut k, p.models)?, .None)?
+        let made = SurfaceNotes.new(mut k, size, c.depth, buffer, shared_indices(mut k, p.models, order.view_of(), t.crowd.draws.view_of())?, .None)?
         made.fit(mut k, programs.generation, [(m.master, m.fill) for m in noted].view_of())?
         notes = .Some(move made)
     }
@@ -134,12 +148,18 @@ pub fn draw_material_picture(mut k: Keeper, p: Picture, l: world.MaterialLibrary
     let into: Vec<pe_gpu_abi.PassColor> = [pe_gpu_abi.PassColor { view: c.color.id }, pe_gpu_abi.PassColor { view: c.motion.id }]
     for i in 0u64..c.more.len() { into.push(pe_gpu_abi.PassColor { view: c.more[i].id }) }
     // The depth of all that takes no notes.
-    e.begin_wide_pass("depth", into.view_of(), .Some(pe_gpu_abi.PassDepth { view: c.depth.id }), pe_gpu_abi.PassExtra {})
+    e.begin_wide_pass("depth", [], .Some(pe_gpu_abi.PassDepth { view: c.depth.id }), pe_gpu_abi.PassExtra {})
     t.scenery.draw(mut e, t.coverage.0, t.coverage.1, t.scenery.runs.view_of())
-    t.crowd.draw(mut e, t.solid.0, t.solid.1, bare.view_of())
+    t.crowd.draw(mut e, t.solid.0, t.solid.1, bare.view_of(), |_r: Run| true)
     for x in solid {
         if noting && groups.notes(programs, x.range) { continue }
-        if groups.bind(mut e, programs, x.range.master, x.range.depth_pass()) { shown(mut e, x.draw) } else { t.crowd.draw(mut e, t.solid.0, t.solid.1, [x.draw]) }
+        if groups.bind(mut e, programs, x.range.master, x.range.depth_pass()) {
+            shown(mut e, x.draw)
+            continue
+        }
+        e.set_render_pipeline(t.solid.0)
+        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, t.solid.1, [])
+        shown(mut e, x.draw)
     }
     e.end_render_pass()
     let count = 0u32
@@ -154,7 +174,10 @@ pub fn draw_material_picture(mut k: Keeper, p: Picture, l: world.MaterialLibrary
 
     e.begin_wide_pass("sky and forward", into.view_of(), .Some(pe_gpu_abi.PassDepth { view: c.depth.id, load: pe_gpu_abi.LOAD_KEEP }), pe_gpu_abi.PassExtra {})
     t.scenery.draw(mut e, t.surfaces.scenery, t.surfaces.scenery_group, t.scenery.runs.view_of())
-    t.crowd.draw(mut e, t.surfaces.models, t.surfaces.models_group, bare.view_of())
+    for i in 0u64..t.surfaces.models.len() {
+        let (program, pipeline, group) = t.surfaces.models[i]
+        t.crowd.draw(mut e, pipeline, group, bare.view_of(), |r: Run| r.program == program)
+    }
     groups.draw_lit(mut e, programs, ranges.view_of(), { mut e: pe_gpu_abi.CommandEncoder, i: u64 => shown(mut e, solid[i].draw) })
     thin.shade_all(mut e)
     e.set_render_pipeline(t.sky.0)
@@ -171,7 +194,7 @@ pub fn draw_material_picture(mut k: Keeper, p: Picture, l: world.MaterialLibrary
 
     t.contact.record(mut e)
     if t.near is .Some(near) && t.last.read_word(OFF_FRAME_SETTINGS + 12u64) != 3u32 { near.record(mut e, 1u64) }
-    cover(mut e, "compose", t.compose.0, t.compose.1, c.composed)
+    cover(mut e, "compose", t.compose.0, [t.compose.1[1u64], t.compose.2], c.composed)
     cover(mut e, "spatial resolve", t.alone.0, [t.alone.1], c.history[1u64])
     cover(mut e, "present", t.present.0, [t.present.1[1u64]], c.shown)
     let row_bytes = (size[0u64] * 4u32 + 255u32) / 256u32 * 256u32

@@ -179,7 +179,7 @@ pub struct MaterialPlan {
 }
 
 /// Whether a surface reflects in a way that the thin G-buffer has no room for.
-fn beyond_thin(s: world.SurfaceShading) -> bool {
+fn beyond_thin(s: world.Shading) -> bool {
     if s.blend_mask is .Some(_) { return true }
     if s.family == .Clearcoat && s.weight > 0.0f32 && std.f32.abs(s.ior - 1.5f32) > 0.001f32 { return true }
     if s.coat is .Some(c) {
@@ -207,7 +207,7 @@ priv struct Looks {
     lit: u32 = 0u32
 }
 
-priv fn Looks.add(mut l: Looks, blend: world.MaterialBlend, shading: Option<world.SurfaceShading>, unlit: bool) {
+priv fn Looks.add(mut l: Looks, blend: world.MaterialBlend, shading: Option<world.Shading>, unlit: bool) {
     match blend {
         .Opaque => { l.opaque = true }
         .Masked => { l.masked = true }
@@ -304,6 +304,9 @@ priv const SHARE_OVER: pe_gpu_abi.Blend = pe_gpu_abi.Blend {
 }
 priv const SUM: pe_gpu_abi.BlendPart = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE, op: pe_gpu_abi.BLEND_ADD }
 
+/// Whether the depth pass writes anything beside depth.
+priv fn Signals.tags(s: Signals) -> bool { s.ids || s.material_ids || s.feedback }
+
 /// The attachments that a program writes, and how.
 priv fn MaterialPass.targets(p: MaterialPass, s: Signals) -> Vec<pe_gpu_abi.Target> {
     match p {
@@ -323,8 +326,10 @@ priv fn MaterialPass.targets(p: MaterialPass, s: Signals) -> Vec<pe_gpu_abi.Targ
         _ => {
             let out: Vec<pe_gpu_abi.Target> = []
             let formats = s.formats()
-            // Tags follow exact coverage. Only the depth pass writes them.
+            // Tags follow exact coverage. Only the depth pass writes them, and without any it has no
+            // colours at all.
             let depth = p == .Solid || p == .Holes
+            if depth && !s.tags() { return out }
             for i in 0u64..formats.len() {
                 let tag = formats[i] == pe_gpu_abi.FMT_R32UINT
                 if p == .Held {
@@ -377,12 +382,11 @@ priv fn MaterialPass.depth(p: MaterialPass) -> Option<pe_gpu_abi.DepthState> {
 
 /// The vertex and fragment stage. An empty one stands for none.
 fn MaterialPass.stages(p: MaterialPass, s: Signals) -> (str, str) {
-    let tags = s.ids || s.material_ids || s.feedback
     match p {
         .Model => ("visual", "custom_gbuf_model")
         .Layer => ("visual", "custom_layer_model")
         .Haze => ("visual_haze", "custom_haze_model")
-        .Solid => if tags { ("visual", "solid_coverage") } else { ("visual_depth", "solid_depth") }
+        .Solid => if s.tags() { ("visual", "solid_coverage") } else { ("visual_depth", "solid_depth") }
         .Holes => ("visual", "coverage")
         .Tags => ("visual", "id_coverage")
         .ShadowNear => ("visual_near", "")
