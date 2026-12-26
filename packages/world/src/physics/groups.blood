@@ -13,6 +13,7 @@ priv const SLEEP_SHORT: u32 = 16u32
 @derive(Copy, Eq)
 pub struct TerrainKey {
     pub form: Landform
+    pub water: Water
     pub seed: u32
     pub wavelength_bits: u32
     pub relief_bits: u32
@@ -28,6 +29,7 @@ pub struct TerrainKey {
 pub fn TerrainKey.from_terrain(t: Terrain) -> TerrainKey {
     TerrainKey {
         form: t.form
+        water: t.water
         seed: t.seed
         wavelength_bits: std.f32.to_bits(t.wavelength)
         relief_bits: std.f32.to_bits(t.relief)
@@ -46,6 +48,7 @@ pub fn TerrainKey.matches(k: TerrainKey, t: Terrain) -> bool {
         return false
     }
     k.form == t.form
+        && k.water == t.water
         && k.seed == t.seed
         && k.wavelength_bits == std.f32.to_bits(t.wavelength)
         && k.relief_bits == std.f32.to_bits(t.relief)
@@ -55,6 +58,42 @@ pub fn TerrainKey.matches(k: TerrainKey, t: Terrain) -> bool {
         && k.center1_bits == std.f32.to_bits(t.center[1u64])
         && k.radius0_bits == std.f32.to_bits(t.radius[0u64])
         && k.radius1_bits == std.f32.to_bits(t.radius[1u64])
+}
+
+/// The numbers of `PhysicsConfig` that a body may rest on, as bits. Anybody can write the settings
+/// of a world, and a body that floats at rest without gravity has to fall when some comes.
+/// `terrain_surface` is a name in events and moves nothing.
+@derive(Copy, Eq)
+pub struct SettingsKey {
+    pub gravity0_bits: u32
+    pub gravity1_bits: u32
+    pub gravity2_bits: u32
+    pub substeps: u8
+    pub iterations: u8
+    pub terrain_layer: u32
+    pub terrain_friction_bits: u32
+    pub terrain_restitution_bits: u32
+    pub contact_hertz_bits: u32
+    pub contact_damping_ratio_bits: u32
+    pub contact_speed_bits: u32
+    pub speculative_distance_bits: u32
+}
+
+pub fn SettingsKey.from_config(c: PhysicsConfig) -> SettingsKey {
+    SettingsKey {
+        gravity0_bits: std.f32.to_bits(c.gravity[0u64])
+        gravity1_bits: std.f32.to_bits(c.gravity[1u64])
+        gravity2_bits: std.f32.to_bits(c.gravity[2u64])
+        substeps: c.substeps
+        iterations: c.iterations
+        terrain_layer: c.terrain_layer
+        terrain_friction_bits: std.f32.to_bits(c.terrain_friction)
+        terrain_restitution_bits: std.f32.to_bits(c.terrain_restitution)
+        contact_hertz_bits: std.f32.to_bits(c.contact_hertz)
+        contact_damping_ratio_bits: std.f32.to_bits(c.contact_damping_ratio)
+        contact_speed_bits: std.f32.to_bits(c.contact_speed)
+        speculative_distance_bits: std.f32.to_bits(c.speculative_distance)
+    }
 }
 
 @derive(Copy)
@@ -239,6 +278,7 @@ pub struct SleepGroups {
     pub asked: bool
     pub floats: bool
     pub terrain_key: TerrainKey
+    pub settings_key: SettingsKey
     pub water_y_bits: u32
     pub age: u32
 }
@@ -270,13 +310,15 @@ pub fn SleepGroups.empty() -> SleepGroups {
         asked: false
         floats: false
         terrain_key: TerrainKey.from_terrain(Terrain.default())
+        settings_key: SettingsKey.from_config(PhysicsConfig.default())
         water_y_bits: 0u32
         age: 0u32
     }
 }
 
-pub fn SleepGroups.holds(g: SleepGroups, terrain: Terrain, water_y: f32, world_len: u64) -> bool {
+pub fn SleepGroups.holds(g: SleepGroups, config: PhysicsConfig, terrain: Terrain, water_y: f32, world_len: u64) -> bool {
     g.world_len == world_len
+        && g.settings_key == SettingsKey.from_config(config)
         && g.terrain_key.matches(terrain)
         && (!g.floats || g.water_y_bits == std.f32.to_bits(water_y))
 }
@@ -514,6 +556,7 @@ pub fn find_sleep_groups(
     old_g: SleepGroups,
     idle: u64,
     mut watch: SleepWatch,
+    config: PhysicsConfig,
     terrain: Terrain,
     water_y: f32,
 ) -> Option<SleepGroups> {
@@ -754,6 +797,7 @@ pub fn find_sleep_groups(
         asked: false
         floats: false
         terrain_key: TerrainKey.from_terrain(terrain)
+        settings_key: SettingsKey.from_config(config)
         water_y_bits: std.f32.to_bits(water_y)
         age: 0u32
     }
