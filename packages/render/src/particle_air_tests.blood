@@ -1,0 +1,55 @@
+/// The particles that follow from the clock alone, against `plugins/vfx/src/particles/effects.rs` at
+/// `01d63e8e`.
+namespace pe_render
+
+/// What Rust gave for ninety pictures: places, the sum of the digests of all sprites but the motes,
+/// how many motes, the sum of their coordinates, and how many sprites were out of sight or had no place.
+priv struct AirSums { places: u64, plain: u64, motes: u32, total: f64, culled: u64, dropped: u64 }
+
+test "ambient particles are those of Rust" {
+    let known = [
+        AirSums { places: 16384u64, plain: 0xee22ae30c107fbb7u64, motes: 75033u32, total: 178904.95193870366, culled: 60367u64, dropped: 0u64 }
+        AirSums { places: 3056u64, plain: 0x45b0c222377c72eeu64, motes: 46149u32, total: 104993.76881241798, culled: 32594u64, dropped: 16340u64 }
+        AirSums { places: 1500u64, plain: 0xf693081605dd10e5u64, motes: 13136u32, total: 48219.9759599939, culled: 43578u64, dropped: 0u64 }
+    ]
+    // A project as it is, a small device, and a project with a small budget
+    for variant in 0u32..3u32 {
+        let want = known[variant.to_u64()]
+        let show = ParticleShow.new(true)
+        assert show.faults == 0u64
+        let compact = variant == 1u32
+        let limits = FlightLimits { slots: 0xffff_ffffu32, per_emitter: 0xffff_ffffu32, binding: 134217728u64 }
+        if variant == 2u32 { limits = FlightLimits { slots: 1500u32, per_emitter: 90u32, ..limits } }
+        let air = Air.new(show.project, show.emitters, limits, 0u32, compact)
+        let roots = air.roots()
+        assert sprite_slots(air.capacity, 0u32, limits.binding) == want.places
+        let (plain, motes, total, culled, dropped) = (0u64, 0u32, 0.0f64, 0u64, 0u64)
+        for n in 0u32..90u32 {
+            let at = 0.3 + 6.4 * n.to_f64()
+            while show.tick < at.to_u32() { show.step() }
+            show.look(std.f64.fract(at).to_f32())
+            let eye = pe_math.vec3(n.to_f32() * 0.25f32 - 8.0f32, 4.0f32, 16.0f32)
+            let clip = pe_math.Mat4.perspective_infinite_reverse_rh(1.0f32, 1.0f32, 0.25f32).mul_mat4(pe_math.Mat4.look_at_rh(eye, pe_math.vec3(0.0f32, 1.5f32, 0.0f32), pe_math.Vec3.unit_y()))
+            let weather = AirWeather { wind: 0.4f32, rain: if n % 3u32 == 1u32 { 0.6f32 } else { 0.0f32 }, snow: if n % 3u32 == 2u32 { 0.5f32 } else { 0.0f32 } }
+            let poses = [show.pose_of(id) for id in roots]
+            air.prepare(poses, AirView { eye, clip, px: 1024.0f32, compact }, (at / 60.0).to_f32(), weather, n % 20u32 != 19u32)
+            culled += air.emitted - air.sprites.len() - air.dropped
+            dropped += air.dropped
+            for sprite in air.sprites {
+                if sprite.shape[0u64] == SPRITE_MOTE.to_f32() {
+                    motes += 1u32
+                    for c in 0u64..3u64 { total += sprite.place[c].to_f64() }
+                } else {
+                    // Rust leaves open which of two at one distance comes first.
+                    let one = WordSum {}
+                    one.bytes(std.pod.to_bytes<AirSprite>(sprite).view_of())
+                    plain = plain.wrapping_add(one.sum)
+                }
+            }
+        }
+        assert plain == want.plain
+        // Motes and snow move with a sine, whose last bit is the system's.
+        assert motes == want.motes && std.f64.abs(total - want.total) < 0.001
+        assert (culled, dropped) == (want.culled, want.dropped)
+    }
+}

@@ -1,0 +1,297 @@
+/// Particles that come from a formula and not from a list of births: emitters without a simulation,
+/// snow and rain (`plugins/vfx/src/particles/effects.rs`, `01d63e8e`). Every picture works them out
+/// from the clock alone, sorted from the farthest to the nearest.
+namespace pe_render
+
+pub const SPRITE_VAPOR: u32 = 0u32
+pub const SPRITE_MOTE: u32 = 2u32
+pub const SPRITE_EMBER: u32 = 3u32
+pub const SPRITE_DROP: u32 = 4u32
+
+/// Sprites that snow and rain may take next to the emitters
+priv const WEATHER_ROOM: u64 = 3072u64
+priv const AIR_ROOM: u64 = 16384u64
+priv const AIR_ROOM_COMPACT: u64 = 1536u64
+
+/// A particle as the shaders read it (`Sprite` in particles.wgsl).
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct AirSprite {
+    /// The last number is the radius.
+    pub place: [f32; 4]
+    /// The last number is the opacity.
+    pub color: [f32; 4]
+    /// Kind, angle, a random number and the ratio of the sides
+    pub shape: [f32; 4]
+}
+
+/// From where a picture looks (`View` in crates/render/src/rig.rs).
+@derive(Copy, Show)
+pub struct AirView {
+    pub eye: pe_math.Vec3
+    pub clip: pe_math.Mat4
+    /// Pixels that a metre covers at a distance of one metre
+    pub px: f32
+    /// A small screen
+    pub compact: bool = false
+}
+
+pub fn AirView.sees(v: AirView, p: pe_math.Vec3, r: f32) -> bool {
+    let m = v.clip
+    let s = m.mul_vec4(pe_math.vec4(p.x, p.y, p.z, 1.0f32))
+    let rx = pe_math.vec3(m.x_axis.x, m.y_axis.x, m.z_axis.x).length() * r * 1.45f32
+    let ry = pe_math.vec3(m.x_axis.y, m.y_axis.y, m.z_axis.y).length() * r * 1.45f32
+    s.w > -r && std.f32.abs(s.x) <= s.w + rx && std.f32.abs(s.y) <= s.w + ry
+}
+
+@derive(Copy, Eq, Show)
+priv enum AirKind {
+    Mist
+    Smoke
+    Dust
+    Motes
+    Embers
+}
+
+/// How long its particles last, in seconds.
+priv fn AirKind.life(k: AirKind) -> f32 {
+    match k { .Smoke => 6.5f32, .Dust => 2.0f32, .Mist => 11.0f32, .Motes => 6.0f32, .Embers => 2.7f32 }
+}
+
+priv fn air_kind(name: str) -> Option<AirKind> {
+    match name {
+        "smoke" => .Some(.Smoke)
+        "mist" => .Some(.Mist)
+        "dust" => .Some(.Dust)
+        "motes" => .Some(.Motes)
+        "embers" => .Some(.Embers)
+        _ => .None
+    }
+}
+
+priv struct AirSource {
+    kind: AirKind
+    /// The top of its tree, which may move with a game
+    root: str
+    direct: bool
+    local: pe_math.Mat4
+    place: pe_math.Vec3
+    color: pe_math.Vec3
+    rate: f32
+    seed: u32
+    spread: f32
+}
+
+/// The weather of a picture.
+@derive(Copy, Eq, Show)
+pub struct AirWeather {
+    pub wind: f32 = 0.0f32
+    pub rain: f32 = 0.0f32
+    pub snow: f32 = 0.0f32
+}
+
+pub struct Air {
+    priv sources: Vec<AirSource>
+    /// The particles of this picture, the farthest first
+    pub sprites: Vec<AirSprite>
+    priv found: Vec<AirSprite>
+    priv order: Vec<u64>
+    pub capacity: u64
+    priv per_source: u64
+    pub emitted: u64
+    pub dropped: u64
+}
+
+/// `others` are the sprites of the emitters with a simulation, which share the buffer.
+pub fn Air.new(p: world.Project, emitters: [world.SceneEmitter], limits: FlightLimits, others: u32, compact: bool) -> Air {
+    let sources: Vec<AirSource> = []
+    let demand = 0u64
+    for i in 0u64..emitters.len() {
+        if emitters[i].emitter.simulation is .Some(_) { continue }
+        let .Some(kind) = air_kind(emitters[i].emitter.kind) else { continue }
+        let e = p.scene.entities[emitters[i].entity]
+        let top = tree_top(p, emitters[i].entity)
+        let here = world.entity_world_matrix(p, e)
+        let direct = top == emitters[i].entity
+        let seed = 43u32
+        for b in std.bytes.of_str(e.id) { seed = pe_math.mix(seed ^ b.to_u32()) }
+        let rate = emitters[i].emitter.rate
+        let color = world.emitter_color(emitters[i].emitter.color)
+        sources.push(AirSource {
+            kind, root: p.scene.entities[top].id.clone(), direct
+            local: if direct { pe_math.Mat4.identity() } else { world.mat4_undone(world.entity_world_matrix(p, p.scene.entities[top])).mul_mat4(here) }
+            place: pe_math.vec3(here.w_axis.x, here.w_axis.y, here.w_axis.z), color: pe_math.vec3(color[0u64], color[1u64], color[2u64])
+            rate, seed, spread: e.transform.scale[0u64]
+        })
+        demand += std.f32.ceil(std.num.max(rate, 0.0f32) * (if compact { 0.65f32 } else { 1.0f32 }) * kind.life()).to_u64()
+    }
+    let wanted = std.num.max(demand + if compact { AIR_ROOM_COMPACT } else { WEATHER_ROOM }, if compact { AIR_ROOM_COMPACT } else { AIR_ROOM })
+    let most = std.num.max(limits.binding / SPRITE_BYTES, WEATHER_ROOM)
+    let free = if most > others.to_u64() { most - others.to_u64() } else { 0u64 }
+    let capacity = std.num.min(std.num.min(wanted, limits.slots.to_u64()), free)
+    Air {
+        sources, sprites: [], found: [], order: [], capacity, per_source: std.num.min(limits.per_emitter.to_u64(), capacity), emitted: 0u64, dropped: 0u64
+    }
+}
+
+/// The tops of the trees whose poses `prepare` asks for, in the order of its sources.
+pub fn Air.roots(a: Air) -> Vec<str> { [s.root.clone() for s in a.sources] }
+
+/// Places of the buffer that both kinds of particles share, at least one.
+pub fn sprite_slots(air: u64, flights: u32, binding: u64) -> u64 {
+    std.num.min(std.num.max(air + flights.to_u64(), 1u64), std.num.max(binding / SPRITE_BYTES, WEATHER_ROOM))
+}
+
+priv fn Air.add(mut a: Air, view: AirView, kind: u32, p: pe_math.Vec3, r: f32, color: pe_math.Vec3, opacity: f32, angle: f32, seed: f32, ratio: f32) {
+    a.emitted += 1u64
+    if opacity < 0.002f32 || !view.sees(p, r) { return }
+    let d2 = p.sub(view.eye).length_squared()
+    let (near, far) = (r * 1.22f32, view.px * r * 2.2f32)
+    if d2 < near * near || d2 > far * far { return }
+    if a.found.len() >= a.capacity {
+        a.dropped += 1u64
+        return
+    }
+    // The farthest first. Those at one distance keep their order.
+    a.order.push((0xffff_ffffu32 - d2.to_bits()).to_u64() << 32u64 | a.found.len())
+    a.found.push(AirSprite { place: [p.x, p.y, p.z, r], color: [color.x, color.y, color.z, opacity], shape: [kind.to_f32(), angle, seed, ratio] })
+}
+
+/// `poses` are those of `roots`, where a game has them.
+pub fn Air.prepare(mut a: Air, poses: [Option<world.EmitterPose>], view: AirView, seconds: f32, weather: AirWeather, enabled: bool) {
+    a.sprites.clear()
+    a.found.clear()
+    a.order.clear()
+    a.emitted = 0u64
+    a.dropped = 0u64
+    if !enabled { return }
+    for i in 0u64..a.sources.len() { a.breathe(i, poses[i], view, seconds, weather.wind) }
+    if weather.snow > 0.004f32 { a.snow(view, seconds, weather) }
+    if weather.rain > 0.004f32 { a.rain(view, seconds, weather) }
+    a.order.sort()
+    for k in 0u64..a.order.len() { a.sprites.push(a.found[a.order[k] & 0xffff_ffffu64]) }
+}
+
+@overflow(wrap)
+priv fn wrapped(j: i32) -> u32 { j.to_u32() }
+
+priv fn Air.breathe(mut a: Air, i: u64, pose: Option<world.EmitterPose>, view: AirView, time: f32, wind: f32) {
+    let (kind, seed, spread) = (a.sources[i].kind, a.sources[i].seed, a.sources[i].spread)
+    let (place, color, rate) = (a.sources[i].place, a.sources[i].color, a.sources[i].rate)
+    let opacity = 1.0f32
+    if pose is .Some(p) {
+        if !p.visible { return }
+        let at = p.matrix().mul_mat4(a.sources[i].local).w_axis
+        place = pe_math.vec3(at.x, at.y, at.z)
+        if a.sources[i].direct && p.setting is .Some(s) {
+            color = pe_math.vec3(s.color[0u64], s.color[1u64], s.color[2u64])
+            rate = s.rate
+        }
+        color = pe_math.vec3(
+            color.x * (p.tint[0u64] * p.emission), color.y * (p.tint[1u64] * p.emission), color.z * (p.tint[2u64] * p.emission)
+        )
+        opacity = p.opacity
+    }
+    if rate <= 0.0f32 || !view.sees(place, 16.0f32) { return }
+    let life = kind.life()
+    rate = rate * if view.compact { 0.65f32 } else { 1.0f32 }
+    let current = time * rate
+    let count = std.f32.ceil(rate * life).to_u64()
+    let budget = std.num.min(count, a.per_source)
+    let skip = (count - budget).to_f32()
+    for k in 0u64..budget {
+        let j = std.f32.floor(current).to_i32() - (k.to_f32() + skip * k.to_f32() / budget.to_f32()).to_i32()
+        let random = pe_math.Dice.new(seed ^ pe_math.mix(wrapped(j)))
+        let t = (current - j.to_f32()) / rate
+        let x = std.num.clamp(t / life, 0.0f32, 1.0f32)
+        let own = random.unit()
+        let phase = own * pe_math.TAU_F32
+        let (gust_x, gust_z) = (wind * 0.62f32 + random.f(-0.15f32, 0.15f32), wind * 0.24f32 + random.f(-0.22f32, 0.22f32))
+        let drift = pe_math.vec3(gust_x * t, 0.0f32 * t, gust_z * t)
+        let (rx, ry, rz) = (random.f(-1.0f32, 1.0f32), random.f(-0.3f32, 1.2f32), random.f(-1.0f32, 1.0f32))
+        let around = pe_math.vec3(rx * spread, ry * spread, rz * spread)
+        let fade = world.terrain_smooth(0.0f32, 0.095f32, x) * (1.0f32 - world.terrain_smooth(0.12f32, 1.0f32, x))
+        let (sprite, offset, r, strength, ratio) = match kind {
+            .Smoke => {
+                let bend = world.terrain_smooth(0.0f32, 0.6f32, x)
+                (
+                    SPRITE_VAPOR,
+                    pe_math.vec3(drift.x * bend + around.x * 0.19f32, drift.y * bend + t * 0.84f32 + around.y * 0.19f32, drift.z * bend + around.z * 0.19f32),
+                    0.28f32 + 2.23f32 * x, 0.212f32, 0.944f32
+                )
+            }
+            .Dust => (
+                SPRITE_VAPOR,
+                pe_math.vec3(around.x * 0.45f32 + drift.x, around.y * 0.45f32 + drift.y + t * 0.33f32, around.z * 0.45f32 + drift.z),
+                0.54f32 + x, 0.239f32, 0.69f32
+            )
+            .Mist => (
+                SPRITE_VAPOR,
+                pe_math.vec3(drift.x * 0.52f32 + around.x, drift.y * 0.52f32 + around.y * 0.086f32, drift.z * 0.52f32 + around.z),
+                2.55f32 + own * 2.6f32, 0.149f32, 0.39f32
+            )
+            .Motes => (
+                SPRITE_MOTE,
+                pe_math.vec3(
+                    around.x + drift.x * 0.12f32 + near_cos(phase + t) * 0.4f32,
+                    around.y + drift.y * 0.12f32 + t * 0.17f32 * 0.4f32,
+                    around.z + drift.z * 0.12f32 + near_sin(phase + t) * 0.4f32
+                ),
+                0.012f32 + own * 0.027f32, 0.73f32, 1.0f32
+            )
+            .Embers => (
+                SPRITE_EMBER,
+                pe_math.vec3(
+                    drift.x * 0.42f32 + around.x * 0.18f32,
+                    drift.y * 0.42f32 + around.y * 0.18f32 + t * (0.89f32 + own),
+                    drift.z * 0.42f32 + around.z * 0.18f32
+                ),
+                0.019f32 + own * 0.038f32, 0.94f32, 0.43f32
+            )
+        }
+        a.add(view, sprite, place.add(offset), r, color, strength * fade * opacity, phase + 0.27f32 * t, own, ratio)
+    }
+}
+
+/// The nearest copy of `p` in a world that repeats every `size` metres.
+priv fn wrap_near(p: pe_math.Vec3, eye: pe_math.Vec3, size: f32) -> pe_math.Vec3 {
+    let near = |v: f32, e: f32| {
+        let q = v - e
+        e + q - std.f32.floor(q / size + 0.5f32) * size
+    }
+    pe_math.vec3(near(p.x, eye.x), near(p.y, eye.y), near(p.z, eye.z))
+}
+
+priv fn Air.snow(mut a: Air, view: AirView, time: f32, weather: AirWeather) {
+    let random = pe_math.Dice.new(1048u32)
+    let total = (weather.snow * if view.compact { 800.0f32 } else { 1470.0f32 }).to_u64()
+    for _ in 0u64..total {
+        let seed = random.unit()
+        let drift = 0.31f32 * near_sin(time * (0.54f32 + seed) + seed * 22.0f32)
+        let (x, y, z) = (random.unit(), random.unit(), random.unit())
+        let p = pe_math.vec3(
+            x * 18.0f32 + weather.wind * 0.5f32 * time + drift, y * 18.0f32 + (-0.89f32 - seed * 1.1f32) * time + 0.0f32,
+            z * 18.0f32 + 0.14f32 * time + -drift * 0.48f32
+        )
+        let last = random.unit()
+        a.add(
+            view, SPRITE_MOTE, wrap_near(p, view.eye, 18.0f32), 0.012f32 + seed * 0.039f32, pe_math.vec3(0.79f32, 0.91f32, 1.02f32),
+            std.f32.sqrt(weather.snow) * 0.81f32, seed * pe_math.TAU_F32, last, 0.72f32
+        )
+    }
+}
+
+priv fn Air.rain(mut a: Air, view: AirView, time: f32, weather: AirWeather) {
+    let random = pe_math.Dice.new(104u32)
+    let total = (weather.rain * if view.compact { 572.0f32 } else { 1340.0f32 }).to_u64()
+    for _ in 0u64..total {
+        let (x, y, z) = (random.unit(), random.unit(), random.unit())
+        let p = pe_math.vec3(x * 22.0f32 + weather.wind * 1.35f32 * time, y * 22.0f32 + -13.8f32 * time, z * 22.0f32 + 0.4f32 * time)
+        let last = random.unit()
+        a.add(
+            view, SPRITE_DROP, wrap_near(p, view.eye, 22.0f32), 0.19f32, pe_math.vec3(0.62f32, 0.728f32, 0.824f32),
+            weather.rain * 0.165f32, weather.wind * 0.083f32, last, 0.019f32
+        )
+    }
+}
