@@ -1,0 +1,135 @@
+/// What the player holds down, by the names that the project gave its actions and axes
+/// (`crates/world/src/network_view.rs::parse_controls`).
+namespace world
+
+/// More axes than this in one input are a mistake.
+priv const MAX_AXES: u64 = 48u64
+
+/// The controls of a tick. The world knows them in thousandths, so nothing about them is missing in
+/// the text of the state, and a replay gives the scripts the same numbers.
+pub struct ControlsState {
+    /// The two axes of walking and the button of the first game, under names of their own.
+    pub move_x: f32
+    pub move_y: f32
+    pub record: bool
+    pub pressed_record: bool
+    pub released_record: bool
+    /// What does not rest, in thousandths.
+    priv held: pe_codec.SortedMap<i64>
+    /// The same in the tick before.
+    priv before: pe_codec.SortedMap<i64>
+}
+
+pub fn ControlsState.default() -> ControlsState {
+    ControlsState {
+        move_x: 0.0f32
+        move_y: 0.0f32
+        record: false
+        pressed_record: false
+        released_record: false
+        held: pe_codec.SortedMap.new<i64>()
+        before: pe_codec.SortedMap.new<i64>()
+    }
+}
+
+pub fn ControlsState.clone_controls(c: ControlsState) -> ControlsState {
+    ControlsState {
+        move_x: c.move_x
+        move_y: c.move_y
+        record: c.record
+        pressed_record: c.pressed_record
+        released_record: c.released_record
+        held: c.held.clone_map()
+        before: c.before.clone_map()
+    }
+}
+
+/// How far a control is held, from -1 to 1. One that rests, or that nobody knows, is 0.
+pub fn ControlsState.axis(c: ControlsState, name: str) -> f32 {
+    ((c.held.get_cloned(name) ?? 0i64).to_f64() / 1000.0).to_f32()
+}
+
+pub fn ControlsState.is_held(c: ControlsState, name: str) -> bool { c.held.contains(name) }
+
+/// Whether it is held in this tick and was not in the one before.
+pub fn ControlsState.pressed(c: ControlsState, name: str) -> bool {
+    c.held.contains(name) && !c.before.contains(name)
+}
+
+/// Whether it rests in this tick and was held in the one before.
+pub fn ControlsState.released(c: ControlsState, name: str) -> bool {
+    !c.held.contains(name) && c.before.contains(name)
+}
+
+/// A new tick. Until an input says otherwise, what was held stays so.
+fn ControlsState.begin_tick(mut c: ControlsState) {
+    c.before = c.held.clone_map()
+    c.sync()
+}
+
+/// Puts an input in the place of what was held. What it does not name rests. Nothing of a wrong
+/// input is taken.
+fn ControlsState.apply(mut c: ControlsState, input_json: str) -> Result<(), str> {
+    c.held = read_controls_json(input_json)?
+    c.sync()
+    .Ok(())
+}
+
+priv fn ControlsState.sync(mut c: ControlsState) {
+    c.move_x = c.axis("moveX")
+    c.move_y = c.axis("moveY")
+    c.record = c.is_held("record")
+    c.pressed_record = c.pressed("record")
+    c.released_record = c.released("record")
+}
+
+/// The part of the state's text.
+fn ControlsState.push_state(c: ControlsState, mut jb: JsonBuf) {
+    jb.push_byte(123u8)
+    for i in 0u64..c.held.len() {
+        let .Some(name) = c.held.key_at(i) else { continue }
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(name)
+        jb.push_i64(c.held.get_cloned(name) ?? 0i64)
+    }
+    jb.push_byte(125u8)
+}
+
+/// The held controls of an input like `{"moveX":0.5,"throw":1}`, in thousandths.
+fn read_controls_json(input_json: str) -> Result<pe_codec.SortedMap<i64>, str> {
+    let v = std.json.Value.parse(input_json) catch { std.json.Bad { .. } => return .Err("invalid input JSON") }
+    let held = pe_codec.SortedMap.new<i64>()
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if not_an_axis(keys[i]) { return .Err("this version cannot read ${keys[i]} in an input yet") }
+            }
+            if keys.len() > MAX_AXES { return .Err("at most 48 axes in an input record") }
+            for i in 0u64..keys.len() {
+                let x = match values[i] {
+                    .Number { value } => std.num.parse_f64(value.text) catch {
+                        std.Malformed => return .Err("input action must be a number")
+                    }
+                    _ => return .Err("input action must be a number")
+                }
+                if !valid_id(keys[i]) || !(x >= -1.0 && x <= 1.0) {
+                    return .Err("invalid control or range, expected -1..1")
+                }
+                // If a name is there twice, the last one counts
+                let _ = held.remove(keys[i])
+                let q = std.f64.round(x * 1000.0).to_i64()
+                if q != 0i64 { let _ = held.insert(keys[i].clone(), q) }
+            }
+        }
+        _ => return .Err("input needs a record of normalized axes")
+    }
+    .Ok(move held)
+}
+
+/// What else `main` takes in an input: events of the interface, parameters, a headset, the seats of
+/// a network game. As an axis such a name would only be wrong.
+priv fn not_an_axis(name: str) -> bool {
+    let names: [str; 7] = ["uiEvents", "params", "triggers", "xr", "subtick", "v", "seats"]
+    for i in 0u64..7u64 { if names[i] == name { return true } }
+    false
+}
