@@ -22,10 +22,10 @@ priv const PHYSICS_SCENES: str = "tests/fixtures/physics-scenes"
 
 /// In the two walks a few contacts have another point than in `main`, since `ccd` does nothing yet.
 /// So they are compared by their bodies alone.
-priv const PLAYED_SCENES: [str; 43] = [
+priv const PLAYED_SCENES: [str; 44] = [
     "settings-gravity", "settings-no-gravity", "settings-one-substep",
     "joints", "joints-wide-angles",
-    "actions-boxes", "changes", "mass",
+    "actions-boxes", "changes", "mass", "led-far",
     "rays", "rays-hills",
     "removed-round", "pieces",
     "walks", "walks-decks", "walks-hills", "walks-crowd",
@@ -47,6 +47,8 @@ priv struct SceneStep {
 
 priv enum SceneAct {
     OnBody { id: str, action: world.BodyAction }
+    /// A led body has to be there after the tick, however far that is
+    Led { id: str, at: [f32; 3], turn: [f32; 4] }
     WaterLevel { y: f32 }
     ComesIn { piece: ScenePlaced }
     /// These bodies leave
@@ -363,6 +365,11 @@ priv fn read_physics_scene(name: str, mut issues: Vec<world.Issue>) -> Option<Ph
                         steps.push(SceneStep { from: from, to: to, act: .OnBody { id: move id, action: move action } })
                     }
                 }
+            } else if op == "lead" {
+                let id = act.text("id", "")
+                let at = act.triple("translation", [0.0f32, 0.0f32, 0.0f32])
+                let turn = act.quad("rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+                steps.push(SceneStep { from: from, to: to, act: .Led { id: move id, at: at, turn: turn } })
             } else if op == "insert" {
                 if act.object("placed") is .Some(placed) {
                     if read_scene_body(mut placed, name, mut issues) is .Some(b) {
@@ -436,6 +443,10 @@ priv fn play_scene_tick(
         if tick < steps[i].from || tick > steps[i].to { continue }
         let done: Result<(), str> = match steps[i].act {
             .OnBody { id, action } => w.apply(id, action)
+            .Led { id, at, turn } => {
+                let action = w.lead(id, at, turn)
+                w.apply(id, action)
+            }
             .WaterLevel { .. } => .Ok(())
             .ComesIn { piece } => piece.put(mut w)
             .Leave { ids } => w.remove_pieces(ids.view_of())
