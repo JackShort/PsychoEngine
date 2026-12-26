@@ -739,8 +739,27 @@ pub fn SqliteProjectStore.begin_checkout(
     revision: str,
     files: pe_codec.SortedMap<str>,
 ) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
-    let sql = "BEGIN IMMEDIATE;\n${CHECK_SAVE_SQL}UPDATE checkout SET pending_revision=${sql_text(revision)}, pending_files=${sql_text(digests_to_json(files))} WHERE id=1;\nCOMMIT;\n"
-    match pe.ffi.sqlite.run(db.handle, sql) {
+    note_checkout(db.handle, "pending_revision=${sql_text(revision)}, pending_files=${sql_text(digests_to_json(files))}")
+}
+
+/// The same after a save that did not end, for another revision. Some files are already as that save
+/// left them, so `on_disk` takes the place of what the files were before. Both are noted in one step:
+/// a program that ends here leaves the old save or the new one, never neither.
+///
+/// The caller must have found that every file of `on_disk` is one of the project's own.
+pub fn SqliteProjectStore.begin_checkout_over(
+    mut db: SqliteProjectStore,
+    revision: str,
+    files: pe_codec.SortedMap<str>,
+    on_disk: pe_codec.SortedMap<str>,
+) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    note_checkout(db.handle, "files=${sql_text(digests_to_json(on_disk))}, pending_revision=${sql_text(revision)}, pending_files=${sql_text(digests_to_json(files))}")?
+    db.store.checkout_files = on_disk.clone_map()
+    .Ok(())
+}
+
+priv fn note_checkout(handle: u64, values: str) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    match pe.ffi.sqlite.run(handle, "BEGIN IMMEDIATE;\n${CHECK_SAVE_SQL}UPDATE checkout SET ${values} WHERE id=1;\nCOMMIT;\n") {
         .Ok(_) => .Ok(())
         .Err(e) => {
             if e.message.contains("saves.n") {

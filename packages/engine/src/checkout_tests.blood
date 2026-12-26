@@ -94,6 +94,40 @@ fn waits_for_the_rest() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sq
     .Ok(())
 }
 
+test "a newer save after one that did not end is found too" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { ended_well(finds_the_newer_save()) }
+}
+
+fn finds_the_newer_save() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = checkout_project("newer")
+    let rev = announce(root)?
+    write_text(root, DOOR, script("new"))
+    let db = open_checkout(root)?
+    let (sess, _) = db.store.open_session("alice", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all())?
+    let p = db.store.read_revision(rev)?
+    p.scene.entities[0u64].name = "newer"
+    let newer = db.commit_tree(sess, rev, .None, p, "a newer change")?
+    let files = wanted_files(root)?
+    let _ = files.insert(DOOR, pe_codec.digest_str(script("newer")))
+    db.begin_checkout_over(newer.id, files, project_file_digests(root)?)?
+    db.close()
+
+    // The program ended before it wrote anything. `door` is of the older save, and nobody else's.
+    let next = open_checkout(root)?
+    assert next.notices.len() == 1u64
+    assert next.notices[0u64].code == "save_incomplete"
+    std.test.assert_eq("waiting", listed(next.notices[0u64].paths), "${DOOR};${LAMP};")
+    match next.unfinished { .Some(save) => assert save.revision == newer.id, .None => assert false }
+    write_text(root, DOOR, script("newer"))
+    write_text(root, LAMP, script("lamp"))
+    next.close()
+    let last = open_checkout(root)?
+    assert last.notices.is_empty()
+    assert last.store.checkout_revision == newer.id
+    last.close()
+    .Ok(())
+}
+
 test "a save that only missed its last step ends by itself" {
     provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { ended_well(ends_by_itself()) }
 }
