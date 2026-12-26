@@ -33,16 +33,15 @@ fn started(root: str, seed: str, now: u64) -> Result<(SqliteProjectStore, Engine
 }
 
 fn save_all(db: SqliteProjectStore, mut svc: EngineService) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
-    db.sync_from_external(svc.store)?
-    db.save_jobs(mut svc.jobs)
+    db.save_service(svc.store, mut svc.jobs)
 }
 
-fn answered(json: str, key: str) -> Result<str, EngineFault> { j_req_str(parse_json_obj(json)?, key) }
+fn text_named(json: str, key: str) -> Result<str, EngineFault> { j_req_str(parse_json_obj(json)?, key) }
 
 /// Opens a session and queues a build in it.
 fn new_job(mut svc: EngineService) -> Result<(str, str), EngineFault> {
-    let sid = answered(svc.call("session.open", "{}")?, "session")?
-    let id = answered(svc.call("build.create", "{\"session\":\"${sid}\",\"requestKey\":\"k ${svc.jobs.order.len()}\"}")?, "id")?
+    let sid = text_named(svc.call("session.open", "{}")?, "session")?
+    let id = text_named(svc.call("build.create", "{\"session\":\"${sid}\",\"requestKey\":\"k ${svc.jobs.order.len()}\"}")?, "id")?
     .Ok((sid, id))
 }
 
@@ -66,10 +65,10 @@ fn keeps_the_first_job() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.s
     let (again, next) = started(root, "b", 200u64)?
     assert json_of_job(next, id) == before
     // It is asked for as before, and is the first to be worked on.
-    assert answered(next.call("job.status", "{\"session\":\"${sid}\",\"job\":\"${id}\"}")?, "state")? == "queued"
+    assert text_named(next.call("job.status", "{\"session\":\"${sid}\",\"job\":\"${id}\"}")?, "state")? == "queued"
     assert next.jobs.next_queued() == .Some(id.clone())
     match next.jobs.jobs.get_view(id) {
-        .Some(j) => assert answered(j.args_json, "session")? == sid && answered(j.args_json, "requestKey")? == "k 0"
+        .Some(j) => assert text_named(j.args_json, "session")? == sid && text_named(j.args_json, "requestKey")? == "k 0"
         .None => assert false
     }
     assert next.jobs.unsaved_jobs.is_empty()
@@ -193,6 +192,41 @@ fn tries_again() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.Sq
     let (again, next) = started(root, "b", 200u64)?
     assert next.jobs.next_queued() == .Some(id)
     again.close()
+    .Ok(())
+}
+
+fn one_row(db: SqliteProjectStore, query: str) -> Result<str, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    let out = run_sql(db.handle, query)?
+    .Ok(out.trim().clone())
+}
+
+test "a job, its session and the answer to its request are saved together or not at all" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(saves_together()) }
+}
+
+fn saves_together() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = job_project("together")
+    let (db, svc) = started(root, "a", 100u64)?
+    let count = "SELECT (SELECT count(*) FROM sessions), (SELECT count(*) FROM receipts), (SELECT count(*) FROM jobs);"
+    let before = one_row(db, count)?
+    // Everything but the job could be saved.
+    let _ = run_sql(db.handle, "CREATE TEMP TRIGGER no_job BEFORE INSERT ON main.jobs BEGIN SELECT RAISE(ABORT, 'no job today'); END;")?
+    let (_, id) = new_job(mut svc)?
+    match save_all(db, mut svc) {
+        .Ok(_) => assert false
+        .Err(f) => assert f.code == "not_saved" && f.message.contains("no job today")
+    }
+    assert one_row(db, count)? == before
+    let _ = run_sql(db.handle, "DROP TRIGGER no_job;")?
+    save_all(db, mut svc)?
+    assert one_row(db, count)? != before
+    // Only a job changes now. That is no save of the project, so nobody else is told to open it again.
+    let saves = one_row(db, "SELECT n FROM saves;")?
+    let _ = svc.jobs.begin_job(id)?
+    save_all(db, mut svc)?
+    assert one_row(db, "SELECT n FROM saves;")? == saves
+    assert one_row(db, "SELECT state FROM jobs;")? == "running"
+    db.close()
     .Ok(())
 }
 
