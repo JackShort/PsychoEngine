@@ -68,6 +68,14 @@ typedef struct {
 
 static _Atomic uint32_t g_sdl_initialized = 0u;
 static _Atomic uint32_t g_system_ending   = 0u;
+#if defined(_WIN32)
+/* In win_helpers.c. pe_sdl_win_fetch is false once Windows ends the session: then `fetch` has not
+ * come back, and never will. */
+void pe_sdl_system_ends(void);
+void pe_sdl_win_watch_session(SDL_Window *win);
+bool pe_sdl_win_fetch(void (*fetch)(void *), void *arg);
+#endif
+
 static PeWinSlot        g_wins[PE_SDL_MAX_WINDOWS];
 static PePadSlot        g_pads[PE_SDL_MAX_PADS];
 static PeAudioSlot      g_audio[PE_SDL_MAX_AUDIO];
@@ -210,6 +218,9 @@ uint64_t pe_sdl_window_create(uint32_t w, uint32_t h, const uint8_t *title, size
     g_wins[idx].draggable  = false;
     g_wins[idx].in_use     = true;
     SDL_SetWindowHitTest(win, pe_hit_test, &g_wins[idx]);
+#if defined(_WIN32)
+    pe_sdl_win_watch_session(win);
+#endif
     return (uint64_t)idx + 1u;
 }
 
@@ -588,19 +599,44 @@ static bool translate_event(const SDL_Event *ev, PeSdlEvent *dst) {
     }
 }
 
-uint32_t pe_sdl_poll_events(PeSdlEvent *out, size_t out_cap, int32_t wait_ms) {
-    if (!out || out_cap == 0u || pe_sdl_was_initialized() == 0u) return 0u;
-    uint32_t count = 0u;
+typedef struct {
+    PeSdlEvent *out;
+    size_t      cap;
+    int32_t     wait_ms;
+    uint32_t    count;
+} PeFetch;
+
+static void fetch_events(void *arg) {
+    PeFetch *f = (PeFetch *)arg;
     SDL_Event ev;
-    if (wait_ms > 0) {
-        if (SDL_WaitEventTimeout(&ev, wait_ms)) {
-            if (translate_event(&ev, &out[count])) count++;
+    if (f->wait_ms > 0) {
+        if (SDL_WaitEventTimeout(&ev, f->wait_ms)) {
+            if (translate_event(&ev, &f->out[f->count])) f->count++;
         }
     }
-    while ((size_t)count < out_cap && SDL_PollEvent(&ev)) {
-        if (translate_event(&ev, &out[count])) count++;
+    while ((size_t)f->count < f->cap && SDL_PollEvent(&ev)) {
+        if (translate_event(&ev, &f->out[f->count])) f->count++;
     }
-    return count;
+}
+
+uint32_t pe_sdl_poll_events(PeSdlEvent *out, size_t out_cap, int32_t wait_ms) {
+    if (!out || out_cap == 0u || pe_sdl_was_initialized() == 0u) return 0u;
+    PeFetch f = { .out = out, .cap = out_cap, .wait_ms = wait_ms, .count = 0u };
+#if defined(_WIN32)
+    if (!pe_sdl_win_fetch(fetch_events, &f)) {
+        /* It has the last place if there is no other. Nothing after it counts. */
+        if ((size_t)f.count == out_cap) f.count--;
+        SDL_Event ends = { .type = SDL_EVENT_TERMINATING };
+        if (translate_event(&ends, &out[f.count])) f.count++;
+    }
+#else
+    fetch_events(&f);
+#endif
+    return f.count;
+}
+
+void pe_sdl_system_ends(void) {
+    atomic_store_explicit(&g_system_ending, 1u, memory_order_release);
 }
 
 uint32_t pe_sdl_is_system_ending(void) {
