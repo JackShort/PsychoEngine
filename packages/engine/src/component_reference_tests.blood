@@ -1,0 +1,69 @@
+/// What a client is told about components before it writes one.
+namespace engine
+
+/// The answer without a session, or the code of the error with its message.
+priv fn asked_plainly(mut svc: EngineService, op: str, args: str) -> str {
+    match svc.call(op, args) { .Ok(told) => told, .Err(f) => "${f.code}: ${f.message}" }
+}
+
+test "each component is described with its fields" {
+    let svc = EngineService.local("none", Project.blank("none", "None"))
+    let all = asked_plainly(mut svc, "schema.list", "{}")
+    assert all.starts_with("{\"components\":[\"Transform\",\"Driver\",\"Body\",\"Visual\",\"Prop\",\"Collider\",\"Light\",\"Camera\",\"RenderTarget\",\"Emitter\",\"Decal\",\"BendVolume\",\"Clearing\",\"Policy\",\"Spot\",\"Custom\"]")
+    assert all.contains("\"settings\":[\"terrain\",\"play.controls\"]")
+    for i in 0u64..COMPONENT_TEXTS.len() {
+        let name = COMPONENT_TEXTS[i].0.clone()
+        let told = asked_plainly(mut svc, "schema.describe", "{\"name\":\"$name\"}")
+        assert told.starts_with("{\"name\":\"$name\",\"version\":1,\"class\":")
+        assert told.contains("\"schema\":{\"type\":\"object\",\"properties\":{") && !told.contains("\n")
+    }
+    // Numbers keep the text that `main` writes
+    let body = asked_plainly(mut svc, "schema.describe", "{\"name\":\"Body\"}")
+    assert body.contains("\"minimum\":1e-12,") && body.contains("\"maximum\":4294967295}")
+    assert asked_plainly(mut svc, "schema.describe", "{\"name\":\"Light\"}").contains("\"maximum\":4000000.0,\"description\":\"lm\"")
+}
+
+test "one field of the ground is described alone, and a wrong name gets the right ones" {
+    let svc = EngineService.local("none", Project.blank("none", "None"))
+    let turf = asked_plainly(mut svc, "schema.describe", "{\"name\":\"terrain.turf\"}")
+    assert turf.starts_with("{\"name\":\"terrain.turf\",\"class\":\"source\",\"fields\":{\"set\":\"game.set\",\"field\":\"terrain.turf\"},\"schema\":{\"type\":\"string\"")
+    for name in ["Lamp", "terrain.nothing", "Audio"] {
+        let told = asked_plainly(mut svc, "schema.describe", "{\"name\":\"$name\"}")
+        assert told.starts_with("unknown_component: no component has the name $name. The components are Transform, Driver,")
+    }
+}
+
+test "the ground and the controls take the examples of their descriptions" {
+    provide { std.sys.SystemFs } {
+        let svc = EngineService.local("none", Project.blank("none", "None"))
+        for name in ["terrain", "play.controls"] {
+            let told = parse_json_obj(asked_plainly(mut svc, "schema.describe", "{\"name\":\"$name\"}"))?
+            let .Some(example) = told.get_view("example") else { assert false; return }
+            let .Some(p) = yard() else { assert false; return }
+            assert run_ops(mut p, "[${std.json.encode<std.json.Value>(example)}]") == ""
+        }
+    }
+}
+
+test "what a plugin brings is described beside the components" {
+    let svc = EngineService.local("none", Project.blank("none", "None"))
+    assert svc.plugins.register_plugin<DemoAuthorPlugin>(DemoAuthorPlugin { tag: 5u32 }) is .Ok(_)
+    assert asked_plainly(mut svc, "schema.list", "{}").contains("\"Custom\",\"DemoBadge\"]")
+    let badge = asked_plainly(mut svc, "schema.describe", "{\"name\":\"DemoBadge\"}")
+    assert badge.contains("\"class\":\"plugin\",\"plugin\":\"demo\"") && badge.contains("\"label\":{\"type\":\"string\"}")
+    let topic = asked_plainly(mut svc, "describe", "{\"name\":\"component.DemoBadge\"}")
+    assert topic.contains("\"summary\":\"Demo plugin badge component.\"") && topic.contains("\"inputSchema\":{")
+    assert asked_plainly(mut svc, "search", "{\"query\":\"badge\"}").contains("\"name\":\"component.DemoBadge\"")
+}
+
+test "components and rules are topics that lead to each other" {
+    let svc = EngineService.local("none", Project.blank("none", "None"))
+    let light = asked_plainly(mut svc, "describe", "{\"name\":\"component.Light\"}")
+    assert light.contains("\"kind\":\"component\"") && light.contains("\"defaults\":null")
+    assert light.contains("\"rules\":[\"rule.light.scattering\",\"rule.light.spot\",\"rule.light.range\"]")
+    assert asked_plainly(mut svc, "describe", "{\"name\":\"component.Body\"}").contains("\"defaults\":{\"kind\":\"dynamic\",")
+    assert asked_plainly(mut svc, "describe", "{\"name\":\"rule.light.spot\"}").starts_with("{\"rule\":\"light.spot\",\"explanation\":")
+    assert asked_plainly(mut svc, "describe", "{\"name\":\"gameplay.controls\"}").contains("\"script\":\"if (f.input.crank)")
+    assert asked_plainly(mut svc, "describe", "{\"name\":\"component.Lamp\"}").starts_with("unknown_operation: ")
+    assert asked_plainly(mut svc, "search", "{\"query\":\"spot\",\"limit\":200}").contains("\"name\":\"rule.light.spot\",\"domain\":\"rule\"")
+}
