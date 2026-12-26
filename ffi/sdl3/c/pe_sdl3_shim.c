@@ -586,6 +586,8 @@ static bool next_ev_text(PeSdlEvent *dst) {
     return true;
 }
 
+uint64_t pe_sdl_ticks_ns(void) { return SDL_GetTicksNS(); }
+
 static bool translate_event(const SDL_Event *ev, PeSdlEvent *dst) {
     memset(dst, 0, sizeof(*dst));
     dst->timestamp_ns = ev->common.timestamp;

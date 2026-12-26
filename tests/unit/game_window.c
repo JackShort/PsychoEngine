@@ -62,6 +62,25 @@ static void texts(void) {
     }
 }
 
+/* What an event says of its time can be compared with the clock, also when it has waited. */
+static void times(void) {
+    PeSdlEvent got[64];
+    while (pe_sdl_poll_events(got, 64, 0) > 0u) {}
+    SDL_Event ev = {0};
+    ev.type = SDL_EVENT_KEY_DOWN;
+    ev.key.scancode = SDL_SCANCODE_E;
+    uint64_t before = pe_sdl_ticks_ns();
+    EXPECT(SDL_PushEvent(&ev), "no key can be pressed");
+    uint64_t after = pe_sdl_ticks_ns();
+    SDL_DelayNS(20000000u);
+    uint32_t n = pe_sdl_poll_events(got, 64, 0);
+    uint64_t at = 0u;
+    for (uint32_t i = 0; i < n; i++) if (got[i].kind == PE_SDL_EV_KEY_DOWN && got[i].id_a == SDL_SCANCODE_E) at = got[i].timestamp_ns;
+    EXPECT(before > 0u && at >= before && at <= after, "a key at %llu, pressed from %llu to %llu",
+           (unsigned long long)at, (unsigned long long)before, (unsigned long long)after);
+    EXPECT(pe_sdl_ticks_ns() >= after + 20000000u, "the clock stands still");
+}
+
 static uint64_t hidden(uint32_t w, uint32_t h, uint32_t flags) {
     return pe_sdl_window_create(w, h, (const uint8_t *)"window", 6, PE_SDL_WIN_HIDDEN | PE_SDL_WIN_RESIZABLE | flags);
 }
@@ -160,6 +179,7 @@ int main(void) {
     pe_sdl_let_front();
     pe_sdl_window_front(99u);
     texts();
+    times();
 
     uint64_t more[8];
     for (int i = 0; i < 7; i++) more[i] = hidden(64, 48, 0);

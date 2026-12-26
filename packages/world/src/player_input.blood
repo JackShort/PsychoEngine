@@ -2,8 +2,8 @@
 /// The game sees only named controls. Whoever has the window tells here what the devices do, takes an
 /// `offer` for the next tick, and calls `commit` once a tick has used it.
 ///
-/// `main` also sends the seats that may vote and the part of a tick in which a key went down. This
-/// version cannot read either in an input yet, and an input with one would be refused as a whole.
+/// The seats where somebody plays (`PadHub.taken_seats`) are in no offer. On `main` the player tells them
+/// to its run, and the run writes them down only while a sequence is voted on. No tick here plays one yet.
 namespace world
 
 /// What goes on while an input is taken
@@ -25,6 +25,8 @@ pub struct InputOffer {
     pub held: pe_codec.SortedMap<f64>
     /// In place of it for the first of them only
     pub once: pe_codec.SortedMap<f64>
+    /// Where in the first of them a control went down, from 0 to 1. Most are not told.
+    pub moments: pe_codec.SortedMap<f64> = pe_codec.SortedMap.new<f64>()
 }
 
 /// The input of a tick as JSON. The `first` one also gets what only it may have.
@@ -43,6 +45,17 @@ pub fn InputOffer.text(o: InputOffer, first: bool) -> str {
         if i > 0u64 { jb.push_byte(44u8) }
         jb.push_key(name)
         jb.push_f64(all.get_cloned(name) ?? 0.0)
+    }
+    if first && o.moments.len() > 0u64 {
+        if all.len() > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("\"subtick\":{")
+        for i in 0u64..o.moments.len() {
+            let .Some(name) = o.moments.key_at(i) else { continue }
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_key(name)
+            jb.push_f64(o.moments.get_cloned(name) ?? 0.0)
+        }
+        jb.push_byte(125u8)
     }
     jb.push_byte(125u8)
     jb.into_str()
@@ -94,6 +107,10 @@ pub fn PlayerInput.reset(mut p: PlayerInput) {
     p.way = LookWay.none()
     p.hub.rest()
 }
+
+/// Where in the tick that is under way the keys and buttons go down that come next, from 0 to 1, if that
+/// was measured.
+pub fn PlayerInput.set_moment(mut p: PlayerInput, share: Option<f64>) { p.queue.set_moment(share) }
 
 /// What is held, by the keys that were seen and by what an event says.
 pub fn PlayerInput.held_with(p: PlayerInput, flags: Modifiers) -> Modifiers { p.modifiers.union(flags) }
@@ -174,7 +191,9 @@ pub fn PlayerInput.offer(mut p: PlayerInput, now: InputMoment) -> InputOffer {
         p.way = LookWay.none()
         p.speed = LookSpeed.none()
     }
-    InputOffer { held: move held, once: move once }
+    let told = now.playing && !now.menu && now.focused
+    let moments = if told { p.queue.moments() } else { pe_codec.SortedMap.new<f64>() }
+    InputOffer { held: move held, once: move once, moments: move moments }
 }
 
 /// A tick has used the last offer, whether or not its picture is shown.
