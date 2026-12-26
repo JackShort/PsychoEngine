@@ -323,6 +323,8 @@ The delivery receipt records decoder delay handling. With audio it also contains
 * On macOS, MP4 defaults to AVFoundation with H.264 and AAC when no alternative FFmpeg path is configured. This adapter requires the Swift command-line tool and access to the system codecs.
 * `adapter: "ffmpeg"` uses an optional local FFmpeg and ffprobe installation, and MP4 defaults to it on Windows and Linux. The engine finds both programs on `PATH`, or in `ENGINE_FFMPEG` and `ENGINE_FFPROBE` when the host operator sets them. An engine that was running before FFmpeg was installed keeps its old `PATH` until it restarts. The adapter checks encoders before use. No project script supplies shell flags.
 * `tests/e2e/film_delivery.py` delivers a short film with sound as MP4 and WebM through FFmpeg.
+* `tests/e2e/whole_film.py` films a flash and a click of the same tick and measures how far apart they are in the movies. It also compares colors, the interface and the seams of a film made in pieces, and cancels films halfway.
+* On Windows, a program that shows a movie can keep it from being replaced. `film.encode` then says so before it encodes.
 * Encoder absence leaves the frame and audio sequences available for inspection and delivery. A movie is an additional file. It is never the replay source.
 
 ## Local review page
