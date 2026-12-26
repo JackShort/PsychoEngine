@@ -2,7 +2,6 @@
 /// progress updates, cancellation, build planning, and SHA-256 build seals.
 namespace engine
 
-pub const JOB_LEASE_TTL_TICKS: u64 = 9u64
 pub const MAX_CONCURRENT_ACTOR_JOBS: u64 = 2u64
 
 @derive(Copy, Eq, Show)
@@ -115,6 +114,9 @@ pub fn SealedBuildSnapshot.clone_snap(s: SealedBuildSnapshot) -> SealedBuildSnap
 
 /// Durable in-memory leased background job queue and build seal registry.
 pub struct JobQueue {
+    /// Makes the IDs of this queue differ from those of any other, also from the queue of the same
+    /// service before it was started again.
+    pub seed: str
     pub jobs: pe_codec.SortedMap<JobRecord>
     pub order: Vec<str>
     pub seals: pe_codec.SortedMap<BuildSeal>
@@ -123,8 +125,10 @@ pub struct JobQueue {
     pub clock: u64
 }
 
-pub fn JobQueue.new() -> JobQueue {
+/// A service passes a random `seed`, a test a fixed one.
+pub fn JobQueue.new(seed: str) -> JobQueue {
     JobQueue {
+        seed: seed.clone()
         jobs: pe_codec.SortedMap.new<JobRecord>()
         order: Vec.new<str>()
         seals: pe_codec.SortedMap.new<BuildSeal>()
@@ -134,12 +138,20 @@ pub fn JobQueue.new() -> JobQueue {
     }
 }
 
+/// The ID of the job with this number. Its form is the one that `sweep_forgotten_work_dirs` knows,
+/// as the work folder has the name of its job.
+priv fn job_id_of(seed: str, number: u64) -> str {
+    "job_${short_digest(pe_codec.digest_str("${seed}:${number}"), 32u64)}"
+}
+
+/// How many jobs of `actor` have not ended. How long one has been silent does not matter: it takes
+/// its place until it ends.
 pub fn JobQueue.active_count_for_actor(q: JobQueue, actor: str) -> u64 {
     let count: u64 = 0u64
     for i in 0u64..q.order.len() {
         if q.jobs.get_view(q.order[i]) is .Some(j) {
             let active = (j.state is .Queued) || (j.state is .Running)
-            if j.actor == actor && active && (q.clock <= j.updated + JOB_LEASE_TTL_TICKS) {
+            if j.actor == actor && active {
                 count += 1u64
             }
         }
@@ -161,7 +173,7 @@ pub fn JobQueue.enqueue(
     let n = q.next_id
     q.next_id += 1u64
     q.clock += 1u64
-    let jid = "job_${n}"
+    let jid = job_id_of(q.seed, n)
     let rec = JobRecord {
         id: jid.clone()
         actor: actor.clone()
@@ -236,6 +248,7 @@ pub fn JobQueue.complete_job(mut q: JobQueue, job_id: str, lease: str, result_js
     .Ok(move out)
 }
 
+/// Cancels a job that has not ended. One that has ended stays as it is, and the answer says how.
 pub fn JobQueue.cancel_job(mut q: JobQueue, session_id: str, job_id: str) -> Result<JobRecord, EngineFault> {
     let .Some(jv) = q.jobs.get_view(job_id) else {
         return .Err(EngineFault.new("unknown_job", "unknown job '${job_id}'"))
@@ -244,6 +257,7 @@ pub fn JobQueue.cancel_job(mut q: JobQueue, session_id: str, job_id: str) -> Res
     if j.session_id != session_id {
         return .Err(EngineFault.new("unknown_job", "job '${job_id}' belongs to another session"))
     }
+    if !(j.state is .Queued) && !(j.state is .Running) { return .Ok(move j) }
     q.clock += 1u64
     j.state = .Cancelled
     j.lease = .None
