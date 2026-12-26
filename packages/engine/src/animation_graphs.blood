@@ -1,0 +1,300 @@
+/// Animation graphs: which clip an actor plays in which state, and what leads from one state to the
+/// next. A graph belongs to no model. It fits each one that has its clips.
+namespace engine
+
+priv const MAX_GRAPHS: u64 = 512u64
+priv const MAX_STATES: u64 = 512u64
+priv const MAX_TRANSITIONS: u64 = 4096u64
+priv const MAX_CONDITIONS: u64 = 64u64
+priv const MAX_CHILDREN: u64 = 128u64
+priv const MAX_EVENT_CLIPS: u64 = 1024u64
+priv const MAX_CLIP_EVENTS: u64 = 512u64
+priv const MAX_CLIP_NAME: u64 = 512u64
+
+priv fn graph_fault(message: str) -> EngineFault { EngineFault.new("invalid_request", message) }
+
+/// A part of a graph that has names, which is empty where it is missing.
+priv fn table_in(v: std.json.Value, key: str) -> Result<std.json.Value, EngineFault> {
+    match v.get_view(key) {
+        .None | .Some(.Null) => .Ok(empty_object())
+        .Some(found) if found.is_object() => .Ok(found.to_owned())
+        _ => .Err(graph_fault("${key} needs an object"))
+    }
+}
+
+priv fn rows_in(v: std.json.Value, key: str) -> Result<Vec<std.json.Value>, EngineFault> {
+    let out = Vec.new<std.json.Value>()
+    match v.get_view(key) {
+        .None | .Some(.Null) => {}
+        .Some(.List { items }) => { for i in 0u64..items.len() { out.push(items[i].to_owned()) } }
+        _ => return .Err(graph_fault("${key} needs a list"))
+    }
+    .Ok(move out)
+}
+
+priv fn only_fields(whose: str, v: std.json.Value, known: [str]) -> Result<(), EngineFault> {
+    let .Object { keys, .. } = v else { return .Err(graph_fault("${whose} needs an object")) }
+    for i in 0u64..keys.len() {
+        let found = false
+        for k in 0u64..known.len() { if known[k] == keys[i] { found = true } }
+        if !found { return .Err(graph_fault("${whose} has no field '${keys[i]}'")) }
+    }
+    .Ok(())
+}
+
+/// A number from `low` to `high`, or nothing at all.
+priv fn in_range(v: std.json.Value, key: str, low: f64, high: f64) -> bool {
+    match v.get_view(key) {
+        .None | .Some(.Null) => true
+        .Some(found) => match found.as_f64() { .Some(x) => x >= low && x <= high, .None => false }
+    }
+}
+
+priv fn is_clip(name: str) -> bool { !name.is_empty() && name.len() <= MAX_CLIP_NAME }
+
+priv fn kind_of_param(params: std.json.Value, name: str) -> str {
+    match params.get_view(name) { .Some(spec) => j_opt_str(spec, "type") ?? "", .None => "" }
+}
+
+/// Checks a graph, and gives the names of the clips that it plays, sorted.
+fn check_graph(graph: std.json.Value) -> Result<Vec<str>, EngineFault> {
+    only_fields("an animation graph", graph, ["parameters", "entry", "states", "transitions", "blends", "events"])?
+    let params = table_in(graph, "parameters")?
+    let names = member_names(params)
+    if names.len() > MAX_GRAPHS { return .Err(graph_fault("a graph has at most ${MAX_GRAPHS} parameters")) }
+    for i in 0u64..names.len() {
+        let .Some(spec) = params.get_view(names[i]) else { continue }
+        let kind = j_opt_str(spec, "type") ?? ""
+        only_fields("parameters.${names[i]}", spec, ["type", "default"])?
+        let right = if kind == "float" { in_range(spec, "default", -1000000.0, 1000000.0) } else if kind == "bool" { match spec.get_view("default") { .Some(told) => told.is_bool(), .None => true } } else { kind == "trigger" && spec.get_view("default") is .None }
+        if !world.valid_id(names[i]) || !right { return .Err(graph_fault("parameters.${names[i]} needs a stable ID, the type float, bool or trigger, and a default of that type")) }
+    }
+    let clips = Vec.new<str>()
+    let blends = table_in(graph, "blends")?
+    let blend_names = member_names(blends)
+    if blend_names.len() > MAX_GRAPHS { return .Err(graph_fault("a graph has at most ${MAX_GRAPHS} blends")) }
+    for i in 0u64..blend_names.len() {
+        if !world.valid_id(blend_names[i]) { return .Err(graph_fault("blends.${blend_names[i]} needs a stable ID")) }
+        if blends.get_view(blend_names[i]) is .Some(tree) { let _ = clips_of_blend("blends.${blend_names[i]}", tree, params)? }
+    }
+    let states = table_in(graph, "states")?
+    let state_names = member_names(states)
+    if state_names.is_empty() || state_names.len() > MAX_STATES { return .Err(graph_fault("a graph needs 1 to ${MAX_STATES} states")) }
+    let entry = j_opt_str(graph, "entry") ?? ""
+    if !state_names.contains(entry) { return .Err(graph_fault("entry names '${entry}', which is no state of the graph")) }
+    for i in 0u64..state_names.len() {
+        let whose = "states.${state_names[i]}"
+        let .Some(state) = states.get_view(state_names[i]) else { continue }
+        only_fields(whose, state, ["clip", "blend", "speed", "speedParameter", "looping"])?
+        if !world.valid_id(state_names[i]) { return .Err(graph_fault("${whose} needs a stable ID")) }
+        let clip = j_opt_str(state, "clip")
+        let blend = j_opt_str(state, "blend")
+        if clip is .Some(name) && blend is .None {
+            if !is_clip(name) { return .Err(graph_fault("${whose}: the name of a clip needs 1 to ${MAX_CLIP_NAME} bytes")) }
+            clips.push(name.clone())
+        } else if blend is .Some(name) && clip is .None {
+            let .Some(tree) = blends.get_view(name) else { return .Err(graph_fault("${whose} names the blend '${name}', which is not there")) }
+            let more = clips_of_blend("blends.${name}", tree, params)?
+            for k in 0u64..more.len() { clips.push(more[k].clone()) }
+        } else {
+            return .Err(graph_fault("${whose} needs either a clip or a blend"))
+        }
+        if !in_range(state, "speed", 0.0, 32.0) { return .Err(graph_fault("${whose}: speed needs 0 to 32")) }
+        if j_opt_str(state, "speedParameter") is .Some(name) && kind_of_param(params, name) != "float" { return .Err(graph_fault("${whose}: speedParameter names '${name}', which is no float parameter")) }
+        if state.get_view("looping") is .Some(told) && !told.is_bool() { return .Err(graph_fault("${whose}: looping needs true or false")) }
+    }
+    let transitions = rows_in(graph, "transitions")?
+    if transitions.len() > MAX_TRANSITIONS { return .Err(graph_fault("a graph has at most ${MAX_TRANSITIONS} transitions")) }
+    for i in 0u64..transitions.len() { check_transition("transitions[${i}]", transitions[i], state_names.view_of(), params)? }
+    pe_codec.sort_strings(mut clips)
+    let out = Vec.new<str>()
+    for i in 0u64..clips.len() { if i == 0u64 || clips[i] != clips[i - 1u64] { out.push(clips[i].clone()) } }
+    check_clip_events(table_in(graph, "events")?, out.view_of())?
+    .Ok(move out)
+}
+
+/// The clips of a blend, in the order in which they stand there.
+priv fn clips_of_blend(whose: str, tree: std.json.Value, params: std.json.Value) -> Result<Vec<str>, EngineFault> {
+    let kind = j_opt_str(tree, "kind") ?? ""
+    if kind != "1d" && kind != "2d" { return .Err(graph_fault("${whose}: kind is 1d or 2d")) }
+    only_fields(whose, tree, ["kind", if kind == "1d" { "parameter" } else { "parameters" }, "children", "events"])?
+    let axes = texts_of(tree, "parameters")?
+    if kind == "1d" { axes.push(j_opt_str(tree, "parameter") ?? "") }
+    if kind == "2d" && axes.len() != 2u64 { return .Err(graph_fault("${whose} needs two parameters")) }
+    for i in 0u64..axes.len() { if kind_of_param(params, axes[i]) != "float" { return .Err(graph_fault("${whose} names '${axes[i]}', which is no float parameter")) } }
+    let how = j_opt_str(tree, "events") ?? "dominant"
+    if how != "dominant" && how != "all" && how != "none" { return .Err(graph_fault("${whose}: events is dominant, all or none")) }
+    let children = rows_in(tree, "children")?
+    if children.is_empty() || children.len() > MAX_CHILDREN { return .Err(graph_fault("${whose} needs 1 to ${MAX_CHILDREN} children")) }
+    let clips = Vec.new<str>()
+    let places = Vec.new<(f64, f64)>()
+    for i in 0u64..children.len() {
+        only_fields("${whose}.children[${i}]", children[i], ["clip", "at"])?
+        let clip = j_opt_str(children[i], "clip") ?? ""
+        if !is_clip(clip) { return .Err(graph_fault("${whose}: each child needs a clip with a name of 1 to ${MAX_CLIP_NAME} bytes")) }
+        clips.push(clip)
+        let at = match children[i].get_view("at") {
+            .Some(.List { items }) if kind == "2d" && items.len() == 2u64 => (items[0u64].as_f64() ?? std.f64.NAN, items[1u64].as_f64() ?? std.f64.NAN)
+            .Some(found) if kind == "1d" => (found.as_f64() ?? std.f64.NAN, 0.0)
+            _ => (std.f64.NAN, std.f64.NAN)
+        }
+        let right = at.0 >= -1000000.0 && at.0 <= 1000000.0 && at.1 >= -1000000.0 && at.1 <= 1000000.0
+        for k in 0u64..places.len() {
+            let (dx, dy) = (at.0 - places[k].0, at.1 - places[k].1)
+            if (kind == "1d" && dx <= 0.0) || dx * dx + dy * dy < 0.0000000001 { right = false }
+        }
+        if !right { return .Err(graph_fault(if kind == "1d" { "${whose}: the children need rising numbers in 'at'" } else { "${whose}: the children need two numbers in 'at', and places of their own" })) }
+        places.push(at)
+    }
+    .Ok(move clips)
+}
+
+priv fn check_transition(whose: str, way: std.json.Value, states: [str], params: std.json.Value) -> Result<(), EngineFault> {
+    only_fields(whose, way, ["from", "to", "when", "exit", "blend", "curve", "mode", "offset"])?
+    let from = j_req_str(way, "from")?
+    let to = j_req_str(way, "to")?
+    let (has_from, has_to) = (from == "*", false)
+    for i in 0u64..states.len() {
+        if states[i] == from { has_from = true }
+        if states[i] == to { has_to = true }
+    }
+    if !has_from || !has_to { return .Err(graph_fault("${whose} leads from '${from}' to '${to}', and one of them is no state")) }
+    let when = rows_in(way, "when")?
+    let has_exit = match way.get_view("exit") { .Some(told) => !told.is_null(), .None => false }
+    if when.is_empty() && !has_exit { return .Err(graph_fault("${whose} needs a condition or an exit time, or it would be taken at once")) }
+    if when.len() > MAX_CONDITIONS || !in_range(way, "exit", 0.0, 1000.0) || !in_range(way, "blend", 0.0, 60.0) || !in_range(way, "offset", 0.0, 1.0) {
+        return .Err(graph_fault("${whose} needs at most ${MAX_CONDITIONS} conditions, exit from 0 to 1000, blend from 0 to 60 seconds and offset from 0 to 1"))
+    }
+    let curve = j_opt_str(way, "curve") ?? "smooth"
+    let mode = j_opt_str(way, "mode") ?? "blend"
+    if (curve != "smooth" && curve != "linear") || (mode != "blend" && mode != "inertialize") { return .Err(graph_fault("${whose}: curve is smooth or linear, and mode is blend or inertialize")) }
+    for i in 0u64..when.len() {
+        only_fields("${whose}.when[${i}]", when[i], ["parameter", "op", "value"])?
+        let name = j_req_str(when[i], "parameter")?
+        let kind = kind_of_param(params, name)
+        let op = j_opt_str(when[i], "op") ?? ""
+        let value = match when[i].get_view("value") { .Some(told) => told.to_owned(), .None => std.json.Value.Null }
+        let compares = op == ">" || op == ">=" || op == "<" || op == "<=" || op == "==" || op == "!="
+        let right = if kind == "float" {
+            compares && value.as_f64() is .Some(_) && in_range(when[i], "value", -1000000.0, 1000000.0)
+        } else if kind == "bool" {
+            (op == "" || op == "==" || op == "!=") && (value.is_null() || value.is_bool())
+        } else {
+            kind == "trigger" && op == "" && value.is_null()
+        }
+        if !right { return .Err(graph_fault("${whose}: a condition on '${name}' needs op and a number for a float, true or false for a bool, and nothing more for a trigger")) }
+    }
+    .Ok(())
+}
+
+priv fn check_clip_events(events: std.json.Value, clips: [str]) -> Result<(), EngineFault> {
+    let names = member_names(events)
+    if names.len() > MAX_EVENT_CLIPS { return .Err(graph_fault("a graph has events on at most ${MAX_EVENT_CLIPS} clips")) }
+    for i in 0u64..names.len() {
+        let played = false
+        for k in 0u64..clips.len() { if clips[k] == names[i] { played = true } }
+        if !played { return .Err(graph_fault("events.${names[i]}: no state plays this clip")) }
+        let marks = rows_in(events, names[i])?
+        let right = marks.len() <= MAX_CLIP_EVENTS
+        for k in 0u64..marks.len() {
+            only_fields("events.${names[i]}[${k}]", marks[k], ["name", "time"])?
+            if !world.valid_id(j_opt_str(marks[k], "name") ?? "") || marks[k].get_view("time") is .None || !in_range(marks[k], "time", 0.0, 86400.0) { right = false }
+        }
+        if !right { return .Err(graph_fault("events.${names[i]} needs at most ${MAX_CLIP_EVENTS} events, each with a stable name and a time in seconds")) }
+    }
+    .Ok(())
+}
+
+/// What is wrong with the graphs of a project, at most one line for each.
+fn animation_issues(p: Project) -> Vec<str> {
+    let out = Vec.new<str>()
+    let graphs = object_value(if p.game.animation_json.trim().is_empty() { "{}" } else { p.game.animation_json })
+    let names = member_names(graphs)
+    if names.len() > MAX_GRAPHS { out.push("play.animation has more than ${MAX_GRAPHS} graphs") }
+    for i in 0u64..names.len() {
+        let .Some(graph) = graphs.get_view(names[i]) else { continue }
+        if !world.valid_id(names[i]) { out.push("play.animation.graphs.${names[i]} needs a stable ID") }
+        if check_graph(graph) is .Err(f) { out.push("play.animation.graphs.${names[i]}: ${f.message}") }
+    }
+    out
+}
+
+/// One graph as `animation.inspect` shows it. `motion` holds the clips of a model by name.
+priv fn describe_graph(id: str, graph: std.json.Value, motion: Option<std.json.Value>) -> Result<std.json.Value, EngineFault> {
+    let clips = check_graph(graph)?
+    let entry = j_req_str(graph, "entry")?
+    let ways = rows_in(graph, "transitions")?
+    let rows = Vec.new<std.json.Value>()
+    if graph.get_view("states") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let row = empty_object()
+            let leads = Vec.new<str>()
+            for k in 0u64..ways.len() {
+                let from = j_opt_str(ways[k], "from") ?? ""
+                let to = j_opt_str(ways[k], "to") ?? ""
+                if from == keys[i] || (from == "*" && to != keys[i]) { leads.push(to) }
+            }
+            set_member(mut row, "state", text_value(keys[i]))
+            for field in ["clip", "blend"] { set_member(mut row, field, match values[i].get_view(field) { .Some(told) => told.to_owned(), .None => std.json.Value.Null }) }
+            set_member(mut row, "speed", match values[i].get_view("speed") { .Some(told) => told.to_owned(), .None => std.json.Value.from_f64(1.0) })
+            set_member(mut row, "looping", std.json.Value.Bool { value: j_opt_bool(values[i], "looping", true) })
+            set_member(mut row, "entry", std.json.Value.Bool { value: keys[i] == entry })
+            set_member(mut row, "to", texts_value(leads.view_of()))
+            if motion is .Some(all) && all.get_view(j_opt_str(values[i], "clip") ?? "") is .Some(clip) && clip.get_view("seconds") is .Some(seconds) {
+                set_member(mut row, "seconds", seconds.to_owned())
+            }
+            rows.push(move row)
+        }
+    }
+    let inertialize = 0u64
+    for k in 0u64..ways.len() { if (j_opt_str(ways[k], "mode") ?? "") == "inertialize" { inertialize += 1u64 } }
+    let out = empty_object()
+    set_member(mut out, "id", text_value(id))
+    set_member(mut out, "entry", text_value(entry))
+    set_member(mut out, "parameters", table_in(graph, "parameters")?)
+    set_member(mut out, "states", list_value(move rows))
+    set_member(mut out, "blends", table_in(graph, "blends")?)
+    set_member(mut out, "events", table_in(graph, "events")?)
+    set_member(mut out, "transitions", std.json.Value.from_u64(ways.len()))
+    set_member(mut out, "inertializeTransitions", std.json.Value.from_u64(inertialize))
+    set_member(mut out, "clips", texts_value(clips.view_of()))
+    set_member(mut out, "digest", text_value(json_digest(graph)))
+    if motion is .Some(all) {
+        let missing = Vec.new<str>()
+        for i in 0u64..clips.len() { if all.get_view(clips[i]) is .None { missing.push(clips[i].clone()) } }
+        set_member(mut out, "compatible", std.json.Value.Bool { value: missing.is_empty() })
+        set_member(mut out, "missing", texts_value(missing.view_of()))
+    }
+    .Ok(move out)
+}
+
+/// `animation.inspect`: the graphs of the project or one that is given, and whether a model has
+/// their clips.
+fn inspect_animations(p: Project, args: std.json.Value, mut out: std.json.Value) -> Result<(), EngineFault> {
+    let motion: Option<std.json.Value> = .None
+    let model = j_opt_str(args, "model")
+    if model is .Some(id) {
+        let .Some(asset) = p.assets.get_view(id) else { return .Err(EngineFault.new("not_found", "there is no asset '${id}'")) }
+        let .Some(found) = parse_json_obj(asset.settings_json)?.get_view("motion") else { return .Err(graph_fault("'${id}' does not say how long its clips are. Import it as a model")) }
+        motion = .Some(found.to_owned())
+    }
+    let wanted = j_opt_str(args, "id")
+    let given = match args.get_view("value") { .Some(told) => !told.is_null(), .None => false }
+    let rows = Vec.new<std.json.Value>()
+    if given {
+        rows.push(describe_graph(wanted ?? "preview", object_of(args, "value")?, motion)?)
+    } else {
+        let graphs = object_value(if p.game.animation_json.trim().is_empty() { "{}" } else { p.game.animation_json })
+        if wanted is .Some(id) && graphs.get_view(id) is .None { return .Err(EngineFault.new("not_found", "there is no animation graph '${id}'")) }
+        if graphs is .Object { keys, values } {
+            for i in 0u64..keys.len() { if (wanted ?? keys[i]) == keys[i] { rows.push(describe_graph(keys[i], values[i], motion)?) } }
+        }
+    }
+    let verdict = "ok"
+    for i in 0u64..rows.len() { if !j_opt_bool(rows[i], "compatible", true) { verdict = "missing_clips" } }
+    set_member(mut out, "graphs", list_value(move rows))
+    set_member(mut out, "verdict", text_value(verdict))
+    set_member(mut out, "preview", std.json.Value.Bool { value: given })
+    set_member(mut out, "model", match model { .Some(id) => text_value(id), .None => std.json.Value.Null })
+    .Ok(())
+}

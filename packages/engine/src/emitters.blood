@@ -1,0 +1,296 @@
+/// What an emitter of particles may say, and how many particles it has at a time. The card only
+/// draws them: when each one is born follows from the rate and the time.
+namespace engine
+
+priv const MAX_RATE: f64 = 1000000000.0
+/// Ticks in a second of a game.
+priv const TICKS: f64 = 60.0
+
+/// The fields of `simulation` and of its parts, with their kind and their range. The kinds are
+/// `number`, `whole`, `flag`, `color`, `text`, `two` and `three` numbers, and `group`.
+priv const EMITTER_FIELDS: [(str, str, str, f64, f64); 74] = [
+    ("", "space", "text", 0.0, 0.0), ("", "capacity", "whole", 1.0, 4294967295.0), ("", "burst", "whole", 0.0, 4294967295.0),
+    ("", "lifetime", "number", 0.01, 3600.0), ("", "start", "number", 0.0, 86400.0), ("", "seed", "whole", 0.0, 4294967295.0),
+    ("", "velocity", "three", -100.0, 100.0), ("", "spread", "three", 0.0, 100.0), ("", "volume", "three", 0.0, 200.0),
+    ("", "outward", "number", -200.0, 200.0), ("", "acceleration", "three", -100.0, 100.0), ("", "drag", "number", 0.0, 20.0),
+    ("", "wind", "number", -10.0, 10.0), ("", "rain", "number", 0.0, 1.0), ("", "radius", "two", 0.0, 200.0),
+    ("", "sizeSpread", "number", 0.0, 0.95), ("", "opacity", "number", 0.0, 1.0), ("", "spin", "number", -100.0, 100.0),
+    ("", "aspect", "number", 0.02, 4.0), ("", "sceneLight", "flag", 0.0, 0.0), ("", "gpuSim", "flag", 0.0, 0.0),
+    ("", "collision", "group", 0.0, 0.0), ("", "sheet", "group", 0.0, 0.0), ("", "turbulence", "group", 0.0, 0.0),
+    ("", "collideScene", "group", 0.0, 0.0), ("", "attractor", "group", 0.0, 0.0), ("", "ribbon", "group", 0.0, 0.0), ("", "subEmitter", "group", 0.0, 0.0),
+    ("collision", "floor", "number", -2000.0, 2000.0), ("collision", "restitution", "number", 0.0, 1.0), ("collision", "extinguishInWater", "flag", 0.0, 0.0),
+    ("turbulence", "strength", "number", 0.0, 100.0), ("turbulence", "frequency", "number", 0.01, 20.0), ("turbulence", "scrollSpeed", "number", 0.0, 50.0),
+    ("collideScene", "enabled", "flag", 0.0, 0.0), ("collideScene", "friction", "number", 0.0, 1.0), ("collideScene", "restitution", "number", 0.0, 1.0),
+    ("collideScene", "depthBuffer", "flag", 0.0, 0.0), ("collideScene", "radiusScale", "number", 0.1, 4.0),
+    ("attractor", "center", "three", -2000.0, 2000.0), ("attractor", "strength", "number", -200.0, 200.0), ("attractor", "radial", "number", -10.0, 10.0),
+    ("attractor", "swirl", "number", -10.0, 10.0), ("attractor", "axis", "three", -100.0, 100.0), ("attractor", "radius", "number", 0.0, 500.0), ("attractor", "local", "flag", 0.0, 0.0),
+    ("ribbon", "enabled", "flag", 0.0, 0.0), ("ribbon", "width", "number", 0.0, 4.0), ("ribbon", "segments", "whole", 1.0, 256.0), ("ribbon", "stretch", "number", 0.0, 10.0),
+    ("subEmitter", "burstCount", "whole", 1.0, 4096.0), ("subEmitter", "spread", "number", 0.0, 50.0), ("subEmitter", "speed", "number", 0.0, 100.0),
+    ("subEmitter", "color", "color", 0.0, 0.0), ("subEmitter", "lifetime", "number", 0.05, 10.0), ("subEmitter", "radius", "number", 0.002, 4.0),
+    ("subEmitter", "onCollision", "flag", 0.0, 0.0), ("subEmitter", "onWater", "flag", 0.0, 0.0),
+    ("sheet", "surface", "text", 0.0, 0.0), ("sheet", "columns", "whole", 1.0, 32.0), ("sheet", "rows", "whole", 1.0, 32.0), ("sheet", "frames", "whole", 0.0, 1024.0),
+    ("sheet", "seconds", "number", 0.0, 600.0), ("sheet", "ease", "number", 1.0, 8.0), ("sheet", "loop", "flag", 0.0, 0.0), ("sheet", "randomStart", "flag", 0.0, 0.0),
+    ("sheet", "blend", "flag", 0.0, 0.0), ("sheet", "mirror", "flag", 0.0, 0.0), ("sheet", "turn", "number", 0.0, 3.1415927410125732), ("sheet", "foot", "number", 0.0, 1.0),
+    ("sheet", "soft", "number", 0.0, 100.0), ("sheet", "fade", "two", 0.0, 1.0), ("sheet", "zoom", "two", 0.01, 8.0), ("sheet", "motion", "number", 0.0, 1.0),
+]
+priv const GAS_FIELDS: [(str, str, str, f64, f64); 6] = [
+    ("sheet", "gas", "flag", 0.0, 0.0), ("sheet", "sunRight", "flag", 0.0, 0.0), ("sheet", "oneSided", "flag", 0.0, 0.0),
+    ("sheet", "fire", "number", 0.0, 1000.0), ("sheet", "fireMap", "flag", 0.0, 0.0), ("sheet", "fireColor", "color", 0.0, 0.0),
+]
+
+priv fn emitter_fault(message: str) -> EngineFault { EngineFault.new("invalid_request", message) }
+
+priv fn field_rule(group: str, name: str) -> Option<(str, f64, f64)> {
+    for i in 0u64..EMITTER_FIELDS.len() {
+        let (g, n, kind, low, high) = EMITTER_FIELDS[i]
+        if g == group && n == name { return .Some((kind, low, high)) }
+    }
+    for i in 0u64..GAS_FIELDS.len() {
+        let (g, n, kind, low, high) = GAS_FIELDS[i]
+        if g == group && n == name { return .Some((kind, low, high)) }
+    }
+    .None
+}
+
+priv fn number_fits(v: std.json.Value, low: f64, high: f64) -> bool {
+    match v.as_f64() { .Some(x) => x >= low && x <= high, .None => false }
+}
+
+priv fn check_group(whose: str, group: str, v: std.json.Value) -> Result<(), EngineFault> {
+    let .Object { keys, values } = v else { return .Err(emitter_fault("${whose} needs an object")) }
+    for i in 0u64..keys.len() {
+        let .Some((kind, low, high)) = field_rule(group, keys[i]) else { return .Err(emitter_fault("${whose} has no field '${keys[i]}'")) }
+        let own = values[i]
+        if own.is_null() { continue }
+        if kind == "group" {
+            check_group("${whose}.${keys[i]}", keys[i], own)?
+            continue
+        }
+        let right = if kind == "number" {
+            number_fits(own, low, high)
+        } else if kind == "whole" {
+            number_fits(own, low, high) && std.f64.floor(own.as_f64() ?? 0.5) == (own.as_f64() ?? 0.0)
+        } else if kind == "flag" {
+            own.is_bool()
+        } else if kind == "text" {
+            own.is_str()
+        } else if kind == "color" {
+            world.valid_color(own.as_str() ?? "")
+        } else {
+            match own {
+                .List { items } => {
+                    let all = items.len() == (if kind == "two" { 2u64 } else { 3u64 })
+                    for k in 0u64..items.len() { if !number_fits(items[k], low, high) { all = false } }
+                    all
+                }
+                _ => false
+            }
+        }
+        if right { continue }
+        let wants = if kind == "flag" { "true or false" } else if kind == "text" { "a text" } else if kind == "color" { "a color such as #ffd27d" } else if kind == "number" { "a number from ${low} to ${high}" } else if kind == "whole" { "a whole number from ${low} to ${high}" } else { "${kind} numbers from ${low} to ${high}" }
+        return .Err(emitter_fault("${whose}.${keys[i]} needs ${wants}"))
+    }
+    .Ok(())
+}
+
+priv fn part(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    match v.get_view(name) { .Some(found) if !found.is_null() => .Some(found.to_owned()), _ => .None }
+}
+
+priv fn number_at(v: std.json.Value, name: str, at: u64, without: f64) -> f64 {
+    match v.get_view(name) { .Some(.List { items }) if at < items.len() => items[at].as_f64() ?? without, _ => without }
+}
+
+/// Checks an `Emitter` of an entity.
+fn check_emitter(own: std.json.Value) -> Result<(), EngineFault> {
+    let .Object { keys, .. } = own else { return .Err(emitter_fault("Emitter needs an object")) }
+    for i in 0u64..keys.len() {
+        if keys[i] != "kind" && keys[i] != "rate" && keys[i] != "color" && keys[i] != "simulation" { return .Err(emitter_fault("Emitter has no field '${keys[i]}'")) }
+    }
+    let kind = j_req_str(own, "kind")?
+    let named = kind == "smoke" || kind == "dust" || kind == "mist" || kind == "motes" || kind == "embers"
+    if !named || !world.valid_color(j_req_str(own, "color")?) { return .Err(emitter_fault("Emitter needs the kind smoke, dust, mist, motes or embers, and a color such as #ffd27d")) }
+    let .Some(rate) = own.get_view("rate") else { return .Err(emitter_fault("Emitter needs a rate")) }
+    if !number_fits(rate, 0.0, MAX_RATE) { return .Err(emitter_fault("Emitter.rate needs a number from 0 on")) }
+    let .Some(s) = part(own, "simulation") else { return .Ok(()) }
+    check_group("Emitter.simulation", "", s)?
+    let space = j_opt_str(s, "space") ?? "local"
+    if space != "local" && space != "world" { return .Err(emitter_fault("Emitter.simulation.space is local or world")) }
+    if j_opt_f64(s, "burst", 0.0) > j_opt_f64(s, "capacity", 256.0) { return .Err(emitter_fault("Emitter.simulation.burst is above its capacity, which needs burst + rate × lifetime")) }
+    if number_at(s, "radius", 0u64, 0.04) == 0.0 && number_at(s, "radius", 1u64, 0.01) == 0.0 { return .Err(emitter_fault("Emitter.simulation.radius needs a size above 0 at the start or at the end")) }
+    if part(s, "collision") is .Some(c) {
+        let has_floor = part(c, "floor") is .Some(_)
+        if !has_floor && !j_opt_bool(c, "extinguishInWater", false) { return .Err(emitter_fault("Emitter.simulation.collision needs a floor or extinguishInWater")) }
+        if has_floor && number_at(s, "acceleration", 1u64, 0.0) > -0.001 { return .Err(emitter_fault("Emitter.simulation.collision with a floor needs an acceleration downward")) }
+    }
+    if part(s, "attractor") is .Some(a) {
+        let (x, y, z) = (number_at(a, "axis", 0u64, 0.0), number_at(a, "axis", 1u64, 1.0), number_at(a, "axis", 2u64, 0.0))
+        if x * x + y * y + z * z <= 0.000001 { return .Err(emitter_fault("Emitter.simulation.attractor.axis needs a direction")) }
+    }
+    if part(s, "sheet") is .Some(sheet) {
+        if (j_opt_str(sheet, "surface") ?? "").is_empty() { return .Err(emitter_fault("Emitter.simulation.sheet needs the surface with its pictures")) }
+        if j_opt_f64(sheet, "frames", 0.0) > j_opt_f64(sheet, "columns", 8.0) * j_opt_f64(sheet, "rows", 8.0) { return .Err(emitter_fault("Emitter.simulation.sheet.frames is above columns × rows")) }
+        if number_at(sheet, "fade", 0u64, 0.0) + number_at(sheet, "fade", 1u64, 0.2) > 1.0 { return .Err(emitter_fault("Emitter.simulation.sheet.fade: the two shares are more than the whole")) }
+        if number_at(sheet, "zoom", 0u64, 1.0) > 1.0 || number_at(sheet, "zoom", 1u64, 1.0) < 0.05 { return .Err(emitter_fault("Emitter.simulation.sheet.zoom needs a share from 0.01 to 1 and an exponent from 0.05 to 8")) }
+        if part(s, "ribbon") is .Some(ribbon) && j_opt_bool(ribbon, "enabled", true) { return .Err(emitter_fault("Emitter.simulation draws a sheet or a ribbon, not both")) }
+    }
+    .Ok(())
+}
+
+/// What is wrong with the emitters of a project, at most one line for each.
+fn emitter_issues(p: Project) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        let .Some(text) = e.components.get_view("Emitter") else { continue }
+        let own = object_value(text)
+        if check_emitter(own) is .Err(f) {
+            out.push("entity '${e.id}': ${f.message}")
+            continue
+        }
+        let .Some(s) = part(own, "simulation") else { continue }
+        let .Some(sheet) = part(s, "sheet") else { continue }
+        let surface = j_opt_str(sheet, "surface") ?? ""
+        let known = match p.assets.get_view(surface) { .Some(asset) => asset.format == "surface", .None => false }
+        if !known { out.push("entity '${e.id}': Emitter.simulation.sheet names the surface '${surface}', which is no asset of the project") }
+    }
+    out
+}
+
+/// The particles of an emitter at one time. `requested` would be alive without the limit.
+struct Births {
+    period: u64
+    first: u64
+    active: u64
+    requested: u64
+    births: u64
+    admitted: u64
+}
+
+/// How many of the first `n` births get one of the `slots` that `period` births share.
+priv fn admitted_of(n: u64, slots: u64, period: u64) -> u64 {
+    let rest = (n % period) * slots
+    n / period * slots + (rest + period - 1u64) / period
+}
+
+priv fn whole_of(x: f64) -> u64 { if x <= 0.0 { 0u64 } else { std.f64.floor(x).to_u64() } }
+
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0u64 } }
+
+/// The births of one lifetime, rounded up as the renderer does it.
+priv fn steady_births(rate: f64, lifetime: f64) -> u64 { whole_of(std.f64.ceil((rate.to_f32() * lifetime.to_f32()).to_f64())) }
+
+/// The births of an emitter that has run at its rate since its start, `seconds` into the game.
+fn births_at(s: std.json.Value, rate: f64, seconds: f64) -> Births {
+    let capacity = whole_of(j_opt_f64(s, "capacity", 256.0))
+    let burst = whole_of(j_opt_f64(s, "burst", 0.0))
+    let lifetime = j_opt_f64(s, "lifetime", 3.0).to_f32().to_f64()
+    let start = j_opt_f64(s, "start", 0.0).to_f32().to_f64()
+    let r = rate.to_f32().to_f64()
+    if burst == 0u64 {
+        let period = std.num.max(whole_of(std.f64.ceil(r * lifetime)), 1u64)
+        let slots = std.num.min(capacity, period)
+        let count = |age: f64| if age < 0.0 || r <= 0.0 { 0u64 } else { whole_of(age * r) + 1u64 }
+        let births = count(seconds - start)
+        let expired = count(seconds - start - lifetime)
+        let first = admitted_of(expired, slots, period)
+        let end = admitted_of(births, slots, period)
+        return Births { period, first, active: end - first, requested: births - expired, births, admitted: end }
+    }
+    // A burst comes at the start, and the steady births after it. Time is counted in ticks here
+    let now = seconds * TICKS - 1.0
+    let from = start * TICKS - 1.0
+    let life = lifetime * TICKS
+    let count = |at: f64| if r <= 0.0 || at < from { 0u64 } else { whole_of(1.0 + burst.to_f64() + (at - from) * r / TICKS + 0.000000001) }
+    let births = count(now)
+    let expired = count(now - life)
+    let requested = less(births, expired)
+    // Above the limit the births are thinned evenly, and for a lifetime after it
+    let steady = steady_births(rate, lifetime)
+    let most = whole_of(std.f64.ceil(r / TICKS * life))
+    let period = 0u64
+    if r > 0.0 && from <= now && steady > capacity { period = steady }
+    if requested > capacity {
+        let live = if from > now - life { burst } else { 0u64 }
+        period = std.num.max(std.num.max(period, requested), most + live)
+    } else if requested == 0u64 {
+        period = 0u64
+    }
+    period = if requested <= capacity && period <= capacity { 1u64 } else { std.num.max(std.num.max(period, requested), 1u64) }
+    let slots = std.num.max(std.num.min(capacity, period), 1u64)
+    let first = admitted_of(expired, slots, period)
+    let end = admitted_of(births, slots, period)
+    Births { period, first, active: less(end, first), requested, births, admitted: end }
+}
+
+/// Whether the card keeps the state of each particle, or finds it anew from the time.
+priv fn keeps_particles(s: std.json.Value) -> bool {
+    if j_opt_bool(s, "gpuSim", false) { return true }
+    if part(s, "turbulence") is .Some(t) && j_opt_f64(t, "strength", 2.0) > 0.0 { return true }
+    if part(s, "collideScene") is .Some(c) && j_opt_bool(c, "enabled", true) { return true }
+    if part(s, "attractor") is .Some(a) && j_opt_f64(a, "strength", 5.0) != 0.0 { return true }
+    if part(s, "ribbon") is .Some(r) && j_opt_bool(r, "enabled", true) { return true }
+    match part(s, "subEmitter") { .Some(b) => j_opt_bool(b, "onCollision", true) || j_opt_bool(b, "onWater", true), .None => false }
+}
+
+priv fn told_or(s: std.json.Value, name: str, move without: std.json.Value) -> std.json.Value {
+    match part(s, name) { .Some(found) => found, .None => without }
+}
+
+/// `particles.inspect`: how many particles each emitter with a `simulation` has at a time.
+fn inspect_particles(p: Project, args: std.json.Value, mut out: std.json.Value) -> Result<(), EngineFault> {
+    let seconds = j_opt_f64(args, "seconds", 0.0)
+    if (args.get_view("seconds") is .Some(told) && told.as_f64() is .None) || !(seconds >= 0.0 && seconds <= 86400.0) { return .Err(emitter_fault("seconds needs a number from 0 to 86400")) }
+    let (capacity, active, drops) = (0u64, 0u64, 0u64)
+    let sources = Vec.new<std.json.Value>()
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        let .Some(text) = e.components.get_view("Emitter") else { continue }
+        let own = parse_json_obj(text)?
+        check_emitter(own)?
+        let .Some(s) = part(own, "simulation") else { continue }
+        let rate = j_opt_f64(own, "rate", 0.0)
+        let w = births_at(s, rate, seconds)
+        let slots = whole_of(j_opt_f64(s, "capacity", 256.0))
+        let burst = whole_of(j_opt_f64(s, "burst", 0.0))
+        let space = j_opt_str(s, "space") ?? "local"
+        let steady = steady_births(rate, j_opt_f64(s, "lifetime", 3.0))
+        let peak = if space == "world" { std.num.max(w.requested, if w.period > 1u64 { w.period } else { 0u64 }) } else if rate == 0.0 { 0u64 } else if burst > 0u64 { burst + steady } else { w.period }
+        capacity += slots
+        active += w.active
+        drops += w.births - w.admitted
+        let row = empty_object()
+        set_member(mut row, "id", text_value(e.id))
+        set_member(mut row, "kind", text_value(j_req_str(own, "kind")?))
+        set_member(mut row, "space", text_value(space))
+        set_member(mut row, "rate", std.json.Value.from_f64(rate))
+        set_member(mut row, "capacity", std.json.Value.from_u64(slots))
+        set_member(mut row, "lifetime", std.json.Value.from_f64(j_opt_f64(s, "lifetime", 3.0)))
+        set_member(mut row, "originHalfExtents", told_or(s, "volume", numbers_value([0.0f32, 0.0f32, 0.0f32])))
+        set_member(mut row, "velocitySpread", told_or(s, "spread", numbers_value([0.6f32, 0.5f32, 0.6f32])))
+        for count in [("peakDemand", peak), ("active", w.active), ("liveDemand", w.requested), ("liveDeficit", w.requested - w.active), ("births", w.births), ("admitted", w.admitted), ("drops", w.births - w.admitted), ("firstOrdinal", w.first)] {
+            set_member(mut row, count.0, std.json.Value.from_u64(count.1))
+        }
+        set_member(mut row, "collision", told_or(s, "collision", std.json.Value.Null))
+        set_member(mut row, "wind", std.json.Value.from_f64(j_opt_f64(s, "wind", 0.5)))
+        set_member(mut row, "rain", std.json.Value.from_f64(j_opt_f64(s, "rain", 0.0)))
+        set_member(mut row, "seed", std.json.Value.from_u64(whole_of(j_opt_f64(s, "seed", 1.0))))
+        if burst > 0u64 { set_member(mut row, "burst", std.json.Value.from_u64(burst)) }
+        if keeps_particles(s) { set_member(mut row, "gpuSim", std.json.Value.Bool { value: true }) }
+        sources.push(move row)
+    }
+    set_member(mut out, "seconds", std.json.Value.from_f64(seconds))
+    set_member(mut out, "source", text_value("modeled"))
+    set_member(mut out, "policy", text_value("evenly spaced admission per lifetime window"))
+    set_member(mut out, "scope", text_value("Configured GPU emitters before visibility, weather and collisions. Drops are cumulative from each start."))
+    set_member(mut out, "capacity", std.json.Value.from_u64(capacity))
+    set_member(mut out, "active", std.json.Value.from_u64(active))
+    set_member(mut out, "drops", std.json.Value.from_u64(drops))
+    set_member(mut out, "sources", list_value(move sources))
+    let seen = empty_object()
+    set_member(mut seen, "gpuMs", std.json.Value.Null)
+    set_member(mut seen, "drawn", std.json.Value.Null)
+    set_member(mut seen, "reason", text_value("Headless. Inspect the live renderer for GPU counters."))
+    set_member(mut out, "observation", move seen)
+    .Ok(())
+}
