@@ -1,0 +1,209 @@
+/// The animation, the lamp, the emitter and the staged pose of an actor over 16 ticks, and 50 fades that
+/// break each other off. Wanted is what `main` writes for the same changes, after each tick and for a
+/// picture on the way there.
+namespace world
+
+priv fn layer_of(clip: str, seconds: f32, weight: f32) -> ClipLayer { ClipLayer { clip: clip.clone(), seconds: seconds, weight: weight } }
+
+/// A light and an emitter, and a clip that already runs
+priv fn hero_pose() -> ActorPose {
+    let pose = ActorPose.new(Presentation.default())
+    let lamp = LightSpec.default()
+    lamp.color = "#ffcc88"
+    lamp.spot = .Some(SpotSpec { direction: [0.0f32, -2.0f32, 0.5f32], inner: 10.0f32, outer: 30.0f32 })
+    lamp.scattering = .Some(0.5f32)
+    lamp.source = .Some(LightSourceShape.Sphere { radius: 0.1f32 })
+    pose.light = .Some(move lamp)
+    pose.emitter = .Some(ActorEmission { color: "#112233", rate: 40.0f32, size: 1.5f32 })
+    pose.clip = .Some("idle")
+    pose
+}
+
+priv fn staged_hero(seconds: f32, weight: f32, look: [f32; 3], first: StagedJoint, height: f32) -> StagedPose {
+    let layers: Vec<ClipLayer> = []
+    layers.push(layer_of("point", seconds, weight))
+    let looks: Vec<LookTarget> = []
+    looks.push(LookTarget { node: "neck", target: look })
+    let joints: Vec<StagedJoint> = []
+    joints.push(first)
+    joints.push(StagedJoint { node: 4u32, weight: 1.0f32, after_ik: true, additive: false, scale: .Some([1.0f32, height, 1.0f32]) })
+    StagedPose { part: "left", asset: "hero", inherit: true, layers: move layers, look: move looks, joints: move joints }
+}
+
+/// The first change: a fade, a faster clip, and one of everything
+priv fn hero_begins(mut pose: ActorPose) {
+    let a = Animation { fade: 0.1f32, rate: 1.5f32 }
+    a.layers.push(ClipLayer { clip: "wave", speed: 0.5f32, weight: 0.4f32, mask: .Some("spine") })
+    a.layers.push(ClipLayer { clip: "breathe", additive: true })
+    a.look.push(LookTarget { node: "head", target: [1.0f32, 2.0f32, 3.0f32] })
+    a.ik.push(LimbTarget { root: "hip", joint: "knee", end: "foot", target: [0.5f32, 0.0f32, 0.25f32], pole: .Some([0.0f32, 0.0f32, 1.0f32]) })
+    a.ik.push(LimbTarget { root: "a", joint: "b", end: "c" })
+    a.morphs.push(MorphControl { node: "face", target: "smile", weight: 0.25f32 })
+    a.morphs.push(MorphControl { node: "face", target: "blink", weight: 1.0f32, mix: 0.5f32 })
+    let rate = pose.clip_rate()
+    pose.animation = .Some(move a)
+    pose.play("walk", rate)
+}
+
+/// Everything goes somewhere else, and the third clip breaks off the fade into the second.
+priv fn hero_jumps(mut pose: ActorPose) {
+    let .Some(now) = pose.animation else { return }
+    let a = now.clone()
+    a.layers[0u64].weight = 0.9f32
+    a.look[0u64].target = [2.0f32, 2.0f32, 3.0f32]
+    a.look[0u64].weight = 0.5f32
+    a.ik = []
+    a.ik.push(LimbTarget { root: "hip", joint: "knee", end: "foot", target: [0.5f32, 1.0f32, 0.25f32], pole: .Some([0.0f32, 0.5f32, 1.0f32]) })
+    a.morphs = []
+    a.morphs.push(MorphControl { node: "face", target: "blink", weight: 0.0f32, mix: 0.75f32 })
+    a.morphs.push(MorphControl { node: "face", target: "smile", weight: 0.75f32 })
+    pose.animation = .Some(move a)
+    pose.play("jump", 1.5f32)
+    let lamp = LightSpec.default()
+    lamp.color = "#ffcc88"
+    lamp.lumens = 250.0f32
+    lamp.radius = 9.0f32
+    lamp.spot = .Some(SpotSpec { direction: [1.0f32, -1.0f32, 0.0f32], inner: 20.0f32, outer: 50.0f32 })
+    lamp.source = .Some(LightSourceShape.Sphere { radius: 0.3f32 })
+    pose.light = .Some(move lamp)
+}
+
+priv fn hero_tick(mut pose: ActorPose, tick: u32) {
+    if tick == 1u32 { hero_begins(mut pose) }
+    if tick == 3u32 { pose.play("run", 1.5f32) }
+    if tick == 5u32 { hero_jumps(mut pose) }
+    if tick == 6u32 {
+        let arm = StagedJoint {
+            node: 3u32, weight: 0.25f32, after_ik: false, additive: true
+            translation: .Some([0.0f32, 1.0f32, 0.0f32]), rotation: .Some([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        }
+        pose.staged = .Some(staged_hero(0.5f32, 1.0f32, [0.0f32, 0.0f32, 0.0f32], arm, 2.0f32))
+    }
+    if tick == 7u32 || tick == 8u32 {
+        let arm = StagedJoint {
+            node: 3u32, weight: 0.75f32, after_ik: false, additive: true
+            translation: .Some([0.0f32, 2.0f32, 0.0f32]), rotation: .Some([0.0f32, 0.6f32, 0.0f32, 0.8f32])
+        }
+        let shot = staged_hero(0.75f32, 0.5f32, [0.0f32, 4.0f32, 0.0f32], arm, 3.0f32)
+        shot.inherit = tick == 7u32
+        pose.staged = .Some(move shot)
+    }
+    if tick == 8u32 {
+        pose.at.translation = [1.0f32, 0.0f32, 0.0f32]
+        pose.at.rotation = [0.6f32, 0.0f32, 0.0f32, 0.8f32]
+    }
+    if tick == 9u32 {
+        pose.staged = .None
+        let lamp = LightSpec.default()
+        lamp.color = "#ffcc88"
+        lamp.lumens = 0.0f32
+        lamp.radius = 9.0f32
+        lamp.source = .Some(LightSourceShape.Tube { length: 2.0f32, radius: 0.25f32 })
+        pose.light = .Some(move lamp)
+    }
+}
+
+priv fn text_of_pose(pose: ActorPose) -> str {
+    let jb = JsonBuf.with_capacity(1024u64)
+    push_actor_pose_json(mut jb, pose, pose.seconds)
+    jb.into_str()
+}
+
+priv fn short_digest(text: str) -> str {
+    let bytes: [u8] = text
+    let whole: [u8] = pe_codec.digest(bytes)
+    std.text.from_utf8_lossy(whole[0u64..16u64])
+}
+
+/// The pose now, and one `t` of the way there
+priv fn both_texts(p: Poses, t: f32) -> (str, str) {
+    let .Some(now) = p.val_at_view(0u64) else { return ("", "") }
+    let .Some(before) = p.before_at(0u64) else { return ("", "") }
+    let between = now.sample(before, p.seconds_before(0u64), t)
+    (text_of_pose(now), text_of_pose(between))
+}
+
+test "an actor fades, looks, reaches and is staged as on main" {
+    let p = Poses.new()
+    p.set("hero", hero_pose())
+    let .Some(hero) = p.ref_of("hero") else { assert false; return }
+    for tick in 1u32..17u32 {
+        p.begin_tick()
+        assert p.edit(hero, { mut pose: ActorPose => hero_tick(mut pose, tick) })
+        p.finish_tick()
+        let (now, between) = both_texts(p, 0.25f32)
+        for (at, wanted, wanted_between) in HERO_TEXTS {
+            if at != tick { continue }
+            std.test.assert_eq("tick ${tick}", first_difference(wanted, now), "")
+            std.test.assert_eq("before tick ${tick}", first_difference(wanted_between, between), "")
+        }
+        let (digest, digest_between) = HERO_DIGESTS[(tick - 1u32).to_u64()]
+        std.test.assert_eq("tick ${tick}", short_digest(now), digest)
+        std.test.assert_eq("before tick ${tick}", short_digest(between), digest_between)
+    }
+}
+
+test "of many fades at once the one seen least goes" {
+    let p = Poses.new()
+    let pose = ActorPose.new(Presentation.default())
+    pose.animation = .Some(Animation { fade: 2.0f32 })
+    pose.play("clip0", 1.0f32)
+    p.set("hero", move pose)
+    let .Some(hero) = p.ref_of("hero") else { assert false; return }
+    for tick in 1u32..51u32 {
+        p.begin_tick()
+        assert p.edit(hero, { mut pose: ActorPose => pose.play("clip${tick}", 1.0f32) })
+        p.finish_tick()
+    }
+    let .Some(end) = p.val_at_view(0u64) else { assert false; return }
+    let .Some(a) = end.animation else { assert false; return }
+    assert a.history.len() == 32u64
+    let (now, between) = both_texts(p, 0.5f32)
+    std.test.assert_eq("tick 50", short_digest(now), MANY_FADES[0u64])
+    std.test.assert_eq("before tick 50", short_digest(between), MANY_FADES[1u64])
+}
+
+test "a failed tick leaves the clocks of a fade alone" {
+    let p = Poses.new()
+    p.set("hero", hero_pose())
+    let .Some(hero) = p.ref_of("hero") else { assert false; return }
+    p.begin_tick()
+    assert p.edit(hero, { mut pose: ActorPose => hero_begins(mut pose) })
+    p.finish_tick()
+    let (now, between) = both_texts(p, 0.25f32)
+    p.stage()
+    p.begin_tick()
+    assert p.edit(hero, { mut pose: ActorPose => hero_jumps(mut pose) })
+    p.roll_back()
+    let (again, between_again) = both_texts(p, 0.25f32)
+    std.test.assert_eq("now", first_difference(now, again), "")
+    std.test.assert_eq("on the way", first_difference(between, between_again), "")
+}
+
+priv const HERO_TEXTS: [(u32, str, str); 3] = [
+    (1u32, r##"{"light":{"color":"#ffcc88","lumens":100.0,"radius":6.0,"spot":{"direction":[0.0,-2.0,0.5],"inner":10.0,"outer":30.0},"scattering":0.5,"source":{"kind":"sphere","radius":0.1}},"emitter":{"color":"#112233","rate":40.0,"size":1.5},"animation":{"fade":0.1,"rate":1.5,"layers":[{"clip":"wave","seconds":0.0,"speed":0.5,"looping":true,"weight":0.4,"additive":false,"mask":"spine"},{"clip":"breathe","seconds":0.0,"speed":1.0,"looping":true,"weight":1.0,"additive":true,"mask":null}],"look":[{"node":"head","axis":[0.0,0.0,1.0],"target":[1.0,2.0,3.0],"weight":1.0,"limit":3.1415927}],"ik":[{"root":"hip","joint":"knee","end":"foot","target":[0.5,0.0,0.25],"pole":[0.0,0.0,1.0],"weight":1.0},{"root":"a","joint":"b","end":"c","target":[0.0,0.0,0.0],"pole":null,"weight":1.0}],"morphs":[{"node":"face","target":"smile","weight":0.25,"mix":1.0},{"node":"face","target":"blink","weight":1.0,"mix":0.5}],"transition":{"clip":"idle","seconds":0.016666668,"rate":1.0,"elapsed":0.0,"duration":0.1}},"translation":[0.0,0.0,0.0],"rotation":[0.0,0.0,0.0,1.0],"scale":[1.0,1.0,1.0],"visible":true,"clip":"walk","seconds":0.0,"tint":[1.0,1.0,1.0],"emission":1.0,"opacity":1.0}"##, r##"{"light":{"color":"#ffcc88","lumens":100.0,"radius":6.0,"spot":{"direction":[0.0,-0.97014254,0.24253564],"inner":10.0,"outer":30.0},"scattering":0.5,"source":{"kind":"sphere","radius":0.1}},"emitter":{"color":"#112233","rate":40.0,"size":1.5},"animation":{"fade":0.1,"rate":1.5,"layers":[{"clip":"wave","seconds":0.0,"speed":0.5,"looping":true,"weight":0.4,"additive":false,"mask":"spine"},{"clip":"breathe","seconds":0.0,"speed":1.0,"looping":true,"weight":1.0,"additive":true,"mask":null}],"look":[{"node":"head","axis":[0.0,0.0,1.0],"target":[1.0,2.0,3.0],"weight":1.0,"limit":3.1415927}],"ik":[{"root":"hip","joint":"knee","end":"foot","target":[0.5,0.0,0.25],"pole":[0.0,0.0,1.0],"weight":1.0},{"root":"a","joint":"b","end":"c","target":[0.0,0.0,0.0],"pole":null,"weight":1.0}],"morphs":[{"node":"face","target":"smile","weight":0.25,"mix":1.0},{"node":"face","target":"blink","weight":1.0,"mix":0.5}],"transition":{"clip":"idle","seconds":0.004166667,"rate":1.0,"elapsed":0.0,"duration":0.1}},"translation":[0.0,0.0,0.0],"rotation":[0.0,0.0,0.0,1.0],"scale":[1.0,1.0,1.0],"visible":true,"clip":"walk","seconds":0.0,"tint":[1.0,1.0,1.0],"emission":1.0,"opacity":1.0}"##),
+    (5u32, r##"{"light":{"color":"#ffcc88","lumens":250.0,"radius":9.0,"spot":{"direction":[1.0,-1.0,0.0],"inner":20.0,"outer":50.0},"source":{"kind":"sphere","radius":0.3}},"emitter":{"color":"#112233","rate":40.0,"size":1.5},"animation":{"fade":0.1,"rate":1.5,"layers":[{"clip":"wave","seconds":0.033333335,"speed":0.5,"looping":true,"weight":0.9,"additive":false,"mask":"spine"},{"clip":"breathe","seconds":0.06666667,"speed":1.0,"looping":true,"weight":1.0,"additive":true,"mask":null}],"look":[{"node":"head","axis":[0.0,0.0,1.0],"target":[2.0,2.0,3.0],"weight":0.5,"limit":3.1415927}],"ik":[{"root":"hip","joint":"knee","end":"foot","target":[0.5,1.0,0.25],"pole":[0.0,0.5,1.0],"weight":1.0}],"morphs":[{"node":"face","target":"blink","weight":0.0,"mix":0.75},{"node":"face","target":"smile","weight":0.75,"mix":1.0}],"transition":{"clip":"run","seconds":0.05,"rate":1.5,"elapsed":0.0,"duration":0.1},"history":[{"clip":{"clip":"idle","seconds":0.083333336,"rate":1.0,"elapsed":0.06666667,"duration":0.1},"retain":1.0},{"clip":{"clip":"walk","seconds":0.1,"rate":1.5,"elapsed":0.033333335,"duration":0.1},"retain":1.0}]},"translation":[0.0,0.0,0.0],"rotation":[0.0,0.0,0.0,1.0],"scale":[1.0,1.0,1.0],"visible":true,"clip":"jump","seconds":0.0,"tint":[1.0,1.0,1.0],"emission":1.0,"opacity":1.0}"##, r##"{"light":{"color":"#ffcc88","lumens":137.5,"radius":6.75,"spot":{"direction":[0.18820436,-0.9628472,0.1936607],"inner":12.5,"outer":35.0},"source":{"kind":"sphere","radius":0.15}},"emitter":{"color":"#112233","rate":40.0,"size":1.5},"animation":{"fade":0.1,"rate":1.5,"layers":[{"clip":"wave","seconds":0.027083334,"speed":0.5,"looping":true,"weight":0.525,"additive":false,"mask":"spine"},{"clip":"breathe","seconds":0.054166667,"speed":1.0,"looping":true,"weight":1.0,"additive":true,"mask":null}],"look":[{"node":"head","axis":[0.0,0.0,1.0],"target":[1.25,2.0,3.0],"weight":0.875,"limit":3.1415927}],"ik":[{"root":"hip","joint":"knee","end":"foot","target":[0.5,0.25,0.25],"pole":[0.0,0.125,1.0],"weight":1.0}],"morphs":[{"node":"face","target":"blink","weight":0.75,"mix":0.5625},{"node":"face","target":"smile","weight":0.375,"mix":1.0}],"transition":{"clip":"run","seconds":0.03125,"rate":1.5,"elapsed":0.0,"duration":0.1},"history":[{"clip":{"clip":"idle","seconds":0.07083334,"rate":1.0,"elapsed":0.054166667,"duration":0.1},"retain":1.0},{"clip":{"clip":"walk","seconds":0.081250004,"rate":1.5,"elapsed":0.020833334,"duration":0.1},"retain":1.0}]},"translation":[0.0,0.0,0.0],"rotation":[0.0,0.0,0.0,1.0],"scale":[1.0,1.0,1.0],"visible":true,"clip":"jump","seconds":0.0,"tint":[1.0,1.0,1.0],"emission":1.0,"opacity":1.0}"##),
+    (8u32, r##"{"light":{"color":"#ffcc88","lumens":250.0,"radius":9.0,"spot":{"direction":[1.0,-1.0,0.0],"inner":20.0,"outer":50.0},"source":{"kind":"sphere","radius":0.3}},"emitter":{"color":"#112233","rate":40.0,"size":1.5},"animation":{"fade":0.1,"rate":1.5,"layers":[{"clip":"wave","seconds":0.058333334,"speed":0.5,"looping":true,"weight":0.9,"additive":false,"mask":"spine"},{"clip":"breathe","seconds":0.11666667,"speed":1.0,"looping":true,"weight":1.0,"additive":true,"mask":null}],"look":[{"node":"head","axis":[0.0,0.0,1.0],"target":[2.0,2.0,3.0],"weight":0.5,"limit":3.1415927}],"ik":[{"root":"hip","joint":"knee","end":"foot","target":[0.5,1.0,0.25],"pole":[0.0,0.5,1.0],"weight":1.0}],"morphs":[{"node":"face","target":"blink","weight":0.0,"mix":0.75},{"node":"face","target":"smile","weight":0.75,"mix":1.0}],"transition":{"clip":"run","seconds":0.125,"rate":1.5,"elapsed":0.05,"duration":0.1},"history":[{"clip":{"clip":"walk","seconds":0.175,"rate":1.5,"elapsed":0.083333336,"duration":0.1},"retain":1.0}]},"staged":{"part":"left","asset":"hero","inherit":false,"layers":[{"clip":"point","seconds":0.75,"speed":1.0,"looping":true,"weight":0.5,"additive":false,"mask":null}],"look":[{"node":"neck","axis":[0.0,0.0,1.0],"target":[0.0,4.0,0.0],"weight":1.0,"limit":3.1415927}],"joints":[{"node":3,"weight":0.75,"afterIk":false,"additive":true,"translation":[0.0,2.0,0.0],"rotation":[0.0,0.6,0.0,0.8]},{"node":4,"weight":1.0,"afterIk":true,"additive":false,"scale":[1.0,3.0,1.0]}]},"translation":[1.0,0.0,0.0],"rotation":[0.6,0.0,0.0,0.8],"scale":[1.0,1.0,1.0],"visible":true,"clip":"jump","seconds":0.075,"tint":[1.0,1.0,1.0],"emission":1.0,"opacity":1.0}"##, r##"{"light":{"color":"#ffcc88","lumens":250.0,"radius":9.0,"spot":{"direction":[0.7071068,-0.7071068,0.0],"inner":20.0,"outer":50.0},"source":{"kind":"sphere","radius":0.3}},"emitter":{"color":"#112233","rate":40.0,"size":1.5},"animation":{"fade":0.0,"rate":1.0,"layers":[{"clip":"point","seconds":0.75,"speed":1.0,"looping":true,"weight":0.5,"additive":false,"mask":null}],"look":[{"node":"neck","axis":[0.0,0.0,1.0],"target":[0.0,4.0,0.0],"weight":1.0,"limit":3.1415927}]},"staged":{"part":"left","asset":"hero","inherit":true,"joints":[{"node":3,"weight":0.75,"afterIk":false,"additive":true,"translation":[0.0,2.0,0.0],"rotation":[0.0,0.6,0.0,0.8]},{"node":4,"weight":1.0,"afterIk":true,"additive":false,"scale":[1.0,3.0,1.0]}]},"translation":[0.25,0.0,0.0],"rotation":[0.16018224,0.0,0.0,0.9870874],"scale":[1.0,1.0,1.0],"visible":true,"clip":"jump","seconds":0.056250002,"tint":[1.0,1.0,1.0],"emission":1.0,"opacity":1.0}"##),
+]
+
+/// The start of the digest of each text, now and on the way there
+priv const HERO_DIGESTS: [(str, str); 16] = [
+    ("852c515c19805ece", "6b5683c9778e98d9"),
+    ("05dc578c5a208474", "57f71398fc968031"),
+    ("f96f27950a2978a6", "414d86a84d3d3ca5"),
+    ("3e300cdd0cc4db70", "3eda06d630da918e"),
+    ("77d24b8efe91809f", "596f3ddd0fcf199d"),
+    ("6de95d868e8734ad", "2f1bd4d3144785b8"),
+    ("a8bba77f2011f942", "d47c173b15b02e49"),
+    ("35bbbf980d752635", "da8c0e7d13f93a60"),
+    ("ab627e1df82401ae", "4789d1c67853cb32"),
+    ("a64edfd05a6eeee0", "51b344a596b30106"),
+    ("9d507b99f122f3f5", "e4541881455a74dd"),
+    ("f84c55149c8f670e", "d62d92518fb331e9"),
+    ("1260cc94183842f4", "f6ed1993ba6d7620"),
+    ("b0ff263550f60cad", "7dc568e5404d3766"),
+    ("0773e18107afc510", "aee33ce53bdbecca"),
+    ("6cf642c883bce163", "5e6270032c262a65"),
+]
+
+priv const MANY_FADES: [str; 2] = ["ca070fb7851f3afa", "78d77dd0837c23b3"]

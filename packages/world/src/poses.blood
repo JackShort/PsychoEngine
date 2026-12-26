@@ -5,6 +5,8 @@
 /// same old poses undo a tick that failed. What was written is known, so a picture has to look at
 /// nothing else (`changed`).
 ///
+/// An actor with layers or in a fade has more clocks, so its pose is copied in every tick.
+///
 /// Copies of a pose in a tick with 20,000 actors, of which 300 have a body that moves (counted in
 /// `poses_tests.blood`): 300. With a map for each of the two ticks it would be 60,300: both maps for a tick
 /// that may fail, one map more for the tick itself, and one pose for each body, also for one that rests.
@@ -405,8 +407,8 @@ pub fn Poses.show(mut p: Poses, who: ActorId, visible: bool, clip: str) -> bool 
     p.keep(place)
     p.now[place].visible = visible
     if !same {
-        p.now[place].clip = if clip.is_empty() { .None } else { .Some(clip.clone()) }
-        p.now[place].seconds = 0.0f32
+        let rate = p.now[place].clip_rate()
+        p.now[place].play(clip, rate)
     }
     true
 }
@@ -507,7 +509,17 @@ pub fn Poses.begin_tick(mut p: Poses) {
     for place in 0u64..p.now.len() {
         let was = p.now[place].seconds
         p.clocks.push(was)
-        let next = advance_seconds(was, 1.0f32)
+        let rate: f32 = 1.0f32
+        let runs = false
+        if p.now[place].animation is .Some(a) {
+            rate = a.rate
+            runs = a.runs()
+        }
+        if runs {
+            p.keep(place)
+            p.now[place].advance_animation()
+        }
+        let next = advance_seconds(was, rate)
         if next == was { continue }
         p.now[place].seconds = next
         if p.now[place].clip is .Some(_) { p.mark(place, WRITTEN) }
