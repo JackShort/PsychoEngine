@@ -169,7 +169,8 @@ pub fn Body.from_json(move v: std.json.Value, path: str, mut issues: Vec<Issue>)
         issues.push(Issue { path: path.clone(), message: why })
         return .None
     }
-    if (b.shape is .Convex { .. }) || (b.shape is .Compound { .. }) || b.separate_sections {
+    let solid = match b.shape { .Convex { .. } | .Cylinder { .. } | .Cone { .. } | .Compound { .. } => true, _ => false }
+    if solid || b.separate_sections {
         if b.validate() is .Err(why) {
             issues.push(Issue { path: path.clone(), message: why })
             return .None
@@ -195,7 +196,6 @@ priv fn read_shape(move v: std.json.Value, path: str, mut issues: Vec<Issue>) ->
     let .Some(f) = Fields.of(move v, path, mut issues) else { return .None }
     f.needs(["type"])
     let which = f.choice("type", ["sphere", "box", "capsule", "mesh", "cylinder", "cone", "convex", "compound"], 0u64)
-    if which == 4u64 || which == 5u64 { f.issue("type", "this version cannot read it yet") }
     if f.found.len() > 0u64 {
         f.leave(mut issues)
         return .None
@@ -212,6 +212,16 @@ priv fn read_shape(move v: std.json.Value, path: str, mut issues: Vec<Issue>) ->
         3u64 => {
             f.needs(["vertices", "triangles"])
             .Mesh { vertices: f.triples("vertices"), triangles: read_triangles(mut f) }
+        }
+        4u64 => {
+            f.needs(["radius", "halfHeight"])
+            let (center, axis) = read_round_place(mut f)
+            .Cylinder { radius: f.number("radius", 0.0f32), half_height: f.number("halfHeight", 0.0f32), center: center, axis: axis }
+        }
+        5u64 => {
+            f.needs(["radius", "halfHeight"])
+            let (center, axis) = read_round_place(mut f)
+            .Cone { radius: f.number("radius", 0.0f32), half_height: f.number("halfHeight", 0.0f32), center: center, axis: axis }
         }
         6u64 => {
             f.needs(["vertices", "triangles"])
@@ -237,6 +247,13 @@ priv fn read_shape(move v: std.json.Value, path: str, mut issues: Vec<Issue>) ->
     }
     f.end([], mut issues)
     if issues.len() > before { .None } else { .Some(move shape) }
+}
+
+/// The middle and the axis of a cylinder or cone. Without them it stands upright around the origin.
+priv fn read_round_place(mut f: Fields) -> ([f32; 3], [f32; 3]) {
+    let center = f.triple("center", [0.0f32, 0.0f32, 0.0f32])
+    let axis = f.triple("axis", [0.0f32, 1.0f32, 0.0f32])
+    (center, axis)
 }
 
 /// The number of a section for each triangle. The first one that is wrong is the issue.

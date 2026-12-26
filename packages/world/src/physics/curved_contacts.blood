@@ -1,0 +1,787 @@
+/// How far two solids are apart if at least one is a cylinder or cone, and where they touch
+/// (`crates/world/src/physics/support.rs` of `main`).
+///
+/// A round side has no list of directions to try. So these pairs only ask each solid for its farthest
+/// point in a direction. While the two are clearly apart, their nearest points come from a search with
+/// up to four such points (`nearest_points`). Close together or in each other, the first is moved away
+/// along the best direction so far until they are just apart. The search then finds a direction that is
+/// at least as good, and that repeats until nothing improves. The gap is always exact for the direction
+/// that is given with it. A ball or capsule takes part as a point or line, so its radius stays exact.
+/// All places are seen from the middle of a curved solid, so the place in the world costs no accuracy.
+namespace world
+
+/// How far apart two solids that touch are moved to be measured, in metres
+priv const APART: f64 = 1.0e-3
+priv const SEARCH_STEPS: u64 = 128u64
+priv const CLIMB_STEPS: u64 = 48u64
+/// From this depth on several first directions are tried
+priv const DEEP_OVERLAP: f64 = 0.01
+priv const DEEP_CLIMBS: u64 = 6u64
+
+/// One of the two solids, without the radius of a ball or capsule.
+@derive(Copy)
+enum CurveCore {
+    Line { a: pe_math.DVec3, b: pe_math.DVec3 }
+    Box { obb: Obb }
+    Face { verts: [pe_math.DVec3; 3] }
+    /// The corners and faces of `CurveSide.hull`
+    Flat { p: pe_math.DVec3, q: pe_math.DQuat }
+    Curved { f: Frustum }
+}
+
+struct CurveSide {
+    core: CurveCore
+    /// Around the whole core
+    radius: f64
+    /// Only a `Flat` core looks at it. With any other it is the solid at hand
+    hull: view Hull
+}
+
+/// A farthest point of the first solid minus one of the second, and the two.
+@derive(Copy)
+priv struct CurvePoint {
+    w: pe_math.DVec3
+    a: pe_math.DVec3
+    b: pe_math.DVec3
+}
+
+/// Up to four of them: a point, a line, a triangle or a tetrahedron.
+priv struct CurveCorners {
+    v: [CurvePoint; 4]
+    n: u64
+}
+
+/// What the search for the nearest points found.
+@derive(Copy)
+priv struct CurveNear {
+    at: CurvePoint
+    /// The largest distance along any direction that was tried, and that direction. The points settle long
+    /// before the direction between them does, so it is kept on its own
+    gap: f64
+    n: pe_math.DVec3
+}
+
+/// The best direction so far, from the second solid to the first, with a point on each.
+@derive(Copy)
+priv struct CurveAxis {
+    n: pe_math.DVec3
+    gap: f64
+    pa: pe_math.DVec3
+    pb: pe_math.DVec3
+}
+
+/// What of a solid lies in the plane that touches it: a point, a line or the corners of a flat piece.
+priv struct Footing {
+    points: Vec<pe_math.DVec3>
+    /// The normal of the flat piece, only if there is one
+    flat: Option<pe_math.DVec3>
+    curved: bool
+}
+
+// ---------------------------------------------------------------------------
+// The solids
+// ---------------------------------------------------------------------------
+
+@deterministic
+fn CurveSide.of_hull(h: Hull, p: pe_math.DVec3, q: pe_math.DQuat) -> CurveSide {
+    let core: CurveCore = match h.curve {
+        .Some(f) => .Curved { f: f.placed(p, q) }
+        .None => .Flat { p: p, q: q }
+    }
+    CurveSide { core: core, radius: 0.0, hull: h }
+}
+
+/// `near` is the solid that it meets.
+@deterministic
+fn CurveSide.of_prim(other: Prim, near: Hull) -> CurveSide {
+    let radius = 0.0
+    let core: CurveCore = match other {
+        .Round { r } => {
+            radius = r.r
+            .Line { a: r.a, b: r.b }
+        }
+        .Poly { p: flat } => match flat {
+            .Box { obb } => .Box { obb: obb }
+            .Tri { verts } => .Face { verts: verts }
+        }
+    }
+    CurveSide { core: core, radius: radius, hull: near }
+}
+
+@deterministic
+priv fn CurveCore.seen_from(c: CurveCore, o: pe_math.DVec3) -> CurveCore {
+    match c {
+        .Line { a, b } => .Line { a: a.sub(o), b: b.sub(o) }
+        .Box { obb } => .Box { obb: Obb { p: obb.p.sub(o), axes: obb.axes, half: obb.half } }
+        .Face { verts } => .Face { verts: [verts[0u64].sub(o), verts[1u64].sub(o), verts[2u64].sub(o)] }
+        .Flat { p, q } => .Flat { p: p.sub(o), q: q }
+        .Curved { f } => .Curved { f: f.moved(o.neg()) }
+    }
+}
+
+/// The middle of the first of them that is curved.
+@deterministic
+priv fn curve_origin(a: CurveSide, b: CurveSide) -> pe_math.DVec3 {
+    if a.core is .Curved { f } { return f.middle }
+    if b.core is .Curved { f } { return f.middle }
+    pe_math.DVec3.zero()
+}
+
+@deterministic
+priv fn CurveSide.is_curved(s: CurveSide) -> bool { s.core is .Curved { .. } }
+
+@deterministic
+priv fn CurveSide.middle(s: CurveSide) -> pe_math.DVec3 {
+    match s.core {
+        .Line { a, b } => a.add(b).scale(0.5)
+        .Box { obb } => obb.world(pe_math.DVec3.zero())
+        .Face { verts } => dvec3_over(verts[0u64].add(verts[1u64]).add(verts[2u64]), 3.0)
+        .Flat { p, q } => p.add(q.mul_vec3(s.hull.volume.middle))
+        .Curved { f } => f.middle
+    }
+}
+
+/// A farthest point of the core, of equal ones the first.
+@deterministic
+priv fn CurveSide.farthest(s: CurveSide, d: pe_math.DVec3) -> pe_math.DVec3 {
+    match s.core {
+        .Line { a, b } => if d.dot(b.sub(a)) > 0.0 { b } else { a }
+        .Box { obb } => obb.farthest(d)
+        .Face { verts } => {
+            let best = verts[0u64]
+            let far = best.dot(d)
+            for i in 1u64..3u64 {
+                let x = verts[i].dot(d)
+                if x > far {
+                    far = x
+                    best = verts[i]
+                }
+            }
+            best
+        }
+        .Flat { p, q } => p.add(q.mul_vec3(s.hull.corners.farthest(q.conjugate().mul_vec3(d))))
+        .Curved { f } => f.farthest(d)
+    }
+}
+
+/// The normals of the flat faces. Of two opposite ones of a box or cylinder one is enough.
+@deterministic
+priv fn CurveSide.flats(s: CurveSide, mut out: Vec<pe_math.DVec3>) {
+    match s.core {
+        .Line { .. } => {}
+        .Box { obb } => { for i in 0u64..3u64 { out.push(obb.axes[i]) } }
+        .Face { verts } => { out.push(verts[1u64].sub(verts[0u64]).cross(verts[2u64].sub(verts[0u64])).normalize()) }
+        .Flat { p: _, q } => { for i in 0u64..s.hull.corners.normals.len() { out.push(q.mul_vec3(s.hull.corners.normals[i])) } }
+        .Curved { f } => { out.push(f.axis) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The nearest points
+// ---------------------------------------------------------------------------
+
+/// The first solid is moved by `shift`. The point on it that is given stays unmoved.
+@deterministic
+priv fn curve_point(a: CurveSide, b: CurveSide, d: pe_math.DVec3, shift: pe_math.DVec3) -> CurvePoint {
+    let pa = a.farthest(d)
+    let pb = b.farthest(d.neg())
+    CurvePoint { w: pa.sub(pb).add(shift), a: pa, b: pb }
+}
+
+/// How much each corner of a triangle counts for its point nearest to the origin.
+@deterministic
+priv fn nearest_in_triangle(a: pe_math.DVec3, b: pe_math.DVec3, c: pe_math.DVec3) -> [f64; 3] {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let d1 = -ab.dot(a)
+    let d2 = -ac.dot(a)
+    if d1 <= 0.0 && d2 <= 0.0 { return [1.0, 0.0, 0.0] }
+    let d3 = -ab.dot(b)
+    let d4 = -ac.dot(b)
+    if d3 >= 0.0 && d4 <= d3 { return [0.0, 1.0, 0.0] }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = if d1 - d3 > 0.0 { d1 / (d1 - d3) } else { 0.0 }
+        return [1.0 - v, v, 0.0]
+    }
+    let d5 = -ab.dot(c)
+    let d6 = -ac.dot(c)
+    if d6 >= 0.0 && d5 <= d6 { return [0.0, 0.0, 1.0] }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = if d2 - d6 > 0.0 { d2 / (d2 - d6) } else { 0.0 }
+        return [1.0 - w, 0.0, w]
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let sum = (d4 - d3) + (d5 - d6)
+        let w = if sum > 0.0 { (d4 - d3) / sum } else { 0.0 }
+        return [0.0, 1.0 - w, w]
+    }
+    let sum = va + vb + vc
+    // Hardly wider than a line: its longest edge has the point already
+    if sum <= 0.0 { return [1.0, 0.0, 0.0] }
+    let v = vb / sum
+    let w = vc / sum
+    [1.0 - v - w, v, w]
+}
+
+@deterministic
+priv fn CurveCorners.push(mut s: CurveCorners, p: CurvePoint) {
+    s.v[s.n] = p
+    s.n += 1u64
+}
+
+/// Adds the corners up and drops those that don't count.
+@deterministic
+priv fn CurveCorners.keep(mut s: CurveCorners, weights: [f64; 4]) -> CurvePoint {
+    let none = pe_math.DVec3.zero()
+    let out = CurvePoint { w: none, a: none, b: none }
+    let count = 0u64
+    for i in 0u64..s.n {
+        let k = weights[i]
+        if k > 0.0 {
+            let p = s.v[i]
+            out.w = out.w.add(p.w.scale(k))
+            out.a = out.a.add(p.a.scale(k))
+            out.b = out.b.add(p.b.scale(k))
+            s.v[count] = p
+            count += 1u64
+        }
+    }
+    s.n = count
+    out
+}
+
+/// The point nearest to the origin. Only the corners that it needs stay. None if the origin lies in the
+/// tetrahedron.
+@deterministic
+priv fn CurveCorners.nearest(mut s: CurveCorners) -> Option<CurvePoint> {
+    let p: [pe_math.DVec3; 4] = [s.v[0u64].w, s.v[1u64].w, s.v[2u64].w, s.v[3u64].w]
+    let weights: [f64; 4] = [1.0, 0.0, 0.0, 0.0]
+    if s.n == 2u64 {
+        let d = p[1u64].sub(p[0u64])
+        let t = -p[0u64].dot(d)
+        let len = d.length_squared()
+        if t > 0.0 && len > 0.0 {
+            if t >= len { weights = [0.0, 1.0, 0.0, 0.0] } else { weights = [1.0 - t / len, t / len, 0.0, 0.0] }
+        }
+    } else if s.n == 3u64 {
+        let k = nearest_in_triangle(p[0u64], p[1u64], p[2u64])
+        weights = [k[0u64], k[1u64], k[2u64], 0.0]
+    } else if s.n == 4u64 {
+        // The origin is inside only if it lies behind all four faces of a tetrahedron that has a volume.
+        // Four points of one rim or face have none and hold nothing
+        let most = 0.0
+        for i in 0u64..4u64 { most = pe_math.f64_max(most, p[i].length_squared()) }
+        let size = std.f64.sqrt(most)
+        let inside = true
+        let least = std.f64.INFINITY
+        for skip in 0u64..4u64 {
+            let i = if skip == 0u64 { 1u64 } else { 0u64 }
+            let j = if skip <= 1u64 { 2u64 } else { 1u64 }
+            let k = if skip == 3u64 { 2u64 } else { 3u64 }
+            let n = p[j].sub(p[i]).cross(p[k].sub(p[i]))
+            let apex = p[skip].sub(p[i]).dot(n)
+            let side = -p[i].dot(n)
+            if std.f64.abs(apex) <= 1.0e-10 * size * n.length() || side * apex <= 0.0 { inside = false }
+            let part = nearest_in_triangle(p[i], p[j], p[k])
+            let d2 = p[i].scale(part[0u64]).add(p[j].scale(part[1u64])).add(p[k].scale(part[2u64])).length_squared()
+            if d2 < least {
+                least = d2
+                weights = [0.0, 0.0, 0.0, 0.0]
+                weights[i] = part[0u64]
+                weights[j] = part[1u64]
+                weights[k] = part[2u64]
+            }
+        }
+        if inside { return .None }
+    }
+    .Some(s.keep(weights))
+}
+
+/// The nearest points of two cores after the first is moved by `shift`. None if they touch or overlap.
+@deterministic
+priv fn nearest_points(a: CurveSide, b: CurveSide, shift: pe_math.DVec3) -> Option<CurveNear> {
+    let guess = a.middle().add(shift).sub(b.middle())
+    if guess.length_squared() < 1.0e-24 { guess = pe_math.DVec3.unit_x() }
+    let near = curve_point(a, b, guess, shift)
+    let corners = CurveCorners { v: [near; 4], n: 1u64 }
+    let scale = near.w.length()
+    let lower = std.f64.NEG_INFINITY
+    let normal = pe_math.DVec3.zero()
+    for _ in 0u64..SEARCH_STEPS {
+        let vv = near.w.length_squared()
+        if vv <= 1.0e-28 * (1.0 + scale * scale) { return .None }
+        let len = std.f64.sqrt(vv)
+        let next = curve_point(a, b, near.w.neg(), shift)
+        scale = pe_math.f64_max(scale, next.w.length())
+        let vw = near.w.dot(next.w)
+        if vw / len > lower {
+            lower = vw / len
+            normal = dvec3_over(near.w, len)
+        }
+        let done = vv - vw <= 1.0e-14 * vv + 4.0e-16 * scale * len || corners.n == 4u64
+        for i in 0u64..corners.n { if dvec3_eq(corners.v[i].w, next.w) { done = true } }
+        if done { break }
+        corners.push(next)
+        let .Some(point) = corners.nearest() else { return .None }
+        if point.w.length_squared() >= vv { break }
+        near = point
+    }
+    .Some(CurveNear { at: near, gap: lower, n: normal })
+}
+
+// ---------------------------------------------------------------------------
+// The best direction
+// ---------------------------------------------------------------------------
+
+@deterministic
+priv fn curve_along(a: CurveSide, b: CurveSide, n: pe_math.DVec3) -> CurveAxis {
+    let pa = a.farthest(n.neg()).sub(n.scale(a.radius))
+    let pb = b.farthest(n).add(n.scale(b.radius))
+    CurveAxis { n: n, gap: pa.sub(pb).dot(n), pa: pa, pb: pb }
+}
+
+@deterministic
+priv fn CurveNear.finish(s: CurveNear, a: CurveSide, b: CurveSide, gap: f64) -> CurveAxis {
+    CurveAxis { n: s.n, gap: gap, pa: s.at.a.sub(s.n.scale(a.radius)), pb: s.at.b.add(s.n.scale(b.radius)) }
+}
+
+/// A direction and its opposite, if it has a length.
+@deterministic
+priv fn push_ways(mut out: Vec<pe_math.DVec3>, d: pe_math.DVec3) {
+    if dvec3_try_normalize(d) is .Some(n) {
+        out.push(n)
+        out.push(n.neg())
+    }
+}
+
+/// The directions to start from where two solids overlap: the flat faces of both, the line between their
+/// middles, the round side of each that looks at the other, and 26 all around.
+@deterministic
+priv fn curve_starts(a: CurveSide, b: CurveSide, mut out: Vec<pe_math.DVec3>) {
+    let between = a.middle().sub(b.middle())
+    let flats = Vec.new<pe_math.DVec3>()
+    a.flats(mut flats)
+    b.flats(mut flats)
+    for i in 0u64..flats.len() { push_ways(mut out, flats[i]) }
+    push_ways(mut out, between)
+    for i in 0u64..2u64 {
+        let toward = if i == 0u64 { between } else { between.neg() }
+        let core = if i == 0u64 { a.core } else { b.core }
+        let .Curved { f } = core else { continue }
+        let across = toward.sub(f.axis.scale(toward.dot(f.axis)))
+        push_ways(mut out, across)
+        // The normal of the round side there
+        if dvec3_try_normalize(across) is .Some(u) {
+            push_ways(mut out, u.scale(2.0 * f.half).add(f.axis.scale(f.base - f.top)))
+        }
+    }
+    let h = 0.7071067811865476
+    let t = 0.5773502691896258
+    let around: [[f64; 3]; 13] = [
+        [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0],
+        [h, h, 0.0], [h, -h, 0.0], [h, 0.0, h], [h, 0.0, -h], [0.0, h, h], [0.0, h, -h],
+        [t, t, t], [t, t, -t], [t, -t, t], [t, -t, -t],
+    ]
+    for i in 0u64..13u64 {
+        let d = pe_math.DVec3.from_array(around[i])
+        out.push(d)
+        out.push(d.neg())
+    }
+}
+
+/// Improves a direction until nothing is gained.
+@deterministic
+priv fn curve_climb(a: CurveSide, b: CurveSide, start: CurveAxis) -> CurveAxis {
+    let radii = a.radius + b.radius
+    let best = start
+    let last: Option<pe_math.DVec3> = .None
+    for _ in 0u64..CLIMB_STEPS {
+        // Moved apart along the normal so far, they are at least that far apart in every direction
+        let shift = best.n.scale(APART - (best.gap + radii))
+        let .Some(near) = nearest_points(a, b, shift) else { break }
+        let gap = curve_along(a, b, near.n).gap
+        if gap <= best.gap { break }
+        let step = near.n.sub(best.n)
+        let gained = gap - best.gap
+        best = near.finish(a, b, gap)
+        if gained <= 1.0e-13 || step.length_squared() <= 1.0e-24 { break }
+        // On a round side each step is shorter than the last by the same share. Jump to where that ends,
+        // and stay there only if it is better
+        let ratio = match last { .Some(old) => step.dot(old) / old.length_squared(), .None => 0.0 }
+        last = .Some(step)
+        if ratio > 0.05 && ratio < 0.9995 {
+            let trial = curve_along(a, b, near.n.add(step.scale(ratio / (1.0 - ratio))).normalize())
+            if trial.gap > best.gap {
+                best = trial
+                last = .None
+            }
+        }
+    }
+    best
+}
+
+@deterministic
+priv fn curve_overlap(a: CurveSide, b: CurveSide, apart: Option<CurveNear>) -> CurveAxis {
+    let ways = Vec.with_capacity<pe_math.DVec3>(48u64)
+    if apart is .Some(near) { ways.push(near.n) }
+    curve_starts(a, b, mut ways)
+    let starts = Vec.with_capacity<CurveAxis>(ways.len())
+    for i in 0u64..ways.len() { starts.push(curve_along(a, b, ways[i])) }
+    // The largest gap first. Equal ones keep their order
+    starts.sort_by(|m: CurveAxis, n: CurveAxis| -> Ordering {
+        let order = f64_total_cmp(n.gap, m.gap)
+        if order < 0i32 { .Less } else if order > 0i32 { .Greater } else { .Equal }
+    })
+    let best = curve_climb(a, b, starts[0u64])
+    if best.gap + (a.radius + b.radius) >= -DEEP_OVERLAP { return best }
+    // Deep in each other they can have several ways out that are the shortest around. Try a few that point
+    // to different sides
+    let used = Vec.with_capacity<pe_math.DVec3>(DEEP_CLIMBS)
+    used.push(starts[0u64].n)
+    for i in 1u64..starts.len() {
+        if used.len() == DEEP_CLIMBS { break }
+        let start = starts[i]
+        let near = false
+        for k in 0u64..used.len() { if used[k].dot(start.n) > 0.8 { near = true } }
+        if near { continue }
+        used.push(start.n)
+        let other = curve_climb(a, b, start)
+        if other.gap > best.gap { best = other }
+    }
+    best
+}
+
+@deterministic
+priv fn curve_solve(a: CurveSide, b: CurveSide) -> CurveAxis {
+    let apart = nearest_points(a, b, pe_math.DVec3.zero())
+    let far: Option<CurveNear> = match apart {
+        .Some(near) => if near.gap > 0.5 * APART { .Some(near) } else { .None }
+        .None => .None
+    }
+    let axis = match far {
+        // The distance along a direction is never more than the true one, so a sweep that relies on it
+        // never goes too far
+        .Some(near) => near.finish(a, b, curve_along(a, b, near.n).gap)
+        .None => curve_overlap(a, b, apart)
+    }
+    // A flat face has an exact normal, which is better than one that was searched. The faces of the solid
+    // without a round side go first
+    let flats = Vec.new<pe_math.DVec3>()
+    if !a.is_curved() { a.flats(mut flats) }
+    if !b.is_curved() { b.flats(mut flats) }
+    if a.is_curved() { a.flats(mut flats) }
+    if b.is_curved() { b.flats(mut flats) }
+    for i in 0u64..flats.len() {
+        let c = if flats[i].dot(axis.n) < 0.0 { flats[i].neg() } else { flats[i] }
+        if c.dot(axis.n) < 1.0 - 5.0e-9 { continue }
+        let exact = curve_along(a, b, c)
+        if exact.gap >= axis.gap - 1.0e-9 { return exact }
+    }
+    axis
+}
+
+// ---------------------------------------------------------------------------
+// Where they touch
+// ---------------------------------------------------------------------------
+
+@deterministic
+priv fn CurveSide.footing(s: CurveSide, d: pe_math.DVec3, slack: f64) -> Footing {
+    let points = Vec.with_capacity<pe_math.DVec3>(4u64)
+    let flat: Option<pe_math.DVec3> = .None
+    match s.core {
+        .Line { a, b } => {
+            let lift = d.scale(s.radius)
+            let x = a.dot(d)
+            let y = b.dot(d)
+            if !dvec3_eq(a, b) && std.f64.abs(x - y) <= slack {
+                points.push(a.add(lift))
+                points.push(b.add(lift))
+            } else if y > x {
+                points.push(b.add(lift))
+            } else {
+                points.push(a.add(lift))
+            }
+        }
+        .Box { obb } => {
+            let corner = obb.world(pe_math.DVec3.zero())
+            // The axes that run along the plane
+            let free: [u64; 3] = [0u64, 0u64, 0u64]
+            let count = 0u64
+            for i in 0u64..3u64 {
+                let t = d.dot(obb.axes[i])
+                let half = dvec3_get(obb.half, i)
+                if std.f64.abs(t) * 2.0 * half <= slack {
+                    free[count] = i
+                    count += 1u64
+                } else {
+                    corner = corner.add(obb.axes[i].scale(half * dvec3_signum(t)))
+                    if flat is .None { flat = .Some(obb.axes[i].scale(dvec3_signum(t))) }
+                }
+            }
+            let e = obb.axes[free[0u64]].scale(dvec3_get(obb.half, free[0u64]))
+            let f = obb.axes[free[1u64]].scale(dvec3_get(obb.half, free[1u64]))
+            if count == 0u64 {
+                points.push(corner)
+            } else if count == 1u64 {
+                points.push(corner.sub(e))
+                points.push(corner.add(e))
+            } else if count == 2u64 {
+                points.push(corner.sub(e).sub(f))
+                points.push(corner.add(e).sub(f))
+                points.push(corner.add(e).add(f))
+                points.push(corner.sub(e).add(f))
+            } else {
+                points.push(obb.farthest(d))
+            }
+        }
+        .Face { verts } => {
+            let far = std.f64.NEG_INFINITY
+            for i in 0u64..3u64 { far = pe_math.f64_max(far, verts[i].dot(d)) }
+            for i in 0u64..3u64 { if far - verts[i].dot(d) <= slack { points.push(verts[i]) } }
+            let n = verts[1u64].sub(verts[0u64]).cross(verts[2u64].sub(verts[0u64])).normalize()
+            flat = .Some(if n.dot(d) < 0.0 { n.neg() } else { n })
+        }
+        .Flat { p, q } => { flat = s.hull.flat_footing(p, q, d, slack, mut points) }
+        .Curved { f } => { flat = f.footing(d, slack, mut points) }
+    }
+    if points.len() < 3u64 { flat = .None }
+    Footing { points: move points, flat: flat, curved: s.is_curved() }
+}
+
+/// The face, edge or corner of a solid that lies in the plane, and the normal of the face.
+@deterministic
+priv fn Hull.flat_footing(
+    h: Hull, p: pe_math.DVec3, q: pe_math.DQuat, d: pe_math.DVec3, slack: f64, mut points: Vec<pe_math.DVec3>,
+) -> Option<pe_math.DVec3> {
+    let local = q.conjugate().mul_vec3(d)
+    let far = std.f64.NEG_INFINITY
+    for i in 0u64..h.corners.points.len() { far = pe_math.f64_max(far, h.corners.points[i].dot(local)) }
+    let face = 0u64
+    for i in 0u64..h.facets.faces.len() {
+        if h.corners.normals[i].dot(local) > h.corners.normals[face].dot(local) { face = i }
+    }
+    let first = h.facets.faces[face].first.to_u64()
+    let count = h.facets.faces[face].count.to_u64()
+    let whole = true
+    for k in 0u64..count {
+        if !(far - h.corners.points[h.facets.ring[first + k].to_u64()].dot(local) <= slack) { whole = false }
+    }
+    if whole {
+        for k in 0u64..count { points.push(p.add(q.mul_vec3(h.corners.points[h.facets.ring[first + k].to_u64()]))) }
+        return .Some(q.mul_vec3(h.corners.normals[face]))
+    }
+    // An edge is given by the two corners in the plane that are farthest from each other
+    let on = Vec.new<pe_math.DVec3>()
+    for i in 0u64..h.corners.points.len() {
+        if far - h.corners.points[i].dot(local) <= slack { on.push(h.corners.points[i]) }
+    }
+    let a = on[0u64]
+    let b = on[0u64]
+    let span = 0.0
+    for i in 0u64..on.len() {
+        for k in (i + 1u64)..on.len() {
+            let d2 = dvec3_dist_sq(on[i], on[k])
+            if d2 > span {
+                span = d2
+                a = on[i]
+                b = on[k]
+            }
+        }
+    }
+    points.push(p.add(q.mul_vec3(a)))
+    if span > 0.0 { points.push(p.add(q.mul_vec3(b))) }
+    .None
+}
+
+/// Four points of a disk that lies in the plane, a line of the round side or a point.
+@deterministic
+priv fn Frustum.footing(f: Frustum, d: pe_math.DVec3, slack: f64, mut points: Vec<pe_math.DVec3>) -> Option<pe_math.DVec3> {
+    let x = d.dot(f.axis)
+    let across = d.sub(f.axis.scale(x))
+    let s = across.length()
+    let high = f.half * x + f.top * s
+    let low = -f.half * x + f.base * s
+    let end = if x > 0.0 { f.tip() } else { f.foot() }
+    let radius = if x > 0.0 { f.top } else { f.base }
+    let value = if x > 0.0 { high } else { low }
+    if radius > 0.0 && value >= pe_math.f64_max(high, low) - slack && 2.0 * radius * s <= slack {
+        // They are fixed on the body, so a disk at rest keeps its contacts. Within the slack each point
+        // of the rim is as deep as the deepest
+        let other = f.axis.cross(f.side)
+        points.push(end.add(f.side.scale(radius)))
+        points.push(end.add(other.scale(radius)))
+        points.push(end.add(f.side.neg().scale(radius)))
+        points.push(end.add(other.neg().scale(radius)))
+        return .Some(if x > 0.0 { f.axis } else { f.axis.neg() })
+    }
+    if s > 1.0e-9 && std.f64.abs(high - low) <= slack {
+        let u = dvec3_over(across, s)
+        points.push(f.foot().add(u.scale(f.base)))
+        points.push(f.tip().add(u.scale(f.top)))
+    } else {
+        points.push(f.farthest(d))
+    }
+    .None
+}
+
+/// What of a flat piece or line lies over another flat piece.
+@deterministic
+priv fn cut_to_ring(from: [pe_math.DVec3], ring: [pe_math.DVec3], normal: pe_math.DVec3) -> Vec<pe_math.DVec3> {
+    let sum = pe_math.DVec3.zero()
+    for i in 0u64..ring.len() { sum = sum.add(ring[i]) }
+    let middle = dvec3_over(sum, ring.len().to_f64())
+    let points = Vec.with_capacity<pe_math.DVec3>(from.len() + ring.len())
+    for i in 0u64..from.len() { points.push(from[i]) }
+    let next = Vec.with_capacity<pe_math.DVec3>(from.len() + ring.len())
+    for i in 0u64..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % ring.len()]
+        let .Some(side) = dvec3_try_normalize(b.sub(a).cross(normal)) else { continue }
+        let out = if a.sub(middle).dot(side) < 0.0 { side.neg() } else { side }
+        next.clear()
+        // A line has no edge from its end back to its start
+        let closed = points.len() > 2u64
+        let last = points[points.len() - 1u64]
+        let d0 = last.sub(a).dot(out)
+        for k in 0u64..points.len() {
+            let here = points[k]
+            let d1 = here.sub(a).dot(out)
+            if (closed || k > 0u64) && (d0 > PHYS_EPS) != (d1 > PHYS_EPS) {
+                next.push(last.add(here.sub(last).scale(pe_math.f64_clamp(d0 / (d0 - d1), 0.0, 1.0))))
+            }
+            if d1 <= PHYS_EPS { next.push(here) }
+            last = here
+            d0 = d1
+        }
+        std.mem.swap(mut points, mut next)
+        if points.is_empty() { break }
+    }
+    points
+}
+
+/// Lays one footing onto the flat one of the other solid. The gap of each contact is measured at its own
+/// place, so a disk that is tilted a little keeps only the points of its rim that are close enough.
+@deterministic
+priv fn Footing.carry(under: Footing, over: Footing, out: pe_math.DVec3, n: pe_math.DVec3, margin: f64, mut found: Vec<Contact>) {
+    let points = cut_to_ring(over.points.view_of(), under.points.view_of(), out)
+    for i in 0u64..points.len() {
+        let gap = points[i].sub(under.points[0u64]).dot(out)
+        if gap <= margin { found.push(Contact { p: points[i].sub(out.scale(gap * 0.5)), n: n, gap: gap }) }
+    }
+}
+
+/// Two lines, neither on a flat face. Side by side they share a stretch, else a point.
+@deterministic
+priv fn lines_meet(fa: Footing, fb: Footing, axis: CurveAxis, margin: f64, mut found: Vec<Contact>) {
+    let n = axis.n
+    let a0 = fa.points[0u64]
+    let b0 = fb.points[0u64]
+    let ua = fa.points[1u64].sub(a0)
+    let ub = fb.points[1u64].sub(b0)
+    let length = ub.length()
+    let dir = dvec3_over(ub, length)
+    let t0 = a0.sub(b0).dot(dir)
+    let t1 = fa.points[1u64].sub(b0).dot(dir)
+    let level = ua.cross(ub).length_squared() <= 1.0e-6 * ua.length_squared() * ub.length_squared()
+    if level && std.f64.abs(t1 - t0) > PHYS_EPS {
+        let lo = pe_math.f64_max(pe_math.f64_min(t0, t1), 0.0)
+        let hi = pe_math.f64_min(pe_math.f64_max(t0, t1), length)
+        if lo > hi { return }
+        for i in 0u64..2u64 {
+            let t = if i == 0u64 { lo } else { hi }
+            let xa = a0.add(ua.scale((t - t0) / (t1 - t0)))
+            let xb = b0.add(dir.scale(t))
+            let gap = xa.sub(xb).dot(n)
+            if gap <= margin { found.push(Contact { p: xa.add(xb).scale(0.5), n: n, gap: gap }) }
+        }
+        return
+    }
+    let (x, y) = closest_segments(a0, fa.points[1u64], b0, fb.points[1u64])
+    if axis.gap <= margin { found.push(Contact { p: x.add(y).scale(0.5), n: n, gap: axis.gap }) }
+}
+
+@deterministic
+priv fn curve_patch(a: CurveSide, b: CurveSide, axis: CurveAxis, margin: f64, mut found: Vec<Contact>) {
+    let n = axis.n
+    let slack = 2.0 * pe_math.f64_max(margin, 0.0) + 1.0e-7
+    let fa = a.footing(n.neg(), slack)
+    let fb = b.footing(n, slack)
+    let from = found.len()
+    let point_a = fa.points.len() == 1u64
+    let point_b = fb.points.len() == 1u64
+    if !point_a && !point_b {
+        // Of two flat ones the round disk is cut to the other, not the other way round
+        let on_a = match (fa.flat, fb.flat) {
+            (.Some(_), .Some(_)) => fb.curved && !fa.curved
+            (.Some(_), .None) => true
+            _ => false
+        }
+        if on_a {
+            if fa.flat is .Some(out) { fa.carry(fb, out, n, margin, mut found) }
+        } else if fb.flat is .Some(out) {
+            fb.carry(fa, out, n, margin, mut found)
+        } else {
+            lines_meet(fa, fb, axis, margin, mut found)
+        }
+    } else if axis.gap <= margin {
+        if point_a && !point_b {
+            found.push(Contact { p: fa.points[0u64].sub(n.scale(axis.gap * 0.5)), n: n, gap: axis.gap })
+        } else if point_b && !point_a {
+            found.push(Contact { p: fb.points[0u64].add(n.scale(axis.gap * 0.5)), n: n, gap: axis.gap })
+        }
+    }
+    if found.len() == from && axis.gap <= margin {
+        found.push(Contact { p: axis.pa.add(axis.pb).scale(0.5), n: n, gap: axis.gap })
+    }
+}
+
+/// How far they are apart, below 0 for how deep they are in each other, with the place between them.
+@deterministic
+fn curves_apart(mut a: CurveSide, mut b: CurveSide) -> Contact {
+    let o = curve_origin(a, b)
+    a.core = a.core.seen_from(o)
+    b.core = b.core.seen_from(o)
+    let axis = curve_solve(a, b)
+    let p = axis.pa.add(axis.pb).scale(0.5)
+    if axis.gap <= CAST_EPS {
+        // The middle of where they touch, not one of its corners
+        let found = Vec.new<Contact>()
+        curve_patch(a, b, axis, pe_math.f64_max(CAST_EPS, axis.gap + CAST_EPS), mut found)
+        if !found.is_empty() {
+            let sum = pe_math.DVec3.zero()
+            for i in 0u64..found.len() { sum = sum.add(found[i].p) }
+            p = dvec3_over(sum, found.len().to_f64())
+        }
+    }
+    Contact { p: p.add(o), n: axis.n, gap: axis.gap }
+}
+
+/// Their contacts, if they are not farther apart than `margin`.
+@deterministic
+fn curves_touch(mut a: CurveSide, mut b: CurveSide, margin: f64, mut found: Vec<Contact>) {
+    let o = curve_origin(a, b)
+    a.core = a.core.seen_from(o)
+    b.core = b.core.seen_from(o)
+    let axis = curve_solve(a, b)
+    if axis.gap > margin { return }
+    let from = found.len()
+    curve_patch(a, b, axis, margin, mut found)
+    for i in from..found.len() {
+        let c = found[i]
+        c.p = c.p.add(o)
+        found[i] = c
+    }
+}
+
+/// How far two parts of a compound are apart.
+@deterministic
+fn curved_part_gap(a: Hull, b: Hull) -> f64 {
+    let x = CurveSide.of_hull(a, pe_math.DVec3.zero(), pe_math.DQuat.identity())
+    let y = CurveSide.of_hull(b, pe_math.DVec3.zero(), pe_math.DQuat.identity())
+    x.core = x.core.seen_from(a.volume.middle)
+    y.core = y.core.seen_from(a.volume.middle)
+    curve_solve(x, y).gap
+}
