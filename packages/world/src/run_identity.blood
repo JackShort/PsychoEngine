@@ -1,0 +1,131 @@
+/// The version of a game that a run belongs to. Saves and recordings carry it, since another version
+/// would play the same input to another end (`Project::simulation_id` in `crates/world/src/schema.rs`).
+///
+/// As on `main` the looks of things do not count, and neither do the plugins of the build: one that plays
+/// otherwise comes to another digest. In one point this goes further. The text of the world that the run
+/// begins with is a part of it, so two projects that begin differently are never taken for one, whatever
+/// it is that differs. `main` has a list for that, which lacks the opening camera and the weather.
+namespace world
+
+/// Counts when something changes in how a tick is played, so that saves from before are told apart
+priv const TICK_RULES: str = "venom-world-1"
+
+/// `start` is the world that `Arcade.from_project` made of the project.
+fn run_identity(p: Project, script_source: str, start: Arcade) -> str {
+    let g = p.game
+    let jb = JsonBuf.with_capacity(4096u64)
+    jb.push_byte(91u8)
+    jb.push_str(TICK_RULES)
+    jb.push_byte(44u8)
+    jb.push_u32(ENGINE_API)
+    jb.push_byte(44u8)
+    jb.push_str(g.id)
+    jb.push_byte(44u8)
+    jb.push_u32(g.seed)
+    jb.push_byte(44u8)
+    jb.push_u32(g.tick_limit)
+    jb.push_byte(44u8)
+    jb.push_str(g.rules)
+    jb.push_byte(44u8)
+    jb.push_str(script_source)
+    // All of it, its keys and sounds too, as on `main`
+    jb.push_raw(",\"play\",")
+    jb.push_str(match g.play { .Some(play) => "${play}", .None => "" })
+    jb.push_raw(",\"budgets\",")
+    jb.push_str(if g.budgets is .Some(_) { "${p.budgets()}" } else { "" })
+    jb.push_raw(",\"plugins\",")
+    push_named_texts(mut jb, g.plugin_configs)
+    jb.push_raw(",\"ground\",")
+    push_ground(mut jb, start.terrain)
+    jb.push_raw(",\"around\",[")
+    // Rain and wind reach a tick, and not the text of its state.
+    jb.push_f32(g.environment.water_y)
+    jb.push_byte(44u8)
+    jb.push_f32(g.environment.wind)
+    jb.push_byte(44u8)
+    jb.push_f32(g.environment.rain)
+    jb.push_raw("],\"entities\",[")
+    for i in 0u64..p.scene.entities.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        push_entity_identity(mut jb, p.scene.entities[i])
+    }
+    jb.push_raw("],\"start\",")
+    start.append_snapshot_json("null", .None, pe_plugin.PluginStateStore.new(), mut jb)
+    jb.push_byte(93u8)
+    jb.blake3_hex()
+}
+
+/// What a tick takes from an object. Most of it is in the world that the run begins with, but not what
+/// scripts, plugins and children ask for later.
+priv fn push_entity_identity(mut jb: JsonBuf, e: Entity) {
+    jb.push_byte(91u8)
+    jb.push_str(e.id)
+    jb.push_byte(44u8)
+    match e.parent { .Some(id) => jb.push_str(id), .None => jb.push_raw("null") }
+    jb.push_byte(44u8)
+    jb.push_f32_3(e.transform.translation)
+    jb.push_byte(44u8)
+    jb.push_f32_4(e.transform.rotation)
+    jb.push_byte(44u8)
+    jb.push_f32_3(e.transform.scale)
+    jb.push_byte(44u8)
+    match e.driver {
+        .Some(d) => {
+            jb.push_str(d.data)
+            jb.push_byte(44u8)
+            jb.push_bool(d.hidden)
+            jb.push_byte(44u8)
+            jb.push_str(match d.receive { .Some(yes) => if yes { "shown" } else { "kept back" }, .None => "" })
+        }
+        .None => jb.push_raw("null")
+    }
+    jb.push_byte(44u8)
+    push_named_texts(mut jb, e.plugin_data)
+    jb.push_byte(44u8)
+    push_named_texts(mut jb, e.custom_json)
+    // Particles that stay in the world are born by its ticks.
+    if e.emitter is .Some(emitter) && emitter.simulation is .Some(flight) && flight.space == .World {
+        jb.push_byte(44u8)
+        jb.push_str("${emitter}")
+    }
+    jb.push_byte(93u8)
+}
+
+priv fn push_named_texts(mut jb: JsonBuf, texts: pe_codec.SortedMap<str>) {
+    jb.push_byte(123u8)
+    for i in 0u64..texts.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(texts.key_at(i) ?? "")
+        jb.push_str(texts.val_at_view(i) ?? "")
+    }
+    jb.push_byte(125u8)
+}
+
+/// The shape of the ground. Its colours and paths are only seen.
+priv fn push_ground(mut jb: JsonBuf, t: Terrain) {
+    jb.push_byte(91u8)
+    jb.push_str("${t.form} ${t.water}")
+    jb.push_byte(44u8)
+    jb.push_u32(t.seed)
+    for x in [t.elevation, t.relief, t.wavelength, t.center[0u64], t.center[1u64], t.radius[0u64], t.radius[1u64], t.shore, t.max_grade, t.wade_depth] {
+        jb.push_byte(44u8)
+        jb.push_f32(x)
+    }
+    for i in 0u64..t.brushes.len() {
+        jb.push_byte(44u8)
+        jb.push_str("${t.brushes[i]}")
+    }
+    if t.field is .Some(f) {
+        jb.push_raw(",\"heights\",")
+        jb.push_u64(f.columns)
+        for x in [f.spacing, f.origin[0u64], f.origin[1u64]] {
+            jb.push_byte(44u8)
+            jb.push_f32(x)
+        }
+        for i in 0u64..f.cm.len() {
+            jb.push_byte(44u8)
+            jb.push_i64(f.cm[i].to_i64())
+        }
+    }
+    jb.push_byte(93u8)
+}
