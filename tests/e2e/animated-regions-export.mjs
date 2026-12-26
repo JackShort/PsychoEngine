@@ -216,20 +216,20 @@ test('a cutscene poses an actor as a film does',async t=>{
       joints:[{node:'elbow',additive:true,rotation:[0,.6,0,.8],weight:keys([10,0],[30,1])}]
     }
     const sequence={version:1,fps:[60,1],bindings:{tip:{entity:'arm',rig:{node:'elbow'},offset:[0,.75,0]}},
-      shots:[{id:'point',range:[0,40],tracks:{eye:[0,1,6],target:[0,1,0],fov:40},actors:{arm:{pose}}}]}
+      shots:[{id:'point',range:[0,40],tracks:{eye:[0,1,6],target:[0,1,0],focalMm:50},actors:{arm:{pose}}}]}
     const play={sdk:{version:1},state:{},controls:{move:false},sequences:{point:sequence}}
     // The film looks at the ticks before the game shows the same as a cutscene.
     const source=`function step(f){
       const joint=f.scene({type:'bone',actor:'arm',bone:'elbow'})
       f.state.matrix=joint?joint.matrix:null
-      f.state.own=f.actors.arm.animation
+      f.state.own=f.actors.arm.animation??null
       return {actors:{arm:{clip:'bend',seconds:.4,animation:{rate:0}}},...f.tick===59?{sequence:{play:'point',skip:true}}:{},...f.tick===95?{sequence:{skip:true}}:{}}
     }return {step}`
     const {revision}=call('scene.patch',{base:asset.revision,requestKey:'scene',ops:[
       {op:'game.set',field:'play',value:play},
       {op:'game.set',field:'rules',value:'game'},
       {op:'script.set',id:'game',source},
-      {op:'create',id:'arm',at:[0,0,0],components:{Driver:{receive:false},
+      {op:'create',id:'arm',at:[0,0,0],components:{Driver:{},
         Visual:{kind:'model',asset:'tube',clip:'bend',gi:false}}}
     ]})
     const {run}=call('run.start',{revision,seat:0,requestKey:'start'})
@@ -237,7 +237,8 @@ test('a cutscene poses an actor as a film does',async t=>{
     const tips=[]
     let tick=0
     const upTo=n=>{
-      const {digest}=call('run.step',{run,expectedTick:tick,ticks:n-tick,requestKey:'to'+n})
+      const {digest,error}=call('run.step',{run,expectedTick:tick,ticks:n-tick,requestKey:'to'+n})
+      assert.ok(!error,error)
       tick=n
       const {matrix:m,own}=call('play.inspect',{run}).state
       return {digest,own,tip:[0,1,2].map(i=>m[4+i]*.75+m[12+i])}
