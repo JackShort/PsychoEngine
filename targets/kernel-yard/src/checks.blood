@@ -1,0 +1,92 @@
+/// Compares what the checks tell about whole models with the Rust version's reports.
+namespace yard
+
+/// Every value in a document with its place, one line each.
+priv fn flatten(v: std.json.Value, at: str, mut out: Vec<str>) {
+    match v {
+        .Null => out.push("$at = null")
+        .Bool { value } => out.push("$at = $value")
+        .Number { value } => out.push("$at = ${kernel.told(((try std.num.parse_f64(value.text)).ok() ?? 0.0) + 0.0)}")
+        .Str { value } => out.push("$at = $value")
+        .List { items } => {
+            if items.len() == 0 { out.push("$at = []") }
+            for i in 0..items.len() { flatten(items[i], "$at[$i]", mut out) }
+        }
+        .Object { keys, values } => {
+            let order = [i for i in 0..keys.len()]
+            order.sort_by { a, b => std.text.cmp(keys[a], keys[b]) }
+            for i in order { flatten(values[i], "$at.${keys[i]}", mut out) }
+        }
+    }
+}
+priv fn object(list: [(str, std.json.Value)]) -> std.json.Value {
+    std.json.Value.Object { keys: [x.0.clone() for x in list].items, values: [x.1.clone() for x in list].items }
+}
+priv fn spoken(all: [str]) -> std.json.Value { std.json.Value.List { items: [std.json.Value.Str { value: a.clone() } for a in all].items } }
+priv fn whole(n: u64) -> std.json.Value { std.json.Value.Number { value: std.json.Number { text: "$n" } } }
+
+/// Everything that the checks tell about a document, as the Rust version's `check.json` has it.
+pub fn told_checks(doc: recipe.Doc, model: kernel.Model, cache: kernel.eval.Cache) -> Vec<str> {
+    let painted = [object([("line", std.json.Value.Str { value: p.line.clone() }), ("part", std.json.Value.Str { value: p.part.clone() }), ("triangles", std.json.Value.List { items: [whole(n) for n in p.triangles].items })]) for p in kernel.check.painted(doc, cache)]
+    let all = object([
+        ("report", kernel.check.check(model, doc).to_json())
+        ("notes", std.json.Value.List { items: [f.to_json() for f in kernel.check.notes(doc, cache)].items })
+        ("narrowed", spoken(kernel.check.narrowed(doc, cache)))
+        ("painted", std.json.Value.List { items: painted.items })
+    ])
+    let out: Vec<str> = []
+    flatten(all, "", mut out)
+    out
+}
+
+pub fn compare_checks(folder: str, only: str, most: u64) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    let names = match try std.sys.Fs.list(folder) {
+        .Ok(list) => [e.name.clone() for e in list]
+        .Err(_) => { std.sys.Stdio.eprintln("$folder: no such folder"); return }
+    }
+    names.sort()
+    let (same, other, missing, time) = (0u64, 0u64, 0u64, 0u64)
+    let where_odd = std.BTreeMap.new<str, u64>()
+    for name in names {
+        if only != "" && only != name { continue }
+        let dir = "$folder/$name"
+        let .Some(bytes) = (try std.sys.Fs.read("$dir/document.json")).ok() else { continue }
+        let .Some(told) = (try std.bytes.to_str(bytes.view_of())).ok() else { continue }
+        let .Some(there) = (try std.sys.Fs.read("$dir/check.json")).ok() else { continue }
+        let .Some(original) = (try std.bytes.to_str(there.view_of())).ok() else { continue }
+        let .Some(doc) = (try std.json.decode<recipe.Doc>(told)).ok() else { continue }
+        let .Some(said) = (try std.json.decode<std.json.Value>(original)).ok() else { continue }
+        let cache = kernel.eval.Cache.with_limit(1 << 40)
+        let hashes = kernel.eval.node_hashes(doc)
+        for i in 0..doc.nodes.len() { if read_original("$dir/ready/$i.shape") is .Some(o) { let _ = cache.put(hashes[i], o.shape.clone()) } }
+        let .Some(done) = (try kernel.eval.evaluate(doc, mut cache)).ok() else { missing += 1; continue }
+        let start = std.sys.Clock.now()
+        let own = told_checks(doc, done.0, cache)
+        let took = std.sys.Clock.now() - start
+        time += took
+        let wanted: Vec<str> = []
+        flatten(said, "", mut wanted)
+        // Remarks on steps that came ready from there are not known here.
+        let odd: Vec<str> = []
+        let kept = |l: str| -> bool { l.starts_with(".report") }
+        let (a, b) = ([l.clone() for l in own if kept(l)], [l.clone() for l in wanted if kept(l)])
+        for i in 0..std.num.max(a.len(), b.len()) {
+            let mine = if i < a.len() { a[i].clone() } else { "-" }
+            let theirs = if i < b.len() { b[i].clone() } else { "-" }
+            if mine != theirs { odd.push("$mine\n      $theirs") }
+        }
+        if only != "" { std.sys.Stdio.eprintln("$name ${took / 1000000} ms") }
+        if odd.is_empty() { same += 1; continue }
+        other += 1
+        let place = odd[0].split(" = ")[0].clone()
+        where_odd.insert(place.clone(), (where_odd.get_cloned(place) ?? 0) + 1)
+        if other <= most {
+            let named = (try std.sys.Fs.read("$dir/test.txt")).ok()
+            let from = if named is .Some(f) { (try std.bytes.to_str(f.view_of())).ok() ?? "" } else { "" }
+            std.sys.Stdio.eprintln("$name $from: ${odd.len()} lines differ")
+            for i in 0..std.num.min(odd.len(), 4u64) { std.sys.Stdio.eprintln("      ${odd[i]}") }
+        }
+    }
+    std.sys.Stdio.eprintln("reports: same $same  other $other  no model $missing  ${time / 1000000} ms")
+    where_odd.for_each { k, v => if v > 2 { std.sys.Stdio.eprintln("  $v  $k") } }
+}
