@@ -12,9 +12,9 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ## A game does not run on this branch yet
 
-*Large. Seen on 26 December 2026 at `8b40c4a8d` on an M2 Max. The parts have tests, but nothing joins them. The Rust version on `main` stays the reference: same project, same camera, same digests.*
+*Large. Seen on 26 December 2026 at `8b40c4a8d` on an M2 Max. The parts have tests, but little joins them. The Rust version on `main` stays the reference: same project, same camera, same digests.*
 
-- **Projects.** `session.open` answers for any path, even one that does not exist, with the same blank project: `Project.blank` in `targets/pe/src/cli.blood`. `pe pack <project>` writes a default bundle without the project's scene.
+- **Projects.** `pe serve --project <folder>` opens that project, and scene, revision and `scene.patch` commands work on it. A plain `pe` command or `pe mcp` without the service starts from a blank one: `Project.blank` in `targets/pe/src/cli.blood`. Neither looks at the path in `session.open`: any other folder, even one that does not exist, gets the project that is already there. `pe pack --project <folder>` packs the scene, but no player and no geometry. Without `--project`, a folder that is given as in `pe --help` is ignored, and a blank project is packed.
 - **Pictures.** `render.capture` returns its own request and draws nothing. The desktop player takes no project. Its picture is one island in one shader, `METAL_3D_OCEAN_SCENE_WGSL`, with the same hash in every run, and the frame times of its window are constants in `targets/player-desktop/src/main.blood`. The browser player opens a fixed demonstration world. *In work (Claude, Mac, 26 December): the renderer, from a project's data to a lit picture.*
 - **Shaders.** `FullRenderer` links short texts out of the `.blood` files instead of `packages/render/shaders`. The digest of a frame it reads back comes from `synthesize_headless_rgba8`, not from the card. So nothing binds the light list yet, and the heights of the ground and the [map of what stands on it](mesh-tracing.md#where-a-ray-meets-no-model) are not uploaded.
 - **Builds.** `build.create` stays queued, and `export.web` has no handler.
