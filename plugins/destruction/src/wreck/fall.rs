@@ -2,6 +2,7 @@
 use super::*;
 use glam::Vec3Swizzles;
 use world::physics::{BodyAction, BodyKind, ContactPhase, Physics, Remains, Shape, Solid, Solids};
+use world::shared::Along;
 
 /// Ticks in which a loose lump passes through the building it came off, until it is clear of it.
 /// One that a blow threw has longer, unless it is out of its hole before that.
@@ -116,18 +117,24 @@ impl Wreck {
         let p = &t.parts[part];
         self.lies.insert(part as u32, at);
         self.place[part] = Place::Crumbles(CRUMBLE);
-        self.holes.push((at.at(p.center).to_array(), p.half.length()));
-        self.broken = true;
         let middle = at.at(p.center);
+        self.holes.push((middle.to_array(), p.half.length()));
+        self.broken = true;
         // The nearest heap takes it. What does not fit lies on the next one.
-        let mut near: Vec<usize> = (0..t.mounds.len()).collect();
-        let away = |i: usize| (t.mounds[i].at - middle).xz().length();
-        near.sort_by(|&a, &b| away(a).total_cmp(&away(b)).then(a.cmp(&b)));
+        let mut near: Vec<_> = t.mounds.iter().enumerate()
+            .filter(|(i, _)| self.heaps[*i].holds != 1.)
+            .map(|(i, mound)| ((mound.at - middle).xz().length(), i))
+            .collect();
+        near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let mut volume = p.volume * t.rubble * 1.35;
-        for i in near {
+        for (_, i) in near {
             let h = &mut self.heaps[i];
             let fits = ((1. - h.holds) * t.mounds[i].volume).clamp(0., volume);
-            h.holds = (h.holds + fits / t.mounds[i].volume).min(1.);
+            let holds = (h.holds + fits / t.mounds[i].volume).min(1.);
+            if h.holds != holds {
+                h.holds = holds;
+                h.solid.take();
+            }
             volume -= fits;
             if volume <= 0. {
                 break;
@@ -147,8 +154,12 @@ impl Wreck {
             let part = &t.parts[p as usize];
             self.holes.push((from.at(part.center).to_array(), part.half.length()));
             self.place[p as usize] = Place::Loose;
-            self.lies.remove(&p);
-            self.rest_age.remove(&p);
+            if self.lies.contains_key(&p) {
+                self.lies.remove(&p);
+            }
+            if self.rest_age.contains_key(&p) {
+                self.rest_age.remove(&p);
+            }
         }
         let pivot = (sum / weight).as_vec3();
         let at = Motion { t: from.at(pivot).to_array(), q: from.q };
@@ -158,7 +169,7 @@ impl Wreck {
         s.tell_part(Kind::Loose, Vec3::from_array(at.t), reach, volume, speed.length(), self.cause, rep, speed, false, None);
         self.groups.push(Group {
             id: self.next,
-            parts,
+            parts: parts.into(),
             pivot: pivot.to_array(),
             at,
             was: at,
@@ -185,9 +196,11 @@ impl Wreck {
             .parts
             .iter()
             .enumerate()
-            .map(|(i, p)| match (self.place[i], self.lies.get(&(i as u32))) {
-                (Place::Stands, _) if !p.low => blow.away(p.center, p.half),
-                (Place::Rests, Some(m)) => blow.away(m.at(p.center), Vec3::splat(p.half.min_element())),
+            .map(|(i, p)| match self.place[i] {
+                Place::Stands if !p.low => blow.away(p.center, p.half),
+                Place::Rests => self.lies.get(&(i as u32)).map_or((f32::INFINITY, Vec3::ZERO), |m| {
+                    blow.away(m.at(p.center), Vec3::splat(p.half.min_element()))
+                }),
                 _ => (f32::INFINITY, Vec3::ZERO),
             })
             .collect();
@@ -204,20 +217,26 @@ impl Wreck {
         let mut left = blow.damage / s.def.traits.health;
         let mut took = vec![0f32; t.parts.len()];
         let mut knocked = vec![];
+        let mut weights = Vec::new();
         for _ in 0..12 {
-            let weights: Vec<f32> = away
-                .iter()
-                .enumerate()
-                .map(|(i, (d, _))| if self.worn[i] < 1. && *d < reach { (1. - d / reach).powi(2).max(1e-3) } else { 0. })
-                .collect();
-            // What lies there wears out too, but takes nothing off what the building gets.
-            let all: f32 = weights.iter().enumerate().filter(|(i, _)| self.stands(*i)).map(|(_, w)| w).sum();
             if left <= 1e-7 {
                 break;
             }
+            // What lies there wears out too, but takes nothing off what the building gets.
+            weights.clear();
+            let mut all = 0.;
+            for (i, &(d, _)) in away.iter().enumerate() {
+                if self.worn[i] < 1. && d < reach {
+                    let weight = (1. - d / reach).powi(2).max(1e-3);
+                    if self.stands(i) {
+                        all += weight;
+                    }
+                    weights.push((i, weight));
+                }
+            }
             if all > 0. {
                 let mut spent = 0.;
-                for (i, w) in weights.iter().enumerate().filter(|(_, w)| **w > 0.) {
+                for &(i, w) in &weights {
                     let gets = (left * w / all / t.share[i]).min(1. - self.worn[i]);
                     self.worn[i] += gets;
                     took[i] += gets;
@@ -328,10 +347,16 @@ impl Wreck {
                 }
             }
         }
+        // Each support pass visits the same joins repeatedly. Expand the sorted
+        // cuts once for that pass, preserving the order of every accumulation.
+        let mut open = vec![true; t.joins.len()];
+        for &j in self.cut.iter() {
+            open[j as usize] = false;
+        }
         let carried = support::carry_anchored(
             &t,
             |i| self.stands(i),
-            |j| !self.cut.contains(&(j as u32)),
+            |j| open[j],
             |i| self.is_anchored(&t, i),
         );
         // Only the worst go at a time. The next look sees what that did to the others.
@@ -382,7 +407,7 @@ impl Wreck {
     }
 
     /// A lump hit something. Its lowest pieces are crushed, joins snap, and the rest goes on.
-    fn land(&mut self, s: &mut Scene<'_>, mut g: Group, normal: Vec3, point: Vec3, hit: f32, before: Vec3) {
+    fn land(&mut self, s: &mut Scene<'_>, g: Group, normal: Vec3, point: Vec3, hit: f32, before: Vec3) {
         let t = s.def.table.clone();
         let m = g.motion(&g.at);
         let down = (m.turn().conjugate() * (s.base.turn().conjugate() * -normal.as_dvec3())).as_vec3();
@@ -391,9 +416,8 @@ impl Wreck {
         let volume = g.parts.iter().map(|&p| t.parts[p as usize].volume).sum::<f32>();
         let rep = g.parts.first().map(|&p| p as usize);
         s.tell_part(Kind::Land, s.base.back(point), t.pitch, volume, hit, self.cause, rep, normal, false, None);
-        let parts = std::mem::take(&mut g.parts);
         let (mut gone, mut rest) = (0., vec![]);
-        for p in parts {
+        for &p in g.parts.iter() {
             let i = p as usize;
             let crushes = CRUSHES * (1.35 - 0.6 * t.part_matter(i).brittleness);
             let chance = if hit < crushes { 0. } else { (0.45 + (hit - crushes) / 9.).min(0.95) };
@@ -406,6 +430,10 @@ impl Wreck {
             }
         }
         if rest.is_empty() {
+            return;
+        }
+        if rest.len() == 1 && gone == 0. {
+            self.groups.push(g);
             return;
         }
         let snap = ((hit - CRACKS) / 16.).clamp(0., 0.75);
@@ -426,7 +454,6 @@ impl Wreck {
         let speed = if gone > 0. { before * (0.55 + 0.35 * kept / (kept + gone)) } else { after };
         let lumps = self.lumps(&t, &rest);
         if lumps.len() == 1 && gone == 0. {
-            g.parts = rest;
             self.groups.push(g);
             return;
         }
@@ -461,7 +488,7 @@ impl Wreck {
             }
             return;
         }
-        for p in g.parts {
+        for &p in g.parts.iter() {
             self.place[p as usize] = Place::Rests;
             self.lies.insert(p, m);
             self.rest_age.insert(p, 0);
@@ -502,15 +529,21 @@ impl Wreck {
         }
         let t = s.def.table.clone();
         let mut woken = BTreeSet::new();
-        for (at, reach) in std::mem::take(&mut self.holes) {
-            for (&i, m) in &self.lies {
-                let p = &t.parts[i as usize];
-                let way = m.at(p.center) - Vec3::from_array(at);
-                if self.place[i as usize] == Place::Rests && way.y > -0.2 * reach && way.length() < reach + p.half.length() * 0.8 {
-                    woken.insert(i);
-                }
+        for (&i, m) in self.lies.iter() {
+            if self.place[i as usize] != Place::Rests {
+                continue;
+            }
+            let p = &t.parts[i as usize];
+            let center = m.at(p.center);
+            let radius = p.half.length() * 0.8;
+            if self.holes.iter().any(|&(at, reach)| {
+                let way = center - Vec3::from_array(at);
+                way.y > -0.2 * reach && way.length() < reach + radius
+            }) {
+                woken.insert(i);
             }
         }
+        self.holes.clear();
         // What still hangs together comes along.
         let mut open: Vec<u32> = woken.iter().copied().collect();
         while let Some(i) = open.pop() {
@@ -562,15 +595,20 @@ impl Wreck {
                 continue;
             }
             // Flatter than the heap looks, since its rim is only a scatter of bits.
-            let wide = m.radius * (0.4 + 0.6 * h.holds.sqrt()) * 0.8;
-            let mut vertices = vec![(m.at + Vec3::Y * m.radius * 0.34 * h.holds).to_array()];
-            for (x, z) in [(1., 0.), (0.7071, 0.7071), (0., 1.), (-0.7071, 0.7071), (-1., 0.), (-0.7071, -0.7071), (0., -1.), (0.7071, -0.7071)] {
-                vertices.push((m.at + Vec3::new(x * wide, -0.05, z * wide)).to_array());
-            }
-            let faces: Vec<[u16; 3]> = (0..8).map(|k| [0, 1 + (k + 1) % 8, 1 + k]).collect();
-            if let Ok(heap) = Solid::new(&vertices, &faces) {
+            let heap = h.solid.get_or_init(|| {
+                let wide = m.radius * (0.4 + 0.6 * h.holds.sqrt()) * 0.8;
+                let mut vertices = [[0.; 3]; 9];
+                vertices[0] = (m.at + Vec3::Y * m.radius * 0.34 * h.holds).to_array();
+                let ring = [(1., 0.), (0.7071, 0.7071), (0., 1.), (-0.7071, 0.7071), (-1., 0.), (-0.7071, -0.7071), (0., -1.), (0.7071, -0.7071)];
+                for (v, (x, z)) in vertices[1..].iter_mut().zip(ring) {
+                    *v = (m.at + Vec3::new(x * wide, -0.05, z * wide)).to_array();
+                }
+                let faces = [0, 1, 2, 3, 4, 5, 6, 7].map(|k| [0, 1 + (k + 1) % 8, 1 + k]);
+                Solid::new(&vertices, &faces).ok().map(Arc::new)
+            });
+            if let Some(heap) = heap {
                 corners += 9;
-                solids.push(((t.parts.len() + i) as u16, Arc::new(heap)));
+                solids.push(((t.parts.len() + i) as u16, heap.clone()));
             }
         }
         if solids.is_empty() {
@@ -587,7 +625,7 @@ impl Wreck {
         let own = def.body.as_ref().map(|b| Body { layer: b.layer, mask: b.mask, surface: b.surface.clone(), ..Default::default() }).unwrap_or_default();
         let _ = base;
         let (mut f_sum, mut r_sum, mut m_sum) = (0f32, 0f32, 0f32);
-        for &p in &g.parts {
+        for &p in g.parts.iter() {
             let m = t.mass[p as usize];
             let mat = t.part_matter(p as usize);
             f_sum += mat.friction * m;
@@ -623,7 +661,7 @@ fn lump_shape(def: &Def, g: &Group) -> Shape {
             let mut parts = Vec::with_capacity(g.parts.len());
             let (mut nv, mut nt) = (0usize, 0usize);
             let mut fits = true;
-            for &id in &g.parts {
+            for &id in g.parts.iter() {
                 let p = &t.parts[id as usize];
                 nv += p.points.len();
                 nt += p.triangles.len();
@@ -663,21 +701,21 @@ fn lump_shape(def: &Def, g: &Group) -> Shape {
 }
 
 /// A body hit something: how fast, the way back from there, where, and what it was.
-#[derive(Clone)]
-struct Hit {
+#[derive(Clone, Copy)]
+struct Hit<'a> {
     speed: f32,
     normal: Vec3,
     point: Vec3,
-    on: Option<String>,
+    on: Option<&'a str>,
 }
 /// The hardest hit on each body in this tick.
-fn hits(physics: &Physics) -> BTreeMap<String, Hit> {
-    let mut out: BTreeMap<String, Hit> = BTreeMap::new();
-    for e in physics.events().iter().filter(|e| !e.sensor && e.phase != ContactPhase::End) {
+fn hits(physics: &Physics) -> BTreeMap<&str, Hit<'_>> {
+    let mut out: BTreeMap<&str, Hit<'_>> = BTreeMap::new();
+    for e in physics.events().iter().filter(|e| !e.sensor && e.phase != ContactPhase::End && e.closing_speed >= CRACKS) {
         for (id, on, side) in [(&e.a, &e.b, 1.), (&e.b, &e.a, -1.)] {
-            if physics.piece_owner(id).is_some() && out.get(id).is_none_or(|h| h.speed < e.closing_speed) {
-                let hit = Hit { speed: e.closing_speed, normal: Vec3::from_array(e.normal) * side, point: e.point.into(), on: Some(on.clone()) };
-                out.insert(id.clone(), hit);
+            if physics.piece_owner(id).is_some() && out.get(id.as_str()).is_none_or(|h| h.speed < e.closing_speed) {
+                let hit = Hit { speed: e.closing_speed, normal: Vec3::from_array(e.normal) * side, point: e.point.into(), on: Some(on) };
+                out.insert(id, hit);
             }
         }
     }
@@ -691,8 +729,9 @@ impl Wrecks {
         let mut out = vec![];
         let one = target.and_then(|id| defs.get_key_value(id));
         let all = target.is_none().then(|| defs.iter()).into_iter().flatten();
+        let mut poses = Along::from(ctx.poses, target.unwrap_or_default());
         for (id, def) in one.into_iter().chain(all) {
-            let Some(base) = stand(ctx, id) else { continue };
+            let Some(base) = poses.get(id).map(placement_of) else { continue };
             if target.is_none() && blow.away(Vec3::from_array(base.t), Vec3::ZERO).0 > def.table.radius + blow.radius {
                 continue;
             }
@@ -961,8 +1000,9 @@ impl Wrecks {
             if !w.unsure || union_handled.contains(id) || self.playbacks.contains_key(id) {
                 continue;
             }
-            if let (Some(def), Some(base)) = (defs.get(id), stand(ctx, id))
+            if let Some(def) = defs.get(id)
                 && (tick ^ def.seed) % PACE == 0
+                && let Some(base) = stand(ctx, id)
             {
                 due.push((id, w, def, base, Log::default()));
             }
@@ -982,55 +1022,60 @@ impl Wrecks {
         });
         let mut solid: usize = self.live.values().flat_map(|w| &w.groups).filter(|g| g.solid).count();
         let mut changed = vec![];
+        let mut known = Along::new(&defs);
+        let mut poses = Along::new(ctx.poses);
         for (id, shared) in &mut self.live {
             if self.playbacks.contains_key(id) {
                 continue;
             }
-            let (Some(def), Some(base)) = (defs.get(id), stand(ctx, id)) else { continue };
+            let Some(def) = known.get(id) else { continue };
             let stale = shared.broken
                 && def.traits.collision
-                && (shared.reshape || ctx.physics.body(id).is_some() && ctx.physics.piece_owner(id).is_none());
+                && (shared.reshape || ctx.physics.piece_owner(id).is_none() && ctx.physics.body(id).is_some());
             if !stale && !shared.reshape && shared.groups.is_empty() && shared.holes.is_empty() {
                 continue;
             }
+            let Some(base) = poses.get(id).map(placement_of) else { continue };
             let w = &mut **shared;
             w.wake(&mut Scene { id, def, base, terrain, tick, log: &mut self.log }, most.saturating_sub(solid));
             let mut groups = std::mem::take(&mut w.groups);
             for g in &mut groups {
-                let name = g.body(id);
-                let there = ctx.physics.piece_owner(&name).is_some();
-                if g.solid && !there {
-                    // Another physics world took over.
-                    g.solid = false;
-                    solid -= 1;
-                }
-                if !g.solid && !there && solid < most {
-                    let at = base.after(&g.at);
-                    ctx.physics.insert_piece(id, &name, &w.lump(def, g, &base), at.t, at.q)?;
-                    g.solid = true;
-                    solid += 1;
-                }
                 let out = || (Vec3::from_array(g.at.t) - Vec3::from_array(g.pivot)).length() >= def.table.pitch * 0.8;
-                if !g.free && g.age >= CLEAR && (!g.thrown || g.age >= THROWN || out()) {
-                    g.free = true;
-                    if g.solid {
+                let clear = !g.free && g.age >= CLEAR && (!g.thrown || g.age >= THROWN || out());
+                if g.solid || solid < most {
+                    let name = g.body(id);
+                    if ctx.physics.piece_owner(&name).is_none() {
+                        if g.solid {
+                            // Another physics world took over.
+                            g.solid = false;
+                            solid -= 1;
+                        }
+                        if solid < most {
+                            let at = base.after(&g.at);
+                            ctx.physics.insert_piece(id, &name, &w.lump(def, g, &base), at.t, at.q)?;
+                            g.solid = true;
+                            solid += 1;
+                        }
+                    }
+                    if clear && g.solid {
                         ctx.physics.apply(&name, BodyAction::CollisionFilter { layer: None, mask: None, group: Some(0) })?;
                     }
                 }
+                g.free |= clear;
             }
             w.groups = groups;
             // A piece that woke leaves a hole.
-            if stale || w.reshape && w.broken && def.traits.collision {
-                changed.push((id.clone(), def, base));
+            let reshape = std::mem::take(&mut w.reshape);
+            if stale || reshape && w.broken && def.traits.collision {
+                changed.push((id.as_str(), def, base, &*w));
             }
-            w.reshape = false;
         }
         let physics = &*ctx.physics;
-        let bodies = world::parallel::par_map_indexed(&changed, 2, |_, (id, def, _)| {
-            self.live[id].solid(def, |section| physics.own_solid(id, section))
+        let bodies = world::parallel::par_map_indexed(&changed, 2, |_, (id, def, _, w)| {
+            w.solid(def, |section| physics.own_solid(id, section))
         });
-        let remains = changed.iter().zip(bodies);
-        ctx.physics.replace_own_solids(remains.map(|((entity, _, at), body)| Remains { entity, body, translation: at.t, rotation: at.q }).collect())
+        let remains = changed.into_iter().zip(bodies);
+        ctx.physics.replace_own_solids(remains.map(|((entity, _, at, _), body)| Remains { entity, body, translation: at.t, rotation: at.q }).collect())
     }
 
     /// Convert strong external physics collisions into localized structural damage on both intact
@@ -1131,10 +1176,10 @@ impl Wrecks {
 
     pub fn after_with_config(&mut self, ctx: &mut TickCtx<'_>, min_impact_floor: f32, couple_ocean: bool) -> Result<()> {
         self.external_impacts(ctx, min_impact_floor);
-        let any_removal = self.live.iter().any(|(id, w)| {
-            self.defs.get(id).is_some_and(|d| d.traits.remove_after_ticks > 0) && !w.rest_age.is_empty()
+        let active = self.live.iter().any(|(id, w)| {
+            w.moves() || !w.rest_age.is_empty() && self.defs.get(id).is_some_and(|d| d.traits.remove_after_ticks > 0)
         });
-        if !any_removal && self.live.values().all(|w| !w.moves()) {
+        if !active {
             self.tick_caches(ctx);
             return Ok(());
         }
@@ -1144,19 +1189,22 @@ impl Wrecks {
         let water_field = couple_ocean.then(|| ctx.water()).flatten();
         let sim_time = ctx.tick as f32 / world::HZ as f32;
         let mut gone = BTreeSet::new();
+        let mut known = Along::new(&defs);
+        let mut poses = Along::new(ctx.poses);
         for (id, w) in &mut self.live {
-            let (Some(def), Some(base)) = (defs.get(id), stand(ctx, id)) else { continue };
+            let Some(def) = known.get(id) else { continue };
             let removal_ticks = def.traits.remove_after_ticks;
             let has_removal = removal_ticks > 0 && !w.rest_age.is_empty();
             if !w.moves() && !has_removal {
                 continue;
             }
+            let Some(base) = poses.get(id).map(placement_of) else { continue };
             let w = &mut **w;
             let home = base.undo();
             // Advance optional removal-on-sleep timers for resting chunks.
             if has_removal {
                 let mut expired = Vec::new();
-                for (&p, age) in &mut w.rest_age {
+                for (&p, age) in w.rest_age.iter_mut() {
                     if w.place[p as usize] == Place::Rests {
                         *age = age.saturating_add(1);
                         if *age >= removal_ticks {
@@ -1180,12 +1228,12 @@ impl Wrecks {
                 h.shows += (h.holds - h.shows).clamp(0., 0.025);
             }
             for i in 0..w.place.len() {
-                if let Place::Crumbles(0) = w.place[i] {
-                    w.rest_age.remove(&(i as u32));
-                }
                 match w.place[i] {
                     Place::Crumbles(0) => {
                         w.place[i] = Place::Gone;
+                        if w.rest_age.contains_key(&(i as u32)) {
+                            w.rest_age.remove(&(i as u32));
+                        }
                         w.lies.remove(&(i as u32));
                     }
                     Place::Crumbles(n) => w.place[i] = Place::Crumbles(n - 1),
@@ -1194,18 +1242,21 @@ impl Wrecks {
             }
             let mut s = Scene { id, def, base, terrain: &ctx.stage.terrain, tick: ctx.tick, log: &mut self.log };
             let ground = |p: Vec3| ctx.stage.terrain.height(p.x, p.z);
-            for mut g in std::mem::take(&mut w.groups) {
+            let next = Vec::with_capacity(w.groups.len());
+            for mut g in std::mem::replace(&mut w.groups, next) {
                 g.was = g.at;
                 g.age += 1;
                 let before = Vec3::from_array(g.speed);
-                let name = g.body(id);
+                let name = g.solid.then(|| g.body(id));
                 let mut hit = None;
                 let mut asleep = false;
-                if let Some(pose) = g.solid.then(|| ctx.physics.pose(&name)).flatten() {
+                if let Some(body) = name.as_deref()
+                    && let Some(pose) = ctx.physics.pose(body)
+                {
                     g.at = home.after(&Motion { t: pose.translation, q: pose.rotation });
                     (g.speed, g.spin) = (pose.velocity, pose.angular_velocity);
                     asleep = pose.sleeping;
-                    hit = struck.get(&name).cloned();
+                    hit = struck.get(body).copied();
                 } else {
                     // No room among the bodies: it falls by itself onto the ground.
                     let dt = ctx.dt;
@@ -1247,22 +1298,19 @@ impl Wrecks {
                 // A blow that has cooled down is no new one: the solver still pushes a deep contact.
                 let hard = hit.filter(|h| h.speed >= CRACKS && (g.parts.len() > 1 || h.speed >= CRUSHES * 0.75) && before.length() > CRACKS * 0.7);
                 if let Some(Hit { speed, normal, point, on }) = hard {
-                    if on.as_ref() == Some(id) {
+                    if on == Some(id.as_str()) {
                         let mass = g.parts.iter().map(|&p| def.table.mass[p as usize]).sum();
                         w.bear(&mut s, base.back(point), mass, speed);
                     }
-                    if g.solid {
-                        gone.insert(name.clone());
-                        g.solid = false;
-                    }
                     // It keeps its name only when it stays one lump, and then gets its body back.
                     let first = w.groups.len();
+                    let previous = g.id;
+                    g.solid = false;
                     w.land(&mut s, g, normal, point, speed, before);
-                    for g in &mut w.groups[first..] {
-                        if g.body(id) == name {
-                            g.solid = true;
-                            gone.remove(&name);
-                        }
+                    if let Some(kept) = w.groups[first..].iter_mut().find(|g| g.id == previous) {
+                        kept.solid = true;
+                    } else if let Some(name) = name {
+                        gone.insert(name);
                     }
                     continue;
                 }
@@ -1275,7 +1323,7 @@ impl Wrecks {
                 }
                 g.quiet += 1;
                 if asleep || g.quiet >= CALM || g.age > LONGEST || g.at.t.iter().any(|v| v.abs() > 5_000.) {
-                    if g.solid {
+                    if let Some(name) = name {
                         gone.insert(name);
                     }
                     w.rest(&mut s, g);
@@ -1576,7 +1624,7 @@ impl Wrecks {
                 FieldMode::Wake => {
                     let Some(w) = self.live.get_mut(&id) else { continue };
                     let mut to_wake = Vec::new();
-                    for (&p, &m) in &w.lies {
+                    for (&p, &m) in w.lies.iter() {
                         if w.place[p as usize] == Place::Rests && field_weight(field, base.at(m.at(t.parts[p as usize].center))) > 0. {
                             to_wake.push(p);
                         }
@@ -1728,7 +1776,7 @@ impl Wrecks {
         if let Some(w) = w {
             for g in &w.groups {
                 let m = g.motion(&g.at);
-                for &p in &g.parts {
+                for &p in g.parts.iter() {
                     loose_motion.insert(p as usize, m);
                 }
             }

@@ -111,7 +111,8 @@ enum Place {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Group {
     id: u32,
-    parts: Vec<u32>,
+    // The membership of a flying group only changes when it breaks up.
+    parts: Lent<Vec<u32>>,
     /// The middle of its weight while it still stood.
     pivot: [f32; 3],
     /// Where that is now, in the frame of the entity, and where it was a tick ago.
@@ -145,24 +146,28 @@ impl Group {
         at.after(&Motion { t: self.pivot.map(|v| -v), q: Motion::STILL.q })
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Heap {
     /// Shares of the full heap: how much shows, showed a tick ago, and lies there.
     shows: f32,
     showed: f32,
     holds: f32,
+    /// Collision only follows the volume held, independent of the growing visual.
+    #[serde(skip)]
+    solid: OnceLock<Option<Arc<world::physics::Solid>>>,
 }
 
 /// An entity that was struck.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Wreck {
     /// Damage that each piece took, as a share of what it holds.
-    worn: Vec<f32>,
+    worn: Lent<Vec<f32>>,
     place: Vec<Place>,
-    /// Joins that gave way.
-    cut: BTreeSet<u32>,
+    /// Joins that gave way. The set and the resting poses often stay unchanged
+    /// for hundreds of ticks while groups fall. Share them with the previous tick.
+    cut: Lent<BTreeSet<u32>>,
     /// Where the pieces lie that came to rest or crumble.
-    lies: BTreeMap<u32, Motion>,
+    lies: Lent<BTreeMap<u32, Motion>>,
     groups: Vec<Group>,
     heaps: Vec<Heap>,
     next: u32,
@@ -183,7 +188,7 @@ struct Wreck {
     anchors: BTreeMap<u32, bool>,
     /// Ticks each resting piece has lain still, for optional removal-on-sleep into rubble.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    rest_age: BTreeMap<u32, u32>,
+    rest_age: Lent<BTreeMap<u32, u32>>,
     cause: u32,
     #[serde(skip)]
     still: OnceLock<Arc<[Mat4]>>,
@@ -191,7 +196,7 @@ struct Wreck {
 impl Wreck {
     fn new(t: &Table) -> Self {
         Self {
-            worn: vec![0.; t.parts.len()],
+            worn: vec![0.; t.parts.len()].into(),
             place: vec![Place::Stands; t.parts.len()],
             heaps: vec![Heap::default(); t.mounds.len()],
             next: 1,
@@ -225,7 +230,7 @@ impl Wreck {
             let m = g.was.mix(&g.at, alpha) * Mat4::from_translation(-Vec3::from_array(g.pivot));
             g.parts.iter().for_each(|&p| own[p as usize] = m);
         }
-        for (&p, m) in &self.lies {
+        for (&p, m) in self.lies.iter() {
             own[p as usize] = m.mix(m, 0.);
         }
         for (i, place) in self.place.iter().enumerate() {
@@ -750,10 +755,14 @@ impl Wrecks {
                 let mut w = Wreck::clone(w);
                 for g in std::mem::take(&mut w.groups) {
                     let m = g.motion(&g.at);
-                    for p in g.parts {
+                    for &p in g.parts.iter() {
                         w.place[p as usize] = Place::Rests;
                         w.lies.insert(p, m);
                     }
+                }
+                // A level can use another scale or mound layout for the same model.
+                for heap in &mut w.heaps {
+                    heap.solid.take();
                 }
                 w.change();
                 w.reshape = true;
@@ -771,5 +780,8 @@ impl Wreck {
 
 /// Where an entity stands in the world.
 fn stand(ctx: &TickCtx<'_>, id: &str) -> Option<Motion> {
-    ctx.poses.get(id).map(|p| Motion { t: p.translation, q: p.rotation })
+    ctx.poses.get(id).map(placement_of)
+}
+fn placement_of(p: &world::Presentation) -> Motion {
+    Motion { t: p.translation, q: p.rotation }
 }

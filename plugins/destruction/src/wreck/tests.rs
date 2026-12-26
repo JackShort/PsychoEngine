@@ -125,6 +125,63 @@ fn tower(traits: Value) -> Town {
 }
 
 #[test]
+fn unchanged_rubble_keeps_its_collider_across_reshapes() {
+    let mut t = tower(json!({}));
+    let crumble = |t: &mut Town, x| {
+        let field = Field { mode: FieldMode::Crumble, point: [x, 22., 56.], extent: [1.; 3], ..Default::default() };
+        let n = t.with(|s, ctx| s.wrecks.submit_field(ctx, Some("house"), field)).unwrap().0;
+        assert_eq!(n, 1);
+        t.with(|s, ctx| s.wrecks.before(ctx, 0)).unwrap();
+    };
+    crumble(&mut t, 94.);
+    let first = t.physics.own_solid("house", 96).unwrap().clone();
+    let prior = t.wrecks().clone();
+    let save = prior.save();
+    t.with(|s, ctx| {
+        s.wrecks.live.get_mut("house").unwrap().reshape = true;
+        s.wrecks.before(ctx, 0)
+    }).unwrap();
+    assert!(Arc::ptr_eq(&first, t.physics.own_solid("house", 96).unwrap()));
+    crumble(&mut t, 98.);
+    assert!(!Arc::ptr_eq(&first, t.physics.own_solid("house", 96).unwrap()));
+    assert_eq!(prior.save(), save);
+}
+
+#[test]
+fn support_paths_match_the_union_solver_with_cuts_and_anchor_overrides() {
+    let mut v = blocks([4, 6, 4], 3.);
+    for (i, p) in v["parts"].as_array_mut().unwrap().iter_mut().enumerate() {
+        p[0] = json!(p[0].as_f64().unwrap() + (i * 37 % 101) as f64 / 101.);
+        p[1] = json!(p[1].as_f64().unwrap() + (i * 17 % 101) as f64 / 101.);
+    }
+    let t = Table::read(&v, Mat4::IDENTITY).unwrap();
+    for pass in 0..12 {
+        let stands = |i: usize| (i + pass) % 7 != 0;
+        let joined = |j: usize| (j + pass) % 5 != 0;
+        let anchor = |i: usize| t.parts[i].foot || i == 20 + pass;
+        let actual = support::carry_anchored(&t, stands, joined, anchor);
+        let nodes = t.parts.iter().enumerate().map(|(i, p)| support::UnionNode {
+            center: p.center, mass: t.mass[i], anchored: stands(i) && anchor(i),
+        }).collect::<Vec<_>>();
+        let mut indices = Vec::new();
+        let mut edges = Vec::new();
+        for (i, j) in t.joins.iter().enumerate() {
+            if stands(j.a) && stands(j.b) && joined(i) {
+                indices.push(i);
+                edges.push(support::UnionEdge { a: j.a, b: j.b, area: j.area });
+            }
+        }
+        let reference = support::carry_union(&nodes, &edges);
+        assert_eq!(actual.held, reference.held);
+        let mut force = vec![0.; t.joins.len()];
+        for (i, f) in indices.into_iter().zip(reference.force) {
+            force[i] = f;
+        }
+        assert_eq!(actual.force, force);
+    }
+}
+
+#[test]
 fn a_model_stays_whole_until_a_piece_is_worn_out() {
     let mut t = tower(json!({}));
     assert_eq!((t.now().health, t.now().standing), (1000., 96));
@@ -162,7 +219,7 @@ fn a_piece_flies_off_lands_and_then_costs_nothing() {
     assert!(a.version == b.version && Arc::ptr_eq(&a.joints, &b.joints));
     // Nothing hangs in the air or sank into the ground.
     let table = &t.wrecks().defs["house"].table;
-    for (&p, m) in &w.lies {
+    for (&p, m) in w.lies.iter() {
         let y = m.at(table.parts[p as usize].center).y;
         assert!((0.5..4.5).contains(&y), "{p} lies at {y}");
     }
@@ -205,7 +262,7 @@ fn what_loses_its_support_falls_and_a_worn_out_tower_comes_down() {
     let w = &t.wrecks().live["house"];
     let table = &t.wrecks().defs["house"].table;
     assert!(w.heaps[0].holds == 1. && w.heaps[0].shows == 1.);
-    for (&p, m) in &w.lies {
+    for (&p, m) in w.lies.iter() {
         let at = m.at(table.parts[p as usize].center);
         assert!((-0.5..12.).contains(&at.y) && at.x.hypot(at.z) < 40., "{p} lies at {at}");
     }

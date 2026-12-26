@@ -115,7 +115,7 @@ impl CacheTrack {
         let mut moved: BTreeMap<u32, Motion> = BTreeMap::new();
         for g in &w.groups {
             let m = g.motion(&g.at);
-            for &p in &g.parts {
+            for &p in g.parts.iter() {
                 moved.insert(p, m);
             }
         }

@@ -1565,7 +1565,7 @@ impl SimPlugin for DestructionPlugin {
         let couple_atmo = dest.config.couple_atmosphere;
         let min_floor = dest.config.min_impact_floor;
 
-        let contacts = contact::Index::new(ctx.physics.events());
+        let mut contacts = None;
         for (id, rt) in dest.collections.iter_mut() {
             if !rt.has_collection() {
                 continue;
@@ -1574,7 +1574,7 @@ impl SimPlugin for DestructionPlugin {
                 rt,
                 ctx.tick,
                 ctx.physics,
-                &contacts,
+                contacts.get_or_insert_with(|| contact::Index::new(ctx.physics.events())),
                 water_field,
                 couple_ocean,
                 min_floor,

@@ -11,6 +11,27 @@ use std::collections::BinaryHeap;
 /// Kilograms that a square metre of any join bears, however little it had to before.
 const LEAST: f32 = 5_000.;
 
+/// Cost and bearing area from each end of a join. The load on a join
+/// changes with each collapse, but the geometry of standing pieces does not.
+pub struct Route {
+    step: [f32; 2],
+    part: [f32; 2],
+    lever: f32,
+}
+
+impl Route {
+    pub fn new(way: glam::Vec3, area: f32) -> Self {
+        let side = way.xz().length();
+        let long = (side * side + way.y * way.y).sqrt().max(1e-3);
+        let rise = [way.y, -way.y];
+        Self {
+            step: rise.map(|y| if y >= 0. { y + 2.5 * side } else { 3. * side - 5. * y }),
+            part: rise.map(|y| area * (0.15 + (-y / long).max(0.))),
+            lever: 1. + 1.5 * side / long,
+        }
+    }
+}
+
 pub struct Carried {
     /// Whether the piece has a way to the ground.
     pub held: Vec<bool>,
@@ -33,8 +54,8 @@ pub fn carry_anchored(
 ) -> Carried {
     let count = t.parts.len();
     let mut cost = vec![f32::INFINITY; count];
-    let mut heap = BinaryHeap::new();
-    for i in (0..count).filter(|&i| anchored(i) && stands(i)) {
+    let mut heap = BinaryHeap::with_capacity(count);
+    for i in (0..count).filter(|&i| stands(i) && anchored(i)) {
         cost[i] = 0.;
         heap.push(Reverse((0u32, i)));
     }
@@ -43,13 +64,12 @@ pub fn carry_anchored(
             continue;
         }
         for &j in &t.touch[at] {
-            let to = t.joins[j as usize].other(at);
-            if !joined(j as usize) || !stands(to) {
+            let join = &t.joins[j as usize];
+            let to = join.other(at);
+            if cost[to] <= cost[at] || !joined(j as usize) || !stands(to) {
                 continue;
             }
-            let way = t.parts[to].center - t.parts[at].center;
-            let side = way.xz().length();
-            let step = if way.y >= 0. { way.y + 2.5 * side } else { 3. * side - 5. * way.y };
+            let step = join.route.step[usize::from(at == join.b)];
             let next = cost[at] + step + 0.01;
             if next < cost[to] {
                 cost[to] = next;
@@ -58,31 +78,25 @@ pub fn carry_anchored(
             }
         }
     }
-    let mut order: Vec<usize> = (0..count).filter(|&i| cost[i].is_finite()).collect();
-    order.sort_by(|&a, &b| cost[b].total_cmp(&cost[a]).then(a.cmp(&b)));
-    let mut weight: Vec<f32> = (0..count).map(|i| if cost[i].is_finite() { t.mass[i] } else { 0. }).collect();
+    let mut order: Vec<usize> = (0..count).filter(|&i| cost[i].is_finite() && cost[i] != 0.).collect();
+    order.sort_unstable_by(|&a, &b| cost[b].total_cmp(&cost[a]).then(a.cmp(&b)));
+    let mut weight = t.mass.clone();
     let mut force = vec![0.; t.joins.len()];
+    let mut ways = Vec::new();
     for at in order {
-        if cost[at] == 0. {
-            continue;
+        ways.clear();
+        let mut all = 0.;
+        for &j in &t.touch[at] {
+            let join = &t.joins[j as usize];
+            let to = join.other(at);
+            // A lower finite cost already implies the neighbour stands.
+            if cost[to] < cost[at] && joined(j as usize) {
+                let part = join.route.part[usize::from(at == join.b)];
+                all += part;
+                ways.push((j as usize, to, part, join.route.lever));
+            }
         }
-        let ways: Vec<(usize, usize, f32, f32)> = t.touch[at]
-            .iter()
-            .filter_map(|&j| {
-                let join = &t.joins[j as usize];
-                let to = join.other(at);
-                if !joined(j as usize) || !stands(to) || cost[to] >= cost[at] {
-                    return None;
-                }
-                let way = t.parts[to].center - t.parts[at].center;
-                let side = way.xz().length();
-                let long = (side * side + way.y * way.y).sqrt().max(1e-3);
-                let down = (-way.y / long).max(0.);
-                Some((j as usize, to, join.area * (0.15 + down), 1. + 1.5 * side / long))
-            })
-            .collect();
-        let all: f32 = ways.iter().map(|w| w.2).sum();
-        for (j, to, part, lever) in ways {
+        for &(j, to, part, lever) in &ways {
             let on = weight[at] * part / all;
             weight[to] += on;
             force[j] = on * lever;

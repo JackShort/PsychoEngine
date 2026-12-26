@@ -51,6 +51,8 @@ pub struct Join {
     pub a: usize,
     pub b: usize,
     pub area: f32,
+    /// Geometry used in every support pass, in both directions.
+    pub route: support::Route,
     /// Highest cluster level shared by `a` and `b` (`0` = same finest cluster / leaf join,
     /// higher values cross coarser cluster boundaries).
     pub level: u8,
@@ -413,7 +415,9 @@ impl Table {
             for p in [a, b] {
                 touch[p].push(joins.len() as u32);
             }
-            joins.push(Join { a, b, area: (area * wide).max(1e-4), level, strength });
+            let area = (area * wide).max(1e-4);
+            let route = support::Route::new(parts[b].center - parts[a].center, area);
+            joins.push(Join { a, b, area, route, level, strength });
         }
         let mounds = list(v, "mounds")?
             .iter()
