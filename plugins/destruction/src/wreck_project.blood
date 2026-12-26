@@ -74,7 +74,10 @@ priv fn place_of_pieces(
     project: world.Project, e: world.Entity, model: str, rows: pe_codec.SortedMap<u64>,
 ) -> pe_math.Mat4 fails { DestructionError } {
     let shown: Option<pe_math.Mat4> = match e.visual {
-        .Some(v) => part_with_pieces(v, pe_math.Mat4.identity(), model)
+        .Some(v) => match first_broken(v, pe_math.Mat4.identity(), false) {
+            .Some(found) => if found.asset == model { .Some(found.place) } else { .None }
+            .None => .None
+        }
         .None => .None
     }
     let .Some(local) = shown else { fail destr_err("its Visual needs a part of form broken that shows ${model}") }
@@ -89,19 +92,26 @@ priv fn place_of_pieces(
     place
 }
 
-/// The first part of a Visual that shows the model of the pieces. `main` looks for the part with
-/// `"form": "broken"` and then compares its model. A `VisualSpec` has no `form` yet, and a project that
-/// writes one is refused where it is read, so the model alone says which part it is.
-priv fn part_with_pieces(v: world.VisualSpec, parent: pe_math.Mat4, model: str) -> Option<pe_math.Mat4> {
+priv struct BrokenPart {
+    asset: str
+    /// From its model to the entity
+    place: pe_math.Mat4
+}
+
+/// The first part of a Visual that is a model of form `broken`. A part without a form has that of the
+/// part around it, which `held` tells.
+priv fn first_broken(v: world.VisualSpec, parent: pe_math.Mat4, held: bool) -> Option<BrokenPart> {
+    let broken = match v.form { .Some(.Broken) => true, .Some(.Whole) => false, .None => held }
     let own = pe_math.Mat4.from_scale_rotation_translation(
         pe_math.Vec3.from_array(v.scale), pe_math.Quat.from_array(v.rotation).normalize(), pe_math.Vec3.from_array(v.translation),
     )
     let local = parent.mul_mat4(own)
-    if v.kind == "model" && v.asset is .Some(asset) && asset == model {
-        return .Some(world.visual_placement_fit(local, v.size, .None))
+    if broken && v.kind == "model" {
+        let asset = match v.asset { .Some(name) => name.clone(), .None => "" }
+        return .Some(BrokenPart { asset: move asset, place: world.visual_placement_fit(local, v.size, .None) })
     }
     for i in 0u64..v.parts.len() {
-        if part_with_pieces(v.parts[i], local, model) is .Some(found) { return .Some(found) }
+        if first_broken(v.parts[i], local, broken) is .Some(found) { return .Some(found) }
     }
     .None
 }

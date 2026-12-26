@@ -16,9 +16,11 @@ priv fn ruin_visual() -> world.VisualSpec {
     let pieces = world.VisualSpec.default()
     pieces.kind = "model"
     pieces.asset = .Some("house.broken")
+    pieces.form = .Some(.Broken)
     let v = world.VisualSpec.default()
     v.kind = "model"
     v.asset = .Some("house")
+    v.form = .Some(.Whole)
     v.parts.push(move pieces)
     v
 }
@@ -347,6 +349,36 @@ test "what is wrong with a breakable entity is said in the words of main" {
     assert why == pe_plugin.PluginError.ValidationFailed { reason: "entity house0 destruction.Breakable: unknown asset house.broken" }
 }
 
+/// A node of a Visual that shows a model, or nothing without a name
+priv fn ruin_node(form: Option<world.PieceForm>, asset: str, move parts: Vec<world.VisualSpec>) -> world.VisualSpec {
+    let v = world.VisualSpec.default()
+    v.kind = if asset.is_empty() { "group" } else { "model" }
+    if !asset.is_empty() { v.asset = .Some(asset.clone()) }
+    v.form = form
+    v.parts = move parts
+    v
+}
+
+test "the pieces are in the first model of form broken" {
+    let missing = "scene.entities.h.components.PluginData.destruction.Breakable: its Visual needs a part of form broken that shows house.broken\n"
+    let issues = |move v: world.VisualSpec| -> str {
+        let e = ruin_entity("h", RUIN_PLACE, RUIN_PART)
+        e.visual = .Some(move v)
+        ruin_issues(ruin_project(RUIN_SETTINGS, [move e]))
+    }
+    let pieces = |form: Option<world.PieceForm>| -> world.VisualSpec { ruin_node(form, "house.broken", Vec.new<world.VisualSpec>()) }
+    // The model alone does not say it.
+    assert issues(ruin_node(.None, "house", [pieces(.None)])) == missing
+    assert issues(ruin_node(.None, "house", [pieces(.Some(.Whole))])) == missing
+    assert issues(pieces(.Some(.Broken))) == ""
+    // A part has the form of what is around it, unless it names its own.
+    assert issues(ruin_node(.Some(.Broken), "", [pieces(.None)])) == ""
+    assert issues(ruin_node(.Some(.Broken), "", [pieces(.Some(.Whole))])) == missing
+    // Only the first one counts, as on `main`.
+    assert issues(ruin_node(.None, "", [ruin_node(.Some(.Broken), "house", Vec.new<world.VisualSpec>()), pieces(.Some(.Broken))])) == missing
+    assert issues(ruin_node(.None, "", [ruin_node(.Some(.Whole), "house", Vec.new<world.VisualSpec>()), pieces(.Some(.Broken))])) == ""
+}
+
 test "what this version cannot play yet is an issue with its place" {
     let with_settings = |settings: str| -> str { ruin_issues(ruin_project(settings, [ruin_entity("h", RUIN_PLACE, RUIN_PART)])) }
     assert with_settings("{}") == "" && with_settings("null") == ""
@@ -475,7 +507,7 @@ impl world.PluginSet for OneRuin {
 
 priv const RUIN_GAME: str = r#"{"schema":1,"id":"fall","name":"Fall","scene":"main","seed":7,"tickLimit":6000,"rules":"game","environment":{},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"destruction":{"looseBodies":0}}}"#
 priv const RUIN_SCENE: str = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[60,20,90]},"Camera":{"target":[97,9,52],"fov":50}}},
-{"id":"house0","name":"house","components":{"Transform":{"translation":[97.3,0,51.9],"rotation":[0,0.28,0,0.96],"scale":[1.07,0.94,1.13]},"Visual":{"kind":"model","asset":"house","parts":[{"kind":"model","asset":"house.broken"}]},"PluginData":{"destruction.Breakable":{"model":"house.broken","collapse":0.35}}}}]}"#
+{"id":"house0","name":"house","components":{"Transform":{"translation":[97.3,0,51.9],"rotation":[0,0.28,0,0.96],"scale":[1.07,0.94,1.13]},"Visual":{"kind":"model","asset":"house","form":"whole","parts":[{"kind":"model","asset":"house.broken","form":"broken"}]},"PluginData":{"destruction.Breakable":{"model":"house.broken","collapse":0.35}}}}]}"#
 
 /// The same tower as `one_ruin`, read from the files of a game
 priv fn written_ruin() -> world.Project needs { std.test.Asserts } { written_game(RUIN_GAME) }
