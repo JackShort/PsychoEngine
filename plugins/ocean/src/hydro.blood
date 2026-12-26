@@ -70,7 +70,7 @@ pub fn shape_dimensions(shape: HydroShape) -> [f32; 3] {
         .Sphere { radius } => [radius, radius, radius]
         .Capsule { radius, half_height } => [radius, half_height + radius, radius]
         .Compound { parts } => [parts.len().to_f32(), 0.0f32, 0.0f32]
-        .Convex { .. } => [0.0f32, 0.0f32, 0.0f32]
+        .Convex { .. } | .Mesh { .. } => [0.0f32, 0.0f32, 0.0f32]
     }
 }
 
@@ -86,10 +86,10 @@ pub fn HydroBodyView.from_body(id: str, body: HydroBody) -> HydroBodyView {
         velocity: body.linear_velocity
         angular_velocity: body.angular_velocity
         mass: body.mass
-        gravity_scale: 1.0f32
-        center_of_mass: [0.0f32, 0.0f32, 0.0f32]
+        gravity_scale: body.gravity_scale
+        center_of_mass: body.center_of_mass
         inertia: body.inertia_diag
-        inertia_orientation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        inertia_orientation: body.inertia_orientation
         dimensions: dims
     }
 }
@@ -557,8 +557,8 @@ pub fn hydro_solve_body(
     )
 }
 
-/// Pre-physics step: solves all active `Hull` vessels and `Piece` bodies,
-/// applying resulting forces & torques directly into `world`.
+/// Pre-physics step: solves all active `Hull` vessels and `Piece` bodies, and puts the resulting
+/// forces and torques into `world`.
 pub fn hydro_step(
     frame: StepFrame,
     mut world: HydroWorld,
@@ -568,6 +568,32 @@ pub fn hydro_step(
     receiving: |u64, [f32; 3], [f32; 2]| -> DipoleSet,
     sample: |DipoleSet, [f32; 3]| -> WaveSample,
 ) -> (Vec<[f32; 4]>, Vec<str>) fails { OceanError } {
+    let (packet, owners, wrenches) = hydro_solve(frame, world, mut hulls, mut pieces, piece_parts, receiving, sample)?
+    world.push_wrenches(wrenches.view_of(), frame.dt)
+    (move packet, move owners)
+}
+
+pub fn HydroWorld.push_wrenches(mut w: HydroWorld, wrenches: [NamedWrench], dt: f32) {
+    for wi in 0u64..wrenches.len() {
+        let nw = wrenches[wi]
+        if w.get_cloned(nw.id) is .Some(body) {
+            body.apply_world_impulse(h_mul(nw.wrench.force, dt), h_mul(nw.wrench.torque, dt))
+            w.set(move body)
+        }
+    }
+}
+
+/// What the water does to the hulls and the pieces: the rows of the hulls for the sea, their names, and
+/// the force and torque for each body that gets some. The bodies stay as they are.
+pub fn hydro_solve(
+    frame: StepFrame,
+    world: HydroWorld,
+    mut hulls: pe_codec.SortedMap<HullEntry>,
+    mut pieces: pe_codec.SortedMap<PieceEntry>,
+    piece_parts: pe_codec.SortedMap<PiecePartsComponent>,
+    receiving: |u64, [f32; 3], [f32; 2]| -> DipoleSet,
+    sample: |DipoleSet, [f32; 3]| -> WaveSample,
+) -> (Vec<[f32; 4]>, Vec<str>, Vec<NamedWrench>) fails { OceanError } {
     if hulls.len() > MAX_SAFE_COUNT {
         fail ocean_err("ocean hull count exceeds safe limit")
     }
@@ -615,15 +641,7 @@ pub fn hydro_step(
         solve_pieces(frame, world, hulls, mut pieces, piece_parts, mut wrenches, receiving, sample)?
     }
 
-    for wi in 0u64..wrenches.len() {
-        let nw = wrenches[wi]
-        if world.get_cloned(nw.id) is .Some(body) {
-            body.apply_world_impulse(h_mul(nw.wrench.force, frame.dt), h_mul(nw.wrench.torque, frame.dt))
-            world.set(move body)
-        }
-    }
-
-    (move packet, move active_owners)
+    (move packet, move active_owners, move wrenches)
 }
 
 /// Post-physics refresh: updates hull packet poses/velocities from committed poses

@@ -1,0 +1,179 @@
+/// The settings of the ocean as they stand in a saved state, byte for byte as in Rust: every number is
+/// written as the double that it widens to, and a zero as `0`.
+namespace pe_ocean
+
+priv fn put_number(mut out: world.JsonBuf, v: f32) {
+    if v == 0.0f32 { out.push_raw("0") } else { out.push_f64(v.to_f64()) }
+}
+
+priv fn put_numbers(mut out: world.JsonBuf, v: [f32]) {
+    out.push_raw("[")
+    for i in 0u64..v.len() {
+        if i > 0u64 { out.push_raw(",") }
+        put_number(mut out, v[i])
+    }
+    out.push_raw("]")
+}
+
+/// `,"name":` and the number, or `null`
+priv fn put_maybe(mut out: world.JsonBuf, name: str, v: Option<f32>) {
+    out.push_raw(",")
+    out.push_key(name)
+    match v { .Some(x) => put_number(mut out, x), .None => out.push_raw("null") }
+}
+
+priv fn put_named(mut out: world.JsonBuf, name: str, v: f32) {
+    out.push_raw(",")
+    out.push_key(name)
+    put_number(mut out, v)
+}
+
+priv fn put_row(mut out: world.JsonBuf, name: str, v: [f32]) {
+    out.push_raw(",")
+    out.push_key(name)
+    put_numbers(mut out, v)
+}
+
+priv fn put_count(mut out: world.JsonBuf, name: str, n: u64) {
+    out.push_raw(",")
+    out.push_key(name)
+    out.push_u64(n)
+}
+
+priv fn put_flag(mut out: world.JsonBuf, name: str, v: bool) {
+    out.push_raw(",")
+    out.push_key(name)
+    out.push_bool(v)
+}
+
+priv fn put_spectral(mut out: world.JsonBuf, sp: SpectralConfig) {
+    out.push_raw("{\"level\":")
+    put_number(mut out, sp.level)
+    put_row(mut out, "wind", sp.wind)
+    put_named(mut out, "fetch", sp.fetch)
+    put_row(mut out, "current", sp.current)
+    put_row(mut out, "swellA", sp.swell_a)
+    put_row(mut out, "swellB", sp.swell_b)
+    out.push_raw(",\"seed\":")
+    out.push_u32(sp.seed)
+    out.push_raw(",\"sources\":")
+    out.push_u32(sp.sources)
+    put_named(mut out, "weather", sp.weather)
+    put_named(mut out, "foamLife", sp.foam_life)
+    put_named(mut out, "density", sp.density)
+    if sp.spray_capacity != DEFAULT_SPRAY_CAPACITY {
+        out.push_raw(",\"sprayCapacity\":")
+        out.push_u32(sp.spray_capacity)
+    }
+    out.push_raw("}")
+}
+
+priv fn put_body(mut out: world.JsonBuf, b: WaterBody) {
+    out.push_raw("{\"id\":")
+    out.push_str(b.id)
+    put_row(mut out, "flow", b.flow)
+    put_named(mut out, "density", b.density)
+    put_named(mut out, "drag", b.drag)
+    if b.shore_foam != 1.0f32 { put_named(mut out, "shoreFoam", b.shore_foam) }
+    if !b.waves.is_empty() {
+        out.push_raw(",\"waves\":[")
+        for i in 0u64..b.waves.len() {
+            let w = b.waves[i]
+            if i > 0u64 { out.push_raw(",") }
+            out.push_raw("{\"amplitude\":")
+            put_number(mut out, w.amplitude)
+            put_row(mut out, "direction", w.direction)
+            put_named(mut out, "wavelength", w.wavelength)
+            put_maybe(mut out, "speed", w.speed)
+            put_named(mut out, "phase", w.phase)
+            out.push_raw("}")
+        }
+        out.push_raw("]")
+    }
+    out.push_raw(",\"kind\":")
+    out.push_str(b.kind().name())
+    match b.shape {
+        .Ocean { height } => put_maybe(mut out, "height", height)
+        .Lake { height, center, radius, yaw } => {
+            put_maybe(mut out, "height", height)
+            put_row(mut out, "center", center)
+            put_row(mut out, "radius", radius)
+            put_named(mut out, "yaw", yaw)
+        }
+        .River { points, width, speed } => {
+            out.push_raw(",\"points\":[")
+            for i in 0u64..points.len() {
+                if i > 0u64 { out.push_raw(",") }
+                put_numbers(mut out, points[i])
+            }
+            out.push_raw("]")
+            put_named(mut out, "width", width)
+            put_named(mut out, "speed", speed)
+        }
+        .Waterfall { edge, top, bottom, thickness, speed } => {
+            out.push_raw(",\"edge\":[")
+            put_numbers(mut out, edge[0u64])
+            out.push_raw(",")
+            put_numbers(mut out, edge[1u64])
+            out.push_raw("]")
+            put_named(mut out, "top", top)
+            put_named(mut out, "bottom", bottom)
+            put_named(mut out, "thickness", thickness)
+            put_named(mut out, "speed", speed)
+        }
+    }
+    out.push_raw("}")
+}
+
+/// `{` for the first part of an object, `,` for each later one, and its name
+priv fn open_part(mut out: world.JsonBuf, mut any: bool, name: str) {
+    out.push_raw(if any { "," } else { "{" })
+    out.push_key(name)
+    any = true
+}
+
+pub fn OceanConfig.to_saved_json(c: OceanConfig) -> str {
+    let out = world.JsonBuf.with_capacity(256u64)
+    let any = false
+    if c.spectral is .Some(sp) {
+        open_part(mut out, mut any, "spectral")
+        put_spectral(mut out, sp)
+    }
+    if !c.bodies.is_empty() {
+        open_part(mut out, mut any, "bodies")
+        for i in 0u64..c.bodies.len() {
+            out.push_raw(if i == 0u64 { "[" } else { "," })
+            put_body(mut out, c.bodies[i])
+        }
+        out.push_raw("]")
+    }
+    if !c.dry.is_empty() {
+        open_part(mut out, mut any, "dry")
+        for i in 0u64..c.dry.len() {
+            let d = c.dry[i]
+            out.push_raw(if i == 0u64 { "[{\"center\":" } else { ",{\"center\":" })
+            put_numbers(mut out, d.center)
+            put_row(mut out, "size", d.size)
+            put_named(mut out, "yaw", d.yaw)
+            out.push_raw(",\"follow\":")
+            match d.follow { .Some(id) => out.push_str(id), .None => out.push_raw("null") }
+            out.push_raw("}")
+        }
+        out.push_raw("]")
+    }
+    if !c.ripples.is_empty() {
+        open_part(mut out, mut any, "ripples")
+        for i in 0u64..c.ripples.len() {
+            let r = c.ripples[i]
+            out.push_raw(if i == 0u64 { "[{\"tick\":" } else { ",{\"tick\":" })
+            out.push_u32(r.tick)
+            put_row(mut out, "point", r.point)
+            put_named(mut out, "amplitude", r.amplitude)
+            put_named(mut out, "radius", r.radius)
+            out.push_raw("}")
+        }
+        out.push_raw("]")
+    }
+    out.push_raw(if any { "}" } else { "{}" })
+    out.into_str()
+}

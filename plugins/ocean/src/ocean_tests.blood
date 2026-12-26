@@ -360,13 +360,23 @@ test "rotated lakes, sloped rivers, vertical waterfalls, shoreFoam tags and foll
     let world = HydroWorld.new()
     world.insert(HydroBody.new_dynamic("boat", 2000.0f32, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32], .Box { half_extents: [1.5f32, 0.4f32, 1.0f32] }))
     let fstate = OceanState.new(t, fcfg, 0u32, 0.0f32, .Some(world.clone())) catch { _ => { assert false; return } }
-    let .Some(bs) = fstate.sample_for_body(pe_math.Vec3.zero(), 0.0f32, .Some("boat"), .Some(world.clone())) else { assert false; return }
+    let here = pe_math.Vec3.zero()
+    let out = pe_math.Vec3.new(9.0f32, 0.0f32, 0.0f32)
+    let decks = fstate.compiled_hydrology.followed()
+    assert decks.len() == 1u64 && decks[0u64] == "boat"
+    let home: [Option<pe_plugin.DeckPlace>; 1] = [.Some(pe_plugin.DeckPlace { at: here, turn: pe_math.Quat.identity() })]
+    let .Some(bs) = fstate.water_for(here, 0.0f32, "boat", home) else { assert false; return }
     assert bs.velocity == pe_math.Vec3.new(3.0f32, 0.0f32, 0.0f32)
-    assert fstate.sample_for_body(pe_math.Vec3.zero(), 0.0f32, .Some("bag"), .Some(world.clone())) is .None
-    let _ = world.teleport("boat", [9.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
-    assert fstate.sample_for_body(pe_math.Vec3.zero(), 0.0f32, .Some("bag"), .Some(world.clone())) is .Some(_)
-    assert fstate.sample_for_body(pe_math.Vec3.new(9.0f32, 0.0f32, 0.0f32), 0.0f32, .Some("bag"), .Some(world.clone())) is .None
-    assert fstate.sample_for_body(pe_math.Vec3.new(9.0f32, 0.0f32, 0.0f32), 0.0f32, .Some("boat"), .Some(world.clone())) is .Some(_)
+    assert fstate.water_for(here, 0.0f32, "bag", home) is .None
+    // Without places the box is where the boat was last
+    assert fstate.water_for(here, 0.0f32, "bag", []) is .None && fstate.water_for(here, 0.0f32, "boat", []) is .Some(_)
+    let away: [Option<pe_plugin.DeckPlace>; 1] = [.Some(pe_plugin.DeckPlace { at: out, turn: pe_math.Quat.identity() })]
+    assert fstate.water_for(here, 0.0f32, "bag", away) is .Some(_)
+    assert fstate.water_for(out, 0.0f32, "bag", away) is .None
+    assert fstate.water_for(out, 0.0f32, "boat", away) is .Some(_)
+    // A boat that is gone takes its box with it
+    let gone: [Option<pe_plugin.DeckPlace>; 1] = [.None]
+    assert fstate.water_for(here, 0.0f32, "bag", gone) is .Some(_)
 }
 
 test "shoreline navigation, void vs solid terrain, and spectral 192m periodicity" {
@@ -456,6 +466,11 @@ test "zero-cost dormancy, SimRegistry optional atmosphere dep, and PEOC v2 snaps
     assert sa == sb
 }
 
+/// What a script tells the ocean, in the usual weather
+priv fn told(mut s: OceanState, method: str, args: str) -> str fails { OceanError } {
+    s.script_command(method, args, s.tick, world.PluginTick.at(s.tick, 7u32, 0.0f32).weather, |_p, _seconds| .None)?
+}
+
 test "hull, piece, compound buoyancy and all 8 Psychoscript methods" {
     let spec = SpectralConfig.default()
     spec.wind = [-8.0f32, 0.0f32]
@@ -492,24 +507,24 @@ test "hull, piece, compound buoyancy and all 8 Psychoscript methods" {
 
     // Exercise all 8 Psychoscript methods
     assert SCRIPT_METHODS.len() == 8u64
-    let r1 = state.script_command("configure", "{\"level\":0.5,\"wind\":[-14,2]}") catch { _ => { assert false; return } }
+    let r1 = told(mut state, "configure", "{\"level\":0.5,\"wind\":[-14,2]}") catch { _ => { assert false; return } }
     assert r1.contains("\"accepted\":true")
-    let r2 = state.script_command("sources", "{\"enabled\":255}") catch { _ => { assert false; return } }
+    let r2 = told(mut state, "sources", "{\"enabled\":255}") catch { _ => { assert false; return } }
     assert r2.contains("\"accepted\":true")
-    assert (try state.script_command("sources", "{\"enabled\":512}")).is_err()
-    let r3 = state.script_command("airflow", "{\"enabled\":true,\"mean\":[-9,0,1.5],\"gust\":[-2,0,0.5],\"rain\":0.4,\"sourceTick\":5,\"responseTicks\":10}") catch { _ => { assert false; return } }
+    assert (try told(mut state, "sources", "{\"enabled\":512}")).is_err()
+    let r3 = told(mut state, "airflow", "{\"enabled\":true,\"mean\":[-9,0,1.5],\"gust\":[-2,0,0.5],\"rain\":0.4,\"sourceTick\":5,\"responseTicks\":10}") catch { _ => { assert false; return } }
     assert r3.contains("\"accepted\":true")
     for i in 0u32..9u32 {
-        let r4 = state.script_command("ripple", "{\"point\":[${i},0],\"amplitude\":0.3,\"radius\":0.6}") catch { _ => { assert false; return } }
+        let r4 = told(mut state, "ripple", "{\"point\":[${i},0],\"amplitude\":0.3,\"radius\":0.6}") catch { _ => { assert false; return } }
         assert r4.contains("\"accepted\":true")
     }
-    let q1 = state.script_query("flow", "{}") catch { _ => { assert false; return } }
+    let q1 = state.script_query("flow", "{}", state.tick) catch { _ => { assert false; return } }
     assert q1.contains("\"active\":true")
-    let q2 = state.script_query("status", "{}") catch { _ => { assert false; return } }
+    let q2 = state.script_query("status", "{}", state.tick) catch { _ => { assert false; return } }
     assert q2.contains("\"sources\":255") && q2.contains("\"impulses\":9")
-    let q3 = state.script_query("surface", "{\"point\":[0,0,0]}") catch { _ => { assert false; return } }
+    let q3 = state.script_query("surface", "{\"point\":[0,0,0]}", state.tick) catch { _ => { assert false; return } }
     assert q3.contains("\"wet\":true")
-    let q4 = state.script_query("sample", "{\"point\":[0,-1,0]}") catch { _ => { assert false; return } }
+    let q4 = state.script_query("sample", "{\"point\":[0,-1,0]}", state.tick) catch { _ => { assert false; return } }
     assert q4.contains("\"wet\":true")
 }
 

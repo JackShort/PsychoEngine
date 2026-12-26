@@ -1,0 +1,354 @@
+/// What a script can ask the ocean and tell it, `f.plugin("ocean")`: the same words, numbers and
+/// refusals as in Rust. The fields of an answer stand in the order of Rust too, since a script that
+/// puts an answer into its state saves them in that order.
+namespace pe_ocean
+
+pub const SCRIPT_METHODS: [str; 8] = [
+    "configure", "sources", "airflow", "ripple",
+    "flow", "status", "surface", "sample",
+]
+
+priv fn read_args(method: str, args_json: str) -> std.json.Value fails { OceanError } {
+    std.json.Value.parse(args_json) catch {
+        std.json.Bad { .. } => fail ocean_err("ocean.${method}: what it was given is no JSON")
+    }
+}
+
+priv fn arg_number(args: std.json.Value, name: str) -> Option<f32> {
+    match args.get_view(name) { .Some(v) => json_as_f32(v), .None => .None }
+}
+
+priv fn arg_whole(args: std.json.Value, name: str) -> Option<u64> {
+    match args.get_view(name) { .Some(v) => v.as_u64(), .None => .None }
+}
+
+/// The same as a `u32`, `usual` if it is not there
+priv fn arg_tick(args: std.json.Value, method: str, name: str, usual: u32) -> u32 fails { OceanError } {
+    let .Some(n) = arg_whole(args, name) else { return usual }
+    if n > 4294967295u64 { fail ocean_err("ocean.${method}.${name} out of u32") }
+    n.to_u32()
+}
+
+priv fn arg_xy(args: std.json.Value, method: str, name: str) -> Option<[f32; 2]> fails { OceanError } {
+    let .Some(v) = args.get_view(name) else { return .None }
+    let .Some(x) = json_as_f32_2(v) else { fail ocean_err("ocean.${method}.${name}: needs 2 numbers") }
+    .Some(x)
+}
+
+priv fn arg_xyz(args: std.json.Value, method: str, name: str) -> Option<[f32; 3]> fails { OceanError } {
+    let .Some(v) = args.get_view(name) else { return .None }
+    let .Some(x) = json_as_f32_3(v) else { fail ocean_err("ocean.${method}.${name}: needs 3 numbers") }
+    .Some(x)
+}
+
+priv fn arg_row(args: std.json.Value, method: str, name: str) -> Option<[f32; 4]> fails { OceanError } {
+    let .Some(v) = args.get_view(name) else { return .None }
+    let .Some(x) = json_as_f32_4(v) else { fail ocean_err("ocean.${method}.${name}: needs 4 numbers") }
+    .Some(x)
+}
+
+// --- The weather
+
+/// Turns the wind of the settings towards the wind of the game, as far as `weather` says. `air` is
+/// what a plugin knows about the air at a place. Without one it is the weather of the game.
+pub fn OceanState.resolve_weather(
+    mut s: OceanState,
+    tick: u32,
+    weather: world.TickWeather,
+    air: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
+) {
+    let authored = s.spectral.authored_wind
+    let above = pe_math.Vec3.new(0.0f32, s.spectral.level + 10.0f32, 0.0f32)
+    let (wind, rain) = match air(above, tick.to_f32() / SIM_HZ) {
+        .Some(here) => ([here.wind.x, here.wind.z], here.rain)
+        .None => {
+            let b = bearing(authored[0u64], authored[1u64])
+            ([weather.wind * 5.0f32 * b[0u64], weather.wind * 5.0f32 * b[1u64]], weather.rain)
+        }
+    }
+    let b = bearing(
+        authored[0u64] + s.spectral.weather * (wind[0u64] - authored[0u64]),
+        authored[1u64] + s.spectral.weather * (wind[1u64] - authored[1u64]),
+    )
+    s.spectral.wind_speed = std.f32.min(b[2u64], 50.0f32)
+    s.spectral.wind_dir = [b[0u64], b[1u64]]
+    s.spectral.rain = pe_math.f32_clamp(rain, 0.0f32, 1.0f32)
+    let words = s.sea_packet.len()
+    s.spectral.pack_header(s.tick, mut s.sea_packet.items.slice_mut(0u64, words))
+}
+
+// --- The commands
+
+priv fn OceanState.configure(
+    mut s: OceanState,
+    args: std.json.Value,
+    tick: u32,
+    weather: world.TickWeather,
+    air: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
+) fails { OceanError } {
+    let sp = match s.config.spectral { .Some(now) => now, .None => SpectralConfig.default() }
+    if arg_number(args, "level") is .Some(x) { sp.level = x }
+    if arg_xy(args, "configure", "wind")? is .Some(x) { sp.wind = x }
+    if arg_number(args, "fetch") is .Some(x) { sp.fetch = x }
+    if arg_xy(args, "configure", "current")? is .Some(x) { sp.current = x }
+    if arg_row(args, "configure", "swellA")? is .Some(x) { sp.swell_a = x }
+    if arg_row(args, "configure", "swellB")? is .Some(x) { sp.swell_b = x }
+    sp.seed = arg_tick(args, "configure", "seed", sp.seed)?
+    sp.sources = arg_tick(args, "configure", "sources", sp.sources)?
+    if arg_number(args, "weather") is .Some(x) { sp.weather = x }
+    if arg_number(args, "foamLife") is .Some(x) { sp.foam_life = x }
+    if arg_number(args, "density") is .Some(x) { sp.density = x }
+    sp.spray_capacity = arg_tick(args, "configure", "sprayCapacity", sp.spray_capacity)?
+    sp.validate()?
+
+    match args.get_view("bodies") {
+        .Some(.List { items }) => {
+            let bodies = Vec.with_capacity<WaterBody>(items.len())
+            for i in 0u64..items.len() { bodies.push(parse_body_json(items[i])?) }
+            s.config.bodies = move bodies
+            s.bodies_frame = [0.0f32, 0.0f32, 0.0f32]
+        }
+        .Some(_) => fail ocean_err("ocean.configure.bodies: needs a list")
+        .None => {}
+    }
+    match args.get_view("dry") {
+        .Some(.List { items }) => {
+            let dry = Vec.with_capacity<DryDeck>(items.len())
+            for i in 0u64..items.len() { dry.push(parse_dry_json(items[i])?) }
+            s.config.dry = move dry
+            s.dry_frame = [0.0f32, 0.0f32, 0.0f32]
+        }
+        .Some(_) => fail ocean_err("ocean.configure.dry: needs a list")
+        .None => {}
+    }
+    s.config.spectral = .Some(sp)
+    s.config.validate()?
+    s.spectral_active = true
+    s.spectral = SpectralRuntime.from_config(sp, s.world_seed)
+    s.rebuild_sea_packet()
+    s.resolve_weather(tick, weather, air)
+    let words = s.sea_packet.len()
+    s.air.update(mut s.sea_packet.items.slice_mut(0u64, words))
+    s.make_waves()
+    s.compile_hydrology(.None)
+}
+
+priv fn OceanState.bind_air(mut s: OceanState, args: std.json.Value, tick: u32) -> bool fails { OceanError } {
+    let enabled = match args.get_view("enabled") {
+        .Some(.Bool { value }) => value
+        _ => fail ocean_err("ocean.airflow requires boolean enabled")
+    }
+    let still: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let mean = match arg_xyz(args, "airflow", "mean")? { .Some(x) => x, .None => still }
+    let gust = match arg_xyz(args, "airflow", "gust")? { .Some(x) => x, .None => still }
+    for i in 0u64..3u64 {
+        for v in [mean[i], gust[i]] {
+            if !std.f32.is_finite(v) || std.f32.abs(v) > 256.0f32 {
+                fail ocean_err("ocean.airflow mean and gust must be within [-256, 256]")
+            }
+        }
+    }
+    let rain = match arg_number(args, "rain") { .Some(x) => x, .None => -1.0f32 }
+    if !std.f32.is_finite(rain) || std.f32.abs(rain) > 1.0f32 { fail ocean_err("ocean.airflow.rain must be within [-1, 1]") }
+    let source_tick = arg_tick(args, "airflow", "sourceTick", 0u32)?
+    let response = match arg_whole(args, "responseTicks") { .Some(n) => n, .None => 0u64 }
+    if response > 3600u64 { fail ocean_err("ocean.airflow.responseTicks must be within 0..=3600") }
+    let now = if tick > s.tick { tick } else { s.tick }
+    s.air.bind(now, s.sea_packet.view_of(), enabled, source_tick, mean, gust, rain, response.to_u32())
+}
+
+priv fn OceanState.add_ripple(mut s: OceanState, args: std.json.Value, tick: u32) -> bool fails { OceanError } {
+    let .Some(point) = arg_xy(args, "ripple", "point")? else { fail ocean_err("ocean.ripple requires point: [x, z]") }
+    let .Some(amplitude) = arg_number(args, "amplitude") else { fail ocean_err("ocean.ripple requires amplitude") }
+    let .Some(radius) = arg_number(args, "radius") else { fail ocean_err("ocean.ripple requires radius") }
+    if !valid_xy(point) || !std.f32.is_finite(amplitude) || std.f32.abs(amplitude) > 3.0f32
+        || !std.f32.is_finite(radius) || radius < 0.1f32 || radius > 16.0f32
+    {
+        fail ocean_err("ocean.ripple expects point within ±100000, amplitude [-3, 3], radius [0.1, 16]")
+    }
+    let born = if tick > s.tick { tick } else { s.tick }
+    s.drop_old_ripples(born)
+    let room = s.impulses.len() < MAX_SAFE_COUNT
+    if room { s.impulses.push(RippleImpulse { point, amplitude, radius, born_tick: born }) }
+    s.rebuild_sea_packet()
+    room
+}
+
+/// Does what a script tells the ocean, and answers whether it was accepted. After `configure` the dry
+/// boxes that follow a body are missing until the caller hands over the bodies (`compile_hydrology`).
+pub fn OceanState.script_command(
+    mut s: OceanState,
+    method: str,
+    args_json: str,
+    tick: u32,
+    weather: world.TickWeather,
+    air: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
+) -> str fails { OceanError } {
+    let args = read_args(method, args_json)?
+    let accepted = true
+    if method == "configure" {
+        s.configure(args, tick, weather, air)?
+    } else if method == "sources" {
+        let .Some(enabled) = arg_whole(args, "enabled") else { fail ocean_err("ocean.sources requires integer enabled in 0..=511") }
+        if enabled > SRC_ALL.to_u64() { fail ocean_err("ocean.sources.enabled must be in 0..=511") }
+        let mask = enabled.to_u32()
+        s.spectral.sources = mask
+        let words = s.sea_packet.len()
+        let sea = s.sea_packet.items.slice_mut(0u64, words)
+        sea[4u64][1u64] = mask.to_f32()
+        if s.config.spectral is .Some(now) {
+            let sp = now
+            sp.sources = mask
+            s.config.spectral = .Some(sp)
+        }
+    } else if method == "airflow" {
+        accepted = s.bind_air(args, tick)?
+    } else if method == "ripple" {
+        accepted = s.add_ripple(args, tick)?
+    } else {
+        fail ocean_err("unknown ocean command ocean.${method}")
+    }
+    if accepted { "{\"accepted\":true}" } else { "{\"accepted\":false}" }
+}
+
+// --- The questions
+
+/// Water at a place as an answer names it
+priv struct Answer {
+    height: f32
+    normal: [f32; 3]
+    velocity: [f32; 3]
+    foam: f32
+    wet: bool
+    depth: f32
+    water_depth: f32
+    seconds: f32
+}
+
+/// `sample` tells more than `surface`, and most about a body of water with a name.
+priv fn Answer.to_json(a: Answer, sample: bool, of: Option<BoundedSurface>) -> str {
+    let out = world.JsonBuf.with_capacity(320u64)
+    out.push_raw("{\"height\":")
+    put_number(mut out, a.height)
+    put_row(mut out, "normal", a.normal)
+    put_row(mut out, "velocity", a.velocity)
+    put_named(mut out, "foam", a.foam)
+    put_flag(mut out, "wet", a.wet)
+    if sample {
+        put_named(mut out, "depth", a.depth)
+        put_named(mut out, "waterDepth", a.water_depth)
+        put_named(mut out, "seconds", a.seconds)
+        if of is .Some(b) {
+            out.push_raw(",\"id\":")
+            out.push_str(b.id)
+            out.push_raw(",\"kind\":")
+            out.push_str(b.kind.name())
+            put_named(mut out, "edge", b.edge)
+            put_named(mut out, "wake", b.wake)
+            put_flag(mut out, "submerged", a.depth > 0.0f32)
+        }
+    }
+    out.push_raw("}")
+    out.into_str()
+}
+
+/// The answer about a lake, a river, a waterfall or the ground's own water
+priv fn OceanState.about_body(s: OceanState, b: BoundedSurface, point: [f32; 3], seconds: f32, sample: bool) -> str {
+    let floor = s.terrain_snapshot.ground(point[0u64], point[2u64])
+    let wet = match floor { .Some(y) => y < b.height, .None => true }
+    let falls = b.kind is .Waterfall
+    let a = Answer {
+        height: b.height
+        normal: b.normal.to_array()
+        velocity: b.velocity.to_array()
+        foam: b.foam
+        wet
+        depth: if wet && !falls { std.f32.max(b.height - point[1u64], 0.0f32) } else { 0.0f32 }
+        water_depth: if falls { 0.0f32 } else {
+            match floor { .Some(y) => std.f32.max(b.height - y, 0.0f32), .None => 10000.0f32 }
+        }
+        seconds
+    }
+    a.to_json(sample, .Some(b.clone()))
+}
+
+priv fn OceanState.about_place(s: OceanState, point: [f32; 3], tick: u32, sample: bool) -> str {
+    let seconds = tick.to_f32() / SIM_HZ
+    let at = pe_math.Vec3.from_array(point)
+    let dry_there = s.compiled_hydrology.clipped(at)
+    let bounded: Option<BoundedSurface> = if !dry_there && s.compiled_hydrology.configured {
+        s.compiled_hydrology.liquid(s.terrain_snapshot, at, seconds, "", [])
+    } else { .None }
+
+    if !dry_there && s.spectral_active {
+        let (sea, bottom, met, foam) = s.sample_spectral_raw(point)
+        let wet = met && !s.compiled_hydrology.clipped(pe_math.Vec3.new(point[0u64], sea.height, point[2u64]))
+        // Where a lake and the sea meet, the higher one is seen
+        if bounded is .Some(b) && (!wet || b.height >= sea.height) { return s.about_body(b, point, seconds, sample) }
+        let a = Answer {
+            height: sea.height
+            normal: sea.normal
+            velocity: sea.velocity
+            foam
+            wet
+            depth: if wet { std.f32.max(sea.height - point[1u64], 0.0f32) } else { 0.0f32 }
+            water_depth: std.f32.max(sea.height - bottom, 0.0f32)
+            seconds: s.sea_packet[0u64][1u64]
+        }
+        return a.to_json(sample, .None)
+    }
+    if bounded is .Some(b) { return s.about_body(b, point, seconds, sample) }
+
+    let old = s.compiled_hydrology.for_body(s.terrain_snapshot, pe_math.Vec2.new(point[0u64], point[2u64]), seconds, "", [])
+    if old is .Some(b) { return s.about_body(b, point, seconds, sample) }
+
+    let bottom = match s.terrain_snapshot.ground(point[0u64], point[2u64]) { .Some(y) => y, .None => s.water_y - 10000.0f32 }
+    let a = Answer {
+        height: s.water_y
+        normal: [0.0f32, 1.0f32, 0.0f32]
+        velocity: [0.0f32, 0.0f32, 0.0f32]
+        foam: 0.0f32
+        wet: false
+        depth: 0.0f32
+        water_depth: std.f32.max(s.water_y - bottom, 0.0f32)
+        seconds
+    }
+    a.to_json(sample, .None)
+}
+
+priv fn OceanState.status_json(s: OceanState) -> str {
+    let sea = s.sea_packet.view_of()
+    let blows = sea[0u64][2u64]
+    let out = world.JsonBuf.with_capacity(400u64)
+    out.push_raw("{\"tick\":")
+    out.push_u32(s.tick)
+    put_named(mut out, "level", if s.spectral_active { sea[0u64][0u64] } else { s.water_y })
+    put_row(mut out, "wind", [sea[1u64][0u64] * blows, sea[1u64][1u64] * blows])
+    put_named(mut out, "fetch", sea[0u64][3u64])
+    put_row(mut out, "current", [sea[1u64][2u64], sea[1u64][3u64]])
+    put_row(mut out, "swellA", sea[2u64])
+    put_row(mut out, "swellB", sea[3u64])
+    put_count(mut out, "seed", sea[4u64][0u64].to_u64())
+    put_count(mut out, "sources", sea[4u64][1u64].to_u64())
+    put_count(mut out, "hulls", sea[5u64][0u64].to_u64())
+    put_count(mut out, "impulses", sea[5u64][1u64].to_u64())
+    put_count(mut out, "rocks", sea[5u64][2u64].to_u64())
+    put_named(mut out, "rain", sea[5u64][3u64])
+    put_count(mut out, "bodies", s.config.bodies.len())
+    put_count(mut out, "dry", s.config.dry.len())
+    out.push_raw("}")
+    out.into_str()
+}
+
+/// `tick` is the one that the script asks in. The sea itself is still that of the last finished tick.
+pub fn OceanState.script_query(s: OceanState, method: str, args_json: str, tick: u32) -> str fails { OceanError } {
+    if method == "flow" { return s.air.inspect_json(s.tick, s.sea_packet.view_of()) }
+    if method == "status" { return s.status_json() }
+    if method == "surface" || method == "sample" {
+        let args = read_args(method, args_json)?
+        let .Some(point) = arg_xyz(args, method, "point")? else { fail ocean_err("ocean query requires point: [x, y, z]") }
+        validate_point(point)?
+        return s.about_place(point, tick, method == "sample")
+    }
+    fail ocean_err("unknown ocean query ocean.${method}")
+}
