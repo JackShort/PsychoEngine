@@ -91,6 +91,8 @@ pub struct Painter {
     veil: pe_gpu_abi.ImageView
     /// At most one. `bring` makes it.
     pub particles: Vec<SceneParticles>
+    /// At most one. `follow_models` makes it, and then `crowd` shows nothing.
+    pub scene: Vec<SceneModels>
 }
 
 priv fn drawing(mut d: pe_gpu_abi.GpuDevice, p: pe_gpu_abi.RenderPipeline, at: u32, entries: [pe_gpu_abi.BindGroupEntry]) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
@@ -265,7 +267,7 @@ pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painte
         light: move light, scenery: move scenery, crowd: move crowd, canvas: move canvas, module, reads: move reads, surfaces, casters: move casters
         coverage: (coverage, coverage_group), solid: (solid, solid_group), pierced, sky: (sky, sky_group), air: move air, outlook, bounce, bounce_reads: move bounce_reads, contact, near, glossy: move glossy, glossy_reads: move glossy_reads
         compose: (compose, compose_groups, compose_more), compose_reads: move compose_reads, samplers, together: (together, [joins[0u64], joins[1u64]]), alone: (alone, alone_group)
-        present: (present, [ends[0u64], ends[1u64]]), pixels: .None, screen, under, veil: blank.flat, particles: []
+        present: (present, [ends[0u64], ends[1u64]]), pixels: .None, screen, under, veil: blank.flat, particles: [], scene: []
     }
 }
 
@@ -292,10 +294,20 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
     p.textures.color_ground(mut f, p.now.land)
     let glossy = !(t.glossy is .None) && p.traces
     t.enter_quality(mut f, glossy)
-    look_from_sun(mut k, mut t.light.sun, mut f, p, (t.scenery.casts.len() + t.crowd.casts.len()).to_u32(), t.count, fresh)?
+    let ask = sun_ask(p, t.count, fresh)
+    let views = t.light.sun.look(ask)
+    views.bind(mut f, t.light.sun.side)
+    let moves = !t.scene.is_empty()
+    // Before the lamps, whose maps depend on what of the models has moved.
+    if moves { t.scene[0u64].look(p, p.lens.sight_beside(aside), views.frustums, t.light.lamps.shadows.plan, t.count, fresh) }
     let e = pe_gpu_abi.CommandEncoder.new()
     t.air.enter(mut k, mut e, mut f, p, t.light.lamps.cells, t.samplers.smooth, t.count, fresh)?
-    look_from_lamps(mut k, mut t.light.lamps, mut f, p)?
+    if moves {
+        look_from_lamps(mut k, mut t.light.lamps, mut f, p, t.scene[0u64].lists.keys.view_of(), t.scene[0u64].lists.movers.view_of())?
+    } else {
+        // Everything stands still and is drawn into every map, so the plan need not know what it is.
+        look_from_lamps(mut k, mut t.light.lamps, mut f, p, [], [])?
+    }
     let relit = t.lit == 0u32 || p.bounce != t.last.read_word(OFF_FRAME_SETTINGS + 12u64) || light_jumped(f, t.last)
     look_around(mut k, mut t.light, mut f, p, relit)?
     // Lamps of a kind that was not there before need their code, and so do banks of fog.
@@ -305,11 +317,19 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
     }
     t.air.reach(mut k, mut f, p.lamps.view_of())?
     t.look_out(mut k)?
+    let state = t.sun_state()
+    let nothing = [SunCasters { stills: [], movers: [] }, SunCasters { stills: [], movers: [] }]
+    let budget = ShadowBudget.new(.None, .None, p.tier.is_compact(), 0u64, t.light.sun.side)
+    t.light.sun.prepare(mut k, mut f, budget, ask, views, state, if moves { t.scene[0u64].lists.casters } else { nothing })?
+    if moves {
+        t.scene[0u64].send(mut k, t.light, state)?
+        t.scene[0u64].bind(mut k, t.signals, t.module, absent, t.frame, t.solid.0, t.casters, t.light, t.reads.view_of())?
+    }
     k.dev.queue_write_buffer(t.frame, 0u32, f.bytes.view_of())?
 
     t.air.record_sky(mut e, f)
     t.draw_depth(mut e)
-    draw_shadows(mut t.light, t.casters, t.scenery, t.crowd, mut e)
+    draw_shadows(mut t.light, t.casters, t.scenery, t.crowd, t.scene.view_of(), mut e)
     t.light.bounced.record(mut k.dev, mut e, t.bounce)?
     t.air.record_air(mut e, f, turn)
     t.forward(mut e)
@@ -351,13 +371,30 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
     k.submit(e)?
 }
 
-priv fn draw_shadows(mut light: Light, casters: ShadowCast, scenery: Scenery, crowd: Crowd, mut e: pe_gpu_abi.CommandEncoder) {
-    light.sun.record(mut e, { mut e: pe_gpu_abi.CommandEncoder, c: u64, _which: SunDraw =>
-        casters.draw(mut e, if c == 1u64 { 1u64 } else { 0u64 }, casters.sun[c], scenery, crowd)
+priv fn draw_shadows(mut light: Light, casters: ShadowCast, scenery: Scenery, crowd: Crowd, scene: [SceneModels], mut e: pe_gpu_abi.CommandEncoder) {
+    light.sun.record(mut e, { mut e: pe_gpu_abi.CommandEncoder, c: u64, which: SunDraw =>
+        let of = if c == 1u64 { 1u64 } else { 0u64 }
+        // Wind turns the ground into something that moves.
+        let sways = !scene.is_empty() && scene[0u64].wind[c]
+        if which == .All || (which == .Moving) == sways { casters.draw_ground(mut e, of, casters.sun[c], scenery) }
+        if which != .Moving { casters.draw_crowd(mut e, of, casters.sun[c], crowd) }
+        if !scene.is_empty() { scene[0u64].cast_sun(mut e, casters, c, which) }
     })
-    light.lamps.shadows.record(mut e, { mut e: pe_gpu_abi.CommandEncoder, face: LampDraw, _which: SunDraw =>
-        casters.draw(mut e, 0u64, casters.lamps[face.slot], scenery, crowd)
+    light.lamps.shadows.record(mut e, { mut e: pe_gpu_abi.CommandEncoder, face: LampDraw, which: SunDraw =>
+        if which != .Moving {
+            casters.draw_ground(mut e, 0u64, casters.lamps[face.slot], scenery)
+            casters.draw_crowd(mut e, 0u64, casters.lamps[face.slot], crowd)
+        }
+        if !scene.is_empty() { scene[0u64].cast_lamp(mut e, casters, face, which == .Moving) }
     })
+}
+
+/// What throws a shadow, and whether the maps of the sun may keep its depth.
+priv fn Painter.sun_state(t: Painter) -> SunState {
+    if t.scene.is_empty() { return SunState { static_counts: [(t.scenery.casts.len() + t.crowd.casts.len()).to_u32(); 5] } }
+    let indices = 0u32
+    for i in 0u64..t.scenery.casts.len() { indices += t.scenery.casts[i][1u64] }
+    t.scene[0u64].lists.sun_state(OtherCasters { meshes: indices })
 }
 
 /// Binds the images of the sky, the shadow of clouds and the clouds again, if one is another one.
@@ -368,6 +405,7 @@ priv fn Painter.look_out(mut t: Painter, mut k: Keeper) fails { KeepError, pe_gp
     t.air.follow(mut k, o)?
     t.reads = o.seen_in(t.reads.view_of())
     t.surfaces.bind(mut k, t.reads.view_of(), t.crowd)?
+    if !t.scene.is_empty() { t.scene[0u64].unbind(mut k) }
     k.let_go([t.bounce.lease, t.sky.1.lease, t.compose.1[0u64].lease, t.compose.1[1u64].lease])
     t.bounce = t.light.bounced.card.group(mut k.dev, o.seen_in(t.bounce_reads.view_of()).view_of())?
     t.sky.1 = drawing(mut k.dev, t.sky.0, 0u32, [whole(0u32, t.frame), view(22u32, o.background), sampler(23u32, t.samplers.tile)])?
@@ -385,6 +423,7 @@ priv fn Painter.draw_depth(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
     t.scenery.draw(mut e, coverage, coverage_group, t.scenery.runs.view_of())
     t.crowd.draw(mut e, solid, solid_group, t.crowd.draws.view_of(), |r: Run| !r.holes)
     if t.pierced is .Some((pierced, pierced_group)) { t.crowd.draw(mut e, pierced, pierced_group, t.crowd.draws.view_of(), |r: Run| r.holes) }
+    if !t.scene.is_empty() { t.scene[0u64].draw_depth(mut e, solid) }
     e.end_render_pass()
 }
 
@@ -398,6 +437,7 @@ priv fn Painter.forward(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
         let (program, pipeline, group) = t.surfaces.models[i]
         t.crowd.draw(mut e, pipeline, group, t.crowd.draws.view_of(), |r: Run| r.program == program)
     }
+    if !t.scene.is_empty() { t.scene[0u64].draw_lit(mut e) }
     let (sky, sky_group) = t.sky
     e.set_render_pipeline(sky)
     e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, sky_group, [])

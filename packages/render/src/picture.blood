@@ -379,27 +379,24 @@ fn ShadowCast.groups(c: ShadowCast, mut k: Keeper, of: u64, frame: pe_gpu_abi.Bu
     [scenery, k.dev.create_bind_group(c.models[of].id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries.view_of())?]
 }
 
-/// Everything that throws a shadow, into the map that is open.
-fn ShadowCast.draw(c: ShadowCast, mut e: pe_gpu_abi.CommandEncoder, of: u64, groups: [pe_gpu_abi.BindGroup; 2], scenery: Scenery, crowd: Crowd) {
+/// The ground, into the map that is open.
+fn ShadowCast.draw_ground(c: ShadowCast, mut e: pe_gpu_abi.CommandEncoder, of: u64, groups: [pe_gpu_abi.BindGroup; 2], scenery: Scenery) {
     scenery.draw(mut e, c.scenery[of], groups[0u64], scenery.casts.view_of())
+}
+
+/// Models that keep their place, into the map that is open.
+fn ShadowCast.draw_crowd(c: ShadowCast, mut e: pe_gpu_abi.CommandEncoder, of: u64, groups: [pe_gpu_abi.BindGroup; 2], crowd: Crowd) {
     crowd.draw(mut e, c.models[of], groups[1u64], crowd.casts.view_of(), |_r: Run| true)
 }
 
-/// Decides the maps of the sun and enters them into the frame of a picture, the `count`th.
-fn look_from_sun(mut k: Keeper, mut sun: SunShadows, mut f: FrameBlock, p: Picture, casts: u32, count: u32, fresh: bool) fails { KeepError, pe_gpu_abi.AbiError } {
-    let compact = p.tier.is_compact()
-    let plan = CascadePlan.new(compact, false, true, true)
+/// What a picture asks of the maps of the sun, the `count`th of all.
+fn sun_ask(p: Picture, count: u32, fresh: bool) -> SunAsk {
+    let plan = CascadePlan.new(p.tier.is_compact(), false, true, true)
     plan.detail = true
-    let ask = SunAsk {
+    SunAsk {
         plan, near_width: pe_math.f32_clamp(p.lens.eye.distance(p.lens.target) * 0.895f32, 18.0f32, 56.0f32), center: p.lens.target,
         detail: cascade_detail_center(p.lens.eye, p.lens.target), sun: p.sky.sun.truncate(), frame: count, fresh,
     }
-    let views = sun.look(ask)
-    views.bind(mut f, sun.side)
-    // All of it stands still, so a map is drawn whole once and then kept.
-    let state = SunState { static_counts: [casts; 5] }
-    let nothing = [SunCasters { stills: [], movers: [] }, SunCasters { stills: [], movers: [] }]
-    sun.prepare(mut k, mut f, ShadowBudget.new(.None, .None, compact, 0u64, sun.side), ask, views, state, nothing)?
 }
 
 /// Finds the boxes of the models, wakes the probes that see something else than before, and enters
@@ -423,8 +420,8 @@ fn look_around(mut k: Keeper, mut light: Light, mut f: FrameBlock, p: Picture, f
 }
 
 /// Sorts the lamps of a picture into cells, decides their shadow maps, and enters
-/// both into its frame.
-fn look_from_lamps(mut k: Keeper, mut lamps: LampLight, mut f: FrameBlock, p: Picture) fails { KeepError, pe_gpu_abi.AbiError } {
+/// both into its frame. The casters are those that the lists of the models know.
+fn look_from_lamps(mut k: Keeper, mut lamps: LampLight, mut f: FrameBlock, p: Picture, still: [LampCaster], moving: [LampCaster]) fails { KeepError, pe_gpu_abi.AbiError } {
     let rows = [p.lamps[i].light for i in 0u64..p.lamps.len()]
     lamps.assign(mut k, rows.view_of(), p.lens.target)?
     lamps.enter(mut f)
@@ -432,8 +429,8 @@ fn look_from_lamps(mut k: Keeper, mut lamps: LampLight, mut f: FrameBlock, p: Pi
     let traces = p.traces && !compact
     let soft = if compact { 0u32 } else { SHADE_LOCAL_SOFT }
     f.words(OFF_FRAME_SHADING, [SHADE_AMBIENT_OCCLUSION | SHADE_LIGHT_CLUSTERS | SHADE_AREA_LIGHTS | SHADE_LOCAL_MAPS | SHADE_LIGHT_PROFILES | SHADE_MATERIAL_DEPTH | soft | (if traces { SHADE_MESH_TRACING } else { 0u32 }), 0u32, if traces { TRACED_LAMP_VISITS } else { 0u32 }, if compact { 192u32 } else { 256u32 }])
-    // Everything stands still and is drawn into every map, so the plan need not know what it is.
-    lamps.shadows.plan.plan(rows.view_of(), lamp_camera(p.lens, p.lens.sight()), [], [], LampFrame { hold: false })
+    lamps.shadows.plan.plan(rows.view_of(), lamp_camera(p.lens, p.lens.sight()), still, moving, LampFrame { hold: false })
+    if traces { lamps.lists.budget_mesh_lamps(mut lamps.shadows.plan.modes, rows.view_of(), CLUSTER_MAX_MESH_LAMPS) }
     lamps.shadows.prepare(mut k, mut f, lamps.cells)?
 }
 

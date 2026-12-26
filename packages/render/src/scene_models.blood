@@ -1,0 +1,271 @@
+/// The models of a running scene on the card, drawn from the lists of a picture: only what some camera or
+/// shadow map sees, at the level that its size asks for, and into maps that keep what stands still.
+///
+/// Port of what `crates/render/src/render.rs` and `local_shadow.rs` do with `Visuals` in their passes.
+namespace pe_render
+
+/// Where the shaders of models find corners, joints and shapes. Whoever loads these keeps the buffers, and
+/// calls `Painter.find_models` when one of them is another one.
+@derive(Copy)
+pub struct ModelGeometry {
+    pub vertices: pe_gpu_abi.Buffer
+    pub indices: pe_gpu_abi.Buffer
+    pub joints: pe_gpu_abi.Buffer
+    pub deltas: pe_gpu_abi.Buffer
+}
+
+/// What binds the buffers of the models for the passes of a picture.
+priv struct ModelGroups {
+    solid: pe_gpu_abi.BindGroup
+    pierced: pe_gpu_abi.BindGroup
+    /// Of each map of the sun, and of each draw slot of the lamps
+    sun: Vec<pe_gpu_abi.BindGroup>
+    lamps: Vec<pe_gpu_abi.BindGroup>
+}
+
+/// One of the programs that light solid pieces, made when the first piece needs it.
+priv struct LitPieces {
+    program: SurfaceProgram
+    absent: u32
+    pipeline: pe_gpu_abi.RenderPipeline
+    group: Option<pe_gpu_abi.BindGroup>
+}
+
+pub struct SceneModels {
+    pub lists: InstanceLists
+    /// Where the world says that the actors are in the next picture, and what else moves their pieces
+    pub states: Vec<ActorState>
+    pub posed: Vec<PosedPiece>
+    geometry: ModelGeometry
+    rows: PieceBuffers
+    pierced: pe_gpu_abi.RenderPipeline
+    /// At most one. None after a buffer or an image that it binds has become another one.
+    groups: Vec<ModelGroups>
+    lit: Vec<LitPieces>
+    /// Whether wind moves the plants of the ground in a map of the sun
+    wind: [bool; 5] = [false; 5]
+}
+
+/// Makes the painter draw `lists` from now on, in place of the models that it was made with. `rows` is how
+/// many pieces fit before a buffer has to grow.
+pub fn Painter.follow_models(mut t: Painter, mut k: Keeper, move lists: InstanceLists, geometry: ModelGeometry, rows: u64) fails { KeepError, pe_gpu_abi.AbiError } {
+    t.crowd.draws.clear()
+    t.crowd.casts.clear()
+    let pierced = forward_pipeline(mut k.dev, t.signals, t.module, t.signals.lit_vertex(), "coverage", .Depth, 0u32, crowd_layout())?
+    t.scene.clear()
+    t.scene.push(SceneModels { lists, states: [], posed: [], geometry, rows: PieceBuffers.new(mut k, rows)?, pierced, groups: [], lit: [] })
+}
+
+/// Tells the painter where the corners, joints and shapes of the models are now.
+pub fn Painter.find_models(mut t: Painter, mut k: Keeper, geometry: ModelGeometry) {
+    if t.scene.is_empty() { return }
+    t.scene[0u64].geometry = geometry
+    t.scene[0u64].unbind(mut k)
+}
+
+/// Takes the models that the painter was made with, which are those of `m`, into lists. State `i` then moves
+/// the `i`th of `Models.placed` as soon as it is known.
+pub fn Painter.let_models_move(mut t: Painter, mut k: Keeper, m: Models) fails { KeepError, pe_gpu_abi.AbiError } {
+    let (models, actors, posed) = (Vec.new<DrawModel>(), Vec.new<SceneActor>(), Vec.new<PosedPiece>())
+    for i in 0u64..m.placed.len() {
+        let one = m.placed[i]
+        let stand = t.crowd.stands[i]
+        let (first, count, row) = (stand[0u64], stand[1u64], stand[2u64])
+        if count == 0u32 { continue }
+        let rest = one.box_of(m.meshes[one.mesh.to_u64()])
+        let apart = one.joints != 0u32 || row != 0u32
+        models.push(DrawModel.of([ModelPiece { first, count, rest, skinned: one.joints != 0u32, posed: apart, low_alpha: one.look.holes && one.look.cutoff == 0.0f32 }]))
+        let paint = PiecePaint.of_look(one.look)
+        paint.program = one.look.program.index().to_u32()
+        paint.glow_map = one.look.glow_map
+        let part = ActorPart.new(models.len().to_u32() - 1u32, pe_math.Mat4.identity(), [paint])
+        part.casts = one.casts
+        part.decals = one.look.decals
+        let actor = SceneActor.new(one.tag, [move part])
+        actor.fallback = one.place
+        actor.state = .Some(i.to_u32())
+        if apart {
+            actor.posed = .Some(posed.len().to_u32())
+            // How far joints take the corners is not known here, so there is room for as much again.
+            let bounds = rest.moved(one.place)
+            posed.push(PosedPiece { place: one.place, bounds: if one.joints != 0u32 { bounds.grown(bounds.radius()) } else { bounds }, joints: one.joints, morph: row << 8u32 })
+        }
+        actors.push(move actor)
+    }
+    let geometry = ModelGeometry { vertices: t.crowd.vertices, indices: t.crowd.indices, joints: t.crowd.joints, deltas: t.crowd.deltas }
+    let count = models.len()
+    t.follow_models(mut k, InstanceLists.new(move models, move actors), geometry, count * 4u64)?
+    t.scene[0u64].posed = move posed
+    t.scene[0u64].states = [ActorState { known: false } for _ in 0u64..m.placed.len()]
+}
+
+/// The box around the part of the mesh that stands there, at rest.
+priv fn Placed.box_of(p: Placed, mesh: art.PrimitiveMesh) -> PieceBounds {
+    let out = PieceBounds {}
+    let part = p.part ?? [0u32, mesh.indices.len().to_u32()]
+    for i in part[0u64]..(part[0u64] + part[1u64]) {
+        let at = pe_math.Vec3.from_array(mesh.vertices[mesh.indices[i.to_u64()].to_u64()].pos)
+        out.join(PieceBounds { lo: at, hi: at })
+    }
+    out
+}
+
+/// Lets go of everything that binds a buffer or an image, to be made anew for the next picture.
+fn SceneModels.unbind(mut m: SceneModels, mut k: Keeper) {
+    for i in 0u64..m.groups.len() {
+        k.let_go([m.groups[i].solid.lease, m.groups[i].pierced.lease])
+        for g in m.groups[i].sun { k.let_go([g.lease]) }
+        for g in m.groups[i].lamps { k.let_go([g.lease]) }
+    }
+    m.groups.clear()
+    for i in 0u64..m.lit.len() {
+        if m.lit[i].group is .Some(g) { k.let_go([g.lease]) }
+        m.lit[i].group = .None
+    }
+}
+
+/// Finds what the picture shows of the models and what may throw a shadow into it.
+fn SceneModels.look(mut m: SceneModels, p: Picture, sight: Sight, maps: [OrthoFrustum; 5], lamps: LampPlan, count: u32, fresh: bool) {
+    let compact = p.tier.is_compact()
+    let plan = CascadePlan.new(compact, false, true, true)
+    m.lists.frame.sight.look([ListView { eye: p.lens.eye, clip: sight.clip, px: sight.pixels, compact }])
+    m.lists.frame.sun = .Some(maps)
+    m.lists.frame.picture = std.num.max(count, 1u32)
+    m.lists.frame.keyed = lamps.faces > 0u64
+    let rows = [p.lamps[i].light for i in 0u64..p.lamps.len()]
+    lamps.reaches(rows.view_of(), mut m.lists.frame.lamps)
+    m.lists.frame.lamps_known = true
+    m.lists.frame.focus = p.lens.target
+    m.lists.frame.pair = plan.pair()
+    m.lists.frame.wind = p.now.weather.x
+    m.lists.frame.wind_clock = p.lens.seconds
+    m.lists.frame.seconds = p.lens.seconds
+    m.lists.frame.reset = fresh
+    m.lists.frame.turn = lamps.detail.turn
+    m.lists.prepare(m.states, m.posed)
+}
+
+/// Adds the casters that the maps draw, and brings the rows of all pieces to the card.
+fn SceneModels.send(mut m: SceneModels, mut k: Keeper, light: Light, state: SunState) fails { KeepError, pe_gpu_abi.AbiError } {
+    m.wind = state.wind
+    let plan: view LampPlan = light.lamps.shadows.plan
+    m.lists.commit(light.sun.actions, plan.updates, plan.compositions, [light.sun.maps[0u64].tiles, light.sun.maps[1u64].tiles])
+    if m.rows.send(mut k, m.lists.instances)? { m.unbind(mut k) }
+}
+
+fn SceneModels.entries(m: SceneModels, mut to: Vec<pe_gpu_abi.BindGroupEntry>) {
+    to.push(whole(14u32, m.geometry.joints))
+    to.push(whole(15u32, m.rows.rows.buffer))
+    to.push(whole(26u32, m.geometry.deltas))
+    to.push(whole(60u32, m.geometry.vertices))
+}
+
+/// The entry of a list that has this number.
+priv fn entry_of(all: [pe_gpu_abi.BindGroupEntry], binding: u32) -> pe_gpu_abi.BindGroupEntry {
+    for i in 0u64..all.len() { if all[i].binding == binding { return all[i] } }
+    pe_gpu_abi.BindGroupEntry { binding, res_kind: pe_gpu_abi.RES_BUFFER, res_id: 0u32, offset: 0u32, size: 0u32 }
+}
+
+/// Makes the programs and groups that the draws of this picture need and that are not there.
+fn SceneModels.bind(mut m: SceneModels, mut k: Keeper, signals: Signals, module: pe_gpu_abi.ShaderModule, absent: u32, frame: pe_gpu_abi.Buffer, solid: pe_gpu_abi.RenderPipeline, casters: ShadowCast, light: Light, reads: [pe_gpu_abi.BindGroupEntry]) fails { pe_gpu_abi.AbiError } {
+    let surface = [entry_of(reads, 9u32), entry_of(reads, 10u32), entry_of(reads, 12u32)]
+    if m.groups.is_empty() {
+        let bare: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, frame)]
+        m.entries(mut bare)
+        let made = ModelGroups { solid: drawing(mut k.dev, solid, 0u32, bare.view_of())?, pierced: drawing(mut k.dev, m.pierced, 0u32, m.covered(frame, surface).view_of())?, sun: [], lamps: [] }
+        for c in 0u64..SUN_CASCADES {
+            let seen = if c < 2u64 { frame } else { light.sun.uniforms[c - 2u64] }
+            made.sun.push(drawing(mut k.dev, casters.models[if c == 1u64 { 1u64 } else { 0u64 }], 0u32, m.covered(seen, surface).view_of())?)
+        }
+        for i in 0u64..light.lamps.shadows.poses.len() {
+            made.lamps.push(drawing(mut k.dev, casters.models[0u64], 0u32, m.covered(light.lamps.shadows.poses[i], surface).view_of())?)
+        }
+        m.groups.push(move made)
+    }
+    for program in SurfaceProgram.all() {
+        let span = m.lists.solid.span(program.index())
+        if span[0u64] == span[1u64] { continue }
+        let known = m.lit.len()
+        for i in 0u64..m.lit.len() { if m.lit[i].program == program { known = i } }
+        if known == m.lit.len() || m.lit[known].absent & ~absent != 0u32 {
+            // The code of what the scene now has was left out of the older one.
+            let left = if known == m.lit.len() { absent } else { m.lit[known].absent & absent }
+            let pipeline = forward_pipeline(mut k.dev, signals, module, signals.lit_vertex(), program.entry_point(), .Surface, left, crowd_layout())?
+            if known < m.lit.len() {
+                if m.lit[known].group is .Some(g) { k.let_go([g.lease]) }
+                m.lit[known] = LitPieces { program, absent: left, pipeline, group: .None }
+            } else {
+                m.lit.push(LitPieces { program, absent: left, pipeline, group: .None })
+            }
+        }
+        if m.lit[known].group is .None {
+            let all = [reads[i] for i in 0u64..reads.len()]
+            m.entries(mut all)
+            m.lit[known].group = .Some(drawing(mut k.dev, m.lit[known].pipeline, 0u32, all.view_of())?)
+        }
+    }
+}
+
+/// What a pass reads that draws depth and leaves holes open.
+priv fn SceneModels.covered(m: SceneModels, frame: pe_gpu_abi.Buffer, surface: [pe_gpu_abi.BindGroupEntry; 3]) -> Vec<pe_gpu_abi.BindGroupEntry> {
+    let out: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, frame), surface[0u64], surface[1u64], surface[2u64]]
+    m.entries(mut out)
+    out
+}
+
+priv fn SceneModels.open(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, pipeline: pe_gpu_abi.RenderPipeline, group: pe_gpu_abi.BindGroup) {
+    e.set_render_pipeline(pipeline)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
+    e.set_vertex_buffer(0u32, m.rows.numbers, 0u32, 0u32)
+    e.set_index_buffer(m.geometry.indices, .U32, 0u32, 0u32)
+}
+
+/// Draws of a batch from the first number up to the second.
+priv fn SceneModels.draw(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, pipeline: pe_gpu_abi.RenderPipeline, group: pe_gpu_abi.BindGroup, b: PieceBatch, span: [u64; 2]) {
+    if span[0u64] >= span[1u64] { return }
+    m.open(mut e, pipeline, group)
+    for i in span[0u64]..span[1u64] {
+        let d = b.draws[i]
+        e.draw_indexed(d.count, d.to - d.from, d.first, 0i32, d.from)
+    }
+}
+
+/// The depth of solid pieces, in the order in which the pass for surfaces draws them.
+fn SceneModels.draw_depth(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, solid: pe_gpu_abi.RenderPipeline) {
+    let g: view ModelGroups = m.groups[0u64]
+    for p in 0u64..PIECE_PROGRAMS {
+        m.draw(mut e, solid, g.solid, m.lists.solid, m.lists.solid.span_of(p, false))
+        m.draw(mut e, m.pierced, g.pierced, m.lists.solid, m.lists.solid.span_of(p, true))
+    }
+}
+
+/// The surfaces of solid pieces.
+fn SceneModels.draw_lit(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder) {
+    for program in SurfaceProgram.all() {
+        for one in m.lit {
+            if one.program != program { continue }
+            if one.group is .Some(group) { m.draw(mut e, one.pipeline, group, m.lists.solid, m.lists.solid.span(program.index())) }
+        }
+    }
+}
+
+/// Casters of one map of the sun.
+fn SceneModels.cast_sun(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, casters: ShadowCast, c: u64, which: SunDraw) {
+    let pipeline = casters.models[if c == 1u64 { 1u64 } else { 0u64 }]
+    let group = m.groups[0u64].sun[c]
+    if which != .Moving { m.draw(mut e, pipeline, group, m.lists.sun_static[c], [0u64, m.lists.sun_static[c].builtin_end]) }
+    if which != .Still { m.draw(mut e, pipeline, group, m.lists.sun_moving[c], [0u64, m.lists.sun_moving[c].builtin_end]) }
+}
+
+/// Casters near one face of a lamp, either those that move or the others.
+fn SceneModels.cast_lamp(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, casters: ShadowCast, face: LampDraw, moving: bool) {
+    if m.lists.shadow.builtin_end == 0u64 { return }
+    m.open(mut e, casters.models[0u64], m.groups[0u64].lamps[face.slot])
+    let runs = Vec.new<[u32; 2]>()
+    for i in 0u64..m.lists.shadow.builtin_end {
+        let d = m.lists.shadow.draws[i]
+        runs.clear()
+        m.lists.shadow.near(d, face.volume, moving, mut runs)
+        for run in runs { e.draw_indexed(d.count, run[1u64] - run[0u64], d.first, 0i32, run[0u64]) }
+    }
+}
