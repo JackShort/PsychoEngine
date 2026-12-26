@@ -1,0 +1,259 @@
+/// What a plugin is to the world of a game, whether it comes with the engine or with the game
+/// (`crates/world/src/plugin.rs` in Rust).
+///
+/// **A package with a plugin has two types with fixed names.** `SimState` is its state: plain data
+/// that can be cloned, with `pe_plugin.PluginState` for its bytes. `Sim<O>` is the plugin, with no
+/// fields, and implements `WorldPlugin<SimState, O>` for every `O: PluginServices`. The build that
+/// links a package knows its name and nothing else, so these names are how it finds the plugin. A
+/// package whose name is `my-units` has the namespace `my_units`.
+///
+/// **The build writes the set of the linked plugins,** one field for each state, and implements
+/// `PluginSet` for it. `plugin_contract_tests.blood` has such a set for two plugins. What it needs
+/// from the plugins is asked at the start: their IDs, what they depend on, and so their order.
+namespace world
+
+/// The numbers of the tick that a hook runs in.
+@derive(Copy, Eq, Show)
+pub struct PluginTick {
+    pub tick: u32
+    pub dt: f32
+    pub seed: u32
+    pub water_y: f32
+}
+
+pub fn PluginTick.at(tick: u32, seed: u32, water_y: f32) -> PluginTick {
+    PluginTick { tick, dt: 1.0f32 / 60.0f32, seed, water_y }
+}
+
+/// What the plugins of a game tell each other. Of several that know the same, the first in their
+/// order answers. A set asks its plugins, and a plugin that knows nothing says nothing.
+pub trait PluginServices {
+    /// Whether any plugin has water. Without one the physics uses the ground's own.
+    fn has_water(_s: Self) -> bool { false }
+    fn water(_s: Self, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> { .None }
+    fn air(_s: Self, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.AtmosphereSample> { .None }
+    fn joint(_s: Self, _entity: str, _joint: u32) -> Option<pe_math.Mat4> { .None }
+    /// `.None` if nobody knows ways, and otherwise whether one can stand there
+    fn walkable(_s: Self, _point: pe_math.Vec3) -> Option<bool> { .None }
+    fn floor(_s: Self, _from: pe_math.Vec3, _to: pe_math.Vec3) -> Option<f32> { .None }
+    fn collect_lights(_s: Self, mut _out: Vec<pe_plugin.PluginLight>) {}
+}
+
+/// A plugin with the state `S`. `O` is all that it sees of the others, their services.
+///
+/// Until the tick is accepted a hook changes only its state, the physics and the poses. If anything
+/// in the tick fails, all three are thrown away. It calls functions of `Physics` and touches none of
+/// its fields.
+pub trait WorldPlugin<S, O> {
+    /// The name in `game.pluginConfigs` and in the calls of a script
+    fn id(p: Self) -> str
+
+    fn dependencies(_p: Self) -> Vec<str> { Vec.new<str>() }
+
+    /// Those that run before this one if they are there
+    fn optional_dependencies(_p: Self) -> Vec<str> { Vec.new<str>() }
+
+    fn is_active(p: Self, project: Project) -> bool { project.game.plugin_configs.contains(Self.id(p)) }
+
+    /// What is wrong with the project as far as this plugin is concerned
+    fn validate_project(_p: Self, _project: Project) -> Vec<Issue> { Vec.new<Issue>() }
+
+    /// The state that a game starts with. `config_json` is this plugin's part of `pluginConfigs`,
+    /// `null` if it is not named there. The bodies of the scene do not exist yet.
+    fn start(p: Self, project: Project, config_json: str, seed: u32, terrain: Terrain) -> S fails { pe_plugin.PluginError }
+
+    fn pre_physics(
+        _p: Self, mut _state: S, _at: PluginTick, _terrain: Terrain, _others: O,
+        mut _physics: Physics, mut _poses: pe_codec.SortedMap<ActorPose>,
+    ) fails { pe_plugin.PluginError } {}
+
+    fn animation(
+        _p: Self, mut _state: S, _at: PluginTick, _terrain: Terrain, _others: O,
+        mut _physics: Physics, mut _poses: pe_codec.SortedMap<ActorPose>,
+    ) fails { pe_plugin.PluginError } {}
+
+    fn post_physics(
+        _p: Self, mut _state: S, _at: PluginTick, _terrain: Terrain, _others: O,
+        mut _physics: Physics, mut _poses: pe_codec.SortedMap<ActorPose>,
+    ) fails { pe_plugin.PluginError } {}
+
+    /// Moves every place that the state keeps in the world, because the world's origin has moved.
+    fn shift_frame(_p: Self, mut _state: S, _delta: [f32; 3]) fails { pe_plugin.PluginError } {}
+
+    /// Makes again what the bytes of the state leave out.
+    fn refresh(_p: Self, mut _state: S, _terrain: Terrain, _physics: Physics) fails { pe_plugin.PluginError } {}
+
+    /// Answers a question of a script and changes nothing.
+    fn query(
+        p: Self, _state: S, method: str, _args_json: str, _at: PluginTick, _terrain: Terrain, _others: O,
+        _physics: Physics, _poses: pe_codec.SortedMap<ActorPose>,
+    ) -> str fails { pe_plugin.PluginError } {
+        fail pe_plugin.PluginError.UnknownMethod { plugin: Self.id(p), method: method.clone() }
+    }
+
+    /// Does what a script asks for.
+    fn command(
+        p: Self, mut _state: S, method: str, _args_json: str, _at: PluginTick, _terrain: Terrain, _others: O,
+        mut _physics: Physics, mut _poses: pe_codec.SortedMap<ActorPose>,
+    ) -> str fails { pe_plugin.PluginError } {
+        fail pe_plugin.PluginError.UnknownMethod { plugin: Self.id(p), method: method.clone() }
+    }
+}
+
+/// All plugins of a build with their states. The build writes the implementation.
+pub trait PluginSet {
+    /// The set with the states that this game starts with, or everything that keeps it from
+    /// starting. `empty` has none.
+    fn start(empty: Self, project: Project, seed: u32, terrain: Terrain) -> Result<Self, Vec<Issue>>
+
+    /// A copy that shares nothing with this one
+    fn duplicate(s: Self) -> Self
+
+    /// Runs one hook of every active plugin, in their order. Stops at the first that fails.
+    fn run(
+        mut s: Self, phase: pe_plugin.SimPhase, at: PluginTick, terrain: Terrain,
+        mut physics: Physics, mut poses: pe_codec.SortedMap<ActorPose>,
+    ) -> Result<(), str>
+
+    /// The bytes of all states by ID, for the text of the world's state
+    fn states(s: Self) -> pe_plugin.PluginStateStore
+
+    fn query(
+        s: Self, id: str, method: str, args_json: str, at: PluginTick, terrain: Terrain,
+        physics: Physics, poses: pe_codec.SortedMap<ActorPose>,
+    ) -> Result<str, str>
+
+    fn command(
+        mut s: Self, id: str, method: str, args_json: str, at: PluginTick, terrain: Terrain,
+        mut physics: Physics, mut poses: pe_codec.SortedMap<ActorPose>,
+    ) -> Result<str, str>
+}
+
+// What follows is the part of a set that does not depend on which plugins are in it.
+
+/// The plugins that a build has linked, in the order of their fields, and which of them run.
+pub struct PluginRoll {
+    pub ids: Vec<str>
+    pub active: Vec<bool>
+    priv registry: pe_plugin.SimRegistry
+}
+
+pub fn PluginRoll.new() -> PluginRoll {
+    PluginRoll { ids: Vec.new<str>(), active: Vec.new<bool>(), registry: pe_plugin.SimRegistry.new() }
+}
+
+/// Enters the plugin of the next field. The caller names the types, since the arguments do not hold
+/// the state's.
+pub fn PluginRoll.enter<S, O, W: WorldPlugin<S, O>>(
+    mut r: PluginRoll, plugin: W, project: Project, mut issues: Vec<Issue>,
+) {
+    let id = WorldPlugin.id(plugin)
+    let entered = try r.registry.register(id, WorldPlugin.dependencies(plugin), WorldPlugin.optional_dependencies(plugin))
+    if entered is .Err(e) { issues.push(Issue { path: "plugins.${id}", message: "cannot be linked: ${e}" }) }
+    let active = WorldPlugin.is_active(plugin, project)
+    if active {
+        let found = WorldPlugin.validate_project(plugin, project)
+        for i in 0u64..found.len() { issues.push(Issue { path: found[i].path.clone(), message: found[i].message.clone() }) }
+    }
+    r.ids.push(move id)
+    r.active.push(active)
+}
+
+/// The numbers of the fields whose plugins run, in the order in which they run. Everything that
+/// keeps the game from starting goes into `issues`: a plugin that the game names and this build
+/// does not have, and one that lacks what it depends on.
+pub fn PluginRoll.order(r: PluginRoll, project: Project, mut issues: Vec<Issue>) -> Vec<u64> {
+    let named = project.game.plugin_configs.keys_view()
+    for i in 0u64..named.len() {
+        let config = project.game.plugin_configs.get_view(named[i]) ?? "null"
+        if !r.registry.contains(named[i]) && !is_switched_off(config) {
+            issues.push(Issue { path: "game.pluginConfigs.${named[i]}", message: "this build has no plugin of that name" })
+        }
+    }
+    let checked = try r.registry.validate_enabled(named)
+    if checked is .Err(e) { issues.push(Issue { path: "game.pluginConfigs", message: "${e}" }) }
+
+    let out = Vec.new<u64>()
+    let order = r.registry.order()
+    for i in 0u64..order.len() {
+        for field in 0u64..r.ids.len() {
+            if r.ids[field] == order[i] && r.active[field] { out.push(field) }
+        }
+    }
+    out
+}
+
+/// `false`, or an object with `"enabled": false`
+priv fn is_switched_off(config: str) -> bool {
+    let parsed = std.json.Value.parse(config) catch { _ => return false }
+    match parsed {
+        .Bool { value } => !value
+        .Object { .. } => parsed.get_view("enabled") is .Some(.Bool { value: false })
+        _ => false
+    }
+}
+
+/// The start state of one plugin. What fails becomes an issue at its settings.
+pub fn start_plugin<S, O, W: WorldPlugin<S, O>>(
+    plugin: W, project: Project, seed: u32, terrain: Terrain, mut issues: Vec<Issue>,
+) -> Option<S> {
+    let id = WorldPlugin.id(plugin)
+    let config = match project.game.plugin_configs.get_view(id) { .Some(text) => text.to_owned(), .None => "null" }
+    match try WorldPlugin.start(plugin, project, config, seed, terrain) {
+        .Ok(state) => .Some(move state)
+        .Err(e) => {
+            issues.push(Issue { path: "game.pluginConfigs.${id}", message: "the plugin did not start: ${e}" })
+            .None
+        }
+    }
+}
+
+/// One hook of one plugin. Its state is taken out of the set while it runs, so `others` does not
+/// hold it, as in `main`.
+pub fn run_plugin<S, O, W: WorldPlugin<S, O>>(
+    plugin: W, mut state: S, phase: pe_plugin.SimPhase, at: PluginTick, terrain: Terrain, others: O,
+    mut physics: Physics, mut poses: pe_codec.SortedMap<ActorPose>,
+) -> Result<(), str> {
+    let done = match phase {
+        .PrePhysics => try WorldPlugin.pre_physics(plugin, mut state, at, terrain, others, mut physics, mut poses)
+        .Animation => try WorldPlugin.animation(plugin, mut state, at, terrain, others, mut physics, mut poses)
+        .PostPhysics => try WorldPlugin.post_physics(plugin, mut state, at, terrain, others, mut physics, mut poses)
+    }
+    match done {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("plugin ${WorldPlugin.id(plugin)}.${phase.name()} at tick ${at.tick}: ${e}")
+    }
+}
+
+/// The set of a build without plugins
+@derive(Copy, Eq, Show)
+pub struct NoPlugins {}
+
+impl PluginServices for NoPlugins {}
+
+impl PluginSet for NoPlugins {
+    fn start(empty: NoPlugins, project: Project, _seed: u32, _terrain: Terrain) -> Result<NoPlugins, Vec<Issue>> {
+        let issues = Vec.new<Issue>()
+        let _ = PluginRoll.new().order(project, mut issues)
+        if issues.is_empty() { .Ok(empty) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: NoPlugins) -> NoPlugins { s }
+
+    fn run(
+        mut _s: NoPlugins, _phase: pe_plugin.SimPhase, _at: PluginTick, _terrain: Terrain,
+        mut _physics: Physics, mut _poses: pe_codec.SortedMap<ActorPose>,
+    ) -> Result<(), str> { .Ok(()) }
+
+    fn states(_s: NoPlugins) -> pe_plugin.PluginStateStore { pe_plugin.PluginStateStore.new() }
+
+    fn query(
+        _s: NoPlugins, id: str, _method: str, _args_json: str, _at: PluginTick, _terrain: Terrain,
+        _physics: Physics, _poses: pe_codec.SortedMap<ActorPose>,
+    ) -> Result<str, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut _s: NoPlugins, id: str, _method: str, _args_json: str, _at: PluginTick, _terrain: Terrain,
+        mut _physics: Physics, mut _poses: pe_codec.SortedMap<ActorPose>,
+    ) -> Result<str, str> { .Err("inactive plugin ${id}") }
+}
