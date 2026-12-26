@@ -205,12 +205,38 @@ pub struct FrameRecord {
     pub gpu_row: GpuPartsRow
 }
 
+/// Frames that a record keeps, as in `main`. The oldest make room for new ones.
+priv const FRAMES_KEPT: u64 = 1024u64
+
 pub struct FrameTimesTracker {
     pub records: Vec<FrameRecord>
+    /// How many frames there were in all
+    pub seen: u64
+}
+
+/// Where the time of one frame goes. Whoever draws it says after each step what the time since the
+/// last word was for, so nothing in between gets lost.
+pub struct FrameClock {
+    began: u64
+    last: u64
+    has: [bool; 10]
+    ms: [f64; 10]
+}
+
+/// `now` is a clock in nanoseconds.
+pub fn FrameClock.start(now: u64) -> FrameClock {
+    FrameClock { began: now, last: now, has: [false; 10], ms: [0.0f64; 10] }
+}
+
+/// The time since the last word was for `part`, one of `CPU_…`. A part can come several times.
+pub fn FrameClock.mark(mut c: FrameClock, part: u64, now: u64) {
+    c.has[part] = true
+    c.ms[part] += sat_sub_u64(now, c.last).to_f64() / 1000000.0f64
+    c.last = now
 }
 
 pub fn FrameTimesTracker.new() -> FrameTimesTracker {
-    FrameTimesTracker { records: Vec.with_capacity<FrameRecord>(64u64) }
+    FrameTimesTracker { records: Vec.with_capacity<FrameRecord>(64u64), seen: 0u64 }
 }
 
 pub fn FrameTimesTracker.record_frame(
@@ -232,7 +258,7 @@ pub fn FrameTimesTracker.record_frame(
     has_cpu[CPU_SUBMIT] = true;  cpu_ms[CPU_SUBMIT] = submit_ms
     has_cpu[CPU_PRESENT] = true; cpu_ms[CPU_PRESENT] = present_ms
     let total_ms = update_ms + acquire_ms + encode_ms + submit_ms + present_ms
-    ft.records.push(FrameRecord {
+    ft.keep(FrameRecord {
         frame_id
         total_ms
         target_ms
@@ -241,6 +267,31 @@ pub fn FrameTimesTracker.record_frame(
         has_gpu: true
         gpu_row: move gpu_row
     })
+}
+
+/// A frame as it was measured, from the start of `c` until its last word. What the card needed for it
+/// is not known, and the report says so.
+pub fn FrameTimesTracker.record_measured(mut ft: FrameTimesTracker, frame_id: u32, target_ms: f64, c: FrameClock) {
+    ft.keep(FrameRecord {
+        frame_id
+        total_ms: sat_sub_u64(c.last, c.began).to_f64() / 1000000.0f64
+        target_ms
+        has_cpu: c.has
+        cpu_ms: c.ms
+        has_gpu: false
+        gpu_row: GpuPartsRow { frame: frame_id, span_ms: 0.0f32, unnamed_ms: 0.0f32, has_part: [false; 30], parts_ms: [0.0f32; 30] }
+    })
+}
+
+/// The report adds them up, so their order does not matter.
+priv fn FrameTimesTracker.keep(mut ft: FrameTimesTracker, move r: FrameRecord) {
+    let at = ft.seen % FRAMES_KEPT
+    if ft.records.len() < FRAMES_KEPT {
+        ft.records.push(move r)
+    } else {
+        ft.records[at] = move r
+    }
+    ft.seen += 1u64
 }
 
 priv fn round3_str(v: f64) -> str {
