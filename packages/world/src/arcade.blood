@@ -95,7 +95,13 @@ pub struct Arcade {
     pub terrain: Terrain
     pub water_y: f32
     pub sdk: SdkStore
-    pub previous: pe_codec.SortedMap<Presentation>
+    /// How every actor that can change is shown now, and one tick before.
+    pub poses: pe_codec.SortedMap<ActorPose>
+    pub previous: pe_codec.SortedMap<ActorPose>
+    pub camera: Lens
+    pub previous_camera: Lens
+    /// What the questions of the last tick to the physics found, by the name of the question.
+    pub hits_json: str
     pub locals: pe_codec.SortedMap<Transform>
     pub state_json: str
     pub ui_json: str
@@ -121,7 +127,11 @@ pub fn Arcade.bare(
         terrain: move terrain
         water_y: water_y
         sdk: move sdk
-        previous: pe_codec.SortedMap.new<Presentation>()
+        poses: pe_codec.SortedMap.new<ActorPose>()
+        previous: pe_codec.SortedMap.new<ActorPose>()
+        camera: Lens.default()
+        previous_camera: Lens.default()
+        hits_json: "{}"
         locals: pe_codec.SortedMap.new<Transform>()
         state_json: state_json.clone()
         ui_json: "null"
@@ -131,18 +141,6 @@ pub fn Arcade.bare(
         telemetry: BudgetTelemetry.default()
         last_steps_used: 0u64
     }
-}
-
-priv fn clone_pres_map(m: pe_codec.SortedMap<Presentation>) -> pe_codec.SortedMap<Presentation> {
-    let out = pe_codec.SortedMap.new<Presentation>()
-    for i in 0u64..m.len() {
-        let k = match m.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
-        if m.val_at_view(i) is .Some(v) {
-            let owned = Presentation { translation: v.translation, rotation: v.rotation, scale: v.scale }
-            let _ = out.insert(move k, move owned)
-        }
-    }
-    out
 }
 
 priv fn clone_transform_map(m: pe_codec.SortedMap<Transform>) -> pe_codec.SortedMap<Transform> {
@@ -163,7 +161,11 @@ pub fn Arcade.clone_arcade(a: Arcade) -> Arcade {
         terrain: a.terrain.clone_terrain()
         water_y: a.water_y
         sdk: a.sdk.clone_store()
-        previous: clone_pres_map(a.previous)
+        poses: clone_pose_map(a.poses)
+        previous: clone_pose_map(a.previous)
+        camera: a.camera
+        previous_camera: a.previous_camera
+        hits_json: a.hits_json.clone()
         locals: clone_transform_map(a.locals)
         state_json: a.state_json.clone()
         ui_json: a.ui_json.clone()
@@ -219,18 +221,22 @@ pub fn authored_world_pose(project: Project, terrain: Terrain, entity_idx: u64) 
 }
 
 /// Builds a fresh deterministic `Arcade` from a `Project` (resolving parent-child world poses,
-/// terrain elevation for root entities, `locals`, `previous`, SDK actors, and Physics bodies).
+/// terrain elevation for root entities, `locals`, `poses`, SDK actors, and Physics bodies).
 pub fn Arcade.from_project(project: Project) -> Result<Arcade, str> {
     let terrain = project.game.terrain_or_default()
     let phys = Physics.new(PhysicsConfig.default())?
     let sdk = SdkStore.new(project.scene.scene)
-    let previous = pe_codec.SortedMap.new<Presentation>()
+    let poses = pe_codec.SortedMap.new<ActorPose>()
     let locals = pe_codec.SortedMap.new<Transform>()
 
     for i in 0u64..project.scene.entities.len() {
         let e = project.scene.entities[i]
         let wp = authored_world_pose(project, terrain, i)
-        let _ = previous.insert(e.id.clone(), wp)
+        if e.has_pose() {
+            let pose = ActorPose.new(wp)
+            pose.visible = match e.visual { .Some(v) => v.visible, .None => true }
+            let _ = poses.insert(e.id.clone(), move pose)
+        }
         if !(e.parent is .None) {
             let _ = locals.insert(e.id.clone(), e.transform)
         }
@@ -259,7 +265,8 @@ pub fn Arcade.from_project(project: Project) -> Result<Arcade, str> {
     tel.bodies_static = tst
 
     let a = Arcade.bare(move phys, move terrain, project.game.environment.water_y, move sdk, "{}")
-    a.previous = move previous
+    a.previous = clone_pose_map(poses)
+    a.poses = move poses
     a.locals = move locals
     a.telemetry = move tel
     .Ok(move a)
@@ -603,6 +610,25 @@ priv fn arcade_drain_inbox<M: GameplayModule>(
     .Ok(())
 }
 
+/// The poses of the last tick become the previous ones. The new ones are one tick older, and what
+/// has a body, a static one too, is where its body is now.
+priv fn arcade_advance_poses(mut a: Arcade) {
+    let last = std.mem.replace(mut a.poses, pe_codec.SortedMap.new<ActorPose>())
+    for i in 0u64..last.len() {
+        let id = match last.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if last.val_at_view(i) is .Some(v) {
+            let pose = v.clone_pose()
+            pose.seconds = advance_seconds(pose.seconds, 1.0f32)
+            if a.physics.pose(id) is .Some(body) {
+                pose.at.translation = body.translation
+                pose.at.rotation = body.rotation
+            }
+            let _ = a.poses.insert(move id, move pose)
+        }
+    }
+    a.previous = move last
+}
+
 /// Executes one complete deterministic 60 Hz scripted tick via pure-Venom `GameplayModule`
 /// (timers -> inbox -> behavior `onTick` -> game `step` -> `Physics.step_at` -> sensor `onTrigger`
 /// -> batched `onBatch` -> inbox flush -> canonical `state_json` sync).
@@ -725,6 +751,9 @@ pub fn Arcade.step_tick<M: GameplayModule>(
         return .Err(e.message())
     }
 
+    a.previous_camera = a.camera
+    a.camera.cut = false
+
     // 6. Deterministic 60 Hz physics step (generates exact sensor ContactEvents).
     a.telemetry.bodies_at_edge.clear()
     a.physics.step_at(a.terrain, a.water_y, tick)?
@@ -745,6 +774,8 @@ pub fn Arcade.step_tick<M: GameplayModule>(
             }
         }
     }
+
+    arcade_advance_poses(mut a)
 
     // 7. Dispatch sensor `ContactEvent`s to `onTrigger`.
     let phys_ev_n = a.physics.events.len()

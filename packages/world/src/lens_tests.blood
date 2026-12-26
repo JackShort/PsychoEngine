@@ -1,0 +1,143 @@
+/// The camera and the poses of a world over some ticks (`Lens`, `ActorPose`). The clock values are
+/// those of `tests/fixtures/first-game.states`.
+namespace world
+
+/// A box that falls on a floor, a flag that belongs to a plugin, and a lamp that nothing moves.
+priv fn yard_project() -> Project {
+    let box_body = Body.default()
+    box_body.shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+    let floor_body = Body.default()
+    floor_body.kind = .Static
+    floor_body.shape = .Box { half_extents: [5.0f32, 0.5f32, 5.0f32] }
+
+    let sc = SceneData.new("main")
+    let crate_e = Entity.new("crate", "Crate")
+    crate_e.transform.translation = [0.0f32, 4.0f32, 0.0f32]
+    crate_e.body = .Some(move box_body)
+    sc.entities.push(move crate_e)
+    let floor_e = Entity.new("floor", "Floor")
+    floor_e.transform.translation = [0.0f32, 0.5f32, 0.0f32]
+    floor_e.body = .Some(move floor_body)
+    sc.entities.push(move floor_e)
+    let flag_e = Entity.new("flag", "Flag")
+    flag_e.transform.translation = [3.0f32, 2.0f32, 0.0f32]
+    let _ = flag_e.plugin_data.insert("wind", "{}")
+    let look = VisualSpec.default()
+    look.visible = false
+    flag_e.visual = .Some(move look)
+    sc.entities.push(move flag_e)
+    let lamp_e = Entity.new("lamp", "Lamp")
+    lamp_e.transform.translation = [-3.0f32, 2.0f32, 0.0f32]
+    sc.entities.push(move lamp_e)
+
+    let g = Game.default("yard", "Yard")
+    g.tick_limit = 600u32
+    Project.new(move g, move sc)
+}
+
+priv fn seconds_of(poses: pe_codec.SortedMap<ActorPose>, id: str) -> f32 {
+    match poses.get_view(id) { .Some(p) => p.seconds, .None => -1.0f32 }
+}
+
+priv fn place_of(poses: pe_codec.SortedMap<ActorPose>, id: str) -> [f32; 3] {
+    match poses.get_view(id) { .Some(p) => p.at.translation, .None => [-1000.0f32, -1000.0f32, -1000.0f32] }
+}
+
+priv fn height_of(poses: pe_codec.SortedMap<ActorPose>, id: str) -> f32 {
+    place_of(poses, id)[1u64]
+}
+
+test "only_what_can_change_has_a_pose" {
+    let .Ok(a) = Arcade.from_project(yard_project()) else { assert false; return }
+    assert a.poses.len() == 3u64 && a.previous.len() == 3u64
+    assert a.poses.contains("crate") && a.poses.contains("floor") && a.poses.contains("flag")
+    assert a.sdk.actors.len() == 4u64
+
+    let .Some(p) = a.poses.get_view("crate") else { assert false; return }
+    assert p.visible && p.clip is .None && p.seconds == 0.0f32
+    assert p.tint[0u64] == 1.0f32 && p.tint[1u64] == 1.0f32 && p.tint[2u64] == 1.0f32
+    assert p.emission == 1.0f32 && p.opacity == 1.0f32
+    let .Some(f) = a.poses.get_view("flag") else { assert false; return }
+    assert !f.visible
+}
+
+test "a_tick_moves_the_camera_and_the_poses_on" {
+    let .Ok(run) = Run.from_project(yard_project(), "", StillModule.new()) else { assert false; return }
+    assert run.state.play.camera.cut && run.state.play.previous_camera.cut
+
+    // The start is a jump: the camera says so in tick 0, and the previous camera still in tick 1.
+    let ticks: [u32; 5] = [0u32, 1u32, 2u32, 60u32, 300u32]
+    let now: [f32; 5] = [0.0f32, 0.016666668f32, 0.033333335f32, 1.0f32, 5.0f32]
+    let before: [f32; 5] = [0.0f32, 0.0f32, 0.016666668f32, 0.98333335f32, 4.983333f32]
+    for i in 0u64..5u64 {
+        let more = ticks[i] - run.state.tick
+        assert run.step_n(more) is .Ok(_)
+        let ids: [str; 3] = ["crate", "floor", "flag"]
+        for k in 0u64..3u64 {
+            assert seconds_of(run.state.play.poses, ids[k]) == now[i]
+            assert seconds_of(run.state.play.previous, ids[k]) == before[i]
+        }
+        assert run.state.play.camera.cut == (i == 0u64)
+        assert run.state.play.previous_camera.cut == (i <= 1u64)
+    }
+
+    // Going back gives the same clocks.
+    assert run.seek(2u32) is .Ok(_)
+    assert seconds_of(run.state.play.poses, "crate") == 0.033333335f32
+    assert seconds_of(run.state.play.previous, "crate") == 0.016666668f32
+    assert !run.state.play.previous_camera.cut
+}
+
+test "a_pose_is_where_its_body_is_and_the_previous_one_where_it_was" {
+    let .Ok(run) = Run.from_project(yard_project(), "", StillModule.new()) else { assert false; return }
+    let last = height_of(run.state.play.poses, "crate")
+    let floor = height_of(run.state.play.poses, "floor")
+    let flag = height_of(run.state.play.poses, "flag")
+    for _ in 0u32..3u32 {
+        assert run.step() is .Ok(())
+        let .Some(body) = run.state.play.physics.pose("crate") else { assert false; return }
+        let here = height_of(run.state.play.poses, "crate")
+        assert here == body.translation[1u64]
+        assert here < last
+        assert height_of(run.state.play.previous, "crate") == last
+        last = here
+    }
+    assert height_of(run.state.play.poses, "floor") == floor
+    assert height_of(run.state.play.poses, "flag") == flag
+}
+
+test "a_clock_between_ticks_and_one_that_stands_or_runs_at_another_rate" {
+    assert advance_seconds(0.5f32, 0.0f32) == 0.5f32
+    assert advance_seconds(0.0f32, 30.0f32) == 0.5f32
+    // 30.25 ticks are no whole tick and are not rounded to one.
+    assert advance_seconds(30.25f32 / 60.0f32, 0.75f32) == 31.0f32 / 60.0f32
+
+    let s: f32 = 0.0f32
+    for _ in 0u32..36000u32 { s = advance_seconds(s, 1.0f32) }
+    assert s == 600.0f32
+}
+
+test "a_changed_scene_keeps_the_clocks_and_the_camera" {
+    let .Ok(run) = Run.from_project(yard_project(), "", StillModule.new()) else { assert false; return }
+    assert run.step_n(30u32) is .Ok(_)
+    let floor_before = seconds_of(run.state.play.previous, "floor")
+
+    let next = yard_project()
+    next.scene.entities[0u64].transform.translation = [2.0f32, 6.0f32, 0.0f32]
+    assert run.swap_scene(next, .Preserve) is .Ok(_)
+
+    // The box jumps to where the project has it now, so no picture blends the way there.
+    let here = place_of(run.state.play.poses, "crate")
+    let there = place_of(run.state.play.previous, "crate")
+    for k in 0u64..3u64 { assert here[k] == there[k] }
+    assert here[0u64] == 2.0f32
+    assert seconds_of(run.state.play.poses, "crate") == 0.5f32
+    assert seconds_of(run.state.play.previous, "crate") == 0.5f32
+    assert seconds_of(run.state.play.poses, "floor") == 0.5f32
+    assert seconds_of(run.state.play.previous, "floor") == floor_before
+    assert !run.state.play.camera.cut
+
+    assert run.swap_scene(next, .Authored) is .Ok(_)
+    assert seconds_of(run.state.play.poses, "crate") == 0.0f32
+    assert seconds_of(run.state.play.previous, "crate") == 0.0f32
+}

@@ -1,0 +1,95 @@
+/// What a picture needs from the world beside places: where the camera looks from, and how each
+/// actor looks. The world keeps both twice, now and one tick before, so a picture between two
+/// ticks can blend them (`crates/world/src/arcade.rs::Lens`, `visual/animation.rs`).
+namespace world
+
+/// Where the camera is and what it looks at. `fov` and `roll` are in degrees, `focus` is the
+/// distance that is sharp, and 0 leaves it to the renderer. `cut` is set in the tick of a jump,
+/// which no picture blends across.
+@derive(Copy, Eq, Show)
+pub struct Lens {
+    pub eye: [f32; 3]
+    pub target: [f32; 3]
+    pub fov: f32
+    pub roll: f32
+    pub cut: bool
+    pub focus: f32
+}
+
+/// The camera at the start of a game. That is a jump, there is nothing before it.
+pub fn Lens.opening(eye: [f32; 3], target: [f32; 3], fov: f32) -> Lens {
+    Lens { eye: eye, target: target, fov: fov, roll: 0.0f32, cut: true, focus: 0.0f32 }
+}
+
+/// For worlds that are built by hand and have no camera of their own.
+pub fn Lens.default() -> Lens {
+    Lens.opening([0.0f32, 3.0f32, 9.0f32], [0.0f32, 1.0f32, 0.0f32], 50.0f32)
+}
+
+/// How an actor is shown: its place, and what its animation and the script make of it.
+/// `seconds` counts how long `clip` has been running. (`Pose` is the one of a body.)
+pub struct ActorPose {
+    pub at: Presentation
+    pub visible: bool
+    pub clip: Option<str>
+    pub seconds: f32
+    pub tint: [f32; 3]
+    pub emission: f32
+    pub opacity: f32
+}
+
+pub fn ActorPose.new(at: Presentation) -> ActorPose {
+    ActorPose {
+        at: at
+        visible: true
+        clip: .None
+        seconds: 0.0f32
+        tint: [1.0f32, 1.0f32, 1.0f32]
+        emission: 1.0f32
+        opacity: 1.0f32
+    }
+}
+
+pub fn ActorPose.clone_pose(p: ActorPose) -> ActorPose {
+    ActorPose {
+        at: p.at
+        visible: p.visible
+        clip: match p.clip { .Some(c) => .Some(c.clone()), .None => .None }
+        seconds: p.seconds
+        tint: p.tint
+        emission: p.emission
+        opacity: p.opacity
+    }
+}
+
+/// Whether something in the world can move or change this entity while the game runs. Only these
+/// have a pose. The camera, lights and what just stands there have none. (`Driver` counts too as
+/// soon as the port reads it.)
+pub fn Entity.has_pose(e: Entity) -> bool {
+    !(e.body is .None) || !e.plugin_data.is_empty()
+}
+
+pub fn clone_pose_map(m: pe_codec.SortedMap<ActorPose>) -> pe_codec.SortedMap<ActorPose> {
+    let out = pe_codec.SortedMap.with_capacity<ActorPose>(m.len())
+    for i in 0u64..m.len() {
+        let k = match m.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if m.val_at_view(i) is .Some(v) {
+            let _ = out.insert(move k, v.clone_pose())
+        }
+    }
+    out
+}
+
+/// A clock of an animation, `rate` ticks later. A clock that stands on a whole tick is counted in
+/// ticks. Adding 1/60 to it again and again would give 5.00001 after 300 ticks.
+@deterministic
+pub fn advance_seconds(seconds: f32, rate: f32) -> f32 {
+    if rate == 0.0f32 { return seconds }
+    let hz = HZ.to_f64()
+    let ticks = seconds.to_f64() * hz
+    let nearest = std.f64.round(ticks)
+    // The step between two numbers of single precision, 2^-23.
+    let near_enough = std.f64.abs(ticks) * 1.1920928955078125e-7
+    let origin = if std.f64.abs(nearest - ticks) <= near_enough { nearest } else { ticks }
+    ((origin + rate.to_f64()) / hz).to_f32()
+}
