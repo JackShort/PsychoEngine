@@ -1,0 +1,116 @@
+/// Bodies that walk: the answer before the tick, the same way on any number of threads, and what is
+/// refused. Whole worlds with stairs, ramps, decks and a crowd are played against `main` in
+/// `packages/engine/src/physics_scenes_tests.blood`.
+namespace world
+
+priv const NOT_TURNED: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+
+priv fn walker_body() -> Body {
+    let b = Body.default()
+    b.kind = .Kinematic
+    b.shape = .Capsule { radius: 0.3f32, half_height: 0.5f32 }
+    b
+}
+
+/// A kerb of 15 cm from x = 2 on, `rows` walkers before it and enough posts that trees are used.
+priv fn street(rows: u64, posts: u64) -> Physics {
+    let w = Physics.default()
+    let kerb = Body.default()
+    kerb.kind = .Static
+    kerb.shape = .Box { half_extents: [2.0f32, 0.1f32, 40.0f32] }
+    let _ = w.insert("kerb", kerb, [4.0f32, 0.05f32, 0.0f32], NOT_TURNED)
+    let post = Body.default()
+    post.kind = .Static
+    post.shape = .Box { half_extents: [0.1f32, 1.0f32, 0.1f32] }
+    for i in 0u64..posts { let _ = w.insert("post${100u64 + i}", post, [3.0f32, 1.0f32, i.to_f32() * 1.5f32 + 0.75f32], NOT_TURNED) }
+    for i in 0u64..rows { let _ = w.insert("walker${100u64 + i}", walker_body(), [0.0f32, 0.8f32, i.to_f32() * 1.5f32], NOT_TURNED) }
+    w
+}
+
+priv fn ahead() -> CharacterMove {
+    let way = CharacterMove.default()
+    way.displacement = [0.05f32, 0.0f32, 0.0f32]
+    way
+}
+
+test "a body climbs a kerb, and the answer before the tick is what the tick does" {
+    let w = street(1u64, 0u64)
+    let ground = Terrain.default()
+    let stepped = false
+    for tick in 1u32..=60u32 {
+        let before = w.digest_u64()
+        let .Ok(told) = w.move_and_slide(ground, "walker100", ahead()) else { assert false; return }
+        assert w.digest_u64() == before
+        assert w.apply("walker100", .MoveAndSlide { request: ahead() }) is .Ok(_)
+        assert w.step_at(ground, 0.0f32, tick) is .Ok(_)
+        let .Some(pose) = w.pose("walker100") else { assert false; return }
+        assert pose.translation == told.translation && pose.grounded == told.grounded
+        let .Some(done) = pose.movement else { assert false; return }
+        assert done.displacement == told.displacement && done.stepped == told.stepped && done.blocked == told.blocked
+        assert done.hits.len() == told.hits.len()
+        if done.stepped { stepped = true }
+    }
+    let .Some(pose) = w.pose("walker100") else { assert false; return }
+    assert stepped
+    assert pose.translation[0u64] > 2.5f32
+    assert std.f32.abs(pose.translation[1u64] - 0.95f32) < 0.001f32
+    let .Some(done) = pose.movement else { assert false; return }
+    let .Some(on) = done.support else { assert false; return }
+    assert on == "kerb"
+}
+
+test "a step that is too high stops a body" {
+    let w = street(1u64, 0u64)
+    let ground = Terrain.default()
+    let way = ahead()
+    way.step_height = 0.1f32
+    for tick in 1u32..=60u32 {
+        assert w.apply("walker100", .MoveAndSlide { request: way }) is .Ok(_)
+        assert w.step_at(ground, 0.0f32, tick) is .Ok(_)
+    }
+    let .Some(pose) = w.pose("walker100") else { assert false; return }
+    assert pose.translation[0u64] < 2.0f32 && pose.translation[1u64] < 0.81f32
+    let .Some(done) = pose.movement else { assert false; return }
+    assert done.blocked && !done.stepped
+}
+
+priv fn street_after(ticks: u32) -> u64 {
+    let w = street(24u64, 24u64)
+    let ground = Terrain.default()
+    for tick in 1u32..=ticks {
+        for i in 0u64..24u64 { let _ = w.apply("walker${100u64 + i}", .MoveAndSlide { request: ahead() }) }
+        if !(w.step_at(ground, 0.0f32, tick) is .Ok(_)) { return 0u64 }
+    }
+    w.digest_u64()
+}
+
+test "many walkers go the same way on any number of threads" {
+    let threads: [u64; 4] = [1u64, 2u64, 4u64, 8u64]
+    let first = 0u64
+    for k in 0u64..4u64 {
+        let found = 0u64
+        std.sync.SimPool.with_threads(threads[k], || -> () { found = street_after(60u32) })
+        assert found != 0u64
+        if k == 0u64 { first = found }
+        assert found == first
+    }
+}
+
+test "who cannot walk is told so" {
+    let w = street(1u64, 0u64)
+    let ground = Terrain.default()
+    assert w.move_and_slide(ground, "nobody", ahead()) is .Err(_)
+    assert w.move_and_slide(ground, "kerb", ahead()) is .Err(_)
+    let way = ahead()
+    way.max_slides = 0u8
+    assert w.move_and_slide(ground, "walker100", way) is .Err(_)
+    assert w.apply("walker100", .Enabled { enabled: false }) is .Ok(_)
+    assert w.move_and_slide(ground, "walker100", ahead()) is .Err(_)
+    // One that was switched off after it was asked stays where it is
+    let .Some(before) = w.pose("walker100") else { assert false; return }
+    let at = before.translation
+    let _ = w.apply("walker100", .MoveAndSlide { request: ahead() })
+    assert w.step_at(ground, 0.0f32, 1u32) is .Ok(_)
+    let .Some(after) = w.pose("walker100") else { assert false; return }
+    assert after.translation == at
+}

@@ -1,5 +1,5 @@
-/// Deterministic sweep-and-prune broadphase + `MoveAndSlide` character
-/// locomotion controller matching `crates/world/src/physics/{broad.rs, query.rs, controller.rs}`.
+/// Which bodies may meet: sweep and prune for the tick (`crates/world/src/physics/broad.rs` of `main`),
+/// trees for questions and walking bodies.
 namespace world
 
 @derive(Copy, Eq, Show)
@@ -143,7 +143,6 @@ pub fn broad_collect_pairs(
 // ---------------------------------------------------------------------------
 
 priv const QUERY_BVH_LEAF: u64 = 6u64
-priv const NO_IGNORE_IDX: u64 = 0xffffffff_ffffffffu64
 
 @derive(Copy)
 pub struct QueryBvhItem {
@@ -253,27 +252,40 @@ pub fn QueryBvh.build(move items: Vec<QueryBvhItem>) -> QueryBvh {
     QueryBvh { items: move items, nodes: move nodes }
 }
 
-/// Adds the bodies whose boxes meet a region.
-fn QueryBvh.collect(b: QueryBvh, region: Bounds, mut out: Vec<u64>) {
-    if b.nodes.is_empty() { return }
-    let stack: [u32; 64] = [0u32; 64]
-    let top: u64 = 1u64
-    while top > 0u64 {
-        top -= 1u64
-        let node = b.nodes[stack[top].to_u64()]
-        if !node.bounds.intersects(region) { continue }
-        let first = node.first.to_u64()
-        let count = node.count.to_u64()
-        if count == 0u64 {
-            stack[top] = node.right
-            stack[top + 1u64] = node.first
-            top += 2u64
-            continue
+/// Where a walk through a tree has got to.
+struct BvhWalk {
+    stack: [u32; 64]
+    top: u64
+    /// What is left of the leaf
+    item: u64
+    end: u64
+}
+
+fn BvhWalk.new() -> BvhWalk { BvhWalk { stack: [0u32; 64], top: 1u64, item: 0u64, end: 0u64 } }
+
+/// The next body whose box meets a region.
+fn QueryBvh.next_near(b: QueryBvh, region: Bounds, mut at: BvhWalk) -> Option<u64> {
+    if b.nodes.is_empty() { return .None }
+    while true {
+        while at.item < at.end {
+            let k = at.item
+            at.item += 1u64
+            if b.items[k].bounds.intersects(region) { return .Some(b.items[k].entry_idx.to_u64()) }
         }
-        for k in first..(first + count) {
-            if b.items[k].bounds.intersects(region) { out.push(b.items[k].entry_idx.to_u64()) }
+        if at.top == 0u64 { break }
+        at.top -= 1u64
+        let node = b.nodes[at.stack[at.top].to_u64()]
+        if !node.bounds.intersects(region) { continue }
+        if node.count == 0u32 {
+            at.stack[at.top] = node.right
+            at.stack[at.top + 1u64] = node.first
+            at.top += 2u64
+        } else {
+            at.item = node.first.to_u64()
+            at.end = at.item + node.count.to_u64()
         }
     }
+    .None
 }
 
 @inline(always)
@@ -463,367 +475,4 @@ pub fn build_moving_query_bvh(entries: [BodyEntry]) -> QueryBvh {
         items.push(QueryBvhItem { bounds: b, entry_idx: i.to_u32() })
     }
     QueryBvh.build(move items)
-}
-
-// ---------------------------------------------------------------------------
-// Character Locomotion (`MoveAndSlide`) matching `crates/world/src/physics/controller.rs`
-// ---------------------------------------------------------------------------
-
-priv const CTRL_SKIN: f64 = 0.00012
-
-priv fn test_scan_candidate(
-    entries: [BodyEntry],
-    ei: u64,
-    from_bvh: bool,
-    shape: Shape,
-    p: pe_math.DVec3,
-    q: pe_math.DQuat,
-    d: pe_math.DVec3,
-    d_zero: bool,
-    travel_len: f64,
-    sweep_b: Bounds,
-    filter_layer: u32,
-    filter_mask: u32,
-    filter_sensors: bool,
-    ignore_idx: u64,
-    ignore_id: Option<str>,
-    ignore_extra: Option<str>,
-    use_target: bool,
-    mut best: Option<Found>,
-) {
-    if ei == ignore_idx { return }
-    if !entries[ei].pose.enabled { return }
-    if (entries[ei].body.layer & filter_mask) == 0u32 || (entries[ei].body.mask & filter_layer) == 0u32 { return }
-    if !filter_sensors && entries[ei].body.sensor { return }
-    if ignore_id is .Some(ig) {
-        if ig == entries[ei].id { return }
-    }
-    if ignore_extra is .Some(ig2) {
-        if ig2 == entries[ei].id { return }
-    }
-    if !from_bvh || entries[ei].body.kind is .Kinematic {
-        let (ep, eq) = entries[ei].stand(use_target)
-        if !sweep_b.intersects(shape_bounds(entries[ei].body.shape, entries[ei].mesh_tree, ep, eq)) { return }
-    }
-    let found = if d_zero {
-        entries[ei].overlap(shape, p, q, use_target, .Deep)
-    } else {
-        entries[ei].cast(shape, p, q, d, use_target, .Against, false)
-    }
-    if found is .Some(ch) {
-        let h = Found.new(ei, ch, travel_len)
-        let take = match best {
-            .None => true
-            .Some(old) => h.before(old, entries)
-        }
-        if take { best = .Some(h) }
-    }
-}
-
-priv fn scan_bvh_tree(
-    bvh: QueryBvh,
-    entries: [BodyEntry],
-    shape: Shape,
-    p: pe_math.DVec3,
-    q: pe_math.DQuat,
-    d: pe_math.DVec3,
-    d_zero: bool,
-    travel_len: f64,
-    sweep_b: Bounds,
-    filter_layer: u32,
-    filter_mask: u32,
-    filter_sensors: bool,
-    ignore_idx: u64,
-    ignore_id: Option<str>,
-    ignore_extra: Option<str>,
-    use_target: bool,
-    mut best: Option<Found>,
-) {
-    if bvh.nodes.is_empty() { return }
-    let stack: [u32; 64] = [0u32; 64]
-    let sp: u64 = 1u64
-    stack[0u64] = 0u32
-    while sp > 0u64 {
-        sp -= 1u64
-        let ni = stack[sp].to_u64()
-        if !bvh.nodes[ni].bounds.intersects(sweep_b) { continue }
-        let cnt = bvh.nodes[ni].count.to_u64()
-        if cnt > 0u64 {
-            let lo = bvh.nodes[ni].first.to_u64()
-            for k in lo..(lo + cnt) {
-                if bvh.items[k].bounds.intersects(sweep_b) {
-                    test_scan_candidate(
-                        entries, bvh.items[k].entry_idx.to_u64(), true,
-                        shape, p, q, d, d_zero, travel_len, sweep_b,
-                        filter_layer, filter_mask, filter_sensors,
-                        ignore_idx, ignore_id, ignore_extra, use_target, mut best,
-                    )
-                }
-            }
-        } else {
-            let left = bvh.nodes[ni].first
-            let right = bvh.nodes[ni].right
-            if bvh.nodes[right.to_u64()].bounds.intersects(sweep_b) && sp < 64u64 {
-                stack[sp] = right
-                sp += 1u64
-            }
-            if bvh.nodes[left.to_u64()].bounds.intersects(sweep_b) && sp < 64u64 {
-                stack[sp] = left
-                sp += 1u64
-            }
-        }
-    }
-}
-
-/// BVH-accelerated scan for the closest solid hit along `d` from `(shape, p, q)`.
-/// Produces 100% bit-exact results identical to linear `physics_scan_first`.
-pub fn physics_scan_first_indexed(
-    entries: [BodyEntry],
-    terrain_layer: u32,
-    terrain_surface: Option<str>,
-    terrain: Terrain,
-    use_bvh: bool,
-    fixed_bvh: QueryBvh,
-    resting_bvh: QueryBvh,
-    moving_bvh: QueryBvh,
-    shape: Shape,
-    p: pe_math.DVec3,
-    q: pe_math.DQuat,
-    d: pe_math.DVec3,
-    filter_layer: u32,
-    filter_mask: u32,
-    filter_sensors: bool,
-    filter_terrain: bool,
-    ignore_idx: u64,
-    ignore_id: Option<str>,
-    use_target: bool,
-    ignore_extra: Option<str>,
-) -> Option<Hit> {
-    let d_zero = dvec3_is_zero(d)
-    let travel_len = d.length()
-    let sweep_b = shape_swept_bounds(shape, .None, p, q, d, pe_math.DVec3.zero(), pe_math.DVec3.zero()).grow(CAST_EPS)
-    let best: Option<Found> = .None
-
-    // Check terrain first
-    if filter_terrain && !(terrain.form is .Void) && (terrain_layer & filter_mask) != 0u32 {
-        let skip_g = match ignore_extra { .Some(ig) => ig == GROUND_ID, .None => false }
-        if !skip_g {
-            let keep: CastKeep = if d_zero { .Deep } else { .Against }
-            if surface_cast_linear(shape, p, q, d, terrain, keep) is .Some(ch) {
-                best = .Some(Found.new(GROUND_PLACE, ch, travel_len))
-            }
-        }
-    }
-
-    if use_bvh {
-        scan_bvh_tree(
-            fixed_bvh, entries, shape, p, q, d, d_zero, travel_len, sweep_b,
-            filter_layer, filter_mask, filter_sensors, ignore_idx, ignore_id, ignore_extra, use_target, mut best,
-        )
-        scan_bvh_tree(
-            resting_bvh, entries, shape, p, q, d, d_zero, travel_len, sweep_b,
-            filter_layer, filter_mask, filter_sensors, ignore_idx, ignore_id, ignore_extra, use_target, mut best,
-        )
-        scan_bvh_tree(
-            moving_bvh, entries, shape, p, q, d, d_zero, travel_len, sweep_b,
-            filter_layer, filter_mask, filter_sensors, ignore_idx, ignore_id, ignore_extra, use_target, mut best,
-        )
-    } else {
-        for i in 0u64..entries.len() {
-            test_scan_candidate(
-                entries, i, false, shape, p, q, d, d_zero, travel_len, sweep_b,
-                filter_layer, filter_mask, filter_sensors, ignore_idx, ignore_id, ignore_extra, use_target, mut best,
-            )
-        }
-    }
-    match best {
-        .Some(f) => .Some(f.hit(entries, terrain_surface))
-        .None => .None
-    }
-}
-
-/// Scans `Physics` for the closest solid hit along `d` from `(shape, p, q)`.
-pub fn physics_scan_first(
-    w: Physics,
-    terrain: Terrain,
-    shape: Shape,
-    p: pe_math.DVec3,
-    q: pe_math.DQuat,
-    d: pe_math.DVec3,
-    filter: QueryFilter,
-    use_target: bool,
-    ignore_extra: Option<str>,
-) -> Option<Hit> {
-    let empty = QueryBvh.empty()
-    physics_scan_first_indexed(
-        w.entries.view_of(), w.config.terrain_layer, w.config.terrain_surface, terrain,
-        false, empty, empty, empty,
-        shape, p, q, d,
-        filter.layer, filter.mask, filter.sensors, filter.terrain,
-        NO_IGNORE_IDX, filter.ignore, use_target, ignore_extra,
-    )
-}
-
-@deterministic
-priv fn ctrl_travel(p: pe_math.DVec3, d: pe_math.DVec3, hit: Option<Hit>) -> pe_math.DVec3 {
-    match hit {
-        .Some(h) => p.add(d.normalize_or_zero().scale(pe_math.f64_max(h.distance.to_f64() - CTRL_SKIN, 0.0)))
-        .None => p.add(d)
-    }
-}
-
-/// Executes `CharacterMove` (`MoveAndSlide`) for kinematic body `idx` using BVH acceleration.
-pub fn physics_plan_move_indexed(
-    entries: [BodyEntry],
-    terrain_layer: u32,
-    terrain_surface: Option<str>,
-    terrain: Terrain,
-    use_bvh: bool,
-    fixed_bvh: QueryBvh,
-    resting_bvh: QueryBvh,
-    moving_bvh: QueryBvh,
-    idx: u64,
-    req: CharacterMove,
-) -> Movement {
-    let filter_layer = entries[idx].body.layer
-    let filter_mask = entries[idx].body.mask
-    let filter_terrain = entries[idx].body.terrain
-    let shape = entries[idx].body.shape
-    let up = pe_math.DVec3.unit_y()
-    let angle_rad = req.max_slope_degrees.to_f64() * (pe_math.PI_F64 / 180.0)
-    let (_, floor_y) = pe_math.libm_sin_cos(angle_rad)
-
-    let start = vec3_d(entries[idx].pose.translation)
-    let p = start
-    let facing = quat_d(entries[idx].pose.rotation)
-    let requested_raw = vec3_d(req.displacement)
-    let requested = if physics_leaves(start, requested_raw) { pe_math.DVec3.zero() } else { requested_raw }
-    let remaining = requested
-    let snap = req.snap_distance.to_f64() + 3.0 * CTRL_SKIN
-
-    let floor = physics_scan_first_indexed(
-        entries, terrain_layer, terrain_surface, terrain, use_bvh, fixed_bvh, resting_bvh, moving_bvh,
-        shape, p, facing, up.scale(-snap),
-        filter_layer, filter_mask, false, filter_terrain, idx, .None, false, .None,
-    )
-    let standing = match floor {
-        .Some(h) => vec3_d(h.normal).dot(up) + 1.0e-6 >= floor_y
-        .None => false
-    }
-
-    let hits = Vec.new<Hit>()
-    let blocked = false
-
-    // Depenetration pass (up to 4 iterations)
-    for _ in 0u64..4u64 {
-        let .Some(h) = physics_scan_first_indexed(
-            entries, terrain_layer, terrain_surface, terrain, use_bvh, fixed_bvh, resting_bvh, moving_bvh,
-            shape, p, facing, pe_math.DVec3.zero(),
-            filter_layer, filter_mask, false, filter_terrain, idx, .None, true, .None,
-        ) else {
-            break
-        }
-        p = p.add(vec3_d(h.normal).scale(h.penetration.to_f64() + CTRL_SKIN))
-        hits.push(move h)
-    }
-
-    let allow_snap = standing && remaining.dot(up) <= 0.0
-    let planes = Vec.new<pe_math.DVec3>()
-    let lifted = false
-    let max_slides = req.max_slides.to_u64()
-
-    for _ in 0u64..max_slides {
-        if remaining.length_squared() < 1.0e-14 { break }
-        let .Some(h) = physics_scan_first_indexed(
-            entries, terrain_layer, terrain_surface, terrain, use_bvh, fixed_bvh, resting_bvh, moving_bvh,
-            shape, p, facing, remaining,
-            filter_layer, filter_mask, false, filter_terrain, idx, .None, true, .None,
-        ) else {
-            p = p.add(remaining)
-            remaining = pe_math.DVec3.zero()
-            break
-        }
-        let next = ctrl_travel(p, remaining, .Some(h.clone_hit()))
-        remaining = remaining.sub(next.sub(p))
-        p = next
-        let walkable = vec3_d(h.normal).dot(up) + 1.0e-6 >= floor_y
-        let n = vec3_d(h.normal).normalize()
-        if allow_snap && !lifted && walkable && h.id == GROUND_ID
-            && remaining.sub(up.scale(remaining.dot(up))).length_squared() > 1.0e-12
-        {
-            let lift = up.scale(2.0 * CTRL_SKIN)
-            let ceil_hit = physics_scan_first_indexed(
-                entries, terrain_layer, terrain_surface, terrain, use_bvh, fixed_bvh, resting_bvh, moving_bvh,
-                shape, p, facing, lift,
-                filter_layer, filter_mask, false, filter_terrain, idx, .None, true, .Some(GROUND_ID),
-            )
-            p = ctrl_travel(p, lift, ceil_hit)
-            lifted = true
-        }
-        hits.push(move h)
-        if !walkable {
-            blocked = true
-            let ny = n.dot(up)
-            if ny > 0.0 {
-                let wall = n.sub(up.scale(ny)).normalize_or_zero()
-                if remaining.dot(up) < 0.0 {
-                    remaining = remaining.sub(wall.scale(pe_math.f64_min(wall.dot(remaining), 0.0)))
-                } else {
-                    n = wall
-                }
-            }
-        }
-        if dvec3_is_zero(n) { break }
-        remaining = remaining.sub(n.scale(pe_math.f64_min(n.dot(remaining), 0.0)))
-        for pi in 0u64..planes.len() {
-            let old = planes[pi]
-            if old.dot(remaining) < -1.0e-9 {
-                let crease = old.cross(n).normalize_or_zero()
-                remaining = crease.scale(crease.dot(remaining))
-            }
-        }
-        planes.push(n)
-    }
-
-    if remaining.length_squared() > 1.0e-10 { blocked = true }
-
-    let ground: Option<Hit> = .None
-    if requested.dot(up) <= 0.0 {
-        let depth = if allow_snap { snap } else { 3.0 * CTRL_SKIN }
-        if physics_scan_first_indexed(
-            entries, terrain_layer, terrain_surface, terrain, use_bvh, fixed_bvh, resting_bvh, moving_bvh,
-            shape, p, facing, up.scale(-depth),
-            filter_layer, filter_mask, false, filter_terrain, idx, .None, true, .None,
-        ) is .Some(h) {
-            if vec3_d(h.normal).dot(up) + 1.0e-6 >= floor_y {
-                p = ctrl_travel(p, up.scale(-depth), .Some(h.clone_hit()))
-                ground = .Some(move h)
-            }
-        }
-    }
-
-    let support: Option<str> = match ground { .Some(h) => .Some(h.id.clone()), .None => .None }
-    let normal: [f32; 3] = match ground { .Some(h) => h.normal, .None => [0.0f32, 0.0f32, 0.0f32] }
-    if ground is .Some(h) { hits.push(move h) }
-
-    Movement {
-        translation: arr_f32(p)
-        rotation: .None
-        displacement: arr_f32(p.sub(start))
-        grounded: support is .Some(_)
-        support: move support
-        normal: normal
-        stepped: false
-        blocked: blocked
-        hits: move hits
-    }
-}
-
-/// Executes `CharacterMove` (`MoveAndSlide`) for kinematic body `idx` matching `controller.rs::plan`.
-pub fn physics_plan_move(w: Physics, terrain: Terrain, idx: u64, req: CharacterMove) -> Movement {
-    let empty = QueryBvh.empty()
-    physics_plan_move_indexed(
-        w.entries.view_of(), w.config.terrain_layer, w.config.terrain_surface, terrain,
-        false, empty, empty, empty, idx, req,
-    )
 }
