@@ -1,0 +1,110 @@
+/// The events of SDL as controls, without a window.
+///
+/// Not compiled yet.
+namespace pe_player_desktop
+
+/// A screen at 150% on Windows: the mouse counts real pixels there.
+priv fn seen_window() -> pe.ffi.sdl3.PeSdlWindowState {
+    let s = unseen_window()
+    s.pixel_w = 1920u32
+    s.pixel_h = 1080u32
+    s.logical_w = 1920u32
+    s.logical_h = 1080u32
+    s.scale = 1.5f32
+    s
+}
+
+priv fn key_event(kind: u32, scancode: i64) -> pe.ffi.sdl3.PeSdlEvent {
+    let ev = zero_sdl_event()
+    ev.kind = kind
+    ev.id_a = scancode
+    ev
+}
+
+priv fn devices_of(controls: str) -> DeviceInput {
+    match move world.ControlPlan.of_text(controls) {
+        .Ok(plan) => DeviceInput.new(move plan, true)
+        .Err(_) => DeviceInput.new(world.ControlPlan.none(), true)
+    }
+}
+
+/// The value of a control in the next tick, in thousandths
+priv fn DeviceInput.tick_of(mut d: DeviceInput, name: str) -> i64 {
+    let offer = d.offer(true, false, false)
+    d.input.commit()
+    std.f64.round((offer.held.get_cloned(name) ?? 0.0) * 1000.0).to_i64()
+}
+
+test "keys become controls and are let go when the window loses the keyboard" {
+    let d = devices_of("{}")
+    // W
+    d.hear(key_event(pe.ffi.sdl3.EV_KEY_DOWN, 26i64), seen_window(), true, false)
+    assert d.tick_of("moveY") == 1000i64
+    assert d.tick_of("moveY") == 1000i64
+    d.hear(key_event(pe.ffi.sdl3.EV_WIN_FOCUS_LOST, 0i64), seen_window(), true, false)
+    assert !d.focused && d.tick_of("moveY") == 0i64
+    d.hear(key_event(pe.ffi.sdl3.EV_WIN_FOCUS_GAINED, 0i64), seen_window(), true, false)
+    assert d.focused && d.tick_of("moveY") == 0i64
+    // The system repeats the key that is still held. That is no new press.
+    let again = key_event(pe.ffi.sdl3.EV_KEY_DOWN, 26i64)
+    again.id_b = 1i64
+    d.hear(again, seen_window(), true, false)
+    assert d.tick_of("moveY") == 0i64
+    // Nothing is pressed while the game stands still.
+    d.hear(key_event(pe.ffi.sdl3.EV_KEY_DOWN, 26i64), seen_window(), false, false)
+    assert d.tick_of("moveY") == 0i64
+}
+
+test "Alt and Enter belong to the game that has a control there" {
+    let ev = key_event(pe.ffi.sdl3.EV_KEY_DOWN, 40i64)
+    ev.mods = pe.ffi.sdl3.MOD_ALT
+    assert !devices_of("{}").is_bound(ev)
+    assert devices_of(r#"{"actions":[{"id":"chat","key":"Alt+Enter"}]}"#).is_bound(ev)
+}
+
+test "the mouse and fingers turn the view by pixels of a page" {
+    assert page_scale(unseen_window()) == 1.0
+    let mac = seen_window()
+    mac.logical_w = 960u32
+    mac.scale = 2.0f32
+    assert page_scale(mac) == 1.0
+
+    let d = devices_of(r#"{"look":true}"#)
+    let ev = zero_sdl_event()
+    ev.kind = pe.ffi.sdl3.EV_MOUSE_MOTION
+    ev.x = 300.0
+    d.hear(ev, seen_window(), true, false)
+    assert d.tick_of("lookX") == 0i64
+    ev.x = 315.0
+    d.hear(ev, seen_window(), true, false)
+    assert d.tick_of("lookX") == 340i64
+
+    let finger = zero_sdl_event()
+    finger.kind = pe.ffi.sdl3.EV_FINGER_DOWN
+    finger.x = 0.5
+    d.hear(finger, seen_window(), true, false)
+    finger.kind = pe.ffi.sdl3.EV_FINGER_MOTION
+    finger.x = 0.50390625
+    d.hear(finger, seen_window(), true, false)
+    // 7.5 of 1920 real pixels are 5 of a page.
+    assert d.tick_of("lookX") == 295i64
+}
+
+test "a controller that was played with and is gone stops the game" {
+    let d = devices_of("{}")
+    let raw = still_pad()
+    raw.instance_id = 3u32
+    raw.connected = 1u32
+    raw.name[0u64] = 65u8
+    raw.name_len = 1u32
+    assert pad_of(raw).name == "A"
+    assert !d.take_pads([pad_of(raw)], false).lost
+    raw.axes[1u64] = -1.0f32
+    assert !d.take_pads([pad_of(raw)], false).lost
+    assert d.tick_of("moveY") == 1000i64
+    // Another window has the keyboard. The controller is still there and plays in that one.
+    d.focused = false
+    assert !d.take_pads([pad_of(raw)], false).lost
+    assert d.take_pads([], false).lost
+    assert !d.take_pads([], false).lost
+}

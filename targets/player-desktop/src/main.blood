@@ -27,6 +27,11 @@ priv fn zero_sdl_event() -> pe.ffi.sdl3.PeSdlEvent {
     }
 }
 
+/// The controls of a game that says nothing about them
+priv fn walking_plan() -> world.ControlPlan {
+    match move world.ControlPlan.of_text("{}") { .Ok(plan) => move plan, .Err(_) => world.ControlPlan.none() }
+}
+
 /// Real interactive SDL3 window + Metal `CAMetalLayer` render loop (normal desktop play mode).
 priv fn run_interactive_windowed_player(cli: DesktopCli) -> Result<u32, str>
 needs {
@@ -61,6 +66,7 @@ needs {
     let running = true
     let frame: u32 = 0u32
     let dt: f32 = 1.0f32 / 60.0f32
+    let devices = DeviceInput.new(walking_plan(), window.seen.flags & pe.ffi.sdl3.SEEN_FOCUSED != 0u32)
     let drawn = true
     let mode_error = ""
     while running {
@@ -69,17 +75,13 @@ needs {
         let now = std.perf.now_ns()
         for i in 0u64..ev_n.to_u64() {
             let ev = events[i]
-            if window.takes(ev, now) {
-                continue
-            } else if ev.kind == pe.ffi.sdl3.EV_QUIT || ev.kind == pe.ffi.sdl3.EV_TERMINATING || ev.kind == pe.ffi.sdl3.EV_WIN_CLOSE {
+            if !devices.is_bound(ev) && window.takes(ev, now) { continue }
+            devices.hear(ev, window.seen, true, false)
+            if ev.kind == pe.ffi.sdl3.EV_QUIT || ev.kind == pe.ffi.sdl3.EV_TERMINATING || ev.kind == pe.ffi.sdl3.EV_WIN_CLOSE {
                 running = false
-            } else if ev.kind == pe.ffi.sdl3.EV_KEY_DOWN {
-                // SDL_SCANCODE_ESCAPE = 41, W = 26, A = 4, S = 22, D = 7
-                if ev.id_a == 41i64 { running = false }
-                else if ev.id_a == 26i64 { eye[2u64] = eye[2u64] - 0.25f32 }
-                else if ev.id_a == 22i64 { eye[2u64] = eye[2u64] + 0.25f32 }
-                else if ev.id_a == 4i64  { eye[0u64] = eye[0u64] - 0.25f32 }
-                else if ev.id_a == 7i64  { eye[0u64] = eye[0u64] + 0.25f32 }
+            } else if ev.kind == pe.ffi.sdl3.EV_KEY_DOWN && ev.id_a == 41i64 {
+                // SDL_SCANCODE_ESCAPE = 41
+                running = false
             }
         }
         if !running || pe.ffi.sdl3.Sdl3Raw.is_system_ending() != 0u32 {
@@ -91,8 +93,15 @@ needs {
             if !mode_error.is_empty() { std.sys.Stdio.eprintln("player-desktop: ${mode_error}") }
         }
 
+        // Until this window plays a project, the controls move the camera.
+        let _ = devices.read_pads(false)
+        let controls = devices.offer(true, false, false)
+        eye[0u64] = eye[0u64] + (controls.held.get_cloned("moveX") ?? 0.0).to_f32() * dt * 4.0f32
+        eye[2u64] = eye[2u64] - (controls.held.get_cloned("moveY") ?? 0.0).to_f32() * dt * 4.0f32
+
         frame += 1u32
         let _ = sim.step_tick(frame, dt, 73u32)
+        devices.input.commit()
         let t_sec = frame.to_f32() * dt
         let water_h: f32 = match pe_plugin.WaterField.sample(sim.ocean, pe_math.Vec3.zero(), t_sec) {
             .Some(ws) => ws.height

@@ -1,0 +1,101 @@
+/// Looking around with the mouse. The rows are those of `main` (`crates/render/src/input/look.rs`).
+///
+/// Not compiled yet.
+namespace world
+
+priv fn look_plan(sensitivity: f64, invert_y: bool) -> ControlPlan {
+    let p = ControlPlan.none()
+    p.looks = true
+    p.look_delta = true
+    p.sensitivity = sensitivity
+    p.invert_y = invert_y
+    p
+}
+
+priv fn way_line(mut w: LookWay) -> str {
+    let once = pe_codec.SortedMap.new<f64>()
+    w.sample(mut once)
+    levels_line(once)
+}
+
+test "the way of a held mouse adds up before it is limited, and repeats until a tick has it" {
+    let w = LookWay.none()
+    let c = look_plan(2.0, false)
+    w.add(700.0, -800.0, c)
+    std.test.assert_eq("too far", way_line(mut w), "lookDX 1000 lookDY 1000")
+    // No tick came. Going back also takes away what was too much.
+    w.add(-480.0, 840.0, c)
+    std.test.assert_eq("back", way_line(mut w), "lookDX 440 lookDY -80")
+    std.test.assert_eq("again", way_line(mut w), "lookDX 440 lookDY -80")
+    w.commit()
+    std.test.assert_eq("done", way_line(mut w), "-")
+}
+
+test "what moves while a frame is under way belongs to the next tick" {
+    let w = LookWay.none()
+    let c = look_plan(1.0, false)
+    w.add(500.0, 120.0, c)
+    std.test.assert_eq("1", way_line(mut w), "lookDX 500 lookDY -120")
+    w.add(-20.0, -120.0, c)
+    std.test.assert_eq("2", way_line(mut w), "lookDX 480")
+    w.add(-200.0, 20.0, c)
+    w.commit()
+    std.test.assert_eq("3", way_line(mut w), "lookDX -200 lookDY -20")
+    w.commit()
+    std.test.assert_eq("4", way_line(mut w), "-")
+    // What was too much for one tick has no tail.
+    w.add(1800.0, -2120.0, c)
+    std.test.assert_eq("5", way_line(mut w), "lookDX 1000 lookDY 1000")
+    w.add(-1700.0, 1500.0, c)
+    w.commit()
+    std.test.assert_eq("6", way_line(mut w), "lookDX -1000 lookDY -1000")
+    w.commit()
+    std.test.assert_eq("7", way_line(mut w), "-")
+    // Without a sample there is nothing to commit.
+    w.add(3.0, 0.0, c)
+    w.commit()
+    std.test.assert_eq("8", way_line(mut w), "lookDX 3")
+}
+
+test "parts of a count are kept, and halves do not come twice" {
+    let w = LookWay.none()
+    let c = look_plan(0.25, true)
+    w.add(1.0, -1.0, c)
+    std.test.assert_eq("a quarter", way_line(mut w), "-")
+    w.commit()
+    w.add(1.0, -1.0, c)
+    std.test.assert_eq("a half", way_line(mut w), "lookDX 1 lookDY -1")
+    w.commit()
+    std.test.assert_eq("no more", way_line(mut w), "-")
+    w.commit()
+    w.add(4.0, 2.0, c)
+    w.add(-4.0, 0.0, c)
+    std.test.assert_eq("only down", way_line(mut w), "lookDY 1")
+    w.commit()
+    w.add(2.0, 0.0, c)
+    std.test.assert_eq("the half is used up", way_line(mut w), "-")
+}
+
+test "a held mouse without lookDelta turns one level in a tick and keeps the others" {
+    let s = LookSpeed.none()
+    let c = look_plan(1.0, false)
+    let held = pe_codec.SortedMap.new<f64>()
+    let _ = held.insert("lookX", -0.5)
+    s.add(50.0, 0.0, false, true, c)
+    for _ in 0u32..2u32 {
+        let once = pe_codec.SortedMap.new<f64>()
+        s.sample(held, mut once)
+        std.test.assert_eq("on top of a stick", levels_line(once), "lookX 500")
+    }
+    s.commit()
+    s.commit()
+    assert std.f64.abs(s.level[0u64] - 0.7) < 1.0e-9
+    s.add(1000.0, 1000.0, false, true, c)
+    assert s.level[0u64] == 4.0 && s.level[1u64] == -4.0
+    // A finger turns faster, and a free pointer keeps nothing.
+    let free = LookSpeed.none()
+    free.add(10.0, 10.0, true, false, c)
+    assert free.level[0u64] == 0.59 && free.level[1u64] == -0.59
+    free.add(10.0, 0.0, true, false, c)
+    assert free.level[0u64] == 1.0
+}

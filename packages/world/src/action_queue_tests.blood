@@ -1,0 +1,99 @@
+/// Presses on their way into ticks. The rows are those of `main` (`crates/render/src/input/queue.rs`).
+///
+/// Not compiled yet.
+namespace world
+
+/// `fire 1000 moveX -600`: names and thousandths, or `-` if there are none
+fn levels_line(levels: pe_codec.SortedMap<f64>) -> str {
+    let out = ""
+    for i in 0u64..levels.len() {
+        let .Some(name) = levels.key_at(i) else { continue }
+        let v = std.f64.round((levels.get_cloned(name) ?? 0.0) * 1000.0).to_i64()
+        let gap = if out.is_empty() { "" } else { " " }
+        out = "${out}${gap}${name} ${v}"
+    }
+    if out.is_empty() { "-" } else { out }
+}
+
+priv fn test_press(id: str, sign: f64, is_action: bool) -> Press { Press { id: id.clone(), sign, is_action } }
+
+/// What waits in the queue, without sticks
+priv fn queue_line(mut q: ActionQueue) -> str { levels_line(q.sample(pe_codec.SortedMap.new<f64>())) }
+
+test "a tap survives until a tick takes it" {
+    let q = ActionQueue.new()
+    for _ in 0u32..2u32 {
+        q.hold("key", test_press("jump", 1.0, true), Modifiers.none())
+        q.release("key")
+    }
+    // A frame without a tick must not lose it.
+    std.test.assert_eq("no tick", queue_line(mut q), "jump 1000")
+    for want in ["jump 1000", "-", "jump 1000", "-", "-"] {
+        std.test.assert_eq("tick", queue_line(mut q), want)
+        q.commit()
+    }
+    q.hold("one", test_press("jump", 1.0, true), Modifiers.none())
+    q.hold("other", test_press("jump", 1.0, true), Modifiers.none())
+    q.release("one")
+    std.test.assert_eq("both", queue_line(mut q), "jump 1000")
+    q.commit()
+    std.test.assert_eq("one is still held", queue_line(mut q), "jump 1000")
+}
+
+test "taps on an axis keep their rest, and turning round skips it" {
+    for held in [true, false] {
+        let q = ActionQueue.new()
+        q.hold("key", test_press("moveY", 1.0, false), Modifiers.none())
+        std.test.assert_eq("first", queue_line(mut q), "moveY 1000")
+        if held { q.commit() }
+        q.release("key")
+        let _ = queue_line(mut q)
+        q.hold("key", test_press("moveY", 1.0, false), Modifiers.none())
+        q.release("key")
+        if !held {
+            std.test.assert_eq("the first press waits", queue_line(mut q), "moveY 1000")
+            q.commit()
+        }
+        for want in ["-", "moveY 1000", "-"] {
+            std.test.assert_eq("then", queue_line(mut q), want)
+            q.commit()
+        }
+    }
+    let q = ActionQueue.new()
+    q.hold("w", test_press("moveY", 1.0, false), Modifiers.none())
+    let _ = queue_line(mut q)
+    q.commit()
+    q.release("w")
+    q.hold("s", test_press("moveY", -1.0, false), Modifiers.none())
+    std.test.assert_eq("at once", queue_line(mut q), "moveY -1000")
+}
+
+test "opposed keys cancel each other, and sticks add to keys and are rounded" {
+    let q = ActionQueue.new()
+    q.hold("a", test_press("moveX", -1.0, false), Modifiers.none())
+    q.hold("d", test_press("moveX", 1.0, false), Modifiers.none())
+    let sticks = pe_codec.SortedMap.new<f64>()
+    let _ = sticks.insert("lookX", -0.0005)
+    let _ = sticks.insert("lookY", 0.33349)
+    let _ = sticks.insert("aim", -2.0)
+    // The first press still waits. Then comes what both together are.
+    std.test.assert_eq("first", levels_line(q.sample(sticks)), "aim -1000 lookY 333 moveX -1000")
+    q.commit()
+    std.test.assert_eq("both", queue_line(mut q), "-")
+}
+
+test "too many taps lose whole ones" {
+    let q = ActionQueue.new()
+    for _ in 0u32..15u32 {
+        q.hold("keySpace", test_press("fire", 1.0, true), Modifiers.none())
+        q.release("keySpace")
+    }
+    std.test.assert_eq("dropped", q.dropped, 6u32)
+    std.test.assert_eq("the first is there", queue_line(mut q), "fire 1000")
+}
+
+test "levels are rounded as on main" {
+    let rows: [(f64, f64); 6] = [(0.0005, 0.001), (-0.0005, 0.0), (0.4126, 0.413), (-0.3334, -0.333), (1.0, 1.0), (-0.0001, 0.0)]
+    for i in 0u64..6u64 { std.test.assert_eq("${rows[i].0}", std.f64.to_bits(rounded_level(rows[i].0)), std.f64.to_bits(rows[i].1)) }
+    assert control_level(3.0) == 1.0 && control_level(-3.0) == -1.0 && control_level(std.f64.from_bits(0x7ff8000000000000u64)) == 0.0
+}

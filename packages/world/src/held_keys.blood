@@ -1,0 +1,114 @@
+/// Which binding a key or a button of the mouse means, by the keys that are held along with it
+/// (`crates/render/src/input/keys.rs`, `crates/world/src/controls/chord.rs`).
+///
+/// Not compiled yet.
+namespace world
+
+/// The bits of `Modifiers` that say which key, on whatever side
+priv const EITHER_SIDE: u32 = 15u32
+/// And all of them
+priv const ALL_HELD: u32 = 4095u32
+priv const SHIFT_BIT: u32 = 2u32
+
+pub fn Modifiers.none() -> Modifiers { Modifiers { bits: 0u32 } }
+
+/// What an event says is held. It does not know the side.
+pub fn Modifiers.flags(shift: bool, control: bool, alt: bool, meta: bool) -> Modifiers {
+    let bits = 0u32
+    if control { bits = bits | 1u32 }
+    if shift { bits = bits | SHIFT_BIT }
+    if alt { bits = bits | 4u32 }
+    if meta { bits = bits | 8u32 }
+    Modifiers { bits }
+}
+
+pub fn Modifiers.union(a: Modifiers, b: Modifiers) -> Modifiers { Modifiers { bits: a.bits | b.bits } }
+
+pub fn Modifiers.contains(held: Modifiers, required: Modifiers) -> bool { (held.bits & required.bits) == required.bits }
+
+/// What stays held after `released` came up. With both sides down, one of them is left.
+pub fn Modifiers.without(held: Modifiers, released: Modifiers) -> Modifiers {
+    let sides = held.bits & (released.bits ^ ALL_HELD)
+    Modifiers { bits: sides | (((sides >> 4u32) | (sides >> 8u32)) & EITHER_SIDE) }
+}
+
+/// Whether one of these was held `before` and is no more
+pub fn Modifiers.lost(required: Modifiers, before: Modifiers, now: Modifiers) -> bool {
+    (required.bits & before.bits & (now.bits ^ ALL_HELD)) != 0u32
+}
+
+/// Only those whose own key was seen going down
+pub fn Modifiers.physical(held: Modifiers) -> Modifiers {
+    let sides = held.bits & (EITHER_SIDE ^ ALL_HELD)
+    Modifiers { bits: sides | (((sides >> 4u32) | (sides >> 8u32)) & EITHER_SIDE) }
+}
+
+/// Shift alone leaves every other key what it is, so that a player can sprint. A shortcut of the
+/// system is no press of its key.
+pub fn Modifiers.permits_key(held: Modifiers, required: Modifiers) -> bool {
+    (held.bits & (EITHER_SIDE ^ SHIFT_BIT) & (required.bits ^ ALL_HELD)) == 0u32
+}
+
+/// One key of one binding
+priv struct KeyEntry {
+    binding: u64
+    chord: Chord
+}
+
+/// The binding that a press means, and what has to stay held for it
+@derive(Copy, Eq, Show)
+struct KeyHit {
+    binding: u64
+    required: Modifiers
+}
+
+struct KeyMap {
+    entries: Vec<KeyEntry>
+    /// What any of them needs held
+    used: Modifiers
+}
+
+fn KeyMap.of(bindings: Vec<Binding>) -> KeyMap {
+    let m = KeyMap { entries: Vec.new<KeyEntry>(), used: Modifiers.none() }
+    for i in 0u64..bindings.len() {
+        for k in 0u64..bindings[i].keys.len() {
+            let chord = bindings[i].keys[k].clone_chord()
+            m.used = m.used.union(chord.required)
+            m.entries.push(KeyEntry { binding: i, chord: move chord })
+        }
+    }
+    m
+}
+
+/// The key wins that needs the most held along with it, and of two such the later one.
+priv fn keep_closer(mut best: Option<KeyHit>, binding: u64, required: Modifiers) {
+    if best is .Some(so_far) {
+        if so_far.required.count() > required.count() { return }
+    }
+    best = .Some(KeyHit { binding, required })
+}
+
+fn KeyMap.key(m: KeyMap, code: str, held: Modifiers) -> Option<KeyHit> {
+    let best: Option<KeyHit> = .None
+    let pressed = Modifiers.code(code)
+    for i in 0u64..m.entries.len() {
+        let c: view Chord = m.entries[i].chord
+        if !held.contains(c.required) { continue }
+        let meant = match (pressed, c.modifier) {
+            (.Some(actual), .Some(expected)) => actual.contains(expected)
+            (.None, .None) => c.mouse is .None && c.key == code && held.permits_key(c.required)
+            _ => false
+        }
+        if meant { keep_closer(mut best, m.entries[i].binding, c.required) }
+    }
+    best
+}
+
+fn KeyMap.mouse(m: KeyMap, button: u32, held: Modifiers) -> Option<KeyHit> {
+    let best: Option<KeyHit> = .None
+    for i in 0u64..m.entries.len() {
+        let c: view Chord = m.entries[i].chord
+        if c.mouse == .Some(button) && held.contains(c.required) { keep_closer(mut best, m.entries[i].binding, c.required) }
+    }
+    best
+}

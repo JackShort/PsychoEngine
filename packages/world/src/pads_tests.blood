@@ -1,0 +1,177 @@
+/// Controllers and their seats. The rows are those of `main` (`crates/render/src/input.rs`).
+///
+/// Not compiled yet.
+namespace world
+
+priv const PAD_GAME: str = r#"{"look":true,"deadzone":0.2,"actions":[{"id":"fire","key":"Space","button":0,"mouse":0},{"id":"crouch","key":"KeyC","button":3}]}"#
+priv const PAD_GAME_FOR_3: str = r#"{"look":true,"deadzone":0.2,"players":3,"actions":[{"id":"fire","key":"Space","button":0,"mouse":0},{"id":"crouch","key":"KeyC","button":3}]}"#
+
+/// One with button 0 down or not and the left stick at `x`
+fn test_pad(index: u32, down: bool, x: f64) -> Pad {
+    let buttons: [f64; 16] = [0.0; 16]
+    if down { buttons[0u64] = 1.0 }
+    Pad { index, name: "pad-${index}", buttons, axes: [x, 0.0, 0.0, 0.0] }
+}
+
+priv fn idle_pad(index: u32) -> Pad { test_pad(index, false, 0.0) }
+priv fn held_pad(index: u32) -> Pad { test_pad(index, true, 0.0) }
+priv fn called(name: str, move pad: Pad) -> Pad { Pad { name: name.clone(), ..pad } }
+
+/// What a tick gets with these controllers, and which keys they send
+priv fn pads_line(mut p: PlayerInput, pads: [Pad]) -> str {
+    let keys = p.read_pads(pads, false)
+    let out = tick_line(mut p)
+    for i in 0u64..keys.len() { out = "${out} ${keys[i]}" }
+    out
+}
+
+priv fn seat_line(p: PlayerInput, indices: [u32]) -> str {
+    let out = ""
+    for i in 0u64..indices.len() {
+        out = match p.hub.seat_of(indices[i]) { .Some(seat) => "${out}${seat}", .None => "${out}-" }
+    }
+    out
+}
+
+test "the dead zone of a stick is taken out and the rest is stretched" {
+    let (x, y) = stick_beyond(0.6, -0.8, 0.2)
+    assert std.f64.abs(x - 0.6) < 1.0e-9 && std.f64.abs(y + 0.8) < 1.0e-9
+    let (half, _) = stick_beyond(0.5, 0.0, 0.0)
+    assert half == 0.5
+    let (inside, _) = stick_beyond(0.12, 0.04, 0.2)
+    assert inside == 0.0
+    let nan = std.f64.from_bits(0x7ff8000000000000u64)
+    for row in [(1.0, 1.0, 1.0), (0.5, 0.5, nan), (nan, 0.5, 0.2)] {
+        let (a, b) = stick_beyond(row.0, row.1, row.2)
+        assert a == 0.0 && b == 0.0
+    }
+}
+
+test "with one player every controller plays, and each has to be let go first" {
+    let p = input_of(PAD_GAME)
+    std.test.assert_eq("held while it is plugged in", pads_line(mut p, [test_pad(0u32, true, 1.0)]), "-")
+    std.test.assert_eq("let go", pads_line(mut p, [idle_pad(0u32)]), "-")
+    std.test.assert_eq("plays", pads_line(mut p, [test_pad(0u32, true, 1.0)]), "fire 1000 moveX 1000")
+    std.test.assert_eq("a second one", pads_line(mut p, [held_pad(0u32), test_pad(1u32, true, -1.0)]), "fire 1000")
+    std.test.assert_eq("let go too", pads_line(mut p, [held_pad(0u32), idle_pad(1u32)]), "fire 1000")
+    // Handing over in one frame keeps both: a tick without, then a press.
+    std.test.assert_eq("handed over", pads_line(mut p, [idle_pad(0u32), test_pad(1u32, true, -1.0)]), "moveX -1000")
+    std.test.assert_eq("pressed", pads_line(mut p, [idle_pad(0u32), test_pad(1u32, true, -1.0)]), "fire 1000 moveX -1000")
+    std.test.assert_eq("pulled out", pads_line(mut p, [idle_pad(0u32)]), "-")
+    // Another one under the same number has to be let go as well.
+    std.test.assert_eq("another", pads_line(mut p, [called("other", held_pad(0u32))]), "-")
+    std.test.assert_eq("another let go", pads_line(mut p, [called("other", idle_pad(0u32))]), "-")
+    std.test.assert_eq("another plays", pads_line(mut p, [called("other", held_pad(0u32))]), "fire 1000")
+}
+
+test "controllers take seats with a press and get them back after they were unplugged" {
+    let p = input_of(PAD_GAME_FOR_3)
+    // Nobody joins without a press, and one from before does not count.
+    std.test.assert_eq("two arrive", pads_line(mut p, [idle_pad(0u32), held_pad(1u32)]), "-")
+    std.test.assert_eq("no seats", seat_line(p, [0u32, 1u32]), "--")
+    let _ = pads_line(mut p, [held_pad(0u32), idle_pad(1u32)])
+    std.test.assert_eq("the first joins", seat_line(p, [0u32, 1u32]), "1-")
+    std.test.assert_eq("its press is no action", pads_line(mut p, [held_pad(0u32), idle_pad(1u32)]), "-")
+    let _ = pads_line(mut p, [idle_pad(0u32), held_pad(1u32)])
+    let _ = pads_line(mut p, [idle_pad(0u32), idle_pad(1u32)])
+    std.test.assert_eq("both", seat_line(p, [0u32, 1u32]), "12")
+    std.test.assert_eq("names of the seats", pads_line(mut p, [test_pad(0u32, true, 1.0), test_pad(1u32, false, -1.0)]), "fireP2 1000 moveXP2 1000 moveXP3 -1000")
+    assert p.hub.taken_seats() == [0u32, 1u32, 2u32]
+
+    // The third shares the seat of the keyboard, and a fourth has none.
+    let _ = pads_line(mut p, [idle_pad(0u32), idle_pad(1u32), idle_pad(2u32), idle_pad(3u32)])
+    let _ = pads_line(mut p, [idle_pad(0u32), idle_pad(1u32), held_pad(2u32), idle_pad(3u32)])
+    let _ = pads_line(mut p, [idle_pad(0u32), idle_pad(1u32), idle_pad(2u32), held_pad(3u32)])
+    let _ = pads_line(mut p, [idle_pad(0u32), idle_pad(1u32), idle_pad(2u32), idle_pad(3u32)])
+    std.test.assert_eq("four", seat_line(p, [0u32, 1u32, 2u32, 3u32]), "120-")
+    std.test.assert_eq("only one of them plays", pads_line(mut p, [idle_pad(0u32), idle_pad(1u32), held_pad(2u32), held_pad(3u32)]), "fire 1000")
+
+    // The second is pulled out. It comes back under another number and needs no press.
+    std.test.assert_eq("pulled out", pads_line(mut p, [held_pad(0u32), idle_pad(2u32), idle_pad(3u32)]), "fireP2 1000")
+    assert p.hub.taken_seats() == [0u32, 1u32]
+    let _ = pads_line(mut p, [idle_pad(0u32), idle_pad(2u32), idle_pad(3u32), called("pad-1", idle_pad(4u32))])
+    std.test.assert_eq("back", seat_line(p, [0u32, 4u32]), "12")
+    std.test.assert_eq("plays on", pads_line(mut p, [idle_pad(0u32), idle_pad(2u32), idle_pad(3u32), called("pad-1", held_pad(4u32))]), "fireP3 1000")
+
+    // Gone again, and now the one that waits may have its seat.
+    let _ = pads_line(mut p, [idle_pad(0u32), idle_pad(2u32), idle_pad(3u32)])
+    let _ = pads_line(mut p, [idle_pad(0u32), idle_pad(2u32), held_pad(3u32)])
+    std.test.assert_eq("taken over", seat_line(p, [0u32, 2u32, 3u32]), "102")
+    // A pause forgets buttons and no seats.
+    p.reset()
+    std.test.assert_eq("after a pause", seat_line(p, [0u32, 2u32, 3u32]), "102")
+}
+
+test "of two with one name the first to return gets the seat that was left first" {
+    let p = input_of(PAD_GAME_FOR_3)
+    let _ = pads_line(mut p, [called("twin", idle_pad(0u32)), called("twin", idle_pad(1u32))])
+    let _ = pads_line(mut p, [called("twin", held_pad(0u32)), called("twin", idle_pad(1u32))])
+    let _ = pads_line(mut p, [called("twin", idle_pad(0u32)), called("twin", held_pad(1u32))])
+    let _ = pads_line(mut p, [called("twin", idle_pad(0u32))])
+    let _ = pads_line(mut p, [])
+    let _ = pads_line(mut p, [called("twin", idle_pad(0u32))])
+    std.test.assert_eq("seat", seat_line(p, [0u32]), "2")
+}
+
+test "a menu hears the controllers and the game does not" {
+    let p = input_of(PAD_GAME)
+    let _ = pads_line(mut p, [idle_pad(0u32)])
+    std.test.assert_eq("plays", pads_line(mut p, [held_pad(0u32)]), "fire 1000")
+    // The press that opened a menu chooses nothing in it.
+    assert p.read_pads([held_pad(0u32)], true).is_empty()
+    assert p.read_pads([idle_pad(0u32)], true).is_empty()
+    assert p.read_pads([held_pad(0u32)], true) == ["Accept"]
+    let up = idle_pad(0u32)
+    up.buttons[12u64] = 1.0
+    assert p.read_pads([up], true) == ["DPadUp"]
+    std.test.assert_eq("nothing of it", tick_line(mut p), "-")
+    // Start stops a game that runs.
+    std.test.assert_eq("again", pads_line(mut p, [idle_pad(0u32)]), "-")
+    let start = idle_pad(0u32)
+    start.buttons[9u64] = 0.45
+    std.test.assert_eq("start", pads_line(mut p, [start]), "- Back")
+}
+
+test "a key and a controller hold one action, each for itself" {
+    let p = input_of(PAD_GAME)
+    let _ = pads_line(mut p, [idle_pad(0u32)])
+    std.test.assert_eq("a stick in its dead zone", pads_line(mut p, [test_pad(0u32, false, 0.1)]), "-")
+    std.test.assert_eq("both", pads_line(mut p, [test_pad(0u32, true, 1.0)]), "fire 1000 moveX 1000")
+    p.key_down("Space", Modifiers.none())
+    std.test.assert_eq("the key stays", pads_line(mut p, []), "fire 1000")
+    p.key_up("Space")
+    std.test.assert_eq("held as it returns", pads_line(mut p, [held_pad(0u32)]), "-")
+}
+
+test "whether somebody played with a controller that is gone" {
+    let p = input_of(PAD_GAME)
+    let _ = pads_line(mut p, [idle_pad(0u32), idle_pad(1u32)])
+    assert !p.hub.drop_pad(0u32, mut p.queue)
+    let _ = pads_line(mut p, [idle_pad(0u32), idle_pad(1u32)])
+    let _ = pads_line(mut p, [held_pad(0u32), idle_pad(1u32)])
+    let _ = pads_line(mut p, [idle_pad(0u32), idle_pad(1u32)])
+    assert !p.hub.drop_pad(1u32, mut p.queue)
+    // Also while another window has the keyboard, where none is read.
+    let _ = p.read_pads([], false)
+    assert p.hub.drop_pad(0u32, mut p.queue)
+    assert !p.hub.drop_pad(0u32, mut p.queue)
+    // Its player went on with the keyboard.
+    let _ = pads_line(mut p, [idle_pad(0u32)])
+    let _ = pads_line(mut p, [held_pad(0u32)])
+    p.key_down("KeyC", Modifiers.none())
+    let _ = pads_line(mut p, [held_pad(0u32)])
+    assert !p.hub.drop_pad(0u32, mut p.queue)
+    // Somebody who only bumps into the mouse still plays with it.
+    let _ = pads_line(mut p, [idle_pad(0u32)])
+    let _ = pads_line(mut p, [test_pad(0u32, false, 1.0)])
+    p.look(3.0, 0.0, .Pointer, false)
+    assert p.hub.drop_pad(0u32, mut p.queue)
+
+    // With a seat of its own a controller always belongs to somebody.
+    let two = input_of(PAD_GAME_FOR_3)
+    let _ = pads_line(mut two, [idle_pad(0u32), idle_pad(1u32)])
+    let _ = pads_line(mut two, [idle_pad(0u32), held_pad(1u32)])
+    two.key_down("KeyC", Modifiers.none())
+    assert !two.hub.drop_pad(0u32, mut two.queue)
+    assert two.hub.drop_pad(1u32, mut two.queue)
+}

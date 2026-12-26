@@ -1,0 +1,156 @@
+/// The keyboard, the mouse, touch screens and controllers of this computer, for the rules that both
+/// players share (`packages/world/src/player_input.blood`).
+///
+/// Not compiled yet.
+namespace pe_player_desktop
+
+/// As many controllers as SDL's shim knows at once
+priv const MOST_PADS: u64 = 16u64
+
+pub struct DeviceInput {
+    pub input: world.PlayerInput
+    /// Those that are plugged in, by their numbers
+    connected: Vec<u32>
+    /// Where the mouse was, in pixels of a page
+    pointer: Option<[f64; 2]>
+    pub focused: bool
+}
+
+/// `focused` is whether the window has the keyboard already.
+pub fn DeviceInput.new(move plan: world.ControlPlan, focused: bool) -> DeviceInput {
+    DeviceInput { input: world.PlayerInput.new(move plan), connected: Vec.new<u32>(), pointer: .None, focused }
+}
+
+/// How many pixels of a page one unit of the mouse is
+fn page_scale(seen: pe.ffi.sdl3.PeSdlWindowState) -> f64 {
+    if seen.logical_w == 0u32 || !(seen.scale > 0.0f32) { return 1.0 }
+    seen.pixel_w.to_f64() / seen.logical_w.to_f64() / seen.scale.to_f64()
+}
+
+priv fn event_flags(ev: pe.ffi.sdl3.PeSdlEvent) -> world.Modifiers {
+    let has = |bit: u32| ev.mods & bit != 0u32
+    world.Modifiers.flags(has(pe.ffi.sdl3.MOD_SHIFT), has(pe.ffi.sdl3.MOD_CTRL), has(pe.ffi.sdl3.MOD_ALT), has(pe.ffi.sdl3.MOD_META))
+}
+
+/// Whether the game itself uses this key, so that it is no shortcut of the window.
+pub fn DeviceInput.is_bound(d: DeviceInput, ev: pe.ffi.sdl3.PeSdlEvent) -> bool {
+    if ev.kind != pe.ffi.sdl3.EV_KEY_DOWN { return false }
+    let .Some(code) = pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) else { return false }
+    d.input.is_bound(code, d.input.held_with(event_flags(ev)))
+}
+
+/// Takes in an event. `playing` is whether the game runs and nothing lies over it, and `locked`
+/// whether it holds the mouse.
+pub fn DeviceInput.hear(mut d: DeviceInput, ev: pe.ffi.sdl3.PeSdlEvent, seen: pe.ffi.sdl3.PeSdlWindowState, playing: bool, locked: bool) {
+    let held = d.input.held_with(event_flags(ev))
+    if ev.kind == pe.ffi.sdl3.EV_WIN_FOCUS_GAINED {
+        d.focused = true
+    } else if ev.kind == pe.ffi.sdl3.EV_WIN_FOCUS_LOST {
+        // Whatever comes up now, another window hears of it.
+        d.focused = false
+        d.let_go()
+    } else if ev.kind == pe.ffi.sdl3.EV_WIN_MINIMIZED || ev.kind == pe.ffi.sdl3.EV_WIN_OCCLUDED {
+        d.let_go()
+    } else if ev.kind == pe.ffi.sdl3.EV_KEY_UP {
+        if pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) is .Some(code) { d.input.key_up(code) }
+    } else if ev.kind == pe.ffi.sdl3.EV_KEY_DOWN {
+        // A key that is held repeats itself, which says nothing new.
+        if !playing || ev.id_b != 0i64 { return }
+        if pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) is .Some(code) { d.input.key_down(code, held) }
+    } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_DOWN {
+        if playing { d.input.button_down(ev.id_b.to_u32(), held) }
+    } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_UP {
+        d.input.button_up(ev.id_b.to_u32())
+    } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_MOTION {
+        if locked {
+            if playing { d.input.look(ev.dx, ev.dy, .Captured, true) }
+            return
+        }
+        let k = page_scale(seen)
+        let at: [f64; 2] = [ev.x * k, ev.y * k]
+        if d.pointer is .Some(last) {
+            if playing { d.input.look(at[0u64] - last[0u64], at[1u64] - last[1u64], .Pointer, false) }
+        }
+        d.pointer = .Some(at)
+    } else {
+        d.hear_finger(ev, seen, playing, locked)
+    }
+}
+
+/// SDL counts fingers in parts of the window.
+priv fn DeviceInput.hear_finger(mut d: DeviceInput, ev: pe.ffi.sdl3.PeSdlEvent, seen: pe.ffi.sdl3.PeSdlWindowState, playing: bool, locked: bool) {
+    let k = page_scale(seen)
+    let at: [f64; 2] = [ev.x * seen.logical_w.to_f64() * k, ev.y * seen.logical_h.to_f64() * k]
+    if ev.kind == pe.ffi.sdl3.EV_FINGER_DOWN {
+        d.input.fingers.land(ev.id_a, ev.id_b, at)
+    } else if ev.kind == pe.ffi.sdl3.EV_FINGER_MOTION {
+        if d.input.fingers.slide(ev.id_a, ev.id_b, at) is .Some(way) {
+            if playing { d.input.look(way[0u64], way[1u64], .Touch, locked) }
+        }
+    } else if ev.kind == pe.ffi.sdl3.EV_FINGER_UP {
+        d.input.fingers.lift(ev.id_a, ev.id_b)
+    } else if ev.kind == pe.ffi.sdl3.EV_FINGER_CANCEL {
+        // The system took it for a gesture of its own.
+        d.let_go()
+    }
+}
+
+priv fn DeviceInput.let_go(mut d: DeviceInput) {
+    d.input.reset()
+    d.pointer = .None
+}
+
+/// What the controllers said, for the player
+pub struct PadNews {
+    /// `Accept`, `Back` and so on for a menu, or `Back` for a game that is to stop
+    pub keys: Vec<str>
+    /// One that somebody played with is gone. Its battery may be empty, and the game would go on alone.
+    pub lost: bool
+}
+
+/// Reads the controllers, once a frame. `menu` is whether something else than the game has them.
+pub fn DeviceInput.read_pads(mut d: DeviceInput, menu: bool) -> PadNews needs { pe.ffi.sdl3.Sdl3Raw } {
+    let raw: [pe.ffi.sdl3.PeSdlPad; 16] = [still_pad(); 16]
+    let n = std.num.min<u64>(pe.ffi.sdl3.Sdl3Raw.read_pads(mut raw).to_u64(), MOST_PADS)
+    let pads = Vec.with_capacity<world.Pad>(n)
+    for i in 0u64..n { if raw[i].connected != 0u32 { pads.push(pad_of(raw[i])) } }
+    d.take_pads(pads.view_of(), menu)
+}
+
+/// The same from a list
+fn DeviceInput.take_pads(mut d: DeviceInput, pads: [world.Pad], menu: bool) -> PadNews {
+    let lost = false
+    for i in 0u64..d.connected.len() {
+        let index = d.connected[i]
+        let there = false
+        for p in 0u64..pads.len() { if pads[p].index == index { there = true } }
+        if there { continue }
+        if d.input.hub.drop_pad(index, mut d.input.queue) { lost = true }
+    }
+    d.connected.clear()
+    for p in 0u64..pads.len() { d.connected.push(pads[p].index) }
+    // Without the keyboard this window has no controllers either: they play in another one.
+    let keys = if d.focused { d.input.read_pads(pads, menu) } else { d.input.read_pads([], menu) }
+    PadNews { keys: move keys, lost }
+}
+
+/// The controls for the ticks of this frame, see `PlayerInput.offer`.
+pub fn DeviceInput.offer(mut d: DeviceInput, playing: bool, menu: bool, locked: bool) -> world.InputOffer {
+    d.input.offer(world.InputMoment { playing, menu, focused: d.focused, locked })
+}
+
+fn still_pad() -> pe.ffi.sdl3.PeSdlPad {
+    pe.ffi.sdl3.PeSdlPad {
+        instance_id: 0u32, connected: 0u32, rumble_supported: 0u32, name_len: 0u32,
+        buttons: [0.0f32; 16], axes: [0.0f32; 4], name: [0u8; 64],
+    }
+}
+
+fn pad_of(raw: pe.ffi.sdl3.PeSdlPad) -> world.Pad {
+    let buttons: [f64; 16] = [0.0; 16]
+    let axes: [f64; 4] = [0.0; 4]
+    for i in 0u64..16u64 { buttons[i] = raw.buttons[i].to_f64() }
+    for i in 0u64..4u64 { axes[i] = raw.axes[i].to_f64() }
+    let name = std.text.from_utf8_lossy(raw.name[0u64..std.num.min<u64>(raw.name_len.to_u64(), 64u64)])
+    world.Pad { index: raw.instance_id, name: move name, buttons, axes }
+}
