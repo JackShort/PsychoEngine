@@ -1,0 +1,57 @@
+/// The small files that a game keeps on the player's computer.
+namespace pe_player_desktop
+
+const SAVE_TEST_DIR: str = "/tmp/pe-player-test-saves"
+
+/// The data folder of one test, empty.
+fn fresh_saves(name: str) -> str needs { std.sys.Fs } {
+    let data = "${SAVE_TEST_DIR}/${name}"
+    let _ = try std.sys.Fs.remove_tree(data)
+    data
+}
+
+test "keys become plain file names" {
+    provide { std.sys.SystemFs } {
+        let data = fresh_saves("keys")
+        let folder = SaveFolder.new(data)
+        assert folder.get("game.a/b.cursor-v1") == .None && folder.keys("").is_empty()
+        assert folder.set("game.a/b.cursor-v1", "captured") && folder.set("game.a/b.ü", "é🎮")
+        assert folder.get("game.a/b.cursor-v1") == .Some("captured")
+        assert folder.get("game.a/b.ü") == .Some("é🎮")
+        assert std.sys.Fs.read_text("${data}/storage/game.a%2Fb.cursor-v1.json")? == "captured"
+        // Another file in the folder is no key.
+        std.sys.Fs.write("${data}/storage/game.a%2Fb.cursor-v1.state", std.bytes.of_str("x"))?
+        std.sys.Fs.write("${data}/storage/game.a%2.json", std.bytes.of_str("x"))?
+        assert folder.keys("game.a/").len() == 2u64 && folder.keys("game.a/b.c").len() == 1u64
+        assert folder.keys("game.a/b.c")[0u64] == "game.a/b.cursor-v1"
+        // A later text takes the place of the first.
+        assert folder.set("game.a/b.cursor-v1", "free")
+        assert folder.get("game.a/b.cursor-v1") == .Some("free")
+        folder.remove("game.a/b.cursor-v1")
+        assert folder.get("game.a/b.cursor-v1") == .None
+        // A text that is none, and a file where the folder should be.
+        let bad = Vec.new<u8>()
+        bad.push(0xffu8)
+        std.sys.Fs.write("${data}/storage/torn.json", bad)?
+        assert folder.get("torn") == .None
+        std.sys.Fs.write("${data}/file", std.bytes.of_str(""))?
+        assert !SaveFolder.new("${data}/file").set("key", "text")
+        assert keep_last_error(data, "It stopped", "b1")
+        assert std.sys.Fs.read_text("${data}/last-error.txt")? == "It stopped\nBuild b1\n"
+        let _ = try std.sys.Fs.remove_tree(data)
+    }
+}
+
+test "file names lead back to their keys" {
+    let keys = ["plain", "game.a/b.save-v1.0f.head.camp_2", "ü 🎮%", ""]
+    for i in 0u64..keys.len() { assert key_of_file(file_of_key(keys[i])) == .Some(keys[i]) }
+    let others = ["plain.state", "a%2.json", "a%zz.json", "a%FF.json", "json"]
+    for i in 0u64..others.len() { assert key_of_file(others[i]) == .None }
+}
+
+test "each system has its place for the files of a game" {
+    assert data_folder_of(.MacOs, "/Users/a", .None, "tower") == "/Users/a/Library/Application Support/games.psychoengine.tower"
+    assert data_folder_of(.Windows, ".", .Some("C:\\Users\\a\\AppData\\Roaming"), "tower") == "C:\\Users\\a\\AppData\\Roaming/games.psychoengine.tower"
+    assert data_folder_of(.Linux, "/home/a", .None, "tower") == "/home/a/.local/share/games.psychoengine.tower"
+    assert data_folder_of(.Linux, "/home/a", .Some("/data"), "tower") == "/data/games.psychoengine.tower"
+}
