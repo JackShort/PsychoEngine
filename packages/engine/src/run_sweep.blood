@@ -1,0 +1,159 @@
+/// Many variants of one run in one request (`run.sweep`, `crates/engine/src/runner/sweep.rs`): each
+/// plays the run again up to a tick, goes on with another seed or other inputs, and is measured with
+/// the probes of `run.measure`. They run one after the other here, and none knows of another.
+namespace engine
+
+/// Ticks that all variants of a request may play together. Nobody else gets an answer meanwhile.
+const MAX_SWEEP_TICKS: u64 = 144_000u64
+
+priv struct Variant {
+    name: str
+    seed: Option<u32>
+    tick: u32
+    end: u32
+    from: u32
+    keep: bool
+    inputs: Vec<world.Command>
+}
+
+priv fn command_from(v: std.json.Value) -> Result<world.Command, EngineFault> {
+    refuse_unknown(v, ["id", "tick", "seat", "input", "action"], "an input of a variant")?
+    let seat = j_opt_u64(v, "seat", 0u64)?
+    if seat > 255u64 { return .Err(bad_request("seat needs a whole number from 0 to 255")) }
+    let input = match j_field_json(v, "input") { .Some(text) => text, .None => "{}" }
+    .Ok(world.Command.input(j_req_str(v, "id")?, tick_of(v, "tick", 0u32)?, seat.to_u8(), input))
+}
+
+/// A variant takes what it does not say from the request, and that from the run.
+priv fn variant_from<M: world.GameplayModule>(mr: ManagedRun<M>, args: std.json.Value, v: std.json.Value, place: u64) -> Result<Variant, EngineFault> {
+    refuse_unknown(v, ["name", "seed", "tick", "ticks", "keepInputs", "inputs", "interventions"], "a variant")?
+    let given = j_opt_str(v, "name") ?? ""
+    let name = if given.is_empty() { "v${place}" } else { given }
+    if name.len() > 96u64 { return .Err(bad_request("the name of a variant has at most 96 bytes")) }
+    if v.get_view("interventions") is .Some(.List { items }) && items.len() > 0u64 {
+        return .Err(EngineFault.new("not_ported", "variant ${name}: this version cannot intervene in a run yet"))
+    }
+    let tick = tick_of(v, "tick", tick_of(args, "tick", mr.run.state.tick)?)?
+    if tick > mr.run.horizon { return .Err(bad_request("variant ${name}: tick ${tick} is past the last played tick ${mr.run.horizon}")) }
+    let ticks = tick_of(v, "ticks", tick_of(args, "ticks", 0u32)?)?
+    let limit = mr.run.state.limit
+    let end = if ticks > limit - std.num.min(tick, limit) { std.num.max(tick, limit) } else { tick + ticks }
+    let from = tick_of(args, "from", tick)?
+    if from > end { return .Err(bad_request("variant ${name}: from needs a tick up to its last tick ${end}")) }
+    let seed: Option<u32> = .None
+    if v.get_view("seed") is .Some(s) && !s.is_null() { seed = .Some(tick_of(v, "seed", 0u32)?) }
+    let inputs = Vec.new<world.Command>()
+    if v.get_view("inputs") is .Some(list) {
+        let .List { items } = list else { return .Err(bad_request("variant ${name}: inputs needs a list")) }
+        for i in 0u64..items.len() { inputs.push(command_from(items[i])?) }
+    }
+    let keep = j_opt_bool(v, "keepInputs", j_opt_bool(args, "keepInputs", false))
+    .Ok(Variant { name, seed, tick, end, from, keep, inputs: move inputs })
+}
+
+/// What came of a variant. The report lacks its last brace, so that the name of a kept run fits in.
+priv struct Outcome<M> {
+    report: str
+    run: world.Run<M, world.NoPlugins>
+}
+
+priv fn play_variant<M: world.GameplayModule>(mr: ManagedRun<M>, v: Variant, place: u64, move probes: Vec<Probe>, every: u32) -> Result<Outcome<M>, str> {
+    let run = mr.run.at_start()?
+    // From here on it is a run of its own, that nobody has played yet
+    run.horizon = 0u32
+    if v.seed is .Some(seed) {
+        run.initial.seed = seed
+        run.state.seed = seed
+    }
+    if !v.keep { run.inputs.cut(v.tick) }
+    let sampler = Sampler.new(move probes, v.from, every, 0u64, 0u64)
+    let status = "completed"
+    while true {
+        let tick = run.state.tick
+        if tick == v.tick {
+            for i in 0u64..v.inputs.len() { let _ = run.input(v.inputs[i].clone_cmd())? }
+        }
+        if sampler.look(run) is .Err(f) { return .Err(f.message) }
+        if tick >= v.end { break }
+        if run.state.result is .Some(_) {
+            status = "ended"
+            break
+        }
+        run.step()?
+    }
+    let jb = JsonOut.with_capacity(1024u64)
+    jb.push_raw("{\"index\":${place},\"name\":"); jb.push_str(v.name)
+    jb.push_raw(",\"status\":\"${status}\",\"seed\":${run.state.seed},\"forkTick\":${v.tick},\"tick\":${run.state.tick},\"digest\":")
+    jb.push_str(run.digest())
+    jb.push_raw(",\"outcome\":"); jb.push_raw(run.state.outcome_json())
+    jb.push_raw(",\"from\":${v.from},\"to\":${run.state.tick},\"every\":${every},\"samples\":${sampler.count},\"lastSample\":")
+    jb.push_raw(sampler.last_tick())
+    jb.push_raw(",\"summary\":"); jb.push_raw(sampler.summary())
+    jb.push_raw(",\"events\":"); jb.push_u64(run.events.len())
+    .Ok(Outcome { report: jb.into_str(), run: move run })
+}
+
+/// `run.sweep`. With `persist` every variant that ran stays as an experiment.
+fn RunnerHost.sweep<M: world.GameplayModule>(mut host: RunnerHost<M>, mr: ManagedRun<M>, args: std.json.Value) -> Result<str, EngineFault> {
+    // A wrong probe is a wrong request, not a variant that failed
+    let probes = read_probes(args)?.len()
+    let every = tick_of(args, "every", 1u32)?
+    if every == 0u32 { return .Err(bad_request("every needs a number above 0")) }
+    let .Some(.List { items }) = args.get_view("variants") else { return .Err(bad_request("variants needs a list with at least one variant")) }
+    let variants = Vec.new<Variant>()
+    let work = 0u64
+    for i in 0u64..items.len() {
+        let v = variant_from(mr, args, items[i], i)?
+        for k in 0u64..variants.len() { if variants[k].name == v.name { return .Err(bad_request("two variants have the name ${v.name}")) } }
+        work += v.end.to_u64()
+        variants.push(move v)
+    }
+    if variants.len() == 0u64 { return .Err(bad_request("variants needs a list with at least one variant")) }
+    if work > MAX_SWEEP_TICKS {
+        return .Err(EngineFault.new("sweep_too_long", "the variants would play ${work} ticks, counted from the start of the run, and one request may play ${MAX_SWEEP_TICKS}. Send fewer variants at once"))
+    }
+    let persist = j_opt_bool(args, "persist", false)
+    let reports = Vec.new<str>()
+    let kept = Vec.new<str>()
+    let failures = 0u64
+    for i in 0u64..variants.len() {
+        let v = variants[i]
+        match play_variant(mr, v, i, read_probes(args)?, every) {
+            .Ok(outcome) => {
+                let Outcome { report, run } = move outcome
+                if !persist {
+                    reports.push("${report}}")
+                    continue
+                }
+                let (id, _) = host.take_in(ManagedRun {
+                    id: ""
+                    session_id: mr.session_id.clone()
+                    revision: mr.revision.clone()
+                    origin: .Some(mr.id.clone())
+                    experiment: true
+                    run: move run
+                    version: 0u32
+                    stream: 0u32
+                })
+                reports.push("${report},\"run\":\"${id}\"}")
+                kept.push(id)
+            }
+            .Err(why) => {
+                failures += 1u64
+                let jb = JsonOut.with_capacity(192u64)
+                jb.push_raw("{\"index\":${i},\"name\":"); jb.push_str(v.name)
+                jb.push_raw(",\"status\":\"failed\",\"forkTick\":${v.tick},\"error\":"); jb.push_str(why)
+                jb.push_byte(125u8)
+                reports.push(jb.into_str())
+            }
+        }
+    }
+    let jb = JsonOut.with_capacity(4096u64)
+    jb.push_raw("{\"mode\":\"inline\",\"run\":"); jb.push_str(mr.id)
+    jb.push_raw(",\"base\":"); jb.push_raw(mr.info())
+    jb.push_raw(",\"probes\":${probes},\"every\":${every},\"count\":${reports.len()},\"failed\":${failures},\"work\":${work}")
+    jb.push_raw(",\"variants\":"); jb.push_raw(json_rows(reports.view_of()))
+    if persist { jb.push_raw(",\"persisted\":"); jb.push_str_list(kept.view_of()) }
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}

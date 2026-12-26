@@ -1,0 +1,154 @@
+/// Measuring a running game, waiting for something in it, and trying variants of it. The game is the
+/// first one: a box falls from 4 metres and lies on the floor at 1.5 metres.
+namespace engine
+
+/// The value under a path of an answer, as text. Empty if there is none.
+priv fn told_at(answer: str, path: str) -> str {
+    match value_under(object_value(answer), path) { .Some(v) => std.json.encode<std.json.Value>(v), .None => "" }
+}
+
+test "a path finds values in objects and lists, and nothing beside them" {
+    let v = object_value("{\"a/b\":{\"~c\":[10,{\"d\":null}]},\"\":7}")
+    let at = |path: str| -> str { match value_under(v, path) { .Some(x) => std.json.encode<std.json.Value>(x), .None => "none" } }
+    assert at("/a~1b/~0c/0") == "10" && at("/a~1b/~0c/1/d") == "null" && at("/") == "7"
+    assert at("/a~1b/~0c/2") == "none" && at("/a~1b/~0c/00") == "none" && at("/a~1b/~0c/-1") == "none"
+    assert at("/a") == "none" && at("a") == "none" && at("/a~1b/~0c/0/x") == "none"
+}
+
+test "probes measure a fall, its lowest point and the tick in which it was seen" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = service_running()
+        let _ = ask_run(mut svc, "run.step", sid, id, "a", ",\"ticks\":60")
+        let height = "{\"name\":\"height\",\"entity\":\"crate\",\"field\":\"/translation/1\",\"test\":\"lt\",\"value\":3}"
+        let more = "{\"entity\":\"nobody\",\"field\":\"/translation/1\"},{\"entity\":\"crate\",\"field\":\"/nothing\"},{\"field\":\"/state/n\",\"test\":\"eq\",\"value\":0.0}"
+        let told = ask_run(mut svc, "run.measure", sid, id, "", ",\"probes\":[${height},${more}],\"every\":20,\"raw\":true,\"limit\":3")
+        assert told_at(told, "/summary/height/samples") == "4" && told_at(told, "/lastSample") == "60"
+        assert told_at(told, "/summary/height/first/value") == "4.0" || told_at(told, "/summary/height/first/value") == "4"
+        assert told_at(told, "/summary/height/last/value") == "1.4998827" && told_at(told, "/summary/height/firstMatchTick") == "40"
+        assert told_at(told, "/summary/height/max/tick") == "0"
+        assert told_at(told, "/summary/p1/absentEntity") == "4" && told_at(told, "/summary/p2/missingField") == "4"
+        assert told_at(told, "/summary/p3/firstMatchTick") == "0"
+        assert told_at(told, "/rows/1/tick") == "20" && told_at(told, "/rows/3") == "" && told_at(told, "/next") == "3"
+        // Another part of the samples, and no part of them
+        let rest = ask_run(mut svc, "run.measure", sid, id, "", ",\"probes\":[${height}],\"every\":20,\"raw\":true,\"start\":3")
+        assert told_at(rest, "/rows/0/tick") == "60" && told_at(rest, "/next") == "null"
+        let summary = ask_run(mut svc, "run.measure", sid, id, "", ",\"probes\":[${height}],\"from\":60")
+        assert told_at(summary, "/rows") == "[]" && told_at(summary, "/summary/height/samples") == "1"
+        assert told_at(summary, "/digest") == "\"${pe_codec.digest_str(kept_state(60u32))}\""
+    }
+}
+
+test "a probe reads the parts of a game and reduces lists" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = service_running()
+        let _ = ask_run(mut svc, "run.input", sid, id, "a", ",\"id\":\"half\",\"tick\":2,\"input\":{\"jump\":0.5}")
+        let _ = ask_run(mut svc, "run.step", sid, id, "b", ",\"ticks\":2")
+        let probes = "{\"field\":\"/tick\"},{\"field\":\"/input/jump\"},{\"field\":\"/camera/fov\"},{\"field\":\"/gravity\",\"reduce\":\"magnitude\"}"
+        let more = "{\"field\":\"/contacts\",\"reduce\":\"length\"},{\"field\":\"/outcome\"},{\"field\":\"/play/physics/config/substeps\"},{\"field\":\"/gravity\",\"reduce\":\"sum\"}"
+        let told = ask_run(mut svc, "run.measure", sid, id, "", ",\"from\":2,\"probes\":[${probes},${more}]")
+        let value = |name: str| -> f64 {
+            match value_under(object_value(told), "/summary/${name}/last/value") { .Some(v) => v.as_f64() ?? -1.0, .None => -1.0 }
+        }
+        assert value("p0") == 2.0 && value("p1") == 0.5 && value("p2") == 50.0 && value("p4") == 0.0 && value("p6") == 4.0
+        assert std.f64.abs(value("p3") - 9.81) < 0.0001 && std.f64.abs(value("p7") + 9.81) < 0.0001
+        assert told_at(told, "/summary/p5/last") == "{\"status\":\"measured\",\"value\":null}"
+    }
+}
+
+test "a request that cannot be measured is refused with the reason" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = service_running()
+        let _ = ask_run(mut svc, "run.step", sid, id, "a", ",\"ticks\":5")
+        for more in [
+            "\"probes\":[]", "\"probes\":[{\"field\":\"state\"}]", "\"probes\":[{\"field\":\"/tick\",\"test\":\"gt\"}]",
+            "\"probes\":[{\"field\":\"/tick\",\"tset\":\"gt\"}]", "\"probes\":[{\"field\":\"/tick\",\"test\":\"near\"}]",
+            "\"probes\":[{\"field\":\"/tick\",\"reduce\":\"length\"}]", "\"probes\":[{\"name\":\"a\",\"field\":\"/tick\"},{\"name\":\"a\",\"field\":\"/ui\"}]",
+            "\"probes\":[{\"field\":\"/tick\"}],\"to\":6", "\"probes\":[{\"field\":\"/tick\"}],\"every\":0", "\"probes\":[{\"field\":\"/tick\"}],\"from\":4,\"to\":3",
+        ] { assert ask_run(mut svc, "run.measure", sid, id, "", ",${more}").starts_with("invalid_request") }
+    }
+}
+
+test "a run plays until the box lands, and no tick further" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = service_running()
+        let landed = ask_run(mut svc, "run.until", sid, id, "a", ",\"filter\":{\"kind\":\"contact.begin\",\"entity\":\"crate\",\"fields\":{\"/data/1\":\"floor\"}}")
+        assert told_at(landed, "/status") == "\"matched\"" && told_at(landed, "/match/kind") == "\"contact.begin\""
+        assert told_at(landed, "/match/tick") == told_at(landed, "/tick") && told_at(landed, "/advanced") == told_at(landed, "/tick")
+        // An event from before does not count
+        let again = ask_run(mut svc, "run.until", sid, id, "b", ",\"filter\":{\"kind\":\"match.started\"},\"maxTicks\":3")
+        assert told_at(again, "/status") == "\"tick_limit\"" && told_at(again, "/advanced") == "3" && told_at(again, "/match") == "null"
+        // A value that is there already costs no tick
+        let there = "{\"condition\":{\"entity\":\"crate\",\"field\":\"/support\",\"test\":\"present\"}}"
+        assert told_at(ask_run(mut svc, "run.until", sid, id, "c", ",\"filter\":${there}"), "/advanced") == "0"
+        // The game ends after 600 ticks
+        let end = ask_run(mut svc, "run.until", sid, id, "d", ",\"filter\":{\"kind\":\"no.such\"},\"maxTicks\":10000")
+        assert told_at(end, "/status") == "\"run_ended\"" && told_at(end, "/tick") == "600"
+        let mixed = ",\"filter\":{\"kind\":\"a\",\"condition\":{\"field\":\"/tick\",\"test\":\"present\"}}"
+        assert ask_run(mut svc, "run.until", sid, id, "e", mixed).starts_with("invalid_request")
+        assert ask_run(mut svc, "run.until", sid, id, "f", ",\"filter\":{\"condition\":{\"field\":\"/tick\"}}").starts_with("invalid_request")
+    }
+}
+
+test "a subscription goes on where its last answer ended, and knows when the story changed" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = service_running()
+        let events = part_of(ask_run(mut svc, "run.subscribe", sid, id, "a", ",\"filter\":{\"kind\":\"contact.begin\"}"), "subscription")
+        let values = part_of(ask_run(mut svc, "run.subscribe", sid, id, "b", ",\"filter\":{\"condition\":{\"field\":\"/tick\",\"test\":\"ge\",\"value\":10}},\"fromTick\":0"), "subscription")
+        let wait = |more: str| ",\"subscription\":${more}"
+        assert told_at(ask_service(mut svc, "run.wait", sid, wait("\"${events}\",\"timeoutMs\":5")), "/status") == "\"timed_out\""
+        let _ = ask_run(mut svc, "run.step", sid, id, "c", ",\"ticks\":60")
+
+        let first = ask_service(mut svc, "run.wait", sid, wait("\"${events}\""))
+        assert told_at(first, "/status") == "\"matched\"" && told_at(first, "/match/sequence") == told_at(first, "/after")
+        let tenth = ask_service(mut svc, "run.wait", sid, wait("\"${values}\""))
+        assert told_at(tenth, "/match/tick") == "10" && told_at(tenth, "/fromTick") == "11"
+        let next = ask_service(mut svc, "run.wait", sid, wait("\"${values}\",\"fromTick\":60"))
+        assert told_at(next, "/match/tick") == "60" && told_at(next, "/fromTick") == "61"
+        assert told_at(ask_service(mut svc, "run.wait", sid, wait("\"${values}\",\"fromTick\":61")), "/status") == "\"timed_out\""
+
+        let _ = ask_run(mut svc, "run.seek", sid, id, "d", ",\"tick\":5")
+        let gap = ask_service(mut svc, "run.wait", sid, wait("\"${events}\""))
+        assert told_at(gap, "/status") == "\"stream_gap\"" && told_at(gap, "/currentStream") == "1"
+        assert part_of(ask_service(mut svc, "run.cancel", sid, ",\"subscription\":\"${events}\",\"requestKey\":\"e\""), "status") == "cancelled"
+        assert ask_service(mut svc, "run.wait", sid, wait("\"${events}\"")).starts_with("unknown_subscription")
+        let _ = ask_run(mut svc, "run.stop", sid, id, "f", "")
+        assert told_at(ask_service(mut svc, "run.wait", sid, wait("\"${values}\"")), "/status") == "\"run_ended\""
+        let _ = ask_service(mut svc, "session.close", sid, ",\"requestKey\":\"g\"")
+        assert svc.runner.watches.is_empty()
+    }
+}
+
+test "variants of a run are measured beside it and leave it alone" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = service_running()
+        let _ = ask_run(mut svc, "run.input", sid, id, "a", ",\"id\":\"later\",\"tick\":40,\"input\":{\"jump\":1}")
+        let _ = ask_run(mut svc, "run.step", sid, id, "b", ",\"ticks\":60")
+        let variants = "{},{\"name\":\"kept\",\"keepInputs\":true},{\"name\":\"other\",\"inputs\":[{\"id\":\"new\",\"tick\":50,\"input\":{\"jump\":-1}}]},{\"name\":\"seed\",\"seed\":7},{\"name\":\"bad\",\"inputs\":[{\"id\":\"past\",\"tick\":3}]}"
+        let probes = "\"probes\":[{\"name\":\"jump\",\"field\":\"/input/jump\",\"test\":\"present\"}]"
+        let told = ask_run(mut svc, "run.sweep", sid, id, "c", ",\"tick\":30,\"ticks\":30,${probes},\"variants\":[${variants}]")
+        assert told_at(told, "/count") == "5" && told_at(told, "/failed") == "1" && told_at(told, "/work") == "300"
+        // Without the input at tick 40 the game is the one of the Rust version
+        assert told_at(told, "/variants/0/digest") == "\"${pe_codec.digest_str(kept_state(60u32))}\""
+        assert told_at(told, "/variants/0/name") == "\"v0\"" && told_at(told, "/variants/0/summary/jump/measured") == "0"
+        assert told_at(told, "/variants/1/digest") == told_at(told, "/base/digest") && told_at(told, "/variants/1/summary/jump/firstMatchTick") == "40"
+        assert told_at(told, "/variants/2/summary/jump/last/value") == "-1" || told_at(told, "/variants/2/summary/jump/last/value") == "-1.0"
+        assert told_at(told, "/variants/3/seed") == "7" && told_at(told, "/variants/4/status") == "\"failed\""
+        assert ask_run(mut svc, "run.inspect", sid, id, "", "").contains("\"tick\":60,") && svc.runner.runs.len() == 1u64
+
+        // A kept variant is an experiment that goes on by itself
+        let kept = ask_run(mut svc, "run.sweep", sid, id, "d", ",\"tick\":30,${probes},\"variants\":[{\"ticks\":5}],\"persist\":true")
+        let variant = part_of(ask_run(mut svc, "run.sweep", sid, id, "d", ",\"tick\":30,${probes},\"variants\":[{\"ticks\":5}],\"persist\":true"), "run")
+        assert variant == id && svc.runner.runs.len() == 2u64
+        let ids = j_opt_str_list(object_value(kept), "persisted")
+        assert ids.len() == 1u64
+        let trial = ask_run(mut svc, "run.step", sid, ids[0u64], "e", "")
+        assert told_at(trial, "/tick") == "36" && told_at(trial, "/experiment") == "true" && told_at(trial, "/origin") == "\"${id}\""
+
+        let long = "{\"tick\":0,\"ticks\":600}"
+        let many = long.clone()
+        for _ in 0u32..240u32 { many = "${many},${long}" }
+        assert ask_run(mut svc, "run.sweep", sid, id, "f", ",${probes},\"variants\":[${many}]").starts_with("sweep_too_long")
+        assert ask_run(mut svc, "run.sweep", sid, id, "g", ",${probes},\"variants\":[{\"interventions\":[{\"changes\":{}}]}]").starts_with("not_ported")
+        assert ask_run(mut svc, "run.sweep", sid, id, "h", ",${probes},\"variants\":[{\"tick\":61}]").starts_with("invalid_request")
+    }
+}
