@@ -18,8 +18,16 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
+#include <limits.h>
 typedef SOCKET pe_sock_t;
+typedef int pe_io_t;    /* what send and recv return */
+typedef int pe_iolen_t; /* how they take a length */
+#define PE_IO_LEN_MAX ((uint64_t)INT_MAX)
 #define PE_INVALID_SOCK INVALID_SOCKET
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
 #else
 #include <arpa/inet.h>
 #include <errno.h>
@@ -30,6 +38,9 @@ typedef SOCKET pe_sock_t;
 #include <sys/types.h>
 #include <unistd.h>
 typedef int pe_sock_t;
+typedef ssize_t pe_io_t;
+typedef size_t pe_iolen_t;
+#define PE_IO_LEN_MAX ((uint64_t)SIZE_MAX / 2u)
 #define PE_INVALID_SOCK (-1)
 #endif
 
@@ -86,6 +97,21 @@ static int pe_set_nonblocking(pe_sock_t s) {
     int flags = fcntl(s, F_GETFL, 0);
     if (flags < 0) return -1;
     return fcntl(s, F_SETFL, flags | O_NONBLOCK);
+#endif
+}
+
+static pe_iolen_t pe_io_len(uint64_t len) {
+    return (pe_iolen_t)(len < PE_IO_LEN_MAX ? len : PE_IO_LEN_MAX);
+}
+
+/* Before bind. On Windows SO_REUSEADDR lets another program take a port that is in use, so there the
+ * port is asked for alone; a port that was closed a moment ago is free again without either. */
+static void pe_claim_port(pe_sock_t s) {
+    int one = 1;
+#ifdef _WIN32
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof(one));
+#else
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
 #endif
 }
 
@@ -201,10 +227,16 @@ int64_t pe_net_udp_bind(const PeNetAddr *bind_addr, PeNetAddr *out_local) {
     }
     pe_sock_t s = socket(ss.ss_family, SOCK_DGRAM, 0);
     if (s == PE_INVALID_SOCK) return (int64_t)PE_NET_ERR_IO;
+#ifdef _WIN32
+    /* Otherwise a receiver that is gone shows as an error on the next receive from anybody. */
+    BOOL report_unreachable = FALSE;
+    DWORD ignored = 0;
+    WSAIoctl(s, SIO_UDP_CONNRESET, &report_unreachable, sizeof(report_unreachable), NULL, 0, &ignored, NULL, NULL);
+#endif
 
-    int one = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+    pe_claim_port(s);
 #ifdef SO_NOSIGPIPE
+    int one = 1;
     setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&one, sizeof(one));
 #endif
     if (bind(s, (const struct sockaddr *)&ss, slen) != 0) {
@@ -247,10 +279,10 @@ void pe_net_udp_send_to(
 #ifdef MSG_NOSIGNAL
     flags |= MSG_NOSIGNAL;
 #endif
-    ssize_t n = sendto(
+    pe_io_t n = sendto(
         (pe_sock_t)sock,
         (const char *)data_ptr,
-        (size_t)data_len,
+        pe_io_len(data_len),
         flags,
         (const struct sockaddr *)&ss,
         slen
@@ -282,14 +314,18 @@ void pe_net_udp_recv_from(
     }
     struct sockaddr_storage ss;
     socklen_t slen = (socklen_t)sizeof(ss);
-    ssize_t n = recvfrom(
+    pe_io_t n = recvfrom(
         (pe_sock_t)sock,
         (char *)buf_ptr,
-        (size_t)buf_len,
+        pe_io_len(buf_len),
         0,
         (struct sockaddr *)&ss,
         &slen
     );
+#ifdef _WIN32
+    /* A datagram longer than the buffer is cut off elsewhere, and an error here with the buffer full. */
+    if (n < 0 && WSAGetLastError() == WSAEMSGSIZE) n = pe_io_len(buf_len);
+#endif
     if (n < 0) {
         if (pe_last_err_would_block()) {
             out->status = PE_NET_ERR_WOULD_BLOCK;
@@ -325,9 +361,9 @@ int64_t pe_net_tcp_listen(const PeNetAddr *bind_addr, uint32_t backlog, PeNetAdd
     pe_sock_t s = socket(ss.ss_family, SOCK_STREAM, 0);
     if (s == PE_INVALID_SOCK) return (int64_t)PE_NET_ERR_IO;
 
-    int one = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+    pe_claim_port(s);
 #ifdef SO_NOSIGPIPE
+    int one = 1;
     setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&one, sizeof(one));
 #endif
     if (bind(s, (const struct sockaddr *)&ss, slen) != 0) {
@@ -444,7 +480,7 @@ void pe_net_tcp_send(int64_t sock, const uint8_t *data_ptr, uint64_t data_len, P
 #ifdef MSG_NOSIGNAL
     flags |= MSG_NOSIGNAL;
 #endif
-    ssize_t n = send((pe_sock_t)sock, (const char *)data_ptr, (size_t)data_len, flags);
+    pe_io_t n = send((pe_sock_t)sock, (const char *)data_ptr, pe_io_len(data_len), flags);
     if (n < 0) {
         if (pe_last_err_would_block()) {
             out->status = PE_NET_ERR_WOULD_BLOCK;
@@ -465,7 +501,7 @@ void pe_net_tcp_recv(int64_t sock, uint8_t *buf_ptr, uint64_t buf_len, PeNetIoRe
         out->status = PE_NET_ERR_INVALID_ARG;
         return;
     }
-    ssize_t n = recv((pe_sock_t)sock, (char *)buf_ptr, (size_t)buf_len, 0);
+    pe_io_t n = recv((pe_sock_t)sock, (char *)buf_ptr, pe_io_len(buf_len), 0);
     if (n < 0) {
         if (pe_last_err_would_block()) {
             out->status = PE_NET_ERR_WOULD_BLOCK;
