@@ -5,10 +5,11 @@
  * - Window + native surface handle extraction (Metal/Win32/Wayland/X11) + HDR/DPI/occlusion.
  * - Pointer lock (relative mouse mode -> confined grab fallback), IME, Alt+drag hit test.
  * - Standard W3C Gamepad enumeration + cross-platform rumble (`SDL_RumbleGamepad`, incl. macOS).
- * - Lock-free C11 `_Atomic` SPSC ring buffer feeding `SDL_OpenAudioDeviceStream` on the RT audio thread.
+ * - A lock-free ring of sound (`pe_sound_ring.h`) that `SDL_OpenAudioDeviceStream` reads on the device's thread.
  * - System clipboard (`SDL_SetClipboardText`/`SDL_GetClipboardText`).
  */
 #include "pe_sdl3_shim.h"
+#include "pe_sound_ring.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_audio.h>
@@ -48,22 +49,16 @@ typedef struct {
     bool in_use;
 } PePadSlot;
 
-/* Lock-free single-producer (Blood mixer thread) / single-consumer (SDL RT audio thread) ring.
- * Capacity is always a power-of-two count of frames.
+/* A ring (`pe_sound_ring.h`) and the device that reads it. The ring outlives devices: headphones come and
+ * go, and the mix goes on.
  */
 typedef struct {
-    float         *buf;
-    uint32_t       cap_frames;
-    uint32_t       mask;
-    uint32_t       channels;
-    uint32_t       sample_rate;
-    _Atomic uint64_t write_frame;
-    _Atomic uint64_t read_frame;
-    _Atomic uint64_t underruns;
-    SDL_AudioStream *stream;
-    bool           null_mode;
-    bool           active;
-    bool           in_use;
+    PeRing           ring;
+    SDL_AudioStream *stream; /* NULL while no device plays */
+    SDL_Semaphore   *news;   /* wakes the thread that mixes */
+    bool             null_mode;
+    bool             active;
+    bool             in_use;
 } PeAudioSlot;
 
 static _Atomic uint32_t g_sdl_initialized = 0u;
@@ -701,8 +696,10 @@ static bool translate_event(const SDL_Event *ev, PeSdlEvent *dst) {
             dst->kind = PE_SDL_EV_DROP_FILE;
             copy_ev_text(dst, ev->drop.data);
             return true;
+        case SDL_EVENT_AUDIO_DEVICE_ADDED:
         case SDL_EVENT_AUDIO_DEVICE_REMOVED:
-            dst->kind  = PE_SDL_EV_AUDIO_DEV_REMOVED;
+            if (ev->adevice.recording) return false;
+            dst->kind  = ev->type == SDL_EVENT_AUDIO_DEVICE_ADDED ? PE_SDL_EV_AUDIO_DEV_ADDED : PE_SDL_EV_AUDIO_DEV_REMOVED;
             dst->extra = (uint32_t)ev->adevice.which;
             return true;
         default:
@@ -949,42 +946,39 @@ static uint32_t next_pow2_u32(uint32_t v) {
     return v + 1u;
 }
 
-static size_t audio_ring_drain_frames(PeAudioSlot *s, float *dst, size_t want_frames) {
-    uint64_t r = atomic_load_explicit(&s->read_frame, memory_order_relaxed);
-    uint64_t w = atomic_load_explicit(&s->write_frame, memory_order_acquire);
-    uint64_t avail = w - r;
-    size_t take = (size_t)(avail < (uint64_t)want_frames ? avail : (uint64_t)want_frames);
-    uint32_t ch = s->channels;
-    for (size_t f = 0u; f < take; f++) {
-        uint32_t slot = (uint32_t)((r + f) & s->mask);
-        memcpy(dst + f * ch, s->buf + (size_t)slot * ch, sizeof(float) * ch);
-    }
-    if (take > 0u) {
-        atomic_store_explicit(&s->read_frame, r + take, memory_order_release);
-    }
-    if (take < want_frames) {
-        memset(dst + take * ch, 0, sizeof(float) * (want_frames - take) * ch);
-        atomic_fetch_add_explicit(&s->underruns, 1u, memory_order_relaxed);
-    }
-    return take;
-}
-
-/* Runs on OS real-time audio thread: strictly lock-free, zero heap allocs, zero Blood reentry. */
+/* Runs on the device's own thread, which the system wants back in time: no locks of ours, no memory, and
+ * nothing that comes back into the engine. */
 static void SDLCALL pe_audio_rt_cb(void *userdata, SDL_AudioStream *stream, int additional_amount, int total_amount) {
     (void)total_amount;
     PeAudioSlot *s = (PeAudioSlot *)userdata;
     if (!s || additional_amount <= 0) return;
-    uint32_t frame_bytes = (uint32_t)(sizeof(float) * s->channels);
+    uint32_t frame_bytes = (uint32_t)(sizeof(float) * s->ring.channels);
     if (frame_bytes == 0u) return;
     size_t want_frames = (size_t)additional_amount / frame_bytes;
-    float scratch[512 * 2]; /* stack-only 4 KiB chunk buffer */
-    size_t max_chunk_frames = (sizeof(scratch) / sizeof(float)) / s->channels;
+    float scratch[512 * 2]; /* 4 KiB on the stack */
+    size_t max_chunk_frames = (sizeof(scratch) / sizeof(float)) / s->ring.channels;
+    size_t whole = want_frames;
+    bool gap = false;
     while (want_frames > 0u) {
         size_t n = want_frames < max_chunk_frames ? want_frames : max_chunk_frames;
-        (void)audio_ring_drain_frames(s, scratch, n);
+        gap |= pe_ring_piece(&s->ring, scratch, n, want_frames);
         SDL_PutAudioStreamData(stream, scratch, (int)(n * frame_bytes));
         want_frames -= n;
     }
+    pe_ring_served(&s->ring, whole, gap);
+    if (s->news) SDL_SignalSemaphore(s->news);
+}
+
+static bool audio_started(void) {
+    if (pe_sdl_was_initialized() == 0u) return false;
+    return SDL_WasInit(SDL_INIT_AUDIO) != 0u || SDL_InitSubSystem(SDL_INIT_AUDIO);
+}
+
+uint32_t pe_sdl_audio_device_rate(void) {
+    SDL_AudioSpec spec;
+    if (!audio_started()) return 0u;
+    if (!SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL)) return 0u;
+    return spec.freq >= 8000 && spec.freq <= 192000 ? (uint32_t)spec.freq : 0u;
 }
 
 uint64_t pe_sdl_audio_open(uint32_t sample_rate, uint32_t channels, uint32_t ring_frames, uint32_t null_mode) {
@@ -1001,71 +995,104 @@ uint64_t pe_sdl_audio_open(uint32_t sample_rate, uint32_t channels, uint32_t rin
 
     PeAudioSlot *s = &g_audio[idx];
     memset(s, 0, sizeof(*s));
-    s->buf         = buf;
-    s->cap_frames  = cap;
-    s->mask        = cap - 1u;
-    s->channels    = channels;
-    s->sample_rate = sample_rate;
-    s->null_mode   = null_mode != 0u;
-    s->in_use      = true;
-    atomic_init(&s->write_frame, 0u);
-    atomic_init(&s->read_frame, 0u);
-    atomic_init(&s->underruns, 0u);
-
-    if (!s->null_mode) {
-        if (pe_sdl_was_initialized() == 0u) {
-            free(buf);
-            memset(s, 0, sizeof(*s));
-            return 0u;
-        }
-        SDL_AudioSpec spec = {
-            .format   = SDL_AUDIO_F32,
-            .channels = (int)channels,
-            .freq     = (int)sample_rate,
-        };
-        s->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, pe_audio_rt_cb, s);
-        if (!s->stream) {
-            free(buf);
-            memset(s, 0, sizeof(*s));
-            return 0u;
-        }
-        SDL_ResumeAudioStreamDevice(s->stream);
+    pe_ring_init(&s->ring, buf, cap, channels, sample_rate);
+    s->news      = SDL_CreateSemaphore(0u);
+    s->null_mode = null_mode != 0u;
+    s->active    = true;
+    s->in_use    = true;
+    uint64_t handle = (uint64_t)idx + 1u;
+    if (!s->null_mode && (pe_sdl_audio_connect(handle) != 0 || pe_sdl_audio_set_paused(handle, 0u) != 0)) {
+        pe_sdl_audio_close(handle);
+        return 0u;
     }
-    s->active = true;
-    return (uint64_t)idx + 1u;
+    return handle;
+}
+
+int32_t pe_sdl_audio_connect(uint64_t handle) {
+    PeAudioSlot *s = audio_slot(handle);
+    if (!s) return -1;
+    pe_sdl_audio_disconnect(handle);
+    if (!audio_started()) return -2;
+    SDL_AudioSpec spec = {
+        .format   = SDL_AUDIO_F32,
+        .channels = (int)s->ring.channels,
+        .freq     = (int)s->ring.sample_rate,
+    };
+    pe_ring_join(&s->ring);
+    s->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, pe_audio_rt_cb, s);
+    if (!s->stream) return -3;
+    s->active = false;
+    return 0;
+}
+
+void pe_sdl_audio_disconnect(uint64_t handle) {
+    PeAudioSlot *s = audio_slot(handle);
+    if (!s) return;
+    atomic_store_explicit(&s->ring.wanted, 0u, memory_order_relaxed);
+    if (s->stream) {
+        /* Returns when the callback has ended. */
+        SDL_DestroyAudioStream(s->stream);
+        s->stream = NULL;
+    }
 }
 
 uint64_t pe_sdl_audio_push_f32(uint64_t handle, const float *samples, size_t sample_count) {
     PeAudioSlot *s = audio_slot(handle);
     if (!s || !samples || sample_count == 0u) return 0u;
-    uint32_t ch = s->channels;
-    size_t want_frames = sample_count / ch;
-    uint64_t w = atomic_load_explicit(&s->write_frame, memory_order_relaxed);
-    uint64_t r = atomic_load_explicit(&s->read_frame, memory_order_acquire);
-    uint64_t used = w - r;
-    uint64_t space = (used < (uint64_t)s->cap_frames) ? ((uint64_t)s->cap_frames - used) : 0u;
-    size_t put = (size_t)((uint64_t)want_frames < space ? (uint64_t)want_frames : space);
-    for (size_t f = 0u; f < put; f++) {
-        uint32_t slot = (uint32_t)((w + f) & s->mask);
-        memcpy(s->buf + (size_t)slot * ch, samples + f * ch, sizeof(float) * ch);
-    }
-    if (put > 0u) {
-        atomic_store_explicit(&s->write_frame, w + put, memory_order_release);
-    }
-    return (uint64_t)put;
+    return (uint64_t)pe_ring_push(&s->ring, samples, sample_count / s->ring.channels);
 }
 
 uint64_t pe_sdl_audio_drain_null_f32(uint64_t handle, float *out_samples, size_t sample_count) {
     PeAudioSlot *s = audio_slot(handle);
     if (!s || !s->null_mode || !out_samples || sample_count == 0u) return 0u;
-    size_t want_frames = sample_count / s->channels;
-    return (uint64_t)audio_ring_drain_frames(s, out_samples, want_frames);
+    return (uint64_t)pe_ring_drain(&s->ring, out_samples, sample_count / s->ring.channels);
+}
+
+int32_t pe_sdl_audio_fill_null_f32(uint64_t handle, float *out_samples, size_t sample_count) {
+    PeAudioSlot *s = audio_slot(handle);
+    if (!s || !s->null_mode || s->stream || !out_samples) return -1;
+    size_t want = sample_count / s->ring.channels;
+    pe_ring_served(&s->ring, want, pe_ring_piece(&s->ring, out_samples, want, want));
+    return 0;
+}
+
+int32_t pe_sdl_audio_skip_to(uint64_t handle, uint64_t frame) {
+    PeAudioSlot *s = audio_slot(handle);
+    if (!s) return -1;
+    atomic_store_explicit(&s->ring.skip_frame, frame, memory_order_release);
+    return 0;
+}
+
+int32_t pe_sdl_audio_wait(uint64_t handle, uint32_t ms) {
+    PeAudioSlot *s = audio_slot(handle);
+    if (!s) return -1;
+    if (!s->news) { SDL_Delay(ms < 5u ? ms : 5u); return 0; }
+    bool woken = SDL_WaitSemaphoreTimeout(s->news, (Sint32)ms);
+    /* Many calls are one piece of news. */
+    while (SDL_TryWaitSemaphore(s->news)) {}
+    return woken ? 1 : 0;
+}
+
+void pe_sdl_audio_wake(uint64_t handle) {
+    PeAudioSlot *s = audio_slot(handle);
+    if (s && s->news) SDL_SignalSemaphore(s->news);
+}
+
+void pe_sdl_audio_settle(uint64_t handle, uint32_t frames, uint32_t ms) {
+    PeSdlAudioStats st;
+    uint64_t end = SDL_GetTicks() + ms;
+    while (pe_sdl_audio_stats(handle, &st) == 0 && st.queued_frames < frames && SDL_GetTicks() < end) SDL_Delay(1u);
+}
+
+int32_t pe_sdl_audio_raise_thread(void) {
+    return SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_TIME_CRITICAL) ? 0 : -1;
 }
 
 int32_t pe_sdl_audio_set_paused(uint64_t handle, uint32_t paused) {
     PeAudioSlot *s = audio_slot(handle);
     if (!s) return -1;
     if (s->stream) {
+        atomic_store_explicit(&s->ring.wanted, paused ? 0u : 1u, memory_order_relaxed);
         bool ok = paused ? SDL_PauseAudioStreamDevice(s->stream) : SDL_ResumeAudioStreamDevice(s->stream);
         if (!ok) return -2;
     }
@@ -1076,28 +1103,29 @@ int32_t pe_sdl_audio_set_paused(uint64_t handle, uint32_t paused) {
 int32_t pe_sdl_audio_stats(uint64_t handle, PeSdlAudioStats *out) {
     PeAudioSlot *s = audio_slot(handle);
     if (!s || !out) return -1;
-    uint64_t w = atomic_load_explicit(&s->write_frame, memory_order_acquire);
-    uint64_t r = atomic_load_explicit(&s->read_frame, memory_order_acquire);
+    uint64_t w = atomic_load_explicit(&s->ring.write_frame, memory_order_acquire);
+    uint64_t r = atomic_load_explicit(&s->ring.read_frame, memory_order_acquire);
     out->pushed_frames   = w;
     out->consumed_frames = r;
-    out->underruns       = atomic_load_explicit(&s->underruns, memory_order_relaxed);
+    out->underruns       = atomic_load_explicit(&s->ring.underruns, memory_order_relaxed);
+    out->calls           = atomic_load_explicit(&s->ring.calls, memory_order_relaxed);
     out->queued_frames   = (uint32_t)(w >= r ? (w - r) : 0u);
-    out->capacity_frames = s->cap_frames;
-    out->sample_rate     = s->sample_rate;
-    out->channels        = s->channels;
+    out->capacity_frames = s->ring.cap_frames;
+    out->sample_rate     = s->ring.sample_rate;
+    out->channels        = s->ring.channels;
     out->active          = s->active ? 1u : 0u;
     out->null_mode       = s->null_mode ? 1u : 0u;
+    out->asked_frames    = atomic_load_explicit(&s->ring.asked, memory_order_relaxed);
+    out->spare_frames    = atomic_load_explicit(&s->ring.spare, memory_order_relaxed);
     return 0;
 }
 
 void pe_sdl_audio_close(uint64_t handle) {
     PeAudioSlot *s = audio_slot(handle);
     if (!s) return;
-    if (s->stream) {
-        SDL_DestroyAudioStream(s->stream);
-        s->stream = NULL;
-    }
-    free(s->buf);
+    pe_sdl_audio_disconnect(handle);
+    if (s->news) SDL_DestroySemaphore(s->news);
+    free(s->ring.buf);
     memset(s, 0, sizeof(*s));
 }
 

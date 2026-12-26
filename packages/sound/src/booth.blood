@@ -1,0 +1,138 @@
+/// The side that mixes, apart from its thread and its device: what it does in one round, from what the
+/// ring says and what time it is (`crates/desktop/src/audio/desk.rs` on `main`).
+///
+/// The booth mixes a little ahead into a ring, and the device only copies from there. So the device never
+/// waits for the mix, whatever that costs. Whoever has the thread calls in each round:
+/// 1. `next`, and tells the ring when it says `skip`,
+/// 2. `take` for each list of orders that has come,
+/// 3. `mix` if `next` said `due`, and puts `part` into the ring if it said `push`,
+/// 4. otherwise it rests for `rest_ms`.
+namespace sound
+
+/// What moves the booth's clock
+@derive(Copy, Eq, Show)
+pub enum Pace {
+    /// A device takes the frames.
+    Device
+    /// Nothing takes them, and the time goes on.
+    Clock
+    Held
+}
+
+pub fn Pace.number(p: Pace) -> u32 { match p { .Device => 1u32, .Clock => 2u32, .Held => 0u32 } }
+
+pub fn Pace.numbered(n: u32) -> Pace {
+    if n == 1u32 { return .Device }
+    if n == 2u32 { return .Clock }
+    .Held
+}
+
+/// How the ring stands
+@derive(Copy)
+pub struct RingLook {
+    /// Frames that were ever put in
+    pub written: u64
+    /// Frames that wait for the device
+    pub queued: u64
+    /// Frames that the device last asked for, and what to keep on top of that
+    pub asked: u64
+    pub spare: u64
+}
+
+/// Frames to have ready: what the device asks for and a part more, and 8 ms at least. When every
+/// processor thread is busy, a heavy part takes 3 ms, and Windows can keep the thread waiting for 2 ms of
+/// every 10. A short period cannot absorb that.
+pub fn RingLook.ahead(r: RingLook, rate: f64) -> u64 {
+    let second = rate.to_u64()
+    let wanted = r.asked + r.spare
+    let least = second / 125u64
+    let most = second - PART
+    let frames = if wanted > least { wanted } else { least }
+    if frames < most { frames } else { most }
+}
+
+/// Frames that the mix is about to make up for
+pub fn RingLook.owed(r: RingLook, rate: f64) -> u64 {
+    let ahead = r.ahead(rate)
+    if ahead > r.queued { ahead - r.queued } else { 0u64 }
+}
+
+@derive(Copy)
+priv struct BoothClock {
+    since: u64
+    from: u64
+}
+
+@derive(Copy)
+pub struct BoothStep {
+    /// The device goes on from this frame of the ring.
+    pub skip: Option<u64>
+    /// A part is due, and whether it goes into the ring
+    pub due: bool
+    pub push: bool
+}
+
+pub struct Booth {
+    pub mixer: Mixer
+    /// The last part, left and right in turn
+    pub part: Vec<f32>
+    /// Where in the ring the run begins that the device should go to
+    cut: Option<u64>
+    /// When the time began to run without a device, and the frame then
+    clock: Option<BoothClock>
+}
+
+pub fn Booth.new(move mixer: Mixer) -> Booth {
+    Booth { mixer: move mixer, part: Vec.filled<f32>(2u64 * PART, 0.0f32), cut: .None, clock: .None }
+}
+
+/// What to do now. `now` counts in nanoseconds.
+pub fn Booth.next(mut b: Booth, pace: Pace, ring: RingLook, now: u64) -> BoothStep {
+    if pace == .Clock {
+        let clock = b.clock ?? BoothClock { since: now, from: b.mixer.frame }
+        b.clock = .Some(clock)
+        let passed = if now > clock.since { now - clock.since } else { 0u64 }
+        let reached = clock.from + (passed.to_f64() / 1000000000.0f64 * b.mixer.rate).to_u64()
+        let due = if reached > b.mixer.frame { reached - b.mixer.frame } else { 0u64 }
+        if due.to_f64() > b.mixer.rate {
+            // The computer slept. Nothing is owed for that.
+            b.clock = .None
+            return BoothStep { skip: b.leave(), due: false, push: false }
+        }
+        return BoothStep { skip: b.leave(), due: due >= PART, push: false }
+    }
+    b.clock = .None
+    if pace == .Held { return BoothStep { skip: b.leave(), due: false, push: false } }
+    // Behind a cut, the ring fills up before the device goes there.
+    let ahead = ring.ahead(b.mixer.rate)
+    let mixed = if b.cut is .Some(cut) { ring.written - cut } else { ring.queued }
+    let there = if mixed < ring.queued { mixed } else { ring.queued }
+    let full = there >= ahead
+    BoothStep { skip: if full { b.leave() } else { .None }, due: !full, push: true }
+}
+
+priv fn Booth.leave(mut b: Booth) -> Option<u64> {
+    let cut = b.cut
+    b.cut = .None
+    cut
+}
+
+/// Carries out what the game has sent. `written` is how far the ring is filled.
+pub fn Booth.take(mut b: Booth, mut orders: Orders, written: u64) {
+    if b.mixer.obey(mut orders) { b.cut = .Some(written) }
+}
+
+/// Mixes the next `part`. It asks for no memory and takes no lock.
+pub fn Booth.mix(mut b: Booth) { b.mixer.render(mut b.part, 2u64) }
+
+/// Adds the voices that came to their end since the last call to a list.
+pub fn Booth.tell(mut b: Booth, mut ended: Vec<u64>) {
+    for i in 0u64..b.mixer.ended.len() { ended.push(b.mixer.ended[i]) }
+    b.mixer.ended.clear()
+}
+
+/// How long nothing will be due unless somebody asks. Nothing while a cut waits.
+pub fn Booth.rest_ms(b: Booth, pace: Pace) -> Option<u32> {
+    if b.cut is .Some(_) { return .None }
+    .Some(if pace == .Clock { 5u32 } else { 50u32 })
+}

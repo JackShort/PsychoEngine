@@ -145,6 +145,46 @@ test "live SDL3 3.4 version, gamepad/rumble capability, and lock-free SPSC audio
     }
 }
 
+/// Puts frames with this sample into a ring.
+fn push_level(ring: AudioRing, frames: u64, level: f32) needs { Sdl3Raw, std.test.Asserts } {
+    let samples = Vec.filled<f32>(frames * 2u64, level)
+    assert ring.push_f32(samples) == frames
+}
+
+test "what a device plays fades at a cut and at a gap, and never waits" {
+    provide { Sdl3Raw } {
+        let .Some(ring) = AudioRing.open_null(48000u32, 2u32, 48000u32) else {
+            assert false
+            return
+        }
+        // A cut: the old sound fades out over 48 frames in the new one.
+        push_level(ring, 1000u64, 1.0f32)
+        push_level(ring, 1000u64, 0.0f32)
+        ring.skip_to(1000u64)
+        let out = Vec.filled<f32>(960u64, 9.0f32)
+        assert ring.fill_null_f32(mut out)
+        assert out[0u64] == 1.0f32 && out[1u64] == 1.0f32 && out[2u64 * 24u64] == 0.5f32 && out[2u64 * 48u64] == 0.0f32
+        let .Some(cut) = ring.stats() else {
+            assert false
+            return
+        }
+        assert cut.consumed_frames == 1480u64 && cut.asked_frames == 480u32 && cut.calls == 1u64 && cut.spare_frames == 128u32
+        // Too little: the sound closes with its last frame, holds its silence and opens again.
+        push_level(ring, 100u64, 1.0f32)
+        let _ = ring.fill_null_f32(mut out)
+        let _ = ring.fill_null_f32(mut out)
+        assert out[2u64 * 139u64] < 0.0001f32 && out[2u64 * 479u64] == 0.0f32
+        push_level(ring, 480u64, 1.0f32)
+        assert ring.fill_null_f32(mut out)
+        assert out[0u64] > 0.0f32 && out[0u64] < 0.05f32 && std.f32.abs(out[2u64 * 60u64] - 1.0f32) < 0.0001f32
+        // Nobody listens, so none of this is a gap that the mix has to learn from.
+        if ring.stats() is .Some(st) { assert st.underruns == 0u64 && st.spare_frames == 128u32 }
+        ring.wake()
+        ring.wait(1000u32)
+        ring.close()
+    }
+}
+
 test "macOS App Nap AwakeGuard begins and ends cleanly via pkg/objc" {
     assert awake_needed(false, false, false)
     assert awake_needed(false, true, true)

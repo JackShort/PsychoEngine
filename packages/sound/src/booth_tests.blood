@@ -1,0 +1,160 @@
+/// The rounds of the side that mixes. The rows come from `main`'s own booth and ring, which got the same
+/// requests, cuts and hangs.
+namespace sound
+
+/// A ring and a device as in `ffi/sdl3/c/pe_sound_ring.h`, as far as the booth sees them
+struct TestRing {
+    written: u64
+    read: u64
+    skip: u64
+    asked: u64
+    spare: u64
+    gaps: u64
+    samples: Vec<f32>
+}
+
+fn TestRing.new() -> TestRing {
+    TestRing { written: 0u64, read: 0u64, skip: 0u64, asked: 1200u64, spare: 128u64, gaps: 0u64, samples: Vec.new<f32>() }
+}
+
+fn TestRing.look(r: TestRing) -> RingLook { RingLook { written: r.written, queued: r.written - r.read, asked: r.asked, spare: r.spare } }
+
+fn TestRing.ask(mut r: TestRing, frames: u64) {
+    if r.skip > r.read { r.read = r.skip }
+    let there = r.written - r.read
+    r.read += if frames < there { frames } else { there }
+    r.asked = frames
+    if frames > there {
+        r.gaps += 1u64
+        r.spare = if r.spare + 256u64 < 2880u64 { r.spare + 256u64 } else { 2880u64 }
+    }
+}
+
+/// What the thread does until nothing is due. Says for how long nothing will be.
+fn run_booth(mut b: Booth, mut r: TestRing, mut orders: Orders, pace: Pace, now: u64) -> u32 {
+    for _ in 0u64..100000u64 {
+        let ring = r.look()
+        let step = b.next(pace, ring, now)
+        if step.skip is .Some(frame) { r.skip = frame }
+        b.take(mut orders, ring.written)
+        if step.due {
+            b.mix()
+            if step.push {
+                for i in 0u64..PART { r.samples.push(b.part[2u64 * i]) }
+                r.written += PART
+            }
+        } else if b.rest_ms(pace) is .Some(ms) { return ms }
+    }
+    0u32
+}
+
+/// A booth that plays a ramp again and again, 1000 frames long, so that a sample tells its frame
+fn ramp_booth() -> Booth {
+    let m = Mixer.new(48000.0f64, 0.0f32)
+    m.exact = true
+    m.turn(.Master, 0u64, Turn.Set { level: 1.0f32 })
+    let data = Vec.with_capacity<f32>(1000u64)
+    for i in 0u64..1000u64 { data.push(i.to_f32() / 1000.0f32) }
+    m.clips.push(Clip { channels: 1u64, rate: 48000.0f64, frames: 1000u64, data: move data })
+    let v = Voice.new(7u64, .Effects)
+    v.gain = Param.new(1.0f32)
+    let ramp = Source.new(Origin.Recorded { clip: 0u64 }, 0u64)
+    ramp.looping = true
+    v.sources.push(move ramp)
+    m.start(move v)
+    Booth.new(move m)
+}
+
+test "the mix keeps ahead of the device, more after each gap, and a cut waits until there is enough" {
+    let b = ramp_booth()
+    let r = TestRing.new()
+    let orders = Orders.new()
+    let asks: [u64; 18] = [480, 480, 480, 1024, 441, 441, 2000, 2000, 480, 128, 128, 480, 1200, 480, 480, 3000, 480, 480]
+    let rows = ""
+    for i in 0u64..asks.len() {
+        if i == 4u64 || i == 9u64 || i == 13u64 { orders.push(.Cut) }
+        if i == 16u64 { orders.push(Order.End { voice: 7u64, at: b.mixer.frame }) }
+        // The thread hangs for two requests.
+        if i != 6u64 && i != 7u64 { std.test.assert_eq("a rest", "${run_booth(mut b, mut r, mut orders, .Device, 0u64)}", "50") }
+        rows = "${rows}${r.written} ${r.skip} ${r.read} ${r.look().ahead(48000.0f64)},"
+        r.ask(asks[i])
+    }
+    let _ = run_booth(mut b, mut r, mut orders, .Device, 0u64)
+    std.test.assert_eq("written, skip, read and ahead", rows, "1408 0 0 1328,1408 0 480 608,1664 0 960 608,2048 0 1440 608,3456 2048 2048 1408,3456 2048 2489 825,3456 2048 2930 825,3456 2048 3456 2640,6400 2048 3456 2896,7808 6400 3936 1376,7808 6400 6528 1024,7808 6400 6656 1024,8576 6400 7136 1376,10752 8576 8336 2096,10752 8576 9056 1376,11008 8576 9536 1376,15232 8576 11008 4152,15232 8576 11488 1632,")
+    assert b.mixer.frame == 15232u64 && r.gaps == 4u64 && r.spare == 1152u64
+    let ended = Vec.new<u64>()
+    b.tell(mut ended)
+    b.tell(mut ended)
+    assert ended.len() == 1u64 && ended[0u64] == 7u64
+    // Every part is in the ring, in its order.
+    for i in 0u64..10000u64 { if std.f32.abs(r.samples[i] - (i % 1000u64).to_f32() / 1000.0f32) > 0.00001f32 { std.test.assert_eq("sample ${i}", "${r.samples[i]}", "") } }
+}
+
+test "without a device the mix follows the clock, and owes nothing for a sleep" {
+    let b = ramp_booth()
+    let r = TestRing.new()
+    let orders = Orders.new()
+    let start = 5000000000u64
+    assert run_booth(mut b, mut r, mut orders, .Clock, start) == 5u32 && b.mixer.frame == 0u64
+    // 10 ms are 480 frames: three parts and a rest.
+    let _ = run_booth(mut b, mut r, mut orders, .Clock, start + 10000000u64)
+    assert b.mixer.frame == 384u64 && r.written == 0u64
+    let _ = run_booth(mut b, mut r, mut orders, .Clock, start + 20000000u64)
+    assert b.mixer.frame == 896u64
+    // The computer slept for a minute.
+    let woken = start + 60000000000u64
+    let _ = run_booth(mut b, mut r, mut orders, .Clock, woken)
+    assert b.mixer.frame == 896u64
+    let _ = run_booth(mut b, mut r, mut orders, .Clock, woken)
+    let _ = run_booth(mut b, mut r, mut orders, .Clock, woken + 10000000u64)
+    assert b.mixer.frame == 896u64 + 384u64
+    // Held, nothing goes on.
+    assert run_booth(mut b, mut r, mut orders, .Held, woken + 1000000000u64) == 50u32 && b.mixer.frame == 1280u64
+}
+
+test "a mix that nothing takes rests after a cut" {
+    let paces: [Pace; 2] = [.Clock, .Held]
+    for i in 0u64..2u64 {
+        let b = ramp_booth()
+        let r = TestRing.new()
+        let orders = Orders.new()
+        assert run_booth(mut b, mut r, mut orders, .Device, 0u64) == 50u32
+        orders.push(.Cut)
+        // A thread that is never told to rest takes a whole core.
+        assert run_booth(mut b, mut r, mut orders, paces[i], 0u64) > 0u32 && r.skip == r.written && r.skip > 0u64
+    }
+}
+
+test "a round of the booth asks for no memory" {
+    let b = ramp_booth()
+    b.mix()
+    let look = RingLook { written: 0u64, queued: 0u64, asked: 480u64, spare: 128u64 }
+    quiet_rounds(mut b, look)
+    assert b.mixer.frame == 65u64 * PART
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn quiet_rounds(mut b: Booth, look: RingLook) {
+    for _ in 0u64..64u64 { if b.next(.Device, look, 0u64).due { b.mix() } }
+}
+
+test "a run without a device becomes a file" {
+    let b = ramp_booth()
+    let t = Tape.new(1000u64)
+    assert t.advance(mut b.mixer, 1000u64) == 0u64 && t.advance(mut b.mixer, 10001000u64) == 480u64
+    // A rest of a second does not count, and a longer stall counts as a second.
+    t.rest(10001000u64)
+    assert t.advance(mut b.mixer, 500000000u64) == 0u64
+    t.go_on(1010001000u64)
+    assert t.advance(mut b.mixer, 1020001000u64) == 480u64 && t.samples.len() == 1920u64
+    assert t.advance(mut b.mixer, 9000000000u64) == 48000u64
+    assert t.advance(mut b.mixer, 9010000000u64) == 480u64
+    let samples: [f32; 4] = [0.5f32, -0.5f32, 2.0f32, -1.0f32]
+    let file = wav_of(samples, 48000u32)
+    let wanted: [u8; 52] = [
+        82, 73, 70, 70, 44, 0, 0, 0, 87, 65, 86, 69, 102, 109, 116, 32, 16, 0, 0, 0, 1, 0, 2, 0, 128, 187, 0, 0, 0, 238, 2, 0, 4, 0, 16, 0,
+        100, 97, 116, 97, 8, 0, 0, 0, 255, 63, 1, 192, 255, 127, 1, 128
+    ]
+    assert file.len() == wanted.len()
+    for i in 0u64..file.len() { if file[i] != wanted[i] { std.test.assert_eq("byte ${i}", "${file[i]}", "${wanted[i]}") } }
+}
