@@ -7,6 +7,7 @@
 /// - Concurrent Unix-socket + HTTP/1.1 client multiplexing in one non-blocking `Poll` reactor
 /// - Framed daemon envelopes (`api: 1`), direct JSON-RPC 2.0 MCP calls, CLI forwarding (`daemon.cli`),
 ///   live `/api/status`, `/api/mcp`, `/api/rpc`, `/api/shutdown`, and binary `.wasm`/`.js`/`.mjs` serving
+/// - Commands over HTTP only from this computer and with the token of the ready line (`web_guard.blood`)
 /// - `engine.SqliteProjectStore`: every request that changes the project is on the disk before its answer.
 namespace pe
 
@@ -214,6 +215,30 @@ priv fn build_daemon_status_json(
         }
         .None => jb.push_bool(false)
     }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// The token that every command over HTTP has to bring. A new one for each start.
+priv fn new_web_token() -> Result<str, engine.EngineFault> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(32u64) catch {
+        std.os.Errno { .. } => return .Err(engine.EngineFault.new("no_random", "the system gave no random numbers for the token"))
+    }
+    if raw.len() != 32u64 {
+        return .Err(engine.EngineFault.new("no_random", "the system gave too few random numbers for the token"))
+    }
+    .Ok(pe_codec.hex_encode(raw.view_of()))
+}
+
+/// The line that tells whoever started the service that it is ready: its state and, only here, the
+/// token.
+priv fn build_ready_line_json(status_json: str, http_port: Option<u16>, web_token: str) -> str {
+    if http_port is .None { return status_json.clone() }
+    let sb: [u8] = status_json
+    let jb = engine.JsonOut.with_capacity(status_json.len() + 256u64)
+    jb.push_raw(std.text.from_utf8_lossy(sb[0u64..(sb.len() - 1u64)]))
+    jb.push_raw(",\"token\":")
+    jb.push_str(web_token)
     jb.push_byte(125u8)
     jb.into_str()
 }
@@ -487,6 +512,7 @@ priv fn dispatch_http_request(
     req: engine.HttpRequest,
     opts: DaemonOptions,
     actual_http_port: Option<u16>,
+    web_token: str,
     mut svc: engine.EngineService,
     mut mcp: engine.McpServer,
     bundle: StockPluginBundle,
@@ -497,6 +523,13 @@ priv fn dispatch_http_request(
 ) -> (std.bytes.Bytes, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.SqliteRaw } {
     let head_only = req.method == "HEAD"
     let clean_path = engine.strip_http_query(req.path)
+
+    // 0. Before anything else: whether this caller may ask at all (`web_guard.blood`)
+    let port = match actual_http_port { .Some(p) => p, .None => 0u16 }
+    if engine.refuse_web_request(req, port, web_token) is .Some(no) {
+        let resp = engine.http_text_response(no.status, no.reason, "application/json; charset=utf-8", no.fault.to_envelope_json("http"))
+        return (engine.encode_http_binary_response(resp, head_only), false)
+    }
 
     // 1. Live JSON API endpoints
     if clean_path == "/api/status" {
@@ -649,12 +682,13 @@ pub fn run_resident_daemon(
     reg_summary: PluginRegistrationSummary,
 ) -> Result<DaemonRunReport, engine.EngineFault>
 needs {
-    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random,
     pe.ffi.sqlite.SqliteRaw,
 } {
     if (opts.socket_path is .None) && (opts.http_port is .None) {
         return .Err(engine.EngineFault.new("invalid_request", "specify --socket <path> and/or --http <port>"))
     }
+    let web_token = if opts.http_port is .None { "" } else { new_web_token()? }
 
     // Optional real SQLite WAL store backing the resident daemon
     let sqlite_db: Option<engine.SqliteProjectStore> = match opts.project_dir {
@@ -733,7 +767,8 @@ needs {
 
     // Announce ready JSON line to stdout (unbuffered syscall write)
     if !opts.quiet {
-        let ready_line = build_daemon_status_json(opts, actual_http_port, svc, reg_summary, sqlite_db, 0u64, 0u64)
+        let status = build_daemon_status_json(opts, actual_http_port, svc, reg_summary, sqlite_db, 0u64, 0u64)
+        let ready_line = build_ready_line_json(status, actual_http_port, web_token)
         let _ = try std.sys.Stdio.write_out("${ready_line}\n")
     }
 
@@ -928,7 +963,7 @@ needs {
                                 requests_served += 1u64
                                 http_requests += 1u64
                                 let (wire, stop) = dispatch_http_request(
-                                    http_req, opts, actual_http_port, mut svc, mut mcp, bundle, reg_summary,
+                                    http_req, opts, actual_http_port, web_token, mut svc, mut mcp, bundle, reg_summary,
                                     sqlite_db, requests_served, slots.active,
                                 )
                                 clients[ci].tx = move wire

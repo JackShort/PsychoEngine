@@ -1,0 +1,109 @@
+/// Who may talk to the web address of `pe serve --http`.
+///
+/// Every website that is open in a browser on this computer can send requests to `127.0.0.1`. It
+/// cannot read the answers, but a command does its work without that. A website whose name is made
+/// to point to `127.0.0.1` can even read them. So every request has to name this address, and every
+/// command has to bring the token that only the one who started the service was told.
+namespace engine
+
+/// Why a request is turned away. It says what is missing and never what would have been right.
+pub struct WebRefusal {
+    pub status: u32
+    pub reason: str
+    pub fault: EngineFault
+}
+
+priv enum HeaderValue {
+    Missing
+    One { value: str }
+    /// Two answers to one question. Whoever sends that wants one of them to be overlooked.
+    Several
+}
+
+/// The value of the header `name`, which is written in small letters.
+priv fn header_value(req: HttpRequest, name: str) -> HeaderValue {
+    let found: Option<str> = .None
+    for i in 0u64..req.headers.len() {
+        if req.headers[i].name != name { continue }
+        if !(found is .None) { return .Several }
+        found = .Some(req.headers[i].value.clone())
+    }
+    match found {
+        .Some(v) => .One { value: v }
+        .None => .Missing
+    }
+}
+
+priv fn forbidden(code: str, message: str) -> Option<WebRefusal> {
+    .Some(WebRefusal { status: 403u32, reason: "Forbidden", fault: EngineFault.new(code, message) })
+}
+
+/// Whether `authorization` is `Bearer TOKEN`. The time it takes says nothing about how much of the
+/// token was right. A service without a token lets nobody in.
+priv fn bears_token(authorization: str, token: str) -> bool {
+    if token.len() == 0u64 { return false }
+    let .Some((scheme, given)) = split_once_byte(authorization, 32u8) else { return false }
+    if ascii_lower(scheme) != "bearer" { return false }
+    let a: [u8] = given
+    let b: [u8] = token
+    std.crypto.ct_eq(a, b)
+}
+
+/// Whether `clean_path`, without its query, is a command and not a file.
+pub fn is_web_command(method: str, clean_path: str) -> bool {
+    if clean_path != "/api" && !clean_path.starts_with("/api/") { return false }
+    // Reading the state changes nothing, and it does not hold the token.
+    !(clean_path == "/api/status" && (method == "GET" || method == "HEAD"))
+}
+
+/// Checks one request to the service at `127.0.0.1:port`. `.None` lets it through.
+///
+/// - Files and `GET /api/status` need the right `Host`.
+/// - Everything else under `/api` also needs an `Origin` that is this address or missing,
+///   `Authorization: Bearer TOKEN`, and `Content-Type: application/json` if it has a body.
+pub fn refuse_web_request(req: HttpRequest, port: u16, token: str) -> Option<WebRefusal> {
+    let host = match header_value(req, "host") {
+        .One { value } => ascii_lower(value)
+        _ => return forbidden("wrong_host", "Exactly one Host header is needed")
+    }
+    // A browser leaves the port away if it is the usual one.
+    let usual = port == 80u16 && (host == "127.0.0.1" || host == "localhost")
+    if !usual && host != "127.0.0.1:${port}" && host != "localhost:${port}" {
+        return forbidden("wrong_host", "This service answers only to 127.0.0.1 and localhost with its port")
+    }
+    if !is_web_command(req.method, strip_http_query(req.path)) { return .None }
+
+    match header_value(req, "origin") {
+        .Missing => {}
+        .One { value } => if ascii_lower(value) != "http://${host}" {
+            return forbidden("foreign_origin", "Another website may not send commands")
+        }
+        .Several => return forbidden("foreign_origin", "Only one Origin header is allowed")
+    }
+    let known = match header_value(req, "authorization") {
+        .One { value } => bears_token(value, token)
+        _ => false
+    }
+    if !known {
+        return forbidden("token_required", "Send the token from the start line of pe serve as Authorization: Bearer TOKEN")
+    }
+
+    // `text/plain` is what a foreign page may send without asking first.
+    if req.body.len() > 0u64 {
+        let json = match header_value(req, "content-type") {
+            .One { value } => {
+                let kind = match split_once_byte(value, 59u8) { .Some((k, _)) => k, .None => value.clone() }
+                ascii_lower(kind.trim()) == "application/json"
+            }
+            _ => false
+        }
+        if !json {
+            return .Some(WebRefusal {
+                status: 415u32
+                reason: "Unsupported Media Type"
+                fault: EngineFault.new("json_required", "Send Content-Type: application/json")
+            })
+        }
+    }
+    .None
+}

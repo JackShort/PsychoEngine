@@ -1,0 +1,123 @@
+/// Which web requests `refuse_web_request` lets through. Each request is written as it arrives, so
+/// the reading of its headers is checked too.
+namespace engine
+
+priv const WEB_PORT: u16 = 4178u16
+priv const WEB_TOKEN: str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
+
+/// What becomes of the request: 0 for let through, otherwise the status.
+priv fn answer_to(request_line: str, headers: str, body: str, port: u16, token: str) -> u32 {
+    let raw = "${request_line} HTTP/1.1\r\n${headers}Content-Length: ${body.len()}\r\n\r\n${body}"
+    match try_parse_complete_http_request(raw) {
+        .Ok(.Some(req)) => match refuse_web_request(req, port, token) {
+            .Some(no) => no.status
+            .None => 0u32
+        }
+        _ => 999u32
+    }
+}
+
+priv fn send_command(headers: str) -> u32 {
+    answer_to("POST /api/rpc", headers, "{}", WEB_PORT, WEB_TOKEN)
+}
+
+test "a command with the right host, token and type is let through" {
+    assert send_command("Host: 127.0.0.1:4178\r\nAuthorization: Bearer ${WEB_TOKEN}\r\nContent-Type: application/json\r\n") == 0u32
+    assert send_command("host: LOCALHOST:4178\r\nauthorization: bearer ${WEB_TOKEN}\r\ncontent-type: Application/JSON; charset=utf-8\r\n") == 0u32
+    // The page of the service itself
+    assert send_command("Host: localhost:4178\r\nOrigin: http://localhost:4178\r\nAuthorization: Bearer ${WEB_TOKEN}\r\nContent-Type: application/json\r\n") == 0u32
+}
+
+test "a command is refused under any other host" {
+    let rest = "Authorization: Bearer ${WEB_TOKEN}\r\nContent-Type: application/json\r\n"
+    let hosts: [str; 9] = [
+        "evil.example:4178", "127.0.0.1", "127.0.0.1:4179", "localhost.evil.example:4178", "localhost.:4178",
+        "127.0.0.1:41780", "[::1]:4178", "evil@127.0.0.1:4178", "",
+    ]
+    for i in 0u64..9u64 {
+        assert send_command("Host: ${hosts[i]}\r\n${rest}") == 403u32
+    }
+    assert send_command(rest) == 403u32
+    assert send_command("Host: 127.0.0.1:4178\r\nHost: evil.example\r\n${rest}") == 403u32
+    assert send_command("Host: 127.0.0.1:4178\r\nHost: 127.0.0.1:4178\r\n${rest}") == 403u32
+}
+
+test "a command from another website is refused even with the token" {
+    let rest = "Host: 127.0.0.1:4178\r\nAuthorization: Bearer ${WEB_TOKEN}\r\nContent-Type: application/json\r\n"
+    let origins: [str; 7] = [
+        "https://evil.example", "http://127.0.0.1", "http://127.0.0.1:4179", "https://127.0.0.1:4178",
+        "http://localhost:4178", "http://127.0.0.1:4178.evil.example", "null",
+    ]
+    for i in 0u64..7u64 {
+        assert send_command("Origin: ${origins[i]}\r\n${rest}") == 403u32
+    }
+    assert send_command("Origin: http://127.0.0.1:4178\r\nOrigin: https://evil.example\r\n${rest}") == 403u32
+}
+
+test "a command without exactly the token is refused" {
+    let rest = "Host: 127.0.0.1:4178\r\nContent-Type: application/json\r\n"
+    assert send_command(rest) == 403u32
+    let wrong: [str; 7] = [
+        "Bearer", "Bearer ", "Bearer ${WEB_TOKEN}0", "Basic ${WEB_TOKEN}", WEB_TOKEN, "Bearer Bearer ${WEB_TOKEN}",
+        // One digit differs, at the end
+        "Bearer 0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f1",
+    ]
+    for i in 0u64..7u64 {
+        assert send_command("Authorization: ${wrong[i]}\r\n${rest}") == 403u32
+    }
+    assert send_command("Authorization: Bearer ${WEB_TOKEN}\r\nAuthorization: Bearer x\r\n${rest}") == 403u32
+}
+
+test "a service without a token takes no commands" {
+    let head = "Host: 127.0.0.1:4178\r\nContent-Type: application/json\r\nAuthorization: Bearer "
+    assert answer_to("POST /api/rpc", "${head}\r\n", "{}", WEB_PORT, "") == 403u32
+    assert answer_to("POST /api/rpc", "${head}x\r\n", "{}", WEB_PORT, "") == 403u32
+}
+
+test "a body has to say that it is json" {
+    let rest = "Host: 127.0.0.1:4178\r\nAuthorization: Bearer ${WEB_TOKEN}\r\n"
+    assert send_command(rest) == 415u32
+    assert send_command("${rest}Content-Type: text/plain\r\n") == 415u32
+    assert send_command("${rest}Content-Type: text/plain; application/json\r\n") == 415u32
+    assert send_command("${rest}Content-Type: application/json\r\nContent-Type: text/plain\r\n") == 415u32
+    // Nothing to describe
+    assert answer_to("POST /api/shutdown", rest, "", WEB_PORT, WEB_TOKEN) == 0u32
+}
+
+test "every path and method under api needs the token, reading the state does not" {
+    let host = "Host: 127.0.0.1:4178\r\n"
+    let closed: [str; 8] = [
+        "POST /api/rpc", "POST /api/mcp", "POST /api/shutdown", "POST /api/status", "GET /api/rpc",
+        "OPTIONS /api/rpc", "POST /api/rpc?x=1", "PUT /api/something-new",
+    ]
+    for i in 0u64..8u64 {
+        assert answer_to(closed[i], host, "", WEB_PORT, WEB_TOKEN) == 403u32
+    }
+    let open: [str; 4] = ["GET /api/status", "HEAD /api/status", "GET /", "GET /player.js?v=2"]
+    for i in 0u64..4u64 {
+        assert answer_to(open[i], host, "", WEB_PORT, WEB_TOKEN) == 0u32
+        // A foreign name that points here must not read the project's files
+        assert answer_to(open[i], "Host: evil.example:4178\r\n", "", WEB_PORT, WEB_TOKEN) == 403u32
+    }
+}
+
+test "port 80 may be left out of the host" {
+    let rest = "Authorization: Bearer ${WEB_TOKEN}\r\nContent-Type: application/json\r\n"
+    assert answer_to("POST /api/rpc", "Host: localhost\r\nOrigin: http://localhost\r\n${rest}", "{}", 80u16, WEB_TOKEN) == 0u32
+    assert answer_to("POST /api/rpc", "Host: localhost:80\r\n${rest}", "{}", 80u16, WEB_TOKEN) == 0u32
+}
+
+test "a refusal does not repeat the token" {
+    let raw = "POST /api/rpc HTTP/1.1\r\nHost: 127.0.0.1:4178\r\nAuthorization: Bearer nearly\r\n\r\n"
+    match try_parse_complete_http_request(raw) {
+        .Ok(.Some(req)) => match refuse_web_request(req, WEB_PORT, WEB_TOKEN) {
+            .Some(no) => {
+                let told = no.fault.to_envelope_json("http")
+                assert told.contains("token_required")
+                assert !told.contains(WEB_TOKEN) && !told.contains("nearly")
+            }
+            .None => assert false
+        }
+        _ => assert false
+    }
+}
