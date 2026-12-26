@@ -44,9 +44,8 @@ import * as observedPlayerTypes from './player.js'
     }
     return true
   }
-  globalThis.__interfaceSwap=base64=>{
+  globalThis.__interfaceSwap=bytes=>{
      if(!nativeUI())throw Error('This game has no portable interface')
-     const bytes=Uint8Array.from(atob(base64),c=>c.charCodeAt(0))
      const result=JSON.parse(renderer.interface_load(bytes))
      panel.previousPack=interfacePack
      interfacePack=bytes

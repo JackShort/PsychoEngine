@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {createHash} from 'node:crypto'
-import {installModelHooks} from '../../tools/live/swap.mjs'
+import {mkdtemp,rm,truncate,writeFile} from 'node:fs/promises'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {installModelHooks,swapInterface} from '../../tools/live/swap.mjs'
 
 const sha=text=>createHash('sha256').update(text).digest('hex')
 const describe=files=>Object.fromEntries(Object.entries(files).map(([name,text])=>[name,{bytes:Buffer.byteLength(text),sha256:sha(text)}]))
@@ -97,4 +100,39 @@ test('a page that is on its way arrives from the next place',async()=>{
   // One that is gone from the place it has to come from is an error.
   p.close('third')
   await assert.rejects(p.asset('scenery/3.mesh'),/Failed to fetch/)
+})
+
+test('a large sealed HUD reaches the worker intact, and only once complete',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'pe-ui-'))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  const path=join(dir,'interface.pui')
+  const data=Buffer.alloc(33*1024*1024+5,0xAB)
+  for(let i=0;i<data.length;i+=65537)data[i]=i%256
+  const digest=sha(data)
+  await writeFile(path,data)
+  let allocations=0,disposals=0,writes=0,fail=false
+  const worker={
+    async evaluateHandle(create,size){
+      allocations++
+      const buf=create(size)
+      buf.dispose=async()=>{disposals++}
+      return buf
+    },
+    async evaluate(step,arg){
+      if(arg instanceof Uint8Array)return sha(arg)
+      if(fail)throw Error('interrupted')
+      writes++
+      return step(arg)
+    }
+  }
+  assert.equal(await swapInterface(worker,{path,digest}),digest)
+  assert.ok(writes>1)
+  assert.equal(disposals,1)
+  fail=true
+  await assert.rejects(swapInterface(worker,{path,digest}),/interrupted/)
+  assert.equal(disposals,2)
+  await assert.rejects(swapInterface(worker,{path,digest:'changed'}),/Unsealed UI/)
+  await truncate(path,128*1024*1024+1)
+  await assert.rejects(swapInterface(worker,{path,digest}),/exceeds 128 MiB/)
+  assert.equal(allocations,2)
 })

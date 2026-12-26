@@ -92,6 +92,32 @@ export async function swapMaterials(page,worker,origin,plan){
   return result
 }
 
+// Match interface::package::MAX_PACKAGE_BYTES. Transfer a verified package
+// in small messages so a large HUD need not fit a single protocol string.
+const webInterfaceLimit=128*1024*1024
+export async function swapInterface(worker,{path:name,digest}){
+  if((await fs.stat(name)).size>webInterfaceLimit)throw Error('UI package exceeds 128 MiB')
+  const bytes=await fs.readFile(name)
+  if(bytes.length>webInterfaceLimit)throw Error('UI package exceeds 128 MiB')
+  if(sha(bytes)!==digest)throw Error('Unsealed UI data')
+  const target=await worker.evaluateHandle(size=>new Uint8Array(size),bytes.length)
+  try{
+    const chunk=3*1024*1024
+    for(let offset=0;offset<bytes.length;offset+=chunk){
+      const encoded=bytes.toString('base64',offset,offset+chunk)
+      await worker.evaluate(({target,offset,encoded})=>{
+        const out=target.subarray(offset)
+        if(out.setFromBase64)out.setFromBase64(encoded)
+        else{
+          const raw=atob(encoded)
+          for(let i=0;i<raw.length;i++)out[i]=raw.charCodeAt(i)
+        }
+      },{target,offset,encoded})
+    }
+    return await worker.evaluate(data=>globalThis.__interfaceSwap(data),target)
+  }finally{await target.dispose().catch(()=>{})}
+}
+
 export async function swapProgram(worker,plan){
   const {fromBuild,programBuild,fromRevision,programRevision,expectedTick,world,worldSha256,code,codeSha256}=plan
   const [worldBytes,codeBytes]=await Promise.all([fs.readFile(world),fs.readFile(code)])

@@ -698,6 +698,21 @@ pub(super) fn plan_between_with_pose(
     let next_ui_sha = next.manifest["files"]["interface.pui"]["sha256"].as_str();
     if old_ui_sha != next_ui_sha || (old_ui_sha.is_some() && old.project.ui != next.project.ui) {
         if let Some(digest) = next_ui_sha {
+            let limit = if next_native {
+                interface::package::NATIVE_MAX_PACKAGE_BYTES
+            } else {
+                interface::package::MAX_PACKAGE_BYTES
+            };
+            // A failed UI step would otherwise undo earlier program/scene steps.
+            if next.manifest["files"]["interface.pui"]["bytes"].as_u64().is_some_and(|n| n > limit as u64) {
+                restart_required = true;
+                issues.push(json!({
+                    "domain": "ui",
+                    "code": "ui_too_large",
+                    "id": "interface.pui",
+                    "message": format!("UI package exceeds {} MiB", limit >> 20),
+                }));
+            }
             let rel = next.manifest["files"]["interface.pui"]["path"]
                 .as_str()
                 .unwrap_or("interface.pui");
@@ -1381,6 +1396,27 @@ mod tests {
                     "interface.pui": {"sha256": ui_sha, "path": format!("app-{build}/interface.pui"), "bytes": 500},
                 }
             }),
+        }
+    }
+
+    #[test]
+    fn ui_swap_limit_matches_the_target_package_budget() {
+        let project = project::template("blank").unwrap();
+        let mut old = snapshot_for(project.clone(), "b1", "r1", "old", "prog");
+        let mut next = snapshot_for(project, "b2", "r2", "new", "prog");
+        for (kind, limit) in [
+            ("web", interface::package::MAX_PACKAGE_BYTES),
+            ("local-native", interface::package::NATIVE_MAX_PACKAGE_BYTES),
+        ] {
+            old.manifest["kind"] = json!(kind);
+            next.manifest["kind"] = json!(kind);
+            for bytes in [69 << 20, limit, limit + 1] {
+                next.manifest["files"]["interface.pui"]["bytes"] = json!(bytes);
+                let plan = plan_between(std::path::Path::new("."), "b1", "b2", &old, &next, false, None, false).unwrap();
+                assert_eq!(plan.compatible, bytes <= limit, "{:?}", plan.issues);
+                assert_eq!(plan.restart_required, bytes > limit);
+                assert_eq!(plan.issues.iter().any(|x| x["code"] == "ui_too_large"), bytes > limit);
+            }
         }
     }
 

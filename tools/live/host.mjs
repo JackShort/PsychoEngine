@@ -9,7 +9,7 @@ import {installStudio} from './studio.mjs'
 import {handMath} from './hand.mjs'
 import {installHandles} from './handles.mjs'
 import {installPlacing} from './place.mjs'
-import {installModelHooks,swapModels,swapScene,swapMaterials,swapProgram} from './swap.mjs'
+import {installModelHooks,swapModels,swapScene,swapMaterials,swapProgram,swapInterface} from './swap.mjs'
 import {installUI} from './ui.mjs'
 import {audioHost,audioHook} from './audio.mjs'
 import {createEngine} from './engine.mjs'
@@ -1453,9 +1453,7 @@ async function dispatch({op,args:a={},token}){
     case 'uiSwap':{
       if(!config.controls||!a.requestKey)throw Error('Control attachment required')
       if(receipts.has(a.requestKey))return receipts.get(a.requestKey)
-      const bytes=await fs.readFile(a.path)
-      if(bytes.length>32*1024*1024||createHash('sha256').update(bytes).digest('hex')!==a.digest)throw Error('Unsealed UI data')
-      const job=worker.evaluate(data=>globalThis.__interfaceSwap(data),bytes.toString('base64'))
+      const job=swapInterface(worker,a)
       receipts.set(a.requestKey,job)
       const res=await job
       if(a.sourceBuild)liveBuild=a.sourceBuild
