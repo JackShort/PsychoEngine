@@ -1,0 +1,160 @@
+namespace pe_render
+
+const PAIR: [u64; 2] = [3u64, 11u64]
+
+priv fn wanting(edges: [u32]) -> Vec<art.MaterialLayer> {
+    let out: Vec<art.MaterialLayer> = []
+    for i in 0u64..edges.len() {
+        let one = art.MaterialLayer.default_slot(i.to_u32(), "", art.MAT_FLAG_MODEL)
+        one.detail_edge = .Some(edges[i])
+        out.push(move one)
+    }
+    out
+}
+
+priv fn pairs_for(edges: [u32], bytes: u64) -> TexturePlan fails { art.ArtError } {
+    let layers = wanting(edges)
+    TexturePlan.new(layers.view_of(), art.DetailLayout.new(layers.view_of())?, bytes, PAIR, 128u32)
+}
+
+/// A frame after which every surface has what the plan gives it
+priv fn step(mut p: TexturePlan, mut held: Vec<u32>, demand: [f32]) {
+    p.rank(demand, held.view_of())
+    for i in 0u64..held.len() { held[i] = p.target[i] }
+}
+
+priv fn targets(p: TexturePlan) -> Vec<u32> { [p.target[i] for i in 0u64..3u64] }
+
+test "every surface keeps its maps while they fit" {
+    let p = pairs_for([1024u32, 2048u32, 2048u32], 25u64)?
+    assert p.whole
+    assert p.room == [1u32, 2u32]
+    assert targets(p) == [1024u32, 2048u32, 2048u32]
+    p.rank([0.0f32; 3], [])
+    assert targets(p) == [1024u32, 2048u32, 2048u32]
+}
+
+test "the places of finer maps never exceed the pool" {
+    for ones in 0u32..12u32 {
+        for twos in 0u32..12u32 {
+            for bytes in 0u64..160u64 {
+                let got = split_pairs([ones, twos], bytes, PAIR, 128u32)
+                assert got[0u64].to_u64() * 3u64 + got[1u64].to_u64() * 11u64 <= bytes
+                assert got[1u64] <= twos && got[0u64] <= ones + twos
+            }
+        }
+    }
+    // A card with short arrays holds fewer.
+    assert split_pairs([0u32, 200u32], 1u64 << 62u64, PAIR, 128u32) == [128u32, 128u32]
+}
+
+test "the least visible surfaces blur first and one level at a time" {
+    let p = pairs_for([2048u32; 6], 44u64)?
+    assert p.room == [6u32, 2u32]
+    let held = Vec.filled<u32>(6u64, 0u32)
+    step(mut p, mut held, [0.4f32, 0.3f32, 0.2f32, 0.1f32, 0.05f32, 0.01f32])
+    assert held == [2048u32, 2048u32, 1024u32, 1024u32, 1024u32, 1024u32]
+    let fewer = pairs_for([2048u32; 6], 28u64)?
+    assert fewer.room == [5u32, 1u32]
+    held = Vec.filled<u32>(6u64, 0u32)
+    step(mut fewer, mut held, [0.4f32, 0.3f32, 0.2f32, 0.1f32, 0.05f32, 0.0f32])
+    assert held == [2048u32, 1024u32, 1024u32, 1024u32, 1024u32, 1024u32]
+    let tight = pairs_for([2048u32; 6], 20u64)?
+    held = Vec.filled<u32>(6u64, 0u32)
+    step(mut tight, mut held, [0.4f32, 0.3f32, 0.2f32, 0.1f32, 0.05f32, 0.0f32])
+    assert tight.room == [6u32, 0u32]
+    assert held == [1024u32, 1024u32, 1024u32, 1024u32, 1024u32, 1024u32]
+    std.test.assert_eq("below", tight.below(held.view_of()), 5u64)
+}
+
+test "surfaces of about the same size do not swap, and a close one wins" {
+    let p = pairs_for([2048u32; 3], 23u64)?
+    assert p.room[1u64] == 1u32
+    let held = Vec.filled<u32>(3u64, 0u32)
+    step(mut p, mut held, [0.2f32, 0.19f32, 0.0f32])
+    assert held[0u64] == 2048u32
+    // Two seconds of a camera that sways between them
+    for k in 0u32..240u32 {
+        let sway = if k % 40u32 < 20u32 { 0.05f32 } else { -0.05f32 }
+        step(mut p, mut held, [0.2f32 + sway, 0.2f32 - sway, 0.0f32])
+        assert held[0u64] == 2048u32
+    }
+    step(mut p, mut held, [0.1f32, 0.9f32, 0.0f32])
+    assert held[0u64] == 1024u32 && held[1u64] == 2048u32
+}
+
+test "a pool that grows back keeps a place for what is halfway" {
+    let layers = wanting([2048u32; 4])
+    let layout = art.DetailLayout.new(layers.view_of())?
+    let p = TexturePlan.new(layers.view_of(), layout, 20u64, PAIR, 128u32)
+    assert !p.whole
+    p.resize(layout, 60u64, PAIR, 128u32, 3u32)
+    assert p.whole && p.room == [3u32, 4u32]
+    // Never past the pool
+    p.resize(layout, 50u64, PAIR, 128u32, 3u32)
+    assert p.whole && p.room == [2u32, 4u32]
+}
+
+test "what left the screen longest ago goes first and returns" {
+    let p = pairs_for([1024u32; 3], 6u64)?
+    assert p.room == [2u32, 0u32]
+    let held = Vec.filled<u32>(3u64, 0u32)
+    for _ in 0..10 { step(mut p, mut held, [0.3f32, 0.0f32, 0.0f32]) }
+    for _ in 0..600 { step(mut p, mut held, [0.0f32, 0.3f32, 0.0f32]) }
+    assert held == [1024u32, 1024u32, 0u32]
+    step(mut p, mut held, [0.0f32, 0.3f32, 0.3f32])
+    assert held == [0u32, 1024u32, 1024u32]
+    let layers = wanting([1024u32; 3])
+    p.resize(art.DetailLayout.new(layers.view_of())?, 9u64, PAIR, 128u32, 0u32)
+    assert p.whole
+    assert targets(p) == [1024u32, 1024u32, 1024u32]
+}
+
+priv fn box_at(x: f32, z: f32, width: f32) -> BoxSpan {
+    let (p, h) = (pe_math.Vec3.new(x, 0.0f32, z), pe_math.Vec3.splat(width * 0.5f32))
+    BoxSpan { lo: p.sub(h), hi: p.add(h) }
+}
+
+/// A camera at the origin that looks along -z, with depths from 0 to 1
+priv fn lens(fov: f32, near: f32, far: f32) -> pe_math.Mat4 {
+    let h = 1.0f32 / std.f32.tan(fov * 0.5f32)
+    let r = far / (near - far)
+    pe_math.Mat4.from_cols(pe_math.Vec4.new(h, 0.0f32, 0.0f32, 0.0f32), pe_math.Vec4.new(0.0f32, h, 0.0f32, 0.0f32), pe_math.Vec4.new(0.0f32, 0.0f32, r, -1.0f32), pe_math.Vec4.new(0.0f32, 0.0f32, r * near, 0.0f32))
+}
+
+test "how much of the screen a surface covers follows the camera and starts anew each frame" {
+    let d = Demand.none()
+    let clip = lens(1.5707964f32, 0.1f32, 100.0f32)
+    d.begin(clip)
+    d.include(box_at(0.0f32, -3.0f32, 2.0f32), 0.0f32, 1.0f32, [.Some(500u32), .Some(3u32)], false)
+    d.include(box_at(0.0f32, -9.0f32, 2.0f32), 0.0f32, 1.0f32, [.Some(14u32), .Some(14u32)], true)
+    d.include(box_at(0.0f32, 4.0f32, 2.0f32), 0.0f32, 1.0f32, [.Some(1u32), .None], false)
+    d.include(box_at(28.0f32, -9.0f32, 2.0f32), 0.0f32, 1.0f32, [.Some(2u32), .None], false)
+    // A piece without a texture has a number past the last
+    d.include(box_at(0.0f32, -3.0f32, 2.0f32), 0.0f32, 1.0f32, [.Some(NO_TEXTURE), .None], false)
+    assert std.f32.abs(d.scores[500u64] - 0.25f32) < 0.00001f32
+    assert d.scores[500u64] == d.scores[3u64]
+    assert d.clear[500u64] == 0.0f32
+    assert std.f32.abs(d.scores[14u64] - 0.015625f32) < 0.00001f32
+    assert d.clear[14u64] == d.scores[14u64]
+    assert d.pieces[14u64] == 1u32
+    let order = d.order()
+    assert order == [3u32, 500u32, 14u32]
+    d.begin(clip)
+    assert d.order().is_empty()
+    assert d.scores[500u64] == 0.0f32 && d.clear[14u64] == 0.0f32
+}
+
+test "a surface counts no more than the screen, however many pieces show it" {
+    let d = Demand.none()
+    d.begin(pe_math.Mat4.identity())
+    d.include(box_at(1.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32, [.Some(5u32), .None], false)
+    assert d.scores[5u64] == 0.125f32
+    d.include(box_at(1.75f32, 0.0f32, 1.0f32), 0.5f32, 1.0f32, [.None, .Some(5u32)], false)
+    assert d.scores[5u64] == 0.25f32
+    for _ in 0..16 { d.include(box_at(0.0f32, 0.0f32, 2.0f32), 0.0f32, 0.25f32, [.Some(5u32), .None], true) }
+    assert d.scores[5u64] == 1.0f32 && d.clear[5u64] == 1.0f32
+    d.begin(lens(1.0f32, 0.1f32, 100.0f32))
+    d.include(box_at(0.0f32, 0.0f32, 4.0f32), 0.0f32, 1.0f32, [.Some(6u32), .None], false)
+    assert d.scores[6u64] == 1.0f32
+}

@@ -1,0 +1,201 @@
+/// Which surfaces hold their finer maps when there is no room for all of them.
+///
+/// `Demand` measures how much of the screen each surface covers, from the boxes of what a frame
+/// draws. It takes them for larger than they are and knows nothing of what hides them, so that
+/// nothing waits for an answer of the card. `TexturePlan` ranks the surfaces by it. What left the
+/// screen longest ago goes first, then what covers least. A surface gives up one level at a time:
+/// from 2048 texels it falls to 1024 while there is room there. What holds a place counts double,
+/// so two surfaces of about the same size do not swap back and forth. The maps up to 512 texels are
+/// always there, so what loses its place is blurrier and never missing. Port of
+/// `crates/render/src/materials/pool.rs` and `crates/render/src/visual_demand.rs`.
+namespace pe_render
+
+/// What a score keeps after a frame off the screen. Half is gone in about two seconds.
+const PLAN_FADE: f32 = 0.995f32
+/// How much a place counts that is held already
+const PLAN_HELD: f32 = 2.0f32
+/// Ground and plants do not say how large they are on the screen, and count as this much of it.
+const PLAN_SHARED: f32 = 0.015625f32
+
+pub struct Demand {
+    clip: pe_math.Mat4
+    extent: [pe_math.Vec3; 3]
+    /// The part of the screen that each surface covers
+    pub scores: Vec<f32>
+    /// The part of it that one sees through
+    pub clear: Vec<f32>
+    pieces: Vec<u32>
+}
+
+pub fn Demand.none() -> Demand {
+    Demand {
+        clip: pe_math.Mat4.identity()
+        extent: [pe_math.Vec3.zero(); 3]
+        scores: Vec.filled<f32>(art.MAX_LAYERS, 0.0f32)
+        clear: Vec.filled<f32>(art.MAX_LAYERS, 0.0f32)
+        pieces: Vec.filled<u32>(art.MAX_LAYERS, 0u32)
+    }
+}
+
+/// Starts a frame.
+pub fn Demand.begin(mut d: Demand, clip: pe_math.Mat4) {
+    d.aim(clip)
+    for i in 0u64..art.MAX_LAYERS {
+        d.scores[i] = 0.0f32
+        d.clear[i] = 0.0f32
+        d.pieces[i] = 0u32
+    }
+}
+
+/// What follows is seen through another eye of the same frame.
+pub fn Demand.aim(mut d: Demand, clip: pe_math.Mat4) {
+    d.clip = clip
+    let row = |x: f32, y: f32, z: f32| pe_math.Vec3.new(x, y, z).abs()
+    d.extent = [
+        row(clip.x_axis.x, clip.y_axis.x, clip.z_axis.x)
+        row(clip.x_axis.y, clip.y_axis.y, clip.z_axis.y)
+        row(clip.x_axis.w, clip.y_axis.w, clip.z_axis.w)
+    ]
+}
+
+/// How much of the screen lies between the ends of a box, by the nearest and farthest depth that
+/// it can have. A box around the eye reaches to the edge of the screen.
+priv fn screen_span(center: f32, radius: f32, near: f32, far: f32) -> f32 {
+    let (lo, hi) = (center - radius, center + radius)
+    let a = lo / (if lo < 0.0f32 { near } else { far })
+    let b = hi / (if hi > 0.0f32 { near } else { far })
+    pe_math.f32_max(pe_math.f32_min(b, 1.0f32) - pe_math.f32_max(a, -1.0f32), 0.0f32) * 0.5f32
+}
+
+/// Counts a box that shows up to two surfaces. `travel` is how far its corners can leave it.
+/// Numbers past the last surface stand for none.
+pub fn Demand.include(mut d: Demand, bounds: BoxSpan, travel: f32, opacity: f32, surfaces: [Option<u32>; 2], clear: bool) {
+    if surfaces[0u64] is .None && surfaces[1u64] is .None || opacity <= 0.0f32 { return }
+    let h = bounds.hi.sub(bounds.lo).scale(0.5f32).add(pe_math.Vec3.splat(travel))
+    let v = d.clip.mul_vec4(bounds.lo.add(bounds.hi).scale(0.5f32).extend(1.0f32))
+    let depth = d.extent[2u64].dot(h)
+    let far = v.w + depth
+    if far <= 0.00001f32 { return }
+    let near = pe_math.f32_max(v.w - depth, 0.00001f32)
+    let x = screen_span(v.x, d.extent[0u64].dot(h), near, far)
+    let y = screen_span(v.y, d.extent[1u64].dot(h), near, far)
+    let area = x * y * pe_math.f32_min(opacity, 1.0f32)
+    if !std.f32.is_finite(area) || area <= 0.0f32 { return }
+    for k in 0u64..2u64 {
+        let .Some(slot) = surfaces[k] else { continue }
+        if k == 1u64 && surfaces[0u64] == .Some(slot) { continue }
+        let i = slot.to_u64()
+        if i >= art.MAX_LAYERS { continue }
+        d.scores[i] = pe_math.f32_min(d.scores[i] + area, 1.0f32)
+        if clear { d.clear[i] = pe_math.f32_min(d.clear[i] + area, 1.0f32) }
+        d.pieces[i] += 1u32
+    }
+}
+
+/// The surfaces on the screen, what covers most first.
+pub fn Demand.order(d: Demand) -> Vec<u32> {
+    let all = [i.to_u32() for i in 0u64..art.MAX_LAYERS if d.pieces[i] != 0u32]
+    all.sort_by(|a: u32, b: u32| art.total_order(d.scores[b.to_u64()]).cmp(art.total_order(d.scores[a.to_u64()])))
+    all
+}
+
+/// How many pairs of 1024 and 2048 texels fit into `bytes`, for `count` surfaces that want them.
+/// `pair` has the size of one pair of maps, and `most` is how many pairs an array can hold.
+pub fn split_pairs(count: [u32; 2], bytes: u64, pair: [u64; 2], most: u32) -> [u32; 2] {
+    let need = count[0u64].to_u64() * pair[0u64] + count[1u64].to_u64() * pair[1u64]
+    if need <= bytes && count[0u64] <= most && count[1u64] <= most { return count }
+    let all = (count[0u64] + count[1u64]).to_u64()
+    // With room for everything at 1024 and one place to swap through, what is left goes to 2048.
+    // Short of that, half goes to the few that are largest on the screen.
+    let rich = over(bytes, (all + 1u64) * pair[0u64]) / (pair[1u64] - pair[0u64])
+    let two = std.num.min(std.num.min(std.num.max(rich, bytes / 2u64 / pair[1u64]), count[1u64].to_u64()), most.to_u64())
+    let one = std.num.min(std.num.min((bytes - two * pair[1u64]) / pair[0u64], all), most.to_u64())
+    [one.to_u32(), two.to_u32()]
+}
+
+pub struct TexturePlan {
+    want: Vec<u32>
+    least: Vec<f32>
+    score: Vec<f32>
+    seen: Vec<bool>
+    /// Pairs of each edge that the pool holds
+    pub room: [u32; 2]
+    /// The edge that each surface should hold now
+    pub target: Vec<u32>
+    /// Everything fits, so nothing is ever ranked.
+    pub whole: bool
+}
+
+pub fn TexturePlan.new(layers: [art.MaterialLayer], layout: art.DetailLayout, bytes: u64, pair: [u64; 2], most: u32) -> TexturePlan {
+    let p = TexturePlan {
+        want: [layout.edges[i].to_u32() for i in 0u64..art.MAX_LAYERS]
+        least: Vec.filled<f32>(art.MAX_LAYERS, 0.0f32)
+        score: Vec.filled<f32>(art.MAX_LAYERS, 0.0f32)
+        seen: Vec.filled<bool>(art.MAX_LAYERS, false)
+        room: [0u32; 2]
+        target: Vec.filled<u32>(art.MAX_LAYERS, 0u32)
+        whole: true
+    }
+    for i in 0u64..layers.len() {
+        let slot = layers[i].slot.to_u64()
+        // What a game wants early counts as filling the screen until it is drawn.
+        p.score[slot] = if layers[i].load_early { 1.0f32 } else { 0.0f32 }
+        p.least[slot] = if layers[i].flags & art.MAT_FLAG_MODEL == 0u32 { PLAN_SHARED } else { 0.0f32 }
+    }
+    p.resize(layout, bytes, pair, most, 0u32)
+    p
+}
+
+/// `halfway` surfaces hold 1024 texels on the way to 2048. With room for all they get places too,
+/// so that none turns blurrier before it sharpens.
+pub fn TexturePlan.resize(mut p: TexturePlan, layout: art.DetailLayout, bytes: u64, pair: [u64; 2], most: u32, halfway: u32) {
+    p.room = split_pairs(layout.count, bytes, pair, most)
+    p.whole = p.room == layout.count
+    if p.whole {
+        let spare = (bytes - p.room[0u64].to_u64() * pair[0u64] - p.room[1u64].to_u64() * pair[1u64]) / pair[0u64]
+        p.room[0u64] += std.num.min(std.num.min(halfway.to_u64(), spare), (most - p.room[0u64]).to_u64()).to_u32()
+    }
+    for i in 0u64..art.MAX_LAYERS { p.target[i] = p.want[i] }
+}
+
+priv fn held_edge(held: [u32], slot: u64) -> u32 { if slot < held.len() { held[slot] } else { 0u32 } }
+
+/// Ranks again for the sizes on the screen of this frame. `held` is the edge that each has.
+pub fn TexturePlan.rank(mut p: TexturePlan, demand: [f32], held: [u32]) {
+    if p.whole { return }
+    for i in 0u64..art.MAX_LAYERS {
+        let now = if i < demand.len() { demand[i] } else { 0.0f32 }
+        p.seen[i] = now > 0.0f32 || p.least[i] > 0.0f32
+        p.score[i] = pe_math.f32_max(pe_math.f32_max(now, p.least[i]), p.score[i] * PLAN_FADE)
+    }
+    p.assign(held)
+}
+
+/// Gives the places to the highest scores.
+pub fn TexturePlan.assign(mut p: TexturePlan, held: [u32]) {
+    if p.whole { return }
+    for i in 0u64..art.MAX_LAYERS { p.target[i] = 0u32 }
+    // The larger maps first. Those left over try for the smaller ones.
+    for bank in ([1u64, 0u64]) {
+        let edge = art.DETAIL_EDGES[bank]
+        let list = Vec.new<(u32, u32)>()
+        for i in 0u64..art.MAX_LAYERS {
+            if p.want[i] < edge || p.target[i] != 0u32 { continue }
+            let worth = if held_edge(held, i) >= edge { p.score[i] * PLAN_HELD + 0.000001f32 } else { p.score[i] }
+            list.push((art.total_order(worth), i.to_u32()))
+        }
+        list.sort_by(|a: (u32, u32), b: (u32, u32)| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) })
+        for k in 0u64..std.num.min(list.len(), p.room[bank].to_u64()) { p.target[list[k].1.to_u64()] = edge }
+    }
+}
+
+pub fn TexturePlan.score(p: TexturePlan, slot: u32) -> f32 { p.score[slot.to_u64()] }
+
+/// How many surfaces on the screen hold less than they ask for.
+pub fn TexturePlan.below(p: TexturePlan, held: [u32]) -> u64 {
+    let n = 0u64
+    for i in 0u64..art.MAX_LAYERS {
+        if p.want[i] > 0u32 && (p.whole || p.seen[i]) && held_edge(held, i) < p.want[i] { n += 1u64 }
+    }
+    n
+}
