@@ -192,6 +192,55 @@ fn the_walk_matches_a_full_scan_bit_for_bit() {
 }
 
 #[test]
+fn a_diagonal_ray_skips_misses_within_one_leaf_and_keeps_seam_order() {
+    let mut vertices = vec![[-1., 0., -1.], [-1., 0., 1.], [1., 0., -1.], [1., 0., 1.]];
+    let mut triangles = vec![[0, 1, 2], [2, 1, 3]];
+    for i in 0..6 {
+        let x = i as f32 - 6.;
+        let n = vertices.len() as u16;
+        vertices.extend([[x, 0., 4.], [x, 0., 5.], [x + 1., 0., 4.]]);
+        triangles.push([n, n + 1, n + 2]);
+    }
+    let ground = mesh::SharedBody::new(fixed(Shape::Mesh { vertices, triangles })).unwrap();
+    let b = Motion::still(Collider {
+        shape: &ground.shape, tree: ground.tree(), hull: None, p: V::ZERO, q: Q::IDENTITY,
+    });
+    let point = Shape::Sphere { radius: 0. };
+    let a = motion(&point, None, dvec3(-8., 2., -8.), Q::IDENTITY, dvec3(16., -4., 16.), V::ZERO);
+    for first in [true, false] {
+        let accept = |h: geometry::Cast| first || h.feature.triangle() != Some(0);
+        TESTED.with(|n| n.set(0));
+        let walk = geometry::cast(a, b, accept).unwrap();
+        assert_eq!(TESTED.with(|n| n.get()), 2);
+        let full = geometry::cast_full_scan(a, b, accept).unwrap();
+        assert_eq!(format!("{walk:?}"), format!("{full:?}"));
+        assert_eq!(walk.feature.triangle(), Some(if first { 0 } else { 1 }));
+    }
+}
+
+#[test]
+fn a_thin_triangle_keeps_its_face_tolerance_outside_its_box() {
+    let ground = mesh::SharedBody::new(fixed(Shape::Mesh {
+        vertices: vec![
+            [0., 0., 0.], [0., 0., 1e-6], [1., 0., 0.],
+            [-1., 0., 1.], [-1., 0., 2.], [0., 0., 1.],
+        ],
+        triangles: vec![[0, 1, 2], [3, 4, 5]],
+    })).unwrap();
+    let b = Motion::still(Collider {
+        shape: &ground.shape, tree: ground.tree(), hull: None, p: V::ZERO, q: Q::IDENTITY,
+    });
+    let point = Shape::Sphere { radius: 0. };
+    // The projected endpoint misses the short edge by 5e-5, but its edge
+    // product is only -5e-11. The face test accepts this at fraction zero.
+    let a = motion(&point, None, dvec3(-5e-5, 0., 0.), Q::IDENTITY, dvec3(1., 1., 0.), V::ZERO);
+    let full = geometry::cast_full_scan(a, b, |_| true).unwrap();
+    let walk = geometry::cast(a, b, |_| true).unwrap();
+    assert_eq!(full.fraction, 0.);
+    assert_eq!(format!("{walk:?}"), format!("{full:?}"));
+}
+
+#[test]
 fn long_casts_test_only_triangles_near_their_path() {
     // 80,000 triangles in half-metre cells.
     let ground = mesh::SharedBody::new(fixed(field(200, 50., 0.05))).unwrap();

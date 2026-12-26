@@ -1445,6 +1445,8 @@ fn walk_fixed_mesh(a: Motion, b: Motion, flip: bool, any: bool, accept: &impl Fn
         + 1e-12 * (start.min.abs().max_element() + start.max.abs().max_element() + travel.abs().max_element());
     let half = (start.max - start.min) * 0.5 + V::splat(pad);
     let center = (start.min + start.max) * 0.5;
+    let ray = matches!(a.collider.shape, Shape::Sphere { radius: 0. })
+        && a.spin == V::ZERO && a.travel.cmpne(V::ZERO).bitmask().count_ones() >= 2;
     let reached = std::cell::Cell::new(f64::INFINITY);
     let mut best: Option<Cast> = None;
     let mut test = |index: usize| {
@@ -1452,8 +1454,26 @@ fn walk_fixed_mesh(a: Motion, b: Motion, flip: bool, any: bool, accept: &impl Fn
             return;
         }
         let p = triangles[index].map(|i| b.collider.p + b.collider.q * vec(vertices[usize::from(i)]));
-        if !Bounds::point(p[0]).with(p[1]).with(p[2]).intersects(filter) {
+        let bounds = Bounds::point(p[0]).with(p[1]).with(p[2]);
+        if !bounds.intersects(filter) {
             return;
+        }
+        if ray {
+            // A leaf covers several triangles. A diagonal can cross the leaf
+            // yet miss most of their boxes. Leave a margin above CAST_EPS.
+            let span = (bounds.max - bounds.min).max_element().max(1.);
+            let padded = bounds.grow(1e-5 * span);
+            if mesh::slab(a.collider.p, a.travel, padded.min, padded.max).is_none() {
+                // The face test admits edge products down to -EPS, i.e. a
+                // barycentric weight down to -EPS / twice_area. Only cull
+                // when that extension is well inside the margin. Very thin
+                // or tiny faces take the original narrow path.
+                let twice_area = (p[1] - p[0]).cross(p[2] - p[0]);
+                let least = 0.01 * span * span;
+                if twice_area.length_squared() >= least * least {
+                    return;
+                }
+            }
         }
         #[cfg(test)]
         TESTED.with(|n| n.set(n.get() + 1));
