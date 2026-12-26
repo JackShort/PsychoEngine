@@ -1,0 +1,215 @@
+/// A whole game with scripts of its own: the project of `tests/fixtures/bell-yard` with its rules in the form of
+/// `pe-play`, as a loaded library in a `world.Run`. The button is held for forty ticks and let go, the ball
+/// rings the bell and comes back, and a second throw falls short. The digests and the log are those of the Rust
+/// engine, commit e99f63c4, for the same project and the same input.
+namespace pe_script
+
+priv const BELL_RULES: str = r#"/// Hold the button to wind up a throw and let go. The ball has to reach the bell.
+
+@derive(std.Json)
+pub struct State { attempts: i64 = 0i64, rung: i64 = 0i64, air: i64 = 0i64, charge: i64 = 0i64, hit: bool = false }
+@derive(std.Json)
+struct Rung { after: i64 }
+@derive(std.Json)
+struct Score { rung: i64, attempts: i64 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    if s.air == 0i64 { throw_ball(mut s, mut f) } else { follow_ball(mut s, mut f) }
+    f.ui(Score { rung: s.rung, attempts: s.attempts })
+}
+
+fn throw_ball(mut s: State, mut f: pe.Frame) {
+    if f.input("throw") != 0.0f32 && s.charge < 60i64 {
+        s.charge += 1i64
+        return
+    }
+    if s.charge == 0i64 { return }
+    let power = 4.0 + s.charge.to_f64() * 0.12
+    put_ball(mut f, [0.0f32, 1.4f32, 5.0f32], [0.0f32, (power * 0.62).to_f32(), (-power).to_f32()], [-6.0f32, 0.0f32, 1.5f32])
+    s.attempts += 1i64
+    s.air = 1i64
+    s.charge = 0i64
+    s.hit = false
+    f.sound("throw", pe.Plain {})
+}
+
+fn follow_ball(mut s: State, mut f: pe.Frame) {
+    s.air += 1i64
+    for c in f.contacts() {
+        let one = f.name(c.me)
+        let other = f.name(c.other)
+        if c.phase != pe.PHASE_BEGIN || (one != "ball" && other != "ball") { continue }
+        if (one == "bell" || other == "bell") && !s.hit {
+            s.hit = true
+            s.rung += 1i64
+            f.sound("bell", pe.Plain {})
+            f.event("rung", Rung { after: s.air })
+        } else { f.sound("bounce", pe.Plain {}) }
+    }
+    if s.air > 90i64 {
+        s.air = 0i64
+        put_ball(mut f, [0.0f32, 0.38f32, 5.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+    }
+}
+
+fn put_ball(mut f: pe.Frame, at: [f32; 3], velocity: [f32; 3], spin: [f32; 3]) {
+    f.set_translation("ball", at)
+    f.set_velocity("ball", velocity)
+    f.set_angular_velocity("ball", spin)
+}
+"#
+
+priv const BELL_RUN_DIGESTS: [(u32, str); 19] = [
+    (0u32, "c43057f617812fa346e9565af5e7b1c4f9c8659b6920a512181681d125838e8a")
+    (1u32, "614ca7fb41e909fe4efe8e42e7c1fbb3195654374a81d69c3ee82159625d2209")
+    (2u32, "73a67a841051997d5ea7c2b0d3f92506da48664833c70278c25f1d2f368318ad")
+    (3u32, "f61b0bc78e82301732f53089c9de0c477d0e50f3dc0e9942c250a2d699e2c9bb")
+    (41u32, "ec7f18de09fe8de475c324c3f56efe04c2a78f9541f2964ff83720a3d8dcdbc3")
+    (42u32, "3dbfdcb544a4bb50c12ab4ea6f142b250375d51917e71a75e41cb8cc35c35ffa")
+    (60u32, "20146979fb2130f8c0c6258666be4efc48dd1b2272a3e2cc146a0d6008f8c99a")
+    (90u32, "76a64efb40e8d3858985aae015c5654d4a69dcd8e96a55685a595d86a366fe57")
+    (91u32, "e55ec11b6e8575ca7f1ad4832538504f06831084d272eb5c4205b563cb75625b")
+    (92u32, "c68affd810643841547cac97b4819805a07edcdb8e02260c6c481d93a3e586f8")
+    (125u32, "9777b2c723799e0314bc4666a0561762730f722f86b90098a8d69f34f1a35d0e")
+    (130u32, "08920b271d96bb4f92656f34b95eafa50e9538d861226ae9f5919288b7ea0ec9")
+    (150u32, "af0962777f9f5f4550805b9b306a687cf00b47be6c899e6b405a66b44c6f591e")
+    (170u32, "69fb6fadf695eb6d1d57efc70d5e7be216bdf757dd141f6673a4b7b8ee54519c")
+    (171u32, "87b90dd48757a983eb54cb362c16c0676b8f960e28f5e2250d0e5ee905ff7497")
+    (200u32, "8265a115acc3ed1619c98a0de9f6cd8f039b513ef98956173c350f6b655113be")
+    (240u32, "7643925374352819defd31439f2a6afeff2296d299d97dbbc5878e8f34e97df4")
+    (262u32, "d80b11c8dce6c6fd24bccee32eddb83fa072677119b8a6ef59d7cde84f9f42d9")
+    (300u32, "a7ac7ae8beb43d23d8950e9410a2c034de44260f17f654f9b6e7172facee1ade")
+]
+priv const BELL_RUN_LOG: str = r#"0 match.started 1
+1 contact.begin ["ball","floor"]
+41 audio {"cue":"throw"}
+41 contact.end ["ball","floor"]
+90 contact.begin ["ball","bell"]
+91 audio {"cue":"bell"}
+91 game.rung {"after":51}
+91 contact.end ["ball","bell"]
+124 contact.begin ["ball","floor"]
+125 audio {"cue":"bounce"}
+125 contact.end ["ball","floor"]
+131 contact.begin ["ball","floor"]
+170 audio {"cue":"throw"}
+170 contact.end ["ball","floor"]
+230 contact.begin ["ball","floor"]
+231 audio {"cue":"bounce"}
+232 contact.end ["ball","floor"]
+255 contact.begin ["ball","floor"]
+256 audio {"cue":"bounce"}
+"#
+
+priv fn bell_project() -> world.Project needs { std.r#test.Asserts, std.sys.Fs } {
+    let folder = "tests/fixtures/bell-yard"
+    let texts = world.ProjectTexts.new((try std.sys.Fs.read_text("${folder}/game.json")).ok() ?? "")
+    let _ = texts.scenes.insert("main", (try std.sys.Fs.read_text("${folder}/scenes/main.scene.json")).ok() ?? "")
+    let _ = texts.scripts.insert("game", BELL_RULES.clone())
+    let r = world.read_project(texts)
+    assert r.issues.is_empty()
+    r.project.clone_project()
+}
+
+/// The rules as a library. The settings are those of the project, which names no behavior.
+priv fn bell_library(rules: str) -> Result<GameLibrary, str> needs { GameDlRaw, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let made = compile_game(options("bell-run"), GameScripts.of(config("{\"version\":1}"), [file("game", rules)]))?
+    GameLibrary.load(made.path)
+}
+
+priv fn bell_run() -> Result<world.Run<world.StillModule, world.Scripted<GameLibrary, world.NoPlugins>>, str> needs { std.r#test.Asserts, GameDlRaw, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let project = bell_project()
+    let library = bell_library(BELL_RULES)?
+    let drivers = pe_codec.SortedMap.new<str>()
+    let started = world.Run.start_scripted<GameLibrary, world.NoPlugins>(project, BELL_RULES, move library, world.NoPlugins {}, project.game.seed, drivers)
+    let run = match move started {
+        .Ok(r) => move r
+        .Err(issues) => { return .Err(if issues.is_empty() { "no reason" } else { "${issues[0].path}: ${issues[0].message}" }) }
+    }
+    for (tick, id, input) in [(1u32, "press-0", "{\"throw\":1}"), (41u32, "press-1", "{}"), (150u32, "press-2", "{\"throw\":1}"), (170u32, "press-3", "{}")] {
+        let _ = run.input(world.Command.input(id, tick, 0u8, input))?
+    }
+    .Ok(move run)
+}
+
+/// Goes to a tick and tells the digest there, or why it did not get there.
+priv fn bell_digest(mut r: world.Run<world.StillModule, world.Scripted<GameLibrary, world.NoPlugins>>, tick: u32) -> str {
+    while r.state.tick < tick { if r.step() is .Err(why) { return why } }
+    if r.write_down() is .Err(why) { return why }
+    r.digest()
+}
+
+test "a game with rules of its own plays as in the Rust engine, back and on again" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, std.Unsafe } {
+        match bell_run() {
+            .Err(e) => assert e == ""
+            .Ok(started) => {
+                let r = move started
+                for (tick, digest) in BELL_RUN_DIGESTS { std.test.assert_eq("tick ${tick}", bell_digest(mut r, tick), digest) }
+                let log = ""
+                for i in 0u64..r.events.len() { log = "${log}${r.events[i].tick} ${r.events[i].kind} ${r.events[i].detail}\n" }
+                assert log == BELL_RUN_LOG
+
+                // To the middle of the first flight, to the start, and on to the end once more.
+                for (tick, digest) in BELL_RUN_DIGESTS {
+                    if tick != 60u32 && tick != 0u32 && tick != 171u32 { continue }
+                    match r.seek(tick) {
+                        .Ok(got) => std.test.assert_eq("back at tick ${tick}", got, digest)
+                        .Err(why) => assert why == ""
+                    }
+                    std.test.assert_eq("again from tick ${tick}", bell_digest(mut r, 300u32), BELL_RUN_DIGESTS[18].1)
+                }
+                r.close_scripts()
+            }
+        }
+    }
+}
+
+test "a library of scripts makes room for a changed one, and a branch loads it again" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, std.Unsafe } {
+        match bell_run() {
+            .Err(e) => assert e == ""
+            .Ok(started) => {
+                let r = move started
+                let before = bell_digest(mut r, 60u32)
+                let drivers = pe_codec.SortedMap.new<str>()
+                let project = bell_project()
+
+                // The bell counts ten times from now on.
+                let louder = BELL_RULES.replace("s.rung += 1i64", "s.rung += 10i64")
+                match bell_library(louder) {
+                    .Err(e) => assert e == ""
+                    .Ok(library) => {
+                        match r.reload_scripts<GameLibrary, world.NoPlugins>(project, louder, move library, drivers, "r1", "r2") {
+                            .Ok(_) => {}
+                            .Err(why) => assert why == ""
+                        }
+                    }
+                }
+                // The states are the same, and so is their text.
+                std.test.assert_eq("after the change", bell_digest(mut r, 60u32), before)
+                let _ = bell_digest(mut r, 91u32)
+                assert r.state.play.ui_json == "{\"rung\":10,\"attempts\":1}"
+
+                match bell_library(louder) {
+                    .Err(e) => assert e == ""
+                    .Ok(again) => {
+                        match r.fork_scripted<GameLibrary, world.NoPlugins>(80u32, move again) {
+                            .Err(why) => assert why == ""
+                            .Ok(branch) => {
+                                let b = move branch
+                                let end = bell_digest(mut r, 300u32)
+                                r.close_scripts()
+                                // It has a library of its own, so the other one may be gone.
+                                std.test.assert_eq("the branch", bell_digest(mut b, 145u32) != "", true)
+                                assert b.state.play.ui_json == "{\"rung\":10,\"attempts\":1}"
+                                assert end != ""
+                                b.close_scripts()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
