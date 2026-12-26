@@ -112,16 +112,17 @@ impl Physics {
             self.insert(entity, body, translation, rotation)?;
             self.0.aside().piece_owners.insert(entity.into(), entity.into());
         }
+        // The two calls above woke what this concerns. No tick reads the notes below.
         let version = self.shape_version(entity) + 1;
-        self.0.shape_versions.insert(entity.into(), version);
+        self.0.aside().shape_versions.insert(entity.into(), version);
         if let Some(change) = change {
-            let known = self.0.shape_changes.entry(entity.into()).or_default();
+            let known = self.0.aside().shape_changes.entry(entity.into()).or_default();
             known.push((version, change));
             if known.len() > REMEMBERED {
                 known.remove(0);
             }
         } else {
-            self.0.shape_changes.remove(entity);
+            self.0.aside().shape_changes.remove(entity);
         }
         Ok(true)
     }

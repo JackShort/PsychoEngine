@@ -208,8 +208,7 @@ fn no_result_shows_which_groups_are_left_out() {
                     (20, _) if kind != BodyKind::Kinematic && !w.config().joints.iter().any(|j| [&j.a, &j.b].contains(&id)) => {
                         // Another body under the same ID, somewhere near.
                         let next = Body { kind: [BodyKind::Static, BodyKind::Dynamic][roll(2)], ..body(cube(0.3, 0.1, 0.3)) };
-                        w.remove(id).unwrap();
-                        w.insert(id, &next, [x + small(roll(5)), y, z], pose.rotation).unwrap();
+                        assert!(w.replace_own(id, Some(&next), [x + small(roll(5)), y, z], pose.rotation).unwrap());
                         "replace"
                     }
                     (21, _) => {
@@ -350,6 +349,39 @@ fn bodies_come_and_go_beside_what_rests() {
         // Without a new search now and then, every tick would add to this.
         assert!(w.0.groups().is_some_and(|g| g.size() < 200), "{k}");
     }
+}
+
+/// A wall that breaks gets another shape, and may get its own back.
+#[test]
+fn a_body_with_another_shape_wakes_only_what_it_touches() {
+    let _turn = thread_turn();
+    let mut w = row(20);
+    let on_box = [7., 0.8, 0.];
+    put(&mut w, "far_wall", solid(cube(0.3, 0.3, 0.3)), [0., 0.3, -30.]);
+    put(&mut w, "wall", solid(cube(0.3, 0.3, 0.3)), on_box);
+    run(&mut w, 120, "touch");
+    let boxes = |w: &Physics| (0..20).filter(|k| left_out(w, &format!("box{k:02}"))).count();
+    assert_eq!(boxes(&w), 20);
+    let (own, broken) = (solid(cube(0.3, 0.3, 0.3)), solid(cube(0.1, 0.3, 0.3)));
+    // Nothing touches the wall far away.
+    assert!(w.replace_own("far_wall", Some(&broken), [0., 0.3, -30.], IDENTITY).unwrap());
+    assert_eq!(boxes(&w), 20);
+    run(&mut w, 1, "touch");
+    w.return_own("far_wall", Some(&own), [0., 0.3, -30.], IDENTITY).unwrap();
+    assert_eq!(boxes(&w), 20);
+    run(&mut w, 1, "touch");
+    assert!(w.replace_own("far_wall", None, [0.; 3], IDENTITY).unwrap());
+    assert_eq!(boxes(&w), 20);
+    run(&mut w, 1, "touch");
+    // The other one stands on a box.
+    assert!(w.replace_own("wall", Some(&broken), on_box, IDENTITY).unwrap());
+    assert!(boxes(&w) == 19 && !left_out(&w, "box07"));
+    run(&mut w, 300, "touch");
+    assert_eq!(boxes(&w), 20);
+    w.return_own("wall", Some(&own), on_box, IDENTITY).unwrap();
+    assert!(boxes(&w) == 19 && !left_out(&w, "box07"));
+    run(&mut w, 300, "touch");
+    assert_eq!((boxes(&w), w.shape_version("wall"), w.piece_owner("wall")), (20, 2, None));
 }
 
 /// A body so fast that it leaves the padding of its bounds, with every choice
