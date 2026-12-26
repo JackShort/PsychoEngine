@@ -8,6 +8,8 @@ pub service Errands {
     fn keep(root: str, file: pe_plugin.KeptFile) -> Result<(), EngineFault>
     /// Write a revision into the files of the project, or go on with that if it did not end.
     fn save(mut st: ProjectStore, mut to: ProjectFolder, revision: str) -> Result<FilesSaved, EngineFault>
+    /// Make a new project in a folder of its own, and answer `project.create`.
+    fn create(what: NewProject) -> Result<str, EngineFault>
 }
 
 /// A host without a folder, which knows only the records of its project.
@@ -15,6 +17,7 @@ pub layer Errands.Folderless: Errands {
     fn run(_root: str, _ask: pe_plugin.Ask) -> pe_plugin.Answer { refusal(EngineFault.new("no_folder", "This project has no folder, so its files cannot be read.")) }
     fn keep(_root: str, _file: pe_plugin.KeptFile) -> Result<(), EngineFault> { .Err(EngineFault.new("no_folder", "This project has no folder to store files in.")) }
     fn save(mut _st: ProjectStore, mut _to: ProjectFolder, _revision: str) -> Result<FilesSaved, EngineFault> { .Err(no_folder()) }
+    fn create(_what: NewProject) -> Result<str, EngineFault> { .Err(EngineFault.new("no_folder", "This host has no files, so it cannot create a project.")) }
 }
 
 fn no_folder() -> EngineFault { EngineFault.new("no_folder", "This service has no folder of a project to save into. Start it with `--project DIR`.") }
@@ -97,9 +100,9 @@ pub layer Errands.Folder(libraries: Vec<pe_script.ScriptLibrary>): Errands needs
     fn save(mut st: ProjectStore, mut to: ProjectFolder, revision: str) -> Result<FilesSaved, EngineFault> {
         // The files must never be ahead of the history
         write_store(to.handle, st, false, "")?
-        let goes_on = match to.unfinished { .Some(save) => save.revision == revision, .None => false }
-        if goes_on { finish_in_folder(mut st, mut to) } else { save_into_folder(mut st, mut to, revision) }
+        save_or_go_on(mut st, mut to, revision)
     }
+    fn create(what: NewProject) -> Result<str, EngineFault> { create_in_folder(what) }
 }
 
 priv fn script_answer(done: Result<str, pe_script.LibraryScriptError>) -> pe_plugin.Answer {
