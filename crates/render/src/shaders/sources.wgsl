@@ -398,9 +398,13 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
 // triangles where they cover proxies.
 fn lamp_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool,allow_mesh:bool)->f32{
     let entry=oe_face_entries(index);
-    if !lamp_enclosed(entry){return lamp_unshaded(index,light,p,n,soft,allow_mesh);}
-    let past=lamp_reach(entry&0xffffu,p+n*.05-light.pos_radius.xyz,light.pos_radius.w);
-    if past<=0.{return 0.;}
+    var past=1.;
+    if lamp_enclosed(entry){
+        past=lamp_reach(entry&0xffffu,p+n*.05-light.pos_radius.xyz,light.pos_radius.w);
+        if past<=0.{return 0.;}
+    }
+    // The only call: compilers copy all that is below it to each place that
+    // calls it, and this is much of every program that lights a surface.
     return past*lamp_unshaded(index,light,p,n,soft,allow_mesh);
 }
 // The part of a lamp's light that gets past the walls of its own cell: how far
