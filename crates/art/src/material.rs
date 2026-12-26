@@ -5,6 +5,8 @@ use serde::{Serialize,Deserialize};
 /// texture array layers and WebGPU's 64 KiB uniform buffer limit (`LayerTable`
 /// = 32,256 B, `VirtualTable` = 40,320 B). Virtual heights pack in groups of four.
 pub const MAX_LAYERS:usize=2016;
+/// Layers that every browser has. The player asks for no more there, see `web_model_limits`.
+pub const BROWSER_LAYERS:usize=256;
 pub const EDGES:[u32;3]=[64,256,512];
 pub const ALPHA:u32=1;
 pub const LEAVES:u32=2;

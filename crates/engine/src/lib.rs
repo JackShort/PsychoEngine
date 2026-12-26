@@ -6,6 +6,7 @@
 pub const VERSION: &str = env!("PSYCHOENGINE_VERSION");
 
 pub mod browser;
+mod browser_layers;
 pub mod project;
 pub mod pack;
 pub mod desktop;

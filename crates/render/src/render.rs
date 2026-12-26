@@ -1324,6 +1324,8 @@ fn display_and_internal_dims_support_high_res_supersampling_and_clamp_to_device(
 #[test]
 fn web_model_limits_follow_scene_and_adapter() {
     let base = w::Limits::default();
+    // The build warns about a scene with more.
+    assert_eq!(base.max_texture_array_layers as usize, art::material::BROWSER_LAYERS);
     let large = w::Limits {
         max_buffer_size: 1 << 30,
         max_storage_buffer_binding_size: 512 << 20,

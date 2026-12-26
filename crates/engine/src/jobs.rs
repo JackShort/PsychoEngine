@@ -532,6 +532,7 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
     let sealed_manifest:Value=project::json_file(dir.join("manifest.json"))?;
     ensure!(sealed_manifest["target"].as_str()!=Some("native"),"build targets native (game.budgets.target = \"native\"); use export.native or set game.budgets.target to \"web\"");
     pack::require_notices(&sealed_manifest)?;
+    let layers=scenes_of(&dir,&sealed_manifest).and_then(|files|crate::browser_layers::exported(files.iter().map(|(name,data)|(name.as_str(),data))))?;
     let options=pack::ExportOptions::from_args(a)?;
     let debug_draw=pack::debug_draw_requested(a)?;
     let input=Path::new(a.text("path")?);
@@ -573,6 +574,7 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
                 ensure!(pack::verify(&dest).ok().as_ref()==Some(&exported_proof),"destination exists with different content. Choose an unused directory");
             }else{fs::rename(&temp,&dest)?;}
             let mut out=json!({"path":dest,"build":build,"revision":revision,"manifestSha256":exported_proof["manifestSha256"],"verified":exported_proof["verified"]});
+            if let Some(warning)=&layers{out["warnings"]=json!([warning]);}
             if let Some(profile)=a.get("deliveryProfile"){out["deliveryProfile"]=profile.clone();}
             if debug_draw{out["debugDraw"]=json!(true);}
             if options.active(){
@@ -585,6 +587,11 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
     })();
     if temp.exists(){let _=fs::remove_dir_all(&temp);}
     outcome
+}
+/// The files of a build that say what its scenes hold.
+fn scenes_of(dir:&Path,manifest:&Value)->Result<Vec<(String,Vec<u8>)>>{
+    let files=manifest["files"].as_object().into_iter().flatten().filter(|(name,_)|crate::browser_layers::wants(name));
+    files.map(|(name,entry)|Ok((name.clone(),pack::read_logical(dir,entry.text("path")?,Some(entry))?))).collect()
 }
 fn beneath_dist(db:&Db,path:&str)->Result<PathBuf>{
     let input=Path::new(path);
@@ -671,7 +678,11 @@ pub fn dispatch(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
             let mut out=plan(db,rev)?;
             if a.flag("usage"){
                 let p=store::read(&db.sql,rev)?;
-                out["usage"]=json!({"source":assets::source_usage(&p),"textures":crate::importers::texture_usage(&db.root,&p)?});
+                let textures=crate::importers::texture_usage(&db.root,&p)?;
+                if !p.budgets().is_native()&&let Some(why)=crate::browser_layers::sentence(&textures)&&let Some(list)=out["webPortabilityWarnings"].as_array_mut(){
+                    list.push(json!(why));
+                }
+                out["usage"]=json!({"source":assets::source_usage(&p),"textures":textures});
             }
             Ok(out)
         }

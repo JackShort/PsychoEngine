@@ -329,6 +329,7 @@ pub fn texture_usage(root: &Path, project: &Project) -> Result<Value> {
                 "fits": arrays + tiles <= texture_pool
             },
             "limit": MAX_TEXTURES,
+            "browser": {"limit": art::material::BROWSER_LAYERS, "needs": used.last().map_or(0, |slot| slot + 1)},
             "stored": unique,
             "unique": unique,
             "free": MAX_TEXTURES.saturating_sub(unique),
@@ -343,6 +344,8 @@ pub fn texture_usage(root: &Path, project: &Project) -> Result<Value> {
     levels.sort_by(|(a, x, _), (b, y, _)| y.cmp(x).then(a.cmp(b)));
     let (level, _, fullest) = levels.first().context("no level to report")?;
     let mut out = fullest.clone();
+    let needs = levels.iter().filter_map(|(_, _, r)| r["browser"]["needs"].as_u64()).max();
+    out["browser"]["needs"] = json!(needs);
     if level.is_some() {
         out["level"] = json!(level);
         out["levels"] = levels
