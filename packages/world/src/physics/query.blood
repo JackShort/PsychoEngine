@@ -58,7 +58,7 @@ struct Asked {
     travel: pe_math.DVec3
     length: f64
     /// The box around all of the way
-    region: Bounds
+    space: Bounds
     layer: u32
     mask: u32
     sensors: bool
@@ -79,7 +79,7 @@ fn Asked.new(shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.D
     Asked {
         shape: shape.clone_shape(), p: p, q: q, travel: travel
         length: travel.length()
-        region: shape_swept_bounds(shape, .None, p, q, travel, none, none).grow(CAST_EPS)
+        space: shape_swept_bounds(shape, .None, p, q, travel, none, none).grow(CAST_EPS)
         layer: 0xffffffffu32, mask: 0xffffffffu32, sensors: false, ground: true
         left_out: [NO_PLACE, NO_PLACE]
         led: false
@@ -104,7 +104,7 @@ priv fn Asked.meets(a: Asked, e: BodyEntry, place: u64) -> Option<Found> {
     if !e.pose.enabled || place == a.left_out[0u64] || place == a.left_out[1u64] { return .None }
     if (e.body.layer & a.mask) == 0u32 || (e.body.mask & a.layer) == 0u32 || (e.body.sensor && !a.sensors) { return .None }
     let (at, facing) = e.stand(a.led)
-    if !a.region.intersects(shape_bounds(e.body.shape, e.mesh_tree, at, facing)) { return .None }
+    if !a.space.intersects(shape_bounds(e.body.shape, e.mesh_tree, at, facing)) { return .None }
     let cast = if a.length == 0.0 {
         e.overlap(a.shape, a.p, a.q, a.led, a.keep)
     } else {
@@ -305,7 +305,7 @@ priv struct Near {
 
 priv fn Near.new() -> Near { Near { body: 0u64, tree: 0u64, walk: BvhWalk.new() } }
 
-priv fn QueryIndex.next_near(x: QueryIndex, w: Physics, region: Bounds, mut n: Near) -> Option<u64> {
+priv fn QueryIndex.next_near(x: QueryIndex, w: Physics, space: Bounds, mut n: Near) -> Option<u64> {
     if !x.trees {
         if n.body >= w.entries.len() { return .None }
         n.body += 1u64
@@ -313,11 +313,11 @@ priv fn QueryIndex.next_near(x: QueryIndex, w: Physics, region: Bounds, mut n: N
     }
     while n.tree < 3u64 {
         let next = if n.tree == 0u64 {
-            if x.fixed_kept { w.fixed_bvh.next_near(region, mut n.walk) } else { x.fixed.next_near(region, mut n.walk) }
+            if x.fixed_kept { w.fixed_bvh.next_near(space, mut n.walk) } else { x.fixed.next_near(space, mut n.walk) }
         } else if n.tree == 1u64 {
-            if x.resting_kept { w.resting_bvh.next_near(region, mut n.walk) } else { x.resting.next_near(region, mut n.walk) }
+            if x.resting_kept { w.resting_bvh.next_near(space, mut n.walk) } else { x.resting.next_near(space, mut n.walk) }
         } else {
-            x.rest.next_near(region, mut n.walk)
+            x.rest.next_near(space, mut n.walk)
         }
         if next is .Some(_) { return next }
         n.tree += 1u64
@@ -330,7 +330,7 @@ priv fn QueryIndex.next_near(x: QueryIndex, w: Physics, region: Bounds, mut n: N
 priv fn QueryIndex.find(x: QueryIndex, w: Physics, terrain: Terrain, a: Asked) -> Vec<Found> {
     let out = Vec.new<Found>()
     let near = Near.new()
-    while x.next_near(w, a.region, mut near) is .Some(i) {
+    while x.next_near(w, a.space, mut near) is .Some(i) {
         if a.meets(w.entries[i], i) is .Some(f) { out.push(f) }
     }
     if a.meets_ground(w, terrain) is .Some(f) { out.push(f) }
@@ -345,7 +345,7 @@ priv fn QueryIndex.find(x: QueryIndex, w: Physics, terrain: Terrain, a: Asked) -
 fn QueryIndex.first(x: QueryIndex, w: Physics, terrain: Terrain, a: Asked) -> Option<Found> {
     let best = a.meets_ground(w, terrain)
     let near = Near.new()
-    while x.next_near(w, a.region, mut near) is .Some(i) {
+    while x.next_near(w, a.space, mut near) is .Some(i) {
         if a.meets(w.entries[i], i) is .Some(f) {
             let sooner = match best { .Some(old) => f.before(old, w.entries.view_of()), .None => true }
             if sooner { best = .Some(f) }
@@ -409,7 +409,7 @@ pub fn QueryIndex.ray(
         count = 1u64
     }
     let near = Near.new()
-    while x.next_near(w, a.region, mut near) is .Some(i) {
+    while x.next_near(w, a.space, mut near) is .Some(i) {
         let .Some(f) = a.meets(w.entries[i], i) else { continue }
         let at = count
         while at > 0u64 && f.before(few[at - 1u64], w.entries.view_of()) { at -= 1u64 }
@@ -444,9 +444,9 @@ pub fn QueryIndex.touches(x: QueryIndex, w: Physics, shape: Shape, at: [f32; 3],
     if !bounded3(displacement, MAX_POSITION) { return .Err("Invalid sweep displacement") }
     let a = Asked.new(shape, vec3_d(at), pe_math.DQuat.identity(), vec3_d(displacement))
     let near = Near.new()
-    while x.next_near(w, a.region, mut near) is .Some(i) {
+    while x.next_near(w, a.space, mut near) is .Some(i) {
         let e = w.entries[i]
-        if !e.pose.enabled || !filter.admits(e.id, e.body) || !a.region.intersects(e.bounds()) { continue }
+        if !e.pose.enabled || !filter.admits(e.id, e.body) || !a.space.intersects(e.bounds()) { continue }
         if e.cast(a.shape, a.p, a.q, a.travel, false, .Any, true) is .Some(_) { return .Ok(true) }
     }
     .Ok(false)
