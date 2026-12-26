@@ -1,0 +1,115 @@
+namespace pe_render
+
+priv fn turned(mut s: u32, q: pe_math.Quat, by: f32) -> pe_math.Quat {
+    let d = drawn_three(mut s, -by, by)
+    let w = drawn_between(mut s, -by, by)
+    pe_math.Quat { x: q.x + d[0u64], y: q.y + d[1u64], z: q.z + d[2u64], w: q.w + w }.normalize()
+}
+
+priv fn drawn_bend(mut s: u32) -> GameBend {
+    let at = pe_math.Vec3.from_array(drawn_three(mut s, -40.0f32, 40.0f32))
+    let turn = turned(mut s, pe_math.Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }, 1.0f32)
+    let size = pe_math.Vec3.from_array(drawn_three(mut s, 0.2f32, 4.0f32))
+    let edge = drawn_between(mut s, 0.0f32, 1.0f32)
+    let flex = drawn_between(mut s, 0.2f32, 1.0f32)
+    let strength = drawn_between(mut s, 0.0f32, 1.0f32)
+    let level = drawn_between(mut s, 0.0f32, 1.0f32)
+    let last_level = drawn_between(mut s, 0.0f32, 1.0f32)
+    GameBend { at, turn, last_at: at, last_turn: turn, size, edge, flex, strength, level, last_level }
+}
+
+test "bends fill the rows and find themselves again as in the Rust renderer" {
+    let s = 0xbe2d_5eedu32
+    let all = WordHash {}
+    for case in 0u32..160u32 {
+        let h = WordHash {}
+        let still = dice(mut s) % 3u32 == 0u32
+        let volumes = Vec.new<GameBend>()
+        for i in 0u32..dice(mut s) % 100u32 {
+            let v = drawn_bend(mut s)
+            v.key = bend_key("b${i / 10u32}${i % 10u32}")
+            volumes.push(v)
+        }
+        let bends = FoliageBends.new()
+        for frame in 0u32..4u32 {
+            let reset = frame == 0u32 || dice(mut s) % 8u32 == 0u32
+            let alpha = if dice(mut s) % 3u32 == 0u32 { 1.0f32 } else { drawn_between(mut s, 0.0f32, 1.0f32) }
+            let f = FrameBlock.new()
+            f.row(OFF_FRAME_EYE, pe_math.Vec3.from_array(drawn_three(mut s, -30.0f32, 30.0f32)).extend(1.0f32))
+            f.row(OFF_FRAME_VIEW, pe_math.Vec3.from_array(drawn_three(mut s, -30.0f32, 30.0f32)).extend(1.0f32))
+            let game = Vec.new<GameBend>()
+            let scene = Vec.new<BendSample>()
+            for i in 0u64..volumes.len() {
+                let v = volumes[i]
+                v.last_at = v.at
+                v.last_turn = v.turn
+                v.last_level = v.level
+                if dice(mut s) % 3u32 == 0u32 { v.at = v.at.add(pe_math.Vec3.from_array(drawn_three(mut s, -0.05f32, 0.05f32))) }
+                if dice(mut s) % 3u32 == 0u32 {
+                    let by = if dice(mut s) % 2u32 == 0u32 { 0.5f32 } else { 0.0005f32 }
+                    v.turn = turned(mut s, v.turn, by)
+                }
+                if dice(mut s) % 4u32 == 0u32 { v.level = drawn_between(mut s, 0.0f32, 1.0f32) }
+                let gone = dice(mut s) % 10u32 == 0u32
+                scene.push(BendSample { at: v.at, turn: v.turn, size: v.size, edge: v.edge, flex: v.flex, press: if gone { 0.0f32 } else { v.level } })
+                if !gone { game.push(v) }
+                volumes[i] = v
+            }
+            let fading = Vec.new<GameBend>()
+            for _ in 0u32..dice(mut s) % 5u32 { fading.push(drawn_bend(mut s)) }
+            if frame > 0u32 && dice(mut s) % 4u32 == 0u32 { bends.shift(pe_math.Vec3.from_array(drawn_three(mut s, -64.0f32, 64.0f32))) }
+            if still { bends.load_still(mut f, scene, reset) } else { bends.load(mut f, game, fading, alpha, reset) }
+            h.mix_frame(f, OFF_FRAME_BEND_HDR, 4u64 + 2u64 * BEND_ROWS * 16u64)
+            for k in bends.keys { h.mix_wide(k) }
+            let lo = pe_math.Vec3.from_array(drawn_three(mut s, -30.0f32, 30.0f32))
+            let hi = lo.add(pe_math.Vec3.from_array(drawn_three(mut s, 0.0f32, 10.0f32)))
+            let (a, b) = bend_box(bends.rows, lo, hi)
+            for v in [a, b] { for c in v.to_array() { h.mix(std.f32.to_bits(c)) } }
+            h.mix(if bends_reach(bends.rows, lo, hi) { 1u32 } else { 0u32 })
+            h.mix(if bends.moving { 1u32 } else { 0u32 })
+        }
+        all.mix_wide(h.of)
+    }
+    // From Rust at commit 01d63e8e: the rows, their names, the box around them and what they reach.
+    assert all.of == 3668301065824386967u64
+}
+
+priv fn bend_at(x: f32, press: f32) -> BendSample { BendSample { at: pe_math.vec3(x, 0.0f32, 0.0f32), size: pe_math.vec3(1.5f32, 1.2f32, 1.5f32), edge: 0.4f32, press } }
+
+test "a row tells how much it moved, and rows past the eighth set the first bit" {
+    let scene = [bend_at(i.to_f32() * 5.0f32, 1.0f32) for i in 0u64..BEND_ROWS]
+    let f = FrameBlock.new()
+    let b = FoliageBends.new()
+    b.load_still(mut f, scene, true)
+    assert frame_word_at(f, OFF_FRAME_BEND_HDR) == 64u32 && frame_word_at(f, OFF_FRAME_BEND_HDR + 4u64) == 64u32
+    assert frame_word_at(f, OFF_FRAME_BEND_HDR + 8u64) == 0u32 && !b.moving
+    for r in b.rows { assert r.reach.w == 0.0f32 }
+    scene[40u64].at.x += 0.25f32
+    b.load_still(mut f, scene, false)
+    assert b.stirred[0u64] == 1u32 && b.stirred[1u64] == 1u32 && b.moving
+    assert b.rows[0u64].reach.w == 0.0f32 && b.rows[40u64].reach.w == 1.0f32 && b.last[40u64].reach.w == 1.0f32
+    // The motion of a row stands behind its clearance, in both halves.
+    assert f.row_at(OFF_FRAME_BENDS + 40u64 * 64u64 + 48u64).w == 1.0f32 && f.row_at(OFF_FRAME_BENDS + 104u64 * 64u64 + 48u64).w == 1.0f32
+    b.load_still(mut f, scene, false)
+    assert b.stirred[0u64] == 0u32 && b.stirred[1u64] == 0u32 && !b.moving
+    for r in b.last { assert r.reach.w == 0.0f32 }
+}
+
+test "the nearest bends stay, and a row finds its own of a frame ago" {
+    // Seventy far away, then ten beside the eye.
+    let scene = [if i < 70u64 { bend_at(500.0f32 + i.to_f32() * 5.0f32, 1.0f32) } else { bend_at((i - 70u64).to_f32() * 0.5f32, 1.0f32) } for i in 0u64..80u64]
+    let f = FrameBlock.new()
+    f.row(OFF_FRAME_EYE, pe_math.vec4(2.0f32, 1.0f32, 0.0f32, 0.0f32))
+    f.row(OFF_FRAME_VIEW, pe_math.vec4(2.0f32, 0.0f32, 0.0f32, 0.0f32))
+    let b = FoliageBends.new()
+    b.load_still(mut f, scene, true)
+    assert b.rows.len() == BEND_ROWS
+    for i in 0u64..10u64 { assert b.rows[54u64 + i].base.x == i.to_f32() * 0.5f32 }
+    // One moves to where its neighbour was, which goes. Both moved, and the next one did not.
+    scene[70u64].at.x = scene[71u64].at.x
+    scene[71u64].press = 0.0f32
+    b.load_still(mut f, scene, false)
+    let find = |keys: Vec<u64>, i: u64| -> u64 { keys.index_of((i + 1u64) << 1u64) catch { std.NotFound => 999u64 } }
+    assert b.rows[find(b.keys, 70u64)].reach.w == 1.0f32 && b.last[find(b.last_keys, 71u64)].reach.w == 1.0f32
+    assert b.rows[find(b.keys, 72u64)].reach.w == 0.0f32
+}
