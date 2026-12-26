@@ -216,7 +216,7 @@ fn ask(a: &Value, runs: bool) -> Result<Ask> {
     let mut allow = vec![];
     for pair in a.get("allow").and_then(Value::as_array).into_iter().flatten() {
         let names: Vec<&str> = pair.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        let [x, y] = names[..] else { bail!("`allow` is a list of pairs of names, such as [[\"nozzle\", \"forge\"], [\"rope*\", \"*\"]]") };
+        let [x, y] = names[..] else { bail!("`allow` is a list of pairs of names, such as [[\"nozzle\", \"hearth\"], [\"rope*\", \"*\"]]") };
         allow.push([x.to_owned(), y.to_owned()]);
     }
     Ok(Ask { kinds, allow, near, count: a.get("kinds").is_none(), most: PAIRS })

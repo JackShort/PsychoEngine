@@ -186,7 +186,7 @@ pub fn schema(op: &str, root: &mut Value) {
         say("run", "A run to look at instead of the scene at rest. It needs its own steps first: run.start, run.step.");
         say("ticks", "[from, to] or [from, to, step] of the run. Without it 60 moments spread over all of it.");
         say("kinds", "Only these. built lists fixed things that stand in each other, which is otherwise only counted. collider and coarse look only when named.");
-        say("allow", "Pairs that are meant to be in each other: [[\"nozzle\", \"forge\"], [\"rope*\", \"*\"]], by entity, placement or asset.");
+        say("allow", "Pairs that are meant to be in each other: [[\"nozzle\", \"hearth\"], [\"rope*\", \"*\"]], by entity, placement or asset.");
         say("near", "Also tell where something that moves passes something else with a smaller gap than this, in millimetres.");
         say("limit", "Findings in the answer, 20 without it.");
         say("save", "Keep the findings under this name.");
