@@ -9,6 +9,8 @@ priv const IDLE_WAIT_NS: u64 = 250_000_000u64
 /// How long after a save that failed without a request it is tried again. It can take long to fail.
 priv const SAVE_AGAIN_S: u64 = 5u64
 
+priv const LOG_SWEEP_S: u64 = 86400u64
+
 /// The program that works on jobs. It is called with `args`, then `__job` and the folder of the job,
 /// from the folder of the project and relative to it.
 pub struct JobWorker {
@@ -23,6 +25,8 @@ priv struct ServiceJobs {
     save_at: u64
     /// When it was last looked at what another service does with the jobs.
     looked_at: u64
+    /// When old logs are cleared away next.
+    sweep_at: u64
 }
 
 /// Tells the jobs the time. Everything that happens until the next call happens at that time.
@@ -50,7 +54,7 @@ priv fn ServiceJobs.new(mut svc: engine.EngineService, opts: DaemonOptions) -> S
         // What cannot be cleared away now can be next time.
         let _ = engine.sweep_forgotten_work_dirs(root, unfinished.view_of(), svc.jobs.now)
     }
-    ServiceJobs { runner: engine.JobRunner.new(root), worker: move worker, root, save_at: 0u64, looked_at: 0u64 }
+    ServiceJobs { runner: engine.JobRunner.new(root), worker: move worker, root, save_at: 0u64, looked_at: 0u64, sweep_at: 0u64 }
 }
 
 /// How long the service may sleep without keeping a job waiting.
@@ -67,6 +71,10 @@ needs { std.sys.Process, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
         w.looked_at = svc.jobs.now
         let .Some(d) = db else { return }
         if !(d.watch_jobs(mut svc.jobs) is .Ok(true)) { return }
+    }
+    if w.root.len() > 0u64 && svc.jobs.now >= w.sweep_at {
+        w.sweep_at = svc.jobs.now + LOG_SWEEP_S
+        let _ = engine.sweep_old_job_logs(w.root, svc.jobs.now)
     }
     let done = w.runner.look(mut svc.jobs)
     for i in 0u64..done.len() {
@@ -120,6 +128,6 @@ priv fn start_of_job(q: engine.JobQueue, worker: JobWorker, root: str, job_id: s
 
 /// The service ends. Its jobs wait for the next one, which `save_changes` must tell the database.
 priv fn ServiceJobs.end(move w: ServiceJobs, mut svc: engine.EngineService) needs { std.sys.Process, std.sys.Fs } {
-    let ServiceJobs { runner, worker: _, root: _, save_at: _, looked_at: _ } = move w
+    let ServiceJobs { runner, worker: _, root: _, save_at: _, looked_at: _, sweep_at: _ } = move w
     runner.stop_all(mut svc.jobs)
 }

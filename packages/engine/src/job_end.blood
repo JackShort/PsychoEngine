@@ -155,3 +155,27 @@ pub fn keep_job_log(root: str, job_id: str, end: JobEnd, log: LogTail) -> Result
     }
     .Ok(())
 }
+
+/// How long the log of a job that failed is kept. The error of the job quotes its end and stays.
+pub const JOB_LOG_KEPT_SECONDS: u64 = 604800u64
+
+/// Deletes the logs of jobs in which nothing has changed for `JOB_LOG_KEPT_SECONDS`, and returns how
+/// many. Everything else in the folder stays. `now` is in seconds since 1970.
+pub fn sweep_old_job_logs(root: str, now: u64) -> u64 needs { std.sys.Fs } {
+    let folder = "${root}/.engine/work"
+    let entries = std.sys.Fs.list(folder) catch { _ => return 0u64 }
+    let removed: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if !(entries[i].kind is .File) || !is_job_log_name(entries[i].name) { continue }
+        let path = "${folder}/${entries[i].name}"
+        if has_not_changed_for(JOB_LOG_KEPT_SECONDS, path, now) && (try std.sys.Fs.remove(path)).is_ok() { removed += 1u64 }
+    }
+    removed
+}
+
+/// `job_`, 32 digits, `.log`: the names that `job_log_path` gives.
+priv fn is_job_log_name(name: str) -> bool {
+    if !name.starts_with("job_") || !name.ends_with(".log") { return false }
+    let bytes: [u8] = name
+    is_forgotten_work_folder_name(std.text.from_utf8_lossy(bytes[0u64..bytes.len() - 4u64]))
+}
