@@ -200,7 +200,7 @@ priv fn plan_compile(opts: CompileOptions, script_source: str) -> Result<Compile
         entry_kind
         abi_tag: world.ScriptAbiTag.new(opts.module_id, opts.state_schema, world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE)
         key: key.clone()
-        artifact_path: "${opts.cache_dir}/artifacts/${key}${host_dylib_ext()}"
+        artifact_path: library_path(opts.cache_dir, key)
     })
 }
 
@@ -278,8 +278,7 @@ priv fn CompilePlan.build(
     // 4. Invoke Venom compiler (`--emit cdylib --release --fp-strict --fuel --rt-prefix pe_scr_<hash>`)
     let (compiler_bin, std_store) = chosen_toolchain(opts.compiler_bin, opts.std_store)
     let rt_prefix = "pe_scr_${short_hex(plan.key, 12u64)}"
-    // Beside its place first, so that nobody finds half of it.
-    let part = "${plan.artifact_path}.part"
+    let part = unfinished_path(opts.cache_dir, plan.key)
     let cmd = compiler_command(compiler_bin, std_store)
     std.sys.arg(mut cmd, "build")
     std.sys.arg(mut cmd, "pe-user-script")
@@ -315,11 +314,11 @@ priv fn CompilePlan.build(
     if exit_code != 0i32 {
         return .Err(.CompilerFailed {
             exit_code
-            stdout: out.stdout
-            stderr: out.stderr
+            stdout: with_plain_strokes(out.stdout)
+            stderr: with_plain_strokes(out.stderr)
         })
     }
 
-    if (try std.sys.Fs.rename(part, plan.artifact_path)).is_err() { return .Err(.Io { msg: "failed to store '${plan.artifact_path}'" }) }
+    if !keep_library(part, plan.artifact_path) { return .Err(.Io { msg: "failed to store '${plan.artifact_path}'" }) }
     .Ok(plan.artifact(false, out.stdout, out.stderr))
 }

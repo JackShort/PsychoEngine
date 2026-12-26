@@ -1,5 +1,6 @@
 #include "pe_script_dl.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -47,6 +48,25 @@ int32_t pe_script_dl_layout_check(
     return 0;
 }
 
+#if defined(_WIN32)
+/* Load a library by its path in UTF-8. The path becomes a full one with the mark for long paths, since
+   LoadLibraryA does not find a folder with letters of another country, nor each path beyond 260 characters. */
+static HMODULE load_library(const char* path) {
+    wchar_t told[4096], full[4096 + 4];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, told, 4096)) return NULL;
+    DWORD n = GetFullPathNameW(told, 4096, full + 4, NULL);
+    if (n == 0) return NULL;
+    if (n >= 4096) {
+        SetLastError(ERROR_FILENAME_EXCED_RANGE);
+        return NULL;
+    }
+    /* A path on another machine, or one that has the mark, begins with two strokes and stays as it is. */
+    if (full[4] == L'\\') return LoadLibraryW(full + 4);
+    memcpy(full, L"\\\\?\\", 4 * sizeof(wchar_t));
+    return LoadLibraryW(full);
+}
+#endif
+
 int32_t pe_script_dl_open(
     const uint8_t* path_ptr, size_t path_len,
     uint64_t* out_handle,
@@ -64,9 +84,11 @@ int32_t pe_script_dl_open(
     path_cstr[path_len] = '\0';
 
 #if defined(_WIN32)
-    HMODULE mod = LoadLibraryA(path_cstr);
+    HMODULE mod = load_library(path_cstr);
     if (!mod) {
-        copy_err_msg("LoadLibraryA failed", err_buf, err_cap, out_err_len);
+        char why[64];
+        snprintf(why, sizeof(why), "Windows error %lu", (unsigned long)GetLastError());
+        copy_err_msg(why, err_buf, err_cap, out_err_len);
         return -2;
     }
     *out_handle = (uint64_t)(uintptr_t)mod;
