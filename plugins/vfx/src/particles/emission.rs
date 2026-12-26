@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use wgpu::{self as w, Buffer, BufferUsages as Usage, Device};
-use world::particles::{BirthRun, RateLog, Scale, Window};
+use world::particles::{BirthRun, EmitterTrail, RateLog, Scale, Window};
 
 fn encode_recorded(v: Option<bool>) -> u8 {
     match v {
@@ -384,6 +384,132 @@ struct StatefulSite {
     left: Option<Vec3>,
 }
 
+/// Actor and trail reads can follow the maps' key order. Drawing, slot assignment and
+/// reports still follow the two site lists in scene order.
+fn read_order(sites: &[Site], stateful: &[StatefulSite]) -> Vec<usize> {
+    let mut keys: Vec<_> = sites
+        .iter()
+        .chain(stateful.iter().map(|s| &s.site))
+        .enumerate()
+        .map(|(i, s)| (s.id.as_str(), i))
+        .collect();
+    keys.sort_unstable();
+    keys.into_iter().map(|(_, i)| i).collect()
+}
+
+#[derive(Default, Clone, Copy)]
+struct Inputs<'a> {
+    current: Option<&'a world::Presentation>,
+    previous: Option<&'a world::Presentation>,
+    disabled: bool,
+    trail: Option<&'a EmitterTrail>,
+}
+
+fn inputs<'a>(
+    state: &'a world::State,
+    alpha: f32,
+    sites: &[Site],
+    stateful: &[StatefulSite],
+    order: &[usize],
+) -> Vec<Inputs<'a>> {
+    let Some(game) = &state.play else { return Vec::new() };
+    if order.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = vec![Inputs::default(); order.len()];
+    let mut poses = world::shared::Along::new(&game.poses);
+    let mut trails = world::shared::Along::new(&game.emitter_trails);
+    let mut bodies = game.physics.poses().peekable();
+    let mut previous = game.previous.iter().peekable();
+    // Avoid walking the whole scene for a handful of emitters.
+    let walk_poses = order.len().saturating_mul(8) >= game.poses.len();
+    let walk_bodies = order.len().saturating_mul(8) >= game.physics.len();
+    let current_only = alpha >= 1. || game.previous.shares(&game.poses);
+    for &i in order {
+        let site = if i < sites.len() { &sites[i] } else { &stateful[i - sites.len()].site };
+        let id = site.id.as_str();
+        let row = &mut rows[i];
+        if site.source.simulation.as_ref().unwrap().space == world::particles::Space::World {
+            row.trail = game.emission.trail(id).or_else(|| trails.get(id));
+        }
+        row.current = if walk_poses { poses.get(id) } else { game.poses.get(id) };
+        if row.current.is_none() {
+            continue;
+        }
+        if !current_only {
+            row.previous = if walk_poses {
+                while previous.next_if(|(k, _)| k.as_str() < id).is_some() {}
+                previous.next_if(|(k, _)| k.as_str() == id).map(|(_, p)| p)
+            } else {
+                game.previous.get(id)
+            };
+        }
+        row.disabled = if walk_bodies {
+            while bodies.next_if(|(k, _)| *k < id).is_some() {}
+            bodies.peek().is_some_and(|&(k, p)| k == id && !p.enabled)
+        } else {
+            game.physics.pose(id).is_some_and(|p| !p.enabled)
+        };
+    }
+    rows
+}
+
+impl Site {
+    fn appearance(
+        &mut self,
+        state: &world::State,
+        alpha: f32,
+        enabled: bool,
+        row: Inputs<'_>,
+    ) -> (Vec3, Vec3, f32, Scale) {
+        let sampled;
+        let pose = if let Some(p) = row.current {
+            let old = row.previous.unwrap_or(p);
+            // Direct emitters only read these animated fields. The emitter settings
+            // themselves always come from the current tick, even when hidden.
+            // Let sample handle zero scalars too, to preserve the sign of zero.
+            let resting = old.translation == p.translation && old.tint == p.tint
+                && old.emission == p.emission && old.opacity == p.opacity
+                && p.emission > 0. && p.opacity > 0. && alpha.is_finite();
+            if alpha >= 1. || old.visible != p.visible || resting {
+                Some(p)
+            } else {
+                sampled = p.sample(old, alpha.clamp(0., 1.));
+                Some(&sampled)
+            }
+        } else {
+            None
+        };
+        let parent = if pose.is_none() && !self.mount.direct {
+            state.presentation(&self.mount.root, alpha)
+        } else {
+            None
+        };
+        let mut scale = Scale::default();
+        if let Some(e) = pose.and_then(|p| p.emitter.as_ref()) {
+            self.source.rate = e.rate;
+            self.source.color.clone_from(&e.color);
+            scale = Scale { size: e.size, speed: e.speed };
+        }
+        let mut color = linear(to_rgb(&self.source.color));
+        let mut opacity = self.source.simulation.as_ref().unwrap().opacity;
+        let mut pos = self.position;
+        self.enabled = enabled && !row.disabled;
+        if let Some(p) = pose.or(parent.as_ref()) {
+            // Hiding stops the drawing only. The emitter carries on out of sight.
+            self.enabled &= p.visible;
+            pos = if pose.is_some() {
+                Vec3::from_array(p.translation)
+            } else {
+                self.mount.model(p).w_axis.truncate()
+            };
+            color *= Vec3::from_array(p.tint) * p.emission;
+            opacity *= p.opacity;
+        }
+        (pos, color, opacity, scale)
+    }
+}
+
 /// Birth-time attributes, before the per-ordinal random spread is applied.
 #[derive(Clone, Copy)]
 struct Birth {
@@ -695,6 +821,7 @@ struct CachedStatefulBindings {
 
 pub struct Simulation {
     sites: Vec<Site>,
+    read_order: Vec<usize>,
     sheets: Sheets,
     packed: Vec<Block>,
     packed_trails: Vec<TrailSampleGpu>,
@@ -957,6 +1084,7 @@ impl Simulation {
         ];
 
         Self {
+            read_order: read_order(&sites, &stateful_sites),
             sites,
             sheets: Sheets::new(d, sheets),
             packed: Vec::with_capacity(rows as usize),
@@ -1206,45 +1334,14 @@ impl Simulation {
         self.packed_trails.clear();
         self.sheets.begin();
 
-        // 1. Stateless analytic emitters (exact existing path).
-        for site in &mut self.sites {
+        let rows = inputs(state, alpha, &self.sites, &self.stateful_sites, &self.read_order);
+        // 1. Stateless analytic emitters.
+        for (i, site) in self.sites.iter_mut().enumerate() {
+            let row = rows.get(i).copied().unwrap_or_default();
+            let (pos, color, opacity, scale) = site.appearance(state, alpha, enabled, row);
             let c = site.source.simulation.as_ref().unwrap();
-            let mut color = linear(to_rgb(&site.source.color));
-            let mut opacity = c.opacity;
-            let mut pos = site.position;
-            let mut scale = Scale::default();
-            site.enabled = enabled;
             site.trail_samples = 0;
-            let trail_opt = if c.space == world::particles::Space::World {
-                state.play.as_ref().and_then(|g| g.emitter_trail(&site.id))
-            } else {
-                None
-            };
-            let (pose_opt, is_direct) = match state.presentation(&site.id, alpha) {
-                Some(p) => (Some(p), true),
-                None => (state.presentation(&site.mount.root, alpha), site.mount.direct),
-            };
-            if let Some(pose) = pose_opt {
-                // Hiding stops the drawing only. The emitter carries on out of sight.
-                site.enabled &= pose.visible;
-                pos = if is_direct {
-                    Vec3::from_array(pose.translation)
-                } else {
-                    site.mount.model(&pose).w_axis.truncate()
-                };
-                if is_direct && let Some(e) = &pose.emitter {
-                    site.source.rate = e.rate;
-                    site.source.color.clone_from(&e.color);
-                    color = linear(to_rgb(&e.color));
-                    scale = Scale {
-                        size: e.size,
-                        speed: e.speed,
-                    };
-                }
-                color *= Vec3::from_array(pose.tint) * pose.emission;
-                opacity *= pose.opacity;
-            }
-            let (w, trail_header) = if let Some(trail) = trail_opt {
+            let (w, trail_header) = if let Some(trail) = row.trail {
                 let now = world::particles::trail_seconds(state.tick, alpha);
                 let w = trail.window(now, c);
                 site.window = w;
@@ -1428,39 +1525,10 @@ impl Simulation {
             let do_reset = self.reset_pending.load(Ordering::Relaxed);
             self.packed_stateful.clear();
             let mut running_sprite = offset.saturating_add(self.analytic_count);
-            for s in &mut self.stateful_sites {
+            for (i, s) in self.stateful_sites.iter_mut().enumerate() {
+                let row = rows.get(self.sites.len() + i).copied().unwrap_or_default();
+                let (pos, color, opacity, scale) = s.site.appearance(state, alpha, enabled, row);
                 let c = s.site.source.simulation.as_ref().unwrap();
-                let mut color = linear(to_rgb(&s.site.source.color));
-                let mut opacity = c.opacity;
-                let mut pos = s.site.position;
-                let mut scale = Scale::default();
-                s.site.enabled = enabled;
-                let (pose_opt, is_direct) = match state.presentation(&s.site.id, alpha) {
-                    Some(p) => (Some(p), true),
-                    None => (
-                        state.presentation(&s.site.mount.root, alpha),
-                        s.site.mount.direct,
-                    ),
-                };
-                if let Some(pose) = pose_opt {
-                    s.site.enabled &= pose.visible;
-                    pos = if is_direct {
-                        Vec3::from_array(pose.translation)
-                    } else {
-                        s.site.mount.model(&pose).w_axis.truncate()
-                    };
-                    if is_direct && let Some(e) = &pose.emitter {
-                        s.site.source.rate = e.rate;
-                        s.site.source.color.clone_from(&e.color);
-                        color = linear(to_rgb(&e.color));
-                        scale = Scale {
-                            size: e.size,
-                            speed: e.speed,
-                        };
-                    }
-                    color *= Vec3::from_array(pose.tint) * pose.emission;
-                    opacity *= pose.opacity;
-                }
                 s.at = pos;
                 let local = c.space == world::particles::Space::Local;
                 let carry = if local { pos - s.left.unwrap_or(pos) } else { shift };
@@ -1476,10 +1544,7 @@ impl Simulation {
                     births.end(ended);
                 }
                 let at = world::particles::trail_seconds(state.tick, alpha);
-                let trail = host
-                    .filter(|_| c.space == world::particles::Space::World)
-                    .and_then(|g| g.emitter_trail(&s.site.id));
-                if let Some(trail) = trail {
+                if let Some(trail) = row.trail {
                     births.from_trail(trail, c, at, f64::from(now), &mut fresh);
                 } else {
                     births.from_rate(
@@ -2022,6 +2087,76 @@ mod tests {
         let data = staging.slice(..).get_mapped_range().unwrap().to_vec();
         staging.unmap();
         bytemuck::cast_slice(&data).to_vec()
+    }
+
+    #[test]
+    fn ordered_emitter_reads_match_hidden_disabled_and_mounted_actors() {
+        let project = world::fixtures::example();
+        let rules = world::cook_rules(&project.scripts["game"]).unwrap();
+        let mut run = world::Run::new(&project, &rules, 119, 0).unwrap();
+        let mut sites = ["z", "mounted", "a"].map(|id| {
+            let mut entity = project.scene.entities[0].clone();
+            entity.id = id.into();
+            entity.parent = (id == "mounted").then(|| "camera".into());
+            let space = if id == "a" { world::particles::Space::Local } else { world::particles::Space::World };
+            Site {
+                id: id.into(),
+                source: world::Emitter {
+                    kind: "smoke".into(), color: "#ffffff".into(), rate: 5.,
+                    simulation: Some(world::particles::Config { space, opacity: 0.75, ..Default::default() }),
+                },
+                mount: Mount::new(&project, &entity),
+                position: Vec3::ZERO, seed: 0, sheet: 0, window: Window::default(),
+                enabled: false, trail_samples: 0,
+            }
+        });
+        let order = read_order(&sites, &[]);
+        assert_eq!(order, [2, 1, 0]);
+        let game = run.state.play.as_mut().unwrap();
+        for (n, id) in ["z", "camera", "a"].into_iter().enumerate() {
+            let pose = world::Presentation {
+                translation: [4. + n as f32; 3], visible: id != "z",
+                tint: [0.25, 0.5, 0.75], emission: 2., opacity: 0.5,
+                emitter: Some(world::illumination::Emission {
+                    color: "#aa3388".into(), rate: 20. + n as f32, size: 3., speed: 2.,
+                }),
+                ..Default::default()
+            };
+            game.poses.insert(id.into(), pose);
+        }
+        let body = world::Body { enabled: false, ..Default::default() };
+        game.physics.insert("a", &body, [0.; 3], Quat::IDENTITY.to_array()).unwrap();
+        for (n, site) in sites.iter().enumerate() {
+            game.emitter_trails.insert(site.id.clone(), EmitterTrail { total_births: n as u32, ..Default::default() });
+        }
+        // Exercise both a dense sweep and sparse lookups through unrelated actors.
+        for padding in [0, 40] {
+            let game = run.state.play.as_mut().unwrap();
+            for n in 0..padding {
+                let id = format!("filler-{n}");
+                game.physics.insert(&id, &body, [0.; 3], Quat::IDENTITY.to_array()).unwrap();
+                game.poses.insert(id, world::Presentation::default());
+            }
+            game.previous.follow(&game.poses);
+            game.previous.insert("z".into(), world::Presentation { visible: false, ..Default::default() });
+            for alpha in [-0.5, 0.25, 1., 1.5] {
+                let rows = inputs(&run.state, alpha, &sites, &[], &order);
+                for (i, site) in sites.iter_mut().enumerate() {
+                    let (pos, color, opacity, scale) = site.appearance(&run.state, alpha, true, rows[i]);
+                    let p = run.state.presentation(&site.mount.root, alpha).unwrap();
+                    let expected = if site.mount.direct { Vec3::from_array(p.translation) } else { site.mount.model(&p).w_axis.truncate() };
+                    assert_eq!(pos, expected);
+                    assert_eq!(site.enabled, p.visible);
+                    assert_eq!(opacity, 0.75 * p.opacity);
+                    let e = p.emitter.filter(|_| site.mount.direct);
+                    assert_eq!(site.source.rate, e.as_ref().map_or(5., |e| e.rate));
+                    assert_eq!(scale, e.as_ref().map_or(Scale::default(), |e| Scale { size: e.size, speed: e.speed }));
+                    let rgb = e.as_ref().map_or("#ffffff", |e| e.color.as_str());
+                    assert_eq!(color, linear(to_rgb(rgb)) * (Vec3::from_array(p.tint) * p.emission));
+                    assert_eq!(rows[i].trail.map(|t| t.total_births), (site.id != "a").then_some(i as u32));
+                }
+            }
+        }
     }
 
     #[test]
