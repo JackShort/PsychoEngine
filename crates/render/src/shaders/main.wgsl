@@ -1008,7 +1008,7 @@ fn lamp_gloss(lamp:u32,sample:Incident,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f3
 // `axis`, which also fills `gloss` and `body`. Anything else is a plain surface.
 fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:Flesh,tight:f32,broad:f32,axis:vec3f,pigment:vec3f,layer:Coating,thin:f32,floor_irrad:f32,px:vec2f)->Tress{
    var lit:Tress;
-   if f.counts.z==0u{return lit;}
+   if !oe_has(oe_lamps)||f.counts.z==0u{return lit;}
    let list=lamp_list(p);
    let flesh=family==3u;
    let hair=family==4u;

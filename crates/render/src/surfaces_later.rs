@@ -23,8 +23,8 @@ pub(super) fn lit_ground(project:&world::Project,run:&world::Run)->bool{
 }
 
 /// What this game could draw with after its first frame, which it opened with
-/// `opening`. A game with levels brings models this world does not have. A script can lay a coat over any of
-/// them, if it knows the word: `coats`.
+/// `opening`. A game with levels brings models this world does not have. A
+/// script can lay a coat over any of them, if it knows the word: `coats`.
 pub(super) fn possible(project:&world::Project,opening:Kinds,switching:bool,coats:bool)->Kinds{
     let mut kinds=Kinds::default();
     kinds.add(Kind::Coat,coats);
@@ -112,23 +112,32 @@ pub(super) struct Needs{
     rtt:bool,sim:bool,
     /// Light from a bake. Without it the live probes light the level.
     baked:bool,
+    /// Lamps, and those with a shape. Without these a lamp stays dark, or
+    /// lights like a point. Levels bring programs that hold both.
+    lamps:bool,shapes:bool,
 }
 impl Needs{
-    fn or(self,o:Self)->Self{Self{tiles:self.tiles||o.tiles,detail:self.detail||o.detail,rtt:self.rtt||o.rtt,sim:self.sim||o.sim,baked:self.baked||o.baked}}
-    fn without(self,o:Self)->Self{Self{tiles:self.tiles&&!o.tiles,detail:self.detail&&!o.detail,rtt:self.rtt&&!o.rtt,sim:self.sim&&!o.sim,baked:self.baked&&!o.baked}}
+    fn or(self,o:Self)->Self{Self{tiles:self.tiles||o.tiles,detail:self.detail||o.detail,rtt:self.rtt||o.rtt,sim:self.sim||o.sim,baked:self.baked||o.baked,
+        lamps:self.lamps||o.lamps,shapes:self.shapes||o.shapes}}
+    fn without(self,o:Self)->Self{Self{tiles:self.tiles&&!o.tiles,detail:self.detail&&!o.detail,rtt:self.rtt&&!o.rtt,sim:self.sim&&!o.sim,baked:self.baked&&!o.baked,
+        lamps:self.lamps&&!o.lamps,shapes:self.shapes&&!o.shapes}}
     fn any(self)->bool{self!=Self::default()}
     /// Those that no picture can do without.
-    fn firm(self)->Self{Self{tiles:false,detail:false,baked:false,..self}}
+    fn firm(self)->Self{Self{tiles:false,detail:false,baked:false,lamps:false,shapes:false,..self}}
     /// What a level that is on its way will need.
     fn of(manifest:&Manifest,project:&world::Project,compact:bool)->Self{
         let any=|f:fn(&art::material::Layer)->bool|!compact&&manifest.materials.iter().any(f);
         Self{tiles:any(|m|m.virtual_edge.is_some()),detail:any(|m|m.detail_edge.is_some()),rtt:rtt::has_render_targets(project),
-            sim:crate::gpu_sim::PresentationSim::has_eligible_models(&manifest.visuals,project),baked:crate::baked::holds(&manifest.visuals)}
+            sim:crate::gpu_sim::PresentationSim::has_eligible_models(&manifest.visuals,project),baked:crate::baked::holds(&manifest.visuals),lamps:false,shapes:false}
+    }
+    /// What these lamps need.
+    fn of_lamps(lamps:&[Radiance])->Self{
+        Self{lamps:!lamps.is_empty(),shapes:lamps.iter().any(|l|l.shape_kind()!=0),..Self::default()}
     }
 }
 /// How a surface group is specialized for them.
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub(super) struct Shape{signals:opaque::Demand,detail:bool,rtt:bool}
+pub(super) struct Shape{signals:opaque::Demand,detail:bool,rtt:bool,forward:ForwardFeatures}
 
 /// After the kinds, one more number stands for a whole surface group.
 const GROUP:u32=Kind::ALL.len() as u32;
@@ -138,7 +147,7 @@ pub(super) struct Group{
     /// The module in use when this group began. Another one means that the
     /// surface pipelines were rebuilt meanwhile, and this group is out of date.
     from:w::ShaderModule,
-    models:bool,graph:Option<world::graphics::Graph>,forward:ForwardFeatures,
+    models:bool,graph:Option<world::graphics::Graph>,
     kinds:Kinds,resolve:bool,
     masters:Option<custom_pipelines::PreparedReconcile>,
     /// Another place for the notes of glossy surfaces, if the shape has one.
@@ -147,7 +156,7 @@ pub(super) struct Group{
 type Compiled=(SurfacePrograms,Option<custom_pipelines::CompileBatchOutput>,Option<crate::glossy::Programs>);
 impl Group{
     fn compile(&self,d:&Device)->Compiled{
-        (SurfacePrograms::new(d,self.models,self.graph.as_ref(),self.shape.signals,self.forward,self.shape.detail,self.shape.rtt,self.kinds,self.resolve),
+        (SurfacePrograms::new(d,self.models,self.graph.as_ref(),self.shape.signals,self.shape.forward,self.shape.detail,self.shape.rtt,self.kinds,self.resolve),
             self.masters.as_ref().map(|m|m.compile(d)),self.keep.map(|keep|crate::glossy::Programs::new(d,keep)))
     }
 }
@@ -219,14 +228,16 @@ impl Renderer{
     /// What the surface group knows.
     fn known(&self)->Needs{
         let p=&self.program;
-        Needs{tiles:p.signals.feedback,detail:p.detail,rtt:p.rtt,sim:p.signals.presentation_sim,baked:p.signals.baked}
+        let (lamps,shapes)=p.forward.lamps();
+        Needs{tiles:p.signals.feedback,detail:p.detail,rtt:p.rtt,sim:p.signals.presentation_sim,baked:p.signals.baked,lamps,shapes}
     }
     /// What this world has and the surface group lacks.
     fn lacking(&self)->Needs{
         let r=&self.steady;
         Needs{tiles:!self.compact&&r.materials.tiles.active(),detail:!self.compact&&r.materials.has_detail(),rtt:r.rtt.has_targets(),
             sim:r.world.visuals.as_ref().is_some_and(|v|v.uses_presentation_sim()),
-            baked:r.world.visuals.as_ref().and_then(|v|v.baked.as_ref()).is_some_and(|b|b.light.layers>0)}.without(self.known())
+            baked:r.world.visuals.as_ref().and_then(|v|v.baked.as_ref()).is_some_and(|b|b.light.layers>0),
+            ..Needs::of_lamps(r.lamps.current())}.without(self.known())
     }
     /// The surface group for this world and the next level, if this one is not
     /// enough. None when the attachments have no room for what is missing.
@@ -237,15 +248,15 @@ impl Renderer{
         let mut signals=p.signals.with_glossy(false).with_indirect(false).with_feedback(p.signals.feedback||more.tiles).with_indirect(!self.compact).with_glossy(p.signals.glossy);
         signals.presentation_sim|=more.sim;
         signals.baked|=more.baked;
-        let next=Shape{signals,detail:p.detail||more.detail,rtt:p.rtt||more.rtt};
-        (next!=Shape{signals:p.signals,detail:p.detail,rtt:p.rtt}).then_some(next)
+        let next=Shape{signals,detail:p.detail||more.detail,rtt:p.rtt||more.rtt,forward:p.forward.with_lamps(more.lamps,more.shapes)};
+        (next!=Shape{signals:p.signals,detail:p.detail,rtt:p.rtt,forward:p.forward}).then_some(next)
     }
     fn wider(&self)->Option<Group>{
         let shape=self.outgrown()?;
         let p=&self.program;
         let graph=p.graph.spec.clone();
-        let env=custom_pipelines::ForwardEnvKey::new(shape.signals,p.forward,shape.detail,shape.rtt,p.surface.ray_queries,graphics::graph_materials_digest(graph.as_ref()));
-        Some(Group{shape,from:p.lighting.clone(),models:p.visuals.is_some(),forward:p.forward,
+        let env=custom_pipelines::ForwardEnvKey::new(shape.signals,shape.forward,shape.detail,shape.rtt,p.surface.ray_queries,graphics::graph_materials_digest(graph.as_ref()));
+        Some(Group{shape,from:p.lighting.clone(),models:p.visuals.is_some(),
             kinds:p.held().union(self.first.shared(self.missing())),resolve:p.custom.deferred_opaque_masters()>0||p.surface.custom_resolve_ready(),
             keep:shape.signals.keep().filter(|&k|p.glossy.as_ref().is_none_or(|g|g.keep!=k)),
             masters:p.custom.ahead(graph.as_ref(),env),graph})
@@ -257,10 +268,11 @@ impl Renderer{
             &&(group.resolve||!p.surface.custom_resolve_ready())
     }
     /// Draw with the wider group from the next frame on.
-    fn widen(&mut self,Shape{signals,rtt,..}:Shape,(surface,masters,glossy):Compiled){
+    fn widen(&mut self,Shape{signals,rtt,forward,..}:Shape,(surface,masters,glossy):Compiled){
         if rtt{self.steady.rtt.allocate(&self.device,&self.program,self.compact);}
         let p=&mut self.program;
         p.signals=signals;
+        p.forward=forward;
         p.surface=surface;
         if glossy.is_some()||signals.keep().is_none(){p.glossy=glossy;}
         if let Some(masters)=masters{p.custom.keep(masters);}
@@ -281,10 +293,20 @@ impl Renderer{
     }
     /// Before a frame: compile what its picture cannot do without, and wait.
     pub(super) fn admit_needs(&mut self)->JsResult<()>{
-        let lacking=self.lacking();
-        if if self.live(){lacking.firm()}else{lacking}.any(){self.widen_now()?;}
+        let lacking=if self.live(){self.lacking().firm()}else{self.lacking().or(self.ahead.without(self.known()))};
+        if lacking.any(){self.widen_now()?;}
         self.steady.materials.show_detail(&self.queue,self.program.detail);
         Ok(())
+    }
+    /// Lamps that a still or a film brings for this picture alone, or that a
+    /// script gave another shape. A running game sees them a frame later.
+    pub(super) fn foresee_lamps(&mut self,game:&Game,own:Option<&[Radiance]>,cues:bool){
+        if self.live()||self.program.forward.lamps()==(true,true){return}
+        let mut needs=Needs::of_lamps(own.unwrap_or_default());
+        needs.lamps|=cues;
+        let poses=game.run.state.play.iter().flat_map(|p|p.poses.values());
+        needs.shapes|=poses.filter_map(|p|p.light.as_ref()).any(|l|l.source.is_some());
+        self.ahead=self.ahead.or(needs);
     }
     fn widen_now(&mut self)->JsResult<()>{
         let Some(group)=self.wider() else{return Ok(())};

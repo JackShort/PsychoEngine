@@ -1142,7 +1142,7 @@ pub struct Renderer{
    first:Kinds,ahead:later::Needs,
    /// Each picture must be final, as nobody sees the next one. Set without a
    /// window and with `wholeTextures`.
-   exact:bool,
+   pub(crate) exact:bool,
    /// The wider surface group being compiled now.
    #[cfg(not(target_arch="wasm32"))]behind:Option<later::Behind>,
    #[cfg(target_arch="wasm32")]behind:Option<later::Group>,
@@ -2344,6 +2344,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let rtt_views:Vec<View>=due_rtt.iter().map(|p|p.view).collect();
       let view=View{eye,clip,px,compact:self.compact};
       let sights=self.sights(view,&lenses,&rtt_views);
+      self.foresee_lamps(game,camera.lights.as_deref(),!camera.film_lights.is_empty());
       self.admit_needs()?;
       if self.plugin_lead.advancing(){return self.advance_history(game,&f,&camera,alpha).map(|_|true)}
       let run=camera.film_run;

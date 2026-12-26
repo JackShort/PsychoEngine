@@ -9,6 +9,8 @@ const GROUND_TILES: u32 = 2;
 const REFLECTION_BOXES: u32 = 4;
 const LOCAL_DEPTH: u32 = 8;
 const SKY_IMAGE: u32 = 16;
+const LAMPS: u32 = 32;
+const LAMP_SHAPES: u32 = 64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ForwardFeatures(u32);
@@ -54,7 +56,21 @@ impl ForwardFeatures {
         if env.sky.is_none() {
             absent |= SKY_IMAGE;
         }
+        let (lit, shaped) = lamps(project);
+        absent |= if lit { 0 } else { LAMPS } | if shaped { 0 } else { LAMP_SHAPES };
         Self(absent)
+    }
+    /// Whether these programs light surfaces with lamps, and with rectangles,
+    /// tubes and spheres.
+    pub fn lamps(self) -> (bool, bool) {
+        (self.0 & LAMPS == 0, self.0 & LAMP_SHAPES == 0)
+    }
+    pub fn with_lamps(self, lit: bool, shaped: bool) -> Self {
+        Self(self.0 & !(if lit { LAMPS } else { 0 } | if shaped { LAMP_SHAPES } else { 0 }))
+    }
+    /// What `other` has as well as what these have.
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0 & other.0)
     }
 
     pub fn constants(self) -> [(&'static str, f64); 1] {
@@ -69,8 +85,36 @@ impl ForwardFeatures {
             "reflectionBoxes": self.0 & REFLECTION_BOXES == 0,
             "localShadowAtlas": self.0 & LOCAL_DEPTH == 0,
             "skyImage": self.0 & SKY_IMAGE == 0,
+            "lamps": self.lamps().0,
+            "lampShapes": self.lamps().1,
         })
     }
+}
+
+/// Whether a project has a lamp, and one with a shape. A script can give a lamp
+/// a shape later, and a request can bring lamps for one picture: see `Needs` in
+/// surfaces_later.rs.
+fn lamps(project: &Project) -> (bool, bool) {
+    fn see(c: &world::Components, found: &mut (bool, bool)) {
+        if let Some(light) = &c.light {
+            found.0 = true;
+            found.1 |= light.source.is_some();
+        }
+    }
+    fn walk(node: &world::PrefabTree, found: &mut (bool, bool)) {
+        node.components.iter().for_each(|c| see(c, found));
+        if node.overrides.keys().any(|k| k.contains("Light")) {
+            *found = (true, true);
+        }
+        node.children.values().for_each(|child| walk(child, found));
+    }
+    let mut found = (false, false);
+    let scene = &project.scene;
+    scene.entities.iter().map(|e| &e.components).chain(scene.prefabs.values()).for_each(|c| see(c, &mut found));
+    scene.prefab_trees.values().for_each(|tree| walk(tree, &mut found));
+    let shots = project.game.play.iter().flat_map(|p| p.sequences.values()).filter_map(|s| s["shots"].as_array()).flatten();
+    found.0 |= shots.into_iter().any(|shot| shot["lights"].as_object().is_some_and(|l| !l.is_empty()));
+    found
 }
 
 #[cfg(test)]
@@ -90,14 +134,15 @@ mod tests {
     fn classification_follows_allocations_even_when_invisible() {
         let mut p = empty();
         let mask = |p: &Project| ForwardFeatures::new(p, false).0;
-        assert_eq!(mask(&p), 31);
+        let dark = LAMPS | LAMP_SHAPES;
+        assert_eq!(mask(&p), 31 | dark);
         p.game.environment.atmosphere = Some(
             serde_json::from_value(json!({
                 "snow": 0.3, "lightning": 0.1, "volumes": []
             }))
             .unwrap(),
         );
-        assert_eq!(mask(&p), 31);
+        assert_eq!(mask(&p), 31 | dark);
         p.game
             .environment
             .atmosphere
@@ -108,27 +153,41 @@ mod tests {
                 density: 0.,
                 ..Default::default()
             });
-        assert_eq!(mask(&p), 31 ^ AIR_CELLS);
+        assert_eq!(mask(&p), 31 ^ AIR_CELLS | dark);
         p.game.terrain.as_mut().unwrap().surfaces = Some(
             serde_json::from_value(json!({
                 "ground": {"material":"loam","meters":1.0}
             }))
             .unwrap(),
         );
-        assert_eq!(mask(&p), REFLECTION_BOXES | LOCAL_DEPTH | SKY_IMAGE);
+        assert_eq!(mask(&p), REFLECTION_BOXES | LOCAL_DEPTH | SKY_IMAGE | dark);
         p.game.environment.reflection_probes.push(
             serde_json::from_value(json!({
                 "id":"room","halfExtents":[1,2,3],"center":[1,2,3],"strength":0.0
             }))
             .unwrap(),
         );
-        assert_eq!(mask(&p), LOCAL_DEPTH | SKY_IMAGE);
+        assert_eq!(mask(&p), LOCAL_DEPTH | SKY_IMAGE | dark);
+        // A cutscene brings lamps too, but none with a shape.
+        p.game.play = Some(
+            serde_json::from_value(json!({
+                "sequences":{"arrival":{"shots":[{"id":"a"},{"id":"b","lights":{"key":{"tracks":{}}}}]}}
+            }))
+            .unwrap(),
+        );
+        assert_eq!(mask(&p), LOCAL_DEPTH | SKY_IMAGE | LAMP_SHAPES);
+        p.game.play = None;
         p.scene.entities = serde_json::from_value(json!([{
             "id":"lamp","name":"Lamp","components":{"Light":{
                 "color":"#ffffff","lumens":0.0,"radius":6.0
             }}
         }]))
         .unwrap();
+        assert_eq!(mask(&p), LOCAL_DEPTH | SKY_IMAGE | LAMP_SHAPES);
+        // One that nothing has made yet counts as well.
+        let mut bulb = p.scene.entities[0].components.clone();
+        bulb.light.as_mut().unwrap().source = Some(world::illumination::Source::Sphere { radius: 0.1 });
+        p.scene.prefabs.insert("bulb".into(), bulb);
         assert_eq!(mask(&p), LOCAL_DEPTH | SKY_IMAGE);
         p.scene.entities[0]
             .components
@@ -173,12 +232,18 @@ mod tests {
             ("reflection_boxes", REFLECTION_BOXES),
             ("local_depth", LOCAL_DEPTH),
             ("sky_image", SKY_IMAGE),
+            ("lamps", LAMPS),
+            ("lamp_shapes", LAMP_SHAPES),
         ] {
             assert!(global.contains(&format!("const oe_{name}:u32={bit}u;")));
         }
         assert_eq!(
             ForwardFeatures::new(&empty(), false).constants(),
-            [("oe_forward_absent", 31.)]
+            [("oe_forward_absent", 127.)]
         );
+        // A running game can add lamps, and an edit anything.
+        let dark = ForwardFeatures::new(&empty(), false);
+        assert_eq!((dark.lamps(), dark.with_lamps(true, false).lamps()), ((false, false), (true, false)));
+        assert_eq!(dark.union(ForwardFeatures(AIR_CELLS | LAMPS)).0, AIR_CELLS | LAMPS);
     }
 }
