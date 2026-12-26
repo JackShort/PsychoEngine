@@ -93,7 +93,7 @@ Omitted `Body` fields take defaults. Unknown fields fail validation. At most 8,1
 | `velocity`, `angularVelocity` | [0,0,0] | Metres per second and radians per second, both in world axes |
 | `gravityScale` | 1 | Multiply world gravity by a value in [−100,100]. Zero enables free flight. |
 | `linearDamping`, `angularDamping` | 0, 0 | Per-second damping rates, 0–1,000 |
-| `lockRotation` | false | Suppress spin and torque response. Explicit orientation edits still work. |
+| `lockRotation` | false | Suppress spin and torque response. Explicit orientation edits still work. In a `frame` the body turns with the ship, and `angularVelocity` then reads the spin of the ship. |
 | `ccd` | false | Sweep fast motion, including relative motion against other bodies. Enabling it on either body covers the pair. |
 | `canSleep` | true | A connected group of quiet dynamic bodies can sleep together after 36 ticks. |
 | `buoyancy` | 0 | Lift at full immersion as a multiple of effective gravity, 0–100. A sleeping body wakes when the water around it lifts it noticeably more or less than when it fell asleep |

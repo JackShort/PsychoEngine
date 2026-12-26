@@ -114,15 +114,18 @@ fn BodyEntry.change_mass(mut e: BodyEntry, edit: MassProperties) -> Result<bool,
     let shift = q.mul_vec3(vec3_d(next.center_of_mass).sub(vec3_d(e.body.center_of_mass)))
     let v = vec3_d(e.pose.velocity)
     let spin = vec3_d(e.pose.angular_velocity)
+    // All spin of a locked body is that of the ship it rides on
+    let carried = if next.lock_rotation { spin } else { pe_math.DVec3.zero() }
     match edit.keep {
         .Velocity => { v = v.add(spin.cross(shift)) }
         .Momentum => {
             let p = v.scale(e.body.mass.to_f64())
-            let around = turn_tensor(turned_axes(e.principal, q), e.moments, spin).sub(shift.cross(p))
+            let around = turn_tensor(turned_axes(e.principal, q), e.moments, spin.sub(carried)).sub(shift.cross(p))
             spin = turn_tensor(turned_axes(principal, q), dvec3_recip(moments), around)
             if next.lock_rotation && !dvec3_is_zero(spin) {
                 return .Err("Cannot conserve angular momentum about the new center while rotation is locked")
             }
+            spin = spin.add(carried)
             let m = next.mass.to_f64()
             v = pe_math.DVec3.new(p.x / m, p.y / m, p.z / m)
         }
@@ -132,7 +135,7 @@ fn BodyEntry.change_mass(mut e: BodyEntry, edit: MassProperties) -> Result<bool,
     let velocity = zero3(arr_f32(v))
     let angular_velocity = zero3(arr_f32(spin))
     let torque = zero3(arr_f32(twist))
-    next.check_motion(velocity, angular_velocity)?
+    next.check_motion(velocity, zero3(arr_f32(spin.sub(carried))))?
     if !bounded3(torque, MAX_FORCE) { return .Err("Torque about new center exceeds limit") }
 
     e.body = move next
