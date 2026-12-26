@@ -39,3 +39,34 @@ test "compiled scripts are kept where only their user can write" {
         assert script_cache_folder() == "/own"
     }
 }
+
+test "a library takes its place, or leaves the one that is there" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("/c/artifacts")
+        assert !keep_library("/c/artifacts/a.part.so", "/c/artifacts/a.so")
+        let _ = try std.sys.Fs.write("/c/artifacts/a.part.so", std.bytes.of_str("new"))
+        assert keep_library("/c/artifacts/a.part.so", "/c/artifacts/a.so")
+        assert (std.sys.Fs.read_text("/c/artifacts/a.so") catch { _ => "" }) == "new"
+        // Nothing was made, but another program was faster.
+        assert keep_library("/c/artifacts/a.part.so", "/c/artifacts/a.so")
+    }
+}
+
+test "the folder of a game with a long name is short, and is no other's" {
+    assert folder_name("bell-yard") == "bell_yard"
+    let long = "a-game-with-a-name-that-says-everything-about-it"
+    let (one, two) = (folder_name("${long}-1"), folder_name("${long}-2"))
+    assert one.len() == 32u64 && one != two && one.starts_with("a_game_with_a_name_that_")
+}
+
+test "places with a backslash read like the others, and texts of a script stay" {
+    let said = with_plain_strokes("type_mismatch: a at scripts\\src\\door.venom.blood:5:2 (expr 1)\n5 | \"a\\nb\"")
+    assert said == "type_mismatch: a at scripts/src/door.venom.blood:5:2 (expr 1)\n5 | \"a\\nb\""
+    assert pe.plain_places(said).starts_with("type_mismatch: a at door.venom:5:2")
+    assert pe.plain_places("scripts\\src\\door.venom.blood:5") == "door.venom:5"
+
+    let answer = "{\"diagnostics\":[\"rejected unbound_name: twize (words.say) at script\\\\src\\\\entry.blood:2:5 (expr 3)\\n2 |     twize(2)\"]}"
+    let all = script_refusals(answer, "words", "pub fn say(i: str) -> str {\n    twize(2)\n}")
+    assert all.len() == 1u64 && all[0u64].line == .Some(2u32) && all[0u64].at == "twize"
+    assert all[0u64].message == "Nothing is called `twize`."
+}

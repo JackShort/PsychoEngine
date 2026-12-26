@@ -284,14 +284,14 @@ pub fn compile_game(opts: CompileOptions, scripts: GameScripts) -> Result<Compil
     let entry = entry_of(scripts, main, behaviors)
     let entry_text = std.text.from_utf8_lossy(entry.text.view_of())
     let key = game_key(opts, scripts, entry_text)
-    let path = "${opts.cache_dir}/artifacts/${key}${host_dylib_ext()}"
+    let path = library_path(opts.cache_dir, key)
     if (std.sys.Fs.exists(path) ?? false) { return .Ok(CompiledGame { path, cache_key: key, cache_hit: true }) }
-    let id = script_namespace(opts.module_id)
+    let id = folder_name(opts.module_id)
     let root = "${opts.cache_dir}/games/${id}"
     // Two builds in one folder would mix up their scripts, so they take turns.
     if (try std.sys.Fs.make_dir_all(root)).is_err() { return .Err("cannot write the scripts to ${root}") }
     let turn = std.sys.Fs.lock_path("${root}/turn") catch { _ => return .Err("cannot lock ${root}") }
-    let why = build_game(opts, scripts, entry, entry_text, root, "${opts.cache_dir}/db/${id}", path)
+    let why = build_game(opts, scripts, entry, entry_text, root, "${opts.cache_dir}/db/${id}", key)
     turn.release()
     match why {
         .Some(e) => .Err(e)
@@ -300,14 +300,18 @@ pub fn compile_game(opts: CompileOptions, scripts: GameScripts) -> Result<Compil
 }
 
 /// Make the library, unless it was made while this one waited. The answer is what went wrong.
-priv fn build_game(opts: CompileOptions, scripts: GameScripts, entry: Entry, entry_text: str, root: str, db: str, path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn build_game(opts: CompileOptions, scripts: GameScripts, entry: Entry, entry_text: str, root: str, db: str, key: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let path = library_path(opts.cache_dir, key)
+    let part = unfinished_path(opts.cache_dir, key)
     if (std.sys.Fs.exists(path) ?? false) { return .None }
     if (try write_workspace(root, opts.cache_dir, scripts, entry_text)).is_err() { return .Some("cannot write the scripts to ${root}") }
-    let cmd = game_command(opts, artifact_rt_prefix(path), db, path)
+    let cmd = game_command(opts, artifact_rt_prefix(path), db, part)
     std.sys.in_dir(mut cmd, root)
     let out = std.sys.Process.run_status(cmd) catch { _ => return .Some("cannot start the Venom compiler") }
-    if out.status is .Code { code } && code == 0 { return .None }
-    let why = own_words("${out.stdout}\n${out.stderr}", entry)
+    if out.status is .Code { code } && code == 0 {
+        return if keep_library(part, path) { Option<str>.None } else { .Some("cannot write the scripts to ${path}") }
+    }
+    let why = own_words(with_plain_strokes("${out.stdout}\n${out.stderr}"), entry)
     .Some(why)
 }
 
