@@ -49,6 +49,7 @@ pub mod stabilize;
 mod tests;
 mod timeline;
 mod worker;
+mod writer;
 
 use clock::{Director, Take};
 use plan::{Plan, Settings};

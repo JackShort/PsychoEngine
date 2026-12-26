@@ -195,6 +195,37 @@ fn mix(
     )?;
     Ok((mix, false))
 }
+/// Make the file of a pass that is drawn, and measure the light in it.
+fn picture(dir: &Path, plan: Plan) -> writer::Make {
+    let dir = dir.to_owned();
+    Box::new(move |frame, image, drawn, sample| {
+        let s = &plan.settings;
+        let pixels = match &drawn.pixels {
+            writer::Pixels::Layer(layer) => return engine::interface_layer::png(s.width, s.height, layer.iter().copied()),
+            writer::Pixels::Linear(pixels) => pixels,
+        };
+        if drawn.name == "beauty" && drawn.report["linear"].is_null() {
+            ensure!(
+                pixels.iter().all(|p| (p[3] - 1.).abs() < 0.001),
+                "lost shutter coverage"
+            );
+            drawn.report["linear"] = metric(pixels);
+        }
+        if !image.ends_with(".png") {
+            return media::exr_bytes(&plan, &drawn.name, frame, pixels, sample);
+        }
+        let look = media::Look::from_sample(sample)?;
+        let layer = match &drawn.over {
+            Some(name) => Some(fs::read(project::local(&dir, name)?)?),
+            None => None,
+        };
+        let png = media::display(s.width, s.height, pixels, look, layer.as_deref())?;
+        let img = engine::image::Image::decode(&png)?;
+        let clipped = img.pixels.iter().filter(|v| v[..3].contains(&255)).count();
+        drawn.report["clippedFraction"] = json!(clipped as f64 / pixels.len() as f64);
+        Ok(png)
+    })
+}
 pub(super) fn execute(
     db: &Db,
     id: &str,
@@ -244,7 +275,6 @@ pub(super) fn execute_detailed(
     let meta = project::local(&app, &format!("app-{}/scenery.json", plan.build))?;
     let inspector = inspection::Inspector::new(&director, &s.review, Some(&meta))?;
     let mut files = json!({});
-    let mut receipts = json!({});
     progress.stage("start")?;
     let mut crew = Crew::new(db, &app, runners, plan, &take, opened);
     crew.painter(&mut || progress.pulse())?;
@@ -271,10 +301,8 @@ pub(super) fn execute_detailed(
     let mut reused = 0;
     let mut rendered = 0;
     let mut recovered_frames = 0;
-    let mut not_traced = Vec::new();
-    let mut peak_wasm = 0u64;
-    let mut peak_gpu = 0u64;
-    for (index, &frame) in s.frames.iter().enumerate() {
+    let mut writer = writer::Writer::new(&dir, id, seq.fps, picture(&dir, plan.clone()))?;
+    for &frame in &s.frames {
         let frame_start = Instant::now();
         progress.enter(frame);
         let mut work = progress::Frame::open(&dir, id, frame);
@@ -308,24 +336,38 @@ pub(super) fn execute_detailed(
                 dirty = true;
             }
         }
+        // Look at all passes before the first is handed over with its frame.
+        let mut wanted = Vec::new();
         for (pass_index, name) in s.planes().enumerate() {
-            let images = s.images(frame, name);
             let cmd = director.plane(frame, name, s)?;
             let digest = world::fingerprint(&cmd);
-            let matching = work.row["schedule"][name] == digest;
-            if matching {
+            if work.row["schedule"][name] == digest {
                 progress.inspect(pass_index, name)?;
-            }
-            if matching
-                && images
+                if s.images(frame, name)
                     .iter()
                     .all(|image| records::check(&dir, image, &work.row["files"][image]).is_ok())
-            {
-                let staged = work.staged_pass(name);
-                recovered |= staged;
-                progress.finished(true, staged);
-                continue;
+                {
+                    let staged = work.staged_pass(name);
+                    recovered |= staged;
+                    progress.finished(true, staged);
+                    continue;
+                }
             }
+            wanted.push((pass_index, name, cmd, digest));
+        }
+        recovered_frames += u32::from(recovered);
+        if wanted.is_empty() && !dirty {
+            // Receipts keep the order of the frames.
+            writer.rest(&mut |done| progress.count(done))?;
+            reused += 1;
+            let receipt = records::audit_file(&dir, &records::frame_path(frame))?;
+            writer.done.add(frame, receipt, &work.row["reports"]["beauty"]);
+            progress.count(writer.done.frames)?;
+            continue;
+        }
+        rendered += 1;
+        writer.frame(work, frame, sample, frame_start);
+        for (pass_index, name, cmd, digest) in wanted {
             progress.draw(
                 pass_index,
                 name,
@@ -340,88 +382,45 @@ pub(super) fn execute_detailed(
             let &(shot, _) = seq.views(frame).iter()
                 .max_by(|a, b| a.1.total_cmp(&b.1))
                 .context("uncovered frame")?;
-            let mut report = worker
+            let report = worker
                 .draw(&director, shot, frame, &cmd, &mut || {
                     progress.traced(traced.get());
-                    progress.pulse()
+                    progress.count(writer.news()?)
                 })
-                .with_context(|| format!("frame {frame:06}, pass {name}"))?;
+                // The writer names the frame it is at itself.
+                .map_err(|e| if writer.failed { e } else { e.context(format!("frame {frame:06}, pass {name}")) })?;
             ensure!(
                 report["samples"].as_u64() == cmd["samples"].as_array().map(|v| v.len() as u64),
                 "incomplete sample set"
             );
-            progress.stage("write")?;
             let count = (s.width * s.height) as usize;
-            let mut pixels = vec![];
-            if name == "interface" {
-                let bytes = engine::interface_layer::png(s.width, s.height, worker.layer(count)?.into_iter())?;
-                work.row["files"][&images[0]] = put(&dir, &images[0], &bytes)?;
+            let pixels = if name == "interface" {
+                writer::Pixels::Layer(worker.layer(count)?)
             } else {
-                pixels = worker.read::<4>(count)?;
-            }
-            if name == "motion" && cmd["previous"].is_null() {
-                pixels.fill([0., 0., 0., 1.]);
-            }
-            if name == "beauty" {
-                ensure!(
-                    pixels.iter().all(|p| (p[3] - 1.).abs() < 0.001),
-                    "lost shutter coverage"
-                );
-                report["linear"] = metric(&pixels);
-            }
-            for image in images.iter().filter(|_| name != "interface") {
-                let bytes = if image.ends_with(".png") {
-                    let look = media::Look::from_sample(&sample)?;
-                    let layer = if cmd["interface"].is_null() {
-                        None
-                    } else {
-                        Some(fs::read(project::local(&dir, &s.images(frame, "interface")[0])?)?)
-                    };
-                    let png = media::display(s.width, s.height, &pixels, look, layer.as_deref())?;
-                    let img = engine::image::Image::decode(&png)?;
-                    let clipped = img.pixels.iter().filter(|v| v[..3].contains(&255)).count();
-                    report["clippedFraction"] = json!(clipped as f64 / pixels.len() as f64);
-                    png
-                } else {
-                    media::exr_bytes(plan, name, frame, &pixels, &sample)?
-                };
-                progress.pulse()?;
-                work.row["files"][image] = put(&dir, image, &bytes)?;
-            }
-            work.row["schedule"][name] = json!(digest);
-            work.row["reports"][name] = report;
-            progress.pulse()?;
-            work.save(&dir, id, frame, name, &sample)?;
+                let mut pixels = worker.read::<4>(count)?;
+                if name == "motion" && cmd["previous"].is_null() {
+                    pixels.fill([0., 0., 0., 1.]);
+                }
+                writer::Pixels::Linear(pixels)
+            };
+            let drawn = writer::Drawn {
+                name: name.to_owned(),
+                images: s.images(frame, name),
+                schedule: digest,
+                report,
+                pixels,
+                over: (!cmd["interface"].is_null()).then(|| s.images(frame, "interface").remove(0)),
+            };
+            progress.stage("write")?;
+            writer.pass(drawn, &mut |done| progress.count(done))?;
             progress.finished(false, false);
-            dirty = true;
         }
-        recovered_frames += u32::from(recovered);
-        let report = &work.row["reports"]["beauty"];
-        for gap in report["pathTrace"]["notTraced"].as_array().into_iter().flatten() {
-            if !not_traced.contains(gap) {
-                not_traced.push(gap.clone());
-            }
-        }
-        peak_gpu = peak_gpu.max(report["gpuBytes"].as_u64().unwrap_or_default());
-        peak_wasm = peak_wasm.max(report["wasmBytes"].as_u64().unwrap_or_default());
-        let path = records::frame_path(frame);
-        let receipt = if dirty {
-            rendered += 1;
-            work.row["sample"] = sample;
-            work.row["timecode"] = json!(sheet::timecode(frame, seq.fps));
-            work.row["seconds"] = json!(frame_start.elapsed().as_secs_f64());
-            records::seal(&mut work.row, id, frame);
-            progress.stage("commit")?;
-            let receipt = json_file(&dir, &path, &work.row)?;
-            work.complete(&dir, frame);
-            receipt
-        } else {
-            reused += 1;
-            records::audit_file(&dir, &path)?
-        };
-        receipts[frame.to_string()] = receipt;
-        progress.committed(index + 1)?;
+        writer.commit();
     }
+    progress.stage("commit")?;
+    writer.rest(&mut |done| progress.count(done))?;
+    let writer::Done { receipts, not_traced, peak_wasm, peak_gpu, .. } = std::mem::take(&mut writer.done);
+    drop(writer);
     let mut profile = crew.profile();
     profile["peakGpuBytesEstimate"] = json!(peak_gpu);
     profile["peakWasmBytes"] = json!(peak_wasm);
