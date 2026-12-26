@@ -1,4 +1,5 @@
-/// Jobs of the service over a restart: asked for as a client does, saved and read as the service does.
+/// Jobs of the service: how they run between two requests, and what stays of them over a restart. They
+/// are asked for as a client does, and saved and read as the service does.
 namespace pe
 
 const SERVICE_JOBS_DIR: str = "/tmp/pe-test-service-jobs"
@@ -6,7 +7,7 @@ const SERVICE_JOBS_DIR: str = "/tmp/pe-test-service-jobs"
 /// Sends commands one after another to a service that has just started on `root`, and ends it. In an
 /// argument, `@s` stands for the session that the first command opened. Returns the answers.
 priv fn one_service(root: str, seed: str, commands: [(str, str)]) -> Vec<str>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.SqliteRaw } {
+needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.SqliteRaw } {
     let told = Vec.new<str>()
     let svc = engine.EngineService.local(root, engine.Project.blank("jobs", "Jobs"))
     svc.jobs.seed = seed.clone()
@@ -50,7 +51,7 @@ priv fn told_text(answer: str, key: str) -> str {
 }
 
 test "a queued build outlives the service that took it" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.sqlite.SqliteRaw } {
+    provide { engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.sqlite.SqliteRaw } {
         let root = "${SERVICE_JOBS_DIR}/queued"
         let _ = try std.sys.Fs.remove_tree(root)
         assert (try std.sys.Fs.make_dir_all(root)).is_ok()
@@ -72,5 +73,100 @@ test "a queued build outlives the service that took it" {
         assert told_text(next[1u64], "id") == id
         assert next[2u64].split("\"operation\":\"build.create\"").len() == 2u64
         let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+/// Writes the program that works on jobs for this test into the folder of the project, one for each
+/// system. It is called like the real one: `__job`, then the folder of the job.
+priv fn write_worker(root: str, posix: str, windows: str) -> JobWorker needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let _ = try std.sys.Fs.write("${root}/worker.cmd", std.bytes.of_str(windows))
+        return JobWorker { program: std.sys.shell_command("").program, args: ["/d", "/c", ".\\worker.cmd"] }
+    }
+    let _ = try std.sys.Fs.write("${root}/worker.sh", std.bytes.of_str(posix))
+    JobWorker { program: "/bin/sh", args: ["worker.sh"] }
+}
+
+/// The options of a service on `root`.
+priv fn options_for(root: str, move worker: Option<JobWorker>) -> DaemonOptions {
+    DaemonOptions {
+        socket_path: .None
+        http_port: .None
+        serve_dir: "no-such-folder"
+        repo_root: "no-such-folder"
+        project_dir: .Some(root.clone())
+        once: false
+        self_test: false
+        quiet: true
+        job_worker: move worker
+    }
+}
+
+test "a job runs to its end without another request" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let root = "${SERVICE_JOBS_DIR}/runs"
+        let _ = try std.sys.Fs.remove_tree(root)
+        assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+        assert engine.write_project_dir(root, engine.Project.blank("jobs", "Jobs")) is .Ok(_)
+        let worker = write_worker(
+            root,
+            "cp \"$2/input.json\" seen.json\necho '{\"result\":{\"build\":\"b1\"}}'\n",
+            "@echo off\r\ncopy /y \"%~f2\\input.json\" seen.json >nul\r\necho {\"result\":{\"build\":\"b1\"}}\r\n",
+        )
+        let opts = options_for(root, .Some(move worker))
+        let svc = engine.EngineService.local(root, engine.Project.blank("jobs", "Jobs"))
+        svc.jobs.seed = "a"
+        tell_time(mut svc)
+        let .Ok(opened) = open_project_database(root, mut svc) else { assert false; return }
+        let db: Option<engine.SqliteProjectStore> = .Some(move opened)
+        let jobs = ServiceJobs.new(mut svc, opts)
+        assert svc.jobs.has_worker && jobs.may_sleep_ns() == IDLE_WAIT_NS
+
+        let session = match svc.call("session.open", "{}") { .Ok(t) => text_of_answer(t, "session"), .Err(f) => f.message.clone() }
+        let build = "{\"session\":\"${session}\",\"requestKey\":\"one\"}"
+        let id = match svc.call("build.create", build) { .Ok(t) => text_of_answer(t, "id"), .Err(f) => f.message.clone() }
+        assert save_changes(db, mut svc) is .None
+        jobs.turn(mut svc, db)
+        // While it works, the service looks more often.
+        assert jobs.may_sleep_ns() == BUSY_WAIT_NS
+        let began = std.perf.now_ns()
+        while jobs.may_sleep_ns() == BUSY_WAIT_NS && std.perf.now_ns() - began < 20_000_000_000u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+            tell_time(mut svc)
+            jobs.turn(mut svc, db)
+        }
+        let ask = "{\"session\":\"${session}\",\"job\":\"${id}\"}"
+        let told = match svc.call("job.status", ask) { .Ok(t) => t, .Err(f) => f.message.clone() }
+        assert text_of_answer(told, "state") == "succeeded" && text_of_answer(told, "build") == "b1"
+        assert svc.jobs.unsaved_jobs.is_empty()
+        let seen = std.sys.Fs.read_text("${root}/seen.json") catch { _ => "" }
+        assert text_of_answer(seen, "job") == id && text_of_answer(seen, "operation") == "build.create"
+        assert text_of_answer(seen, "revision").len() > 0u64 && seen.contains("\"requestKey\":\"one\"")
+
+        jobs.end(mut svc)
+        if db is .Some(d) { d.close() }
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+/// A text of a JSON object.
+priv fn text_of_answer(json: str, key: str) -> str {
+    let .Ok(v) = engine.parse_json_obj(json) else { return "" }
+    match engine.j_opt_str(v, key) { .Some(t) => t, .None => "" }
+}
+
+test "a service without a worker or without a project says that nobody works" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let svc = engine.EngineService.local("/projects/none", engine.Project.blank("jobs", "Jobs"))
+        let opts = options_for("", .Some(JobWorker { program: "/bin/sh", args: [] }))
+        svc.jobs.has_worker = true
+        let jobs = ServiceJobs.new(mut svc, opts)
+        assert !svc.jobs.has_worker
+        jobs.end(mut svc)
+        let without = options_for("/tmp/pe-test-no-such-project", .None)
+        svc.jobs.has_worker = true
+        let other = ServiceJobs.new(mut svc, without)
+        assert !svc.jobs.has_worker
+        other.end(mut svc)
     }
 }

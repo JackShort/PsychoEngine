@@ -1,0 +1,103 @@
+/// The jobs of a running service: it starts them, looks after them between two requests, and gives
+/// them back when it ends. `engine.JobRunner` does the work, here is what only the service knows.
+namespace pe
+
+/// How long the service sleeps at most while a process works, and otherwise.
+priv const BUSY_WAIT_NS: u64 = 10_000_000u64
+priv const IDLE_WAIT_NS: u64 = 250_000_000u64
+
+/// How long after a save that failed without a request it is tried again. It can take long to fail.
+priv const SAVE_AGAIN_S: u64 = 5u64
+
+/// The program that works on jobs. It is called with `args`, then `__job` and the folder of the job,
+/// from the folder of the project and relative to it.
+pub struct JobWorker {
+    pub program: str
+    pub args: Vec<str>
+}
+
+priv struct ServiceJobs {
+    runner: engine.JobRunner
+    worker: Option<JobWorker>
+    root: str
+    save_at: u64
+}
+
+/// Tells the jobs the time. Everything that happens until the next call happens at that time.
+priv fn tell_time(mut svc: engine.EngineService) needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    svc.jobs.now = if ns > 0i64 { ns.to_u64() / 1_000_000_000u64 } else { 0u64 }
+}
+
+/// Without a project there is no place to work in, and without a worker nobody to do it. Then
+/// `build.create` says so.
+fn ServiceJobs.new(mut svc: engine.EngineService, opts: DaemonOptions) -> ServiceJobs needs { std.sys.Fs } {
+    let root = match opts.project_dir { .Some(p) => p.clone(), .None => "" }
+    let worker: Option<JobWorker> = match opts.job_worker {
+        .Some(w) => if root.len() > 0u64 { .Some(JobWorker { program: w.program.clone(), args: w.args.clone() }) } else { .None }
+        .None => .None
+    }
+    svc.jobs.has_worker = worker is .Some(_)
+    if root.len() > 0u64 {
+        let unfinished = Vec.new<str>()
+        for i in 0u64..svc.jobs.order.len() {
+            if svc.jobs.jobs.get_view(svc.jobs.order[i]) is .Some(j) {
+                if !j.has_ended() { unfinished.push(j.id.clone()) }
+            }
+        }
+        // What cannot be cleared away now can be next time.
+        let _ = engine.sweep_forgotten_work_dirs(root, unfinished.view_of(), svc.jobs.now)
+    }
+    ServiceJobs { runner: engine.JobRunner.new(root), worker: move worker, root, save_at: 0u64 }
+}
+
+/// How long the service may sleep without keeping a job waiting.
+fn ServiceJobs.may_sleep_ns(w: ServiceJobs) -> u64 {
+    if w.runner.is_busy() { BUSY_WAIT_NS } else { IDLE_WAIT_NS }
+}
+
+/// One look at all jobs. It never waits for one.
+fn ServiceJobs.turn(mut w: ServiceJobs, mut svc: engine.EngineService, db: Option<engine.SqliteProjectStore>)
+needs { std.sys.Process, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let done = w.runner.look(mut svc.jobs)
+    for i in 0u64..done.len() {
+        w.runner.settle(mut svc.jobs, done[i].job_id, .Ok(done[i].result_json.clone()))
+    }
+    if w.worker is .Some(worker) {
+        while w.runner.next_start(svc.jobs) is .Some(id) {
+            let start = start_of_job(svc.jobs, worker, w.root, id)
+            w.runner.start(mut svc.jobs, db, id, move start)
+        }
+    }
+    if svc.jobs.unsaved_jobs.is_empty() || svc.jobs.now < w.save_at { return }
+    // Nobody asked, so nobody gets the error. The next request saves too, and answers with it.
+    if save_changes(db, mut svc) is .Some(_) { w.save_at = svc.jobs.now + SAVE_AGAIN_S }
+}
+
+priv fn start_of_job(q: engine.JobQueue, worker: JobWorker, root: str, job_id: str) -> Result<engine.JobStart, engine.EngineFault> {
+    let .Some(job) = q.jobs.get_view(job_id) else {
+        return .Err(engine.EngineFault.new("unknown_job", "unknown job '${job_id}'"))
+    }
+    let command = std.sys.command(worker.program)
+    for i in 0u64..worker.args.len() { std.sys.arg(mut command, worker.args[i]) }
+    std.sys.arg(mut command, "__job")
+    std.sys.arg(mut command, ".engine/work/${job_id}")
+    std.sys.in_dir(mut command, root)
+    let input = engine.JsonOut.with_capacity(256u64)
+    input.push_raw("{\"job\":")
+    input.push_str(job.id)
+    input.push_raw(",\"operation\":")
+    input.push_str(job.operation)
+    input.push_raw(",\"revision\":")
+    input.push_str(job.revision)
+    input.push_raw(",\"request\":")
+    input.push_raw(job.args_json)
+    input.push_byte(125u8)
+    .Ok(engine.JobStart { command: move command, input_json: input.into_str(), limit_s: .None })
+}
+
+/// The service ends. Its jobs wait for the next one, which `save_changes` must tell the database.
+fn ServiceJobs.end(move w: ServiceJobs, mut svc: engine.EngineService) needs { std.sys.Process, std.sys.Fs } {
+    let ServiceJobs { runner, worker: _, root: _, save_at: _ } = move w
+    runner.stop_all(mut svc.jobs)
+}
