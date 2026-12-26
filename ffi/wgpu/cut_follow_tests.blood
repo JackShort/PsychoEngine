@@ -1,0 +1,509 @@
+/// The tables of the cut follow the cells, and both runs of a picture agree.
+///
+/// Port of the tests in `crates/render/src/cut_tables_tests.rs`, `cut_again_tests.rs` and
+/// `cut_walk_tests.rs`.
+namespace pe.ffi.wgpu
+
+/// Two roots, the first over `leaves` leaves. Skinned groups have two joints.
+fn cell_group(slot: u32, leaves: u32, skinned: bool) -> art.ClusterGroup {
+    let s = slot.to_f32()
+    let lo = [-1.0f32, s, 0.0f32]
+    let hi = [1.0f32, s + 1.0f32, 1.0f32]
+    let nodes: Vec<art.ClusterNode> = [
+        plain_node(lo, hi, 0.5f32 + s, [0u32, slot * 200u32, 96u32], [2u32, leaves])
+        plain_node(lo, hi, 0.0f32, [0u32, slot * 200u32 + 96u32, 3u32], [0u32, 0u32])
+    ]
+    for i in 0u32..leaves { nodes.push(plain_node(lo, hi, 0.0f32, [32u32 + slot, i * 384u32, 384u32], [0u32, 0u32])) }
+    let bones: Vec<Vec<art.ClusterBone>> = []
+    if skinned {
+        for k in 0u64..nodes.len() { bones.push([art.ClusterBone { joint: j.to_u16(), min: lo, max: hi } for j in 0u64..k % 2u64 + 1u64]) }
+    }
+    art.ClusterGroup { slot, piece: 0u32, materials: [], roots: 2u32, pixels: 1.25f32, nodes: move nodes, bones: move bones }
+}
+
+/// A copy in a live cell: its group and its row.
+@derive(Copy)
+struct CellCopy { group: u64, row: Option<u64> = .None }
+
+struct CellRig {
+    r: CutRig
+    groups: Vec<art.ClusterGroup>
+    jobs: pe_render.CutJobs
+    ledger: pe_render.CutLedger
+    cuts: pe_render.Cuts
+    copies: Vec<CellCopy>
+}
+
+fn CellRig.of(move groups: Vec<art.ClusterGroup>, shared: [u64]) -> Option<CellRig> needs { WgpuRaw } fails { pe_render.CutRefused, pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let .Some(r) = CutRig.open() else { return .None }
+    let jobs = pe_render.CutJobs {}
+    for g in shared { let _ = jobs.add(g, 7u32) }
+    let every: Vec<u64> = [i for i in 0u64..groups.len()]
+    let ledger = pe_render.CutLedger.new(groups, every.clone(), jobs)
+    let .Some(cuts) = pe_render.Cuts.new(mut r.k, groups, jobs, every, pe_render.CutSetup { budget: 1u64 << 20u64, native: false, binding: 1u64 << 30u64 })? else { return .None }
+    let _ = ledger.open(cuts.room, cuts.bounds)
+    .Some(CellRig { r: move r, groups: move groups, jobs: move jobs, ledger: move ledger, cuts: move cuts, copies: [] })
+}
+
+/// One frame. Says whether the tables were replaced in it.
+fn CellRig.frame(mut c: CellRig, at_once: bool) -> bool needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let replaced = false
+    for _ in 0u32..8u32 {
+        let wanted = c.ledger.shared()
+        for one in c.copies { wanted = wanted.add(c.ledger.load(one.group)) }
+        c.ledger.expect(wanted, at_once)
+        for i in 0u64..c.copies.len() { if c.copies[i].row.is_none() { c.copies[i].row = c.ledger.claim(c.copies[i].group) } }
+        while c.jobs.rows.len() < c.ledger.len() { let _ = c.jobs.add(0u64, 0u32) }
+        if !c.cuts.follow(mut c.r.k, c.groups, mut c.ledger, at_once)? { break }
+        replaced = true
+    }
+    c.jobs.reset()
+    c.cuts.prepare(mut c.r.k, c.jobs, -1.0f32, false, 1.0f32)?
+    c.r.run(pe_gpu_abi.CommandEncoder.new())?
+    replaced
+}
+
+/// Frames until every copy has its rows and no change is on its way.
+fn CellRig.settle(mut c: CellRig) needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    for _ in 0u32..20_000u32 {
+        let _ = c.frame(false)?
+        if !c.cuts.report().moving && c.copies.all({ one: CellCopy => one.row.is_some() }) { return }
+    }
+    std.test.assert_eq("the tables never settle", 0u32, 1u32)
+}
+
+/// Those for whose place `keep` does not hold leave.
+fn CellRig.leave(mut c: CellRig, keep: |u64| -> bool) {
+    let stay: Vec<CellCopy> = []
+    for i in 0u64..c.copies.len() {
+        if keep(i) { stay.push(c.copies[i]) } else { if c.copies[i].row is .Some(row) { c.ledger.release(row) } }
+    }
+    c.copies = move stay
+}
+
+/// The card holds exactly the copies that stand, and nothing between them.
+fn CellRig.check(mut c: CellRig) needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let rows = c.cuts.elements.len()
+    assert rows == c.jobs.rows.len() && rows <= c.cuts.room.rows && c.cuts.nodes_end <= c.cuts.room.nodes
+    let t = c.cuts.tables()
+    let asked: Vec<pe_gpu_abi.Buffer> = [t.nodes, t.floors]
+    if t.rest is .Some(b) { asked.push(b) }
+    if t.ranges is .Some(b) { asked.push(b) }
+    let all = c.r.read(asked)?
+    let places = c.cuts.places()
+    let wanted: Vec<pe_render.CutRecord> = Vec.filled<pe_render.CutRecord>(places, pe_render.CutRecord {})
+    let joints: Vec<u32> = Vec.filled<u32>(places * 2u64, 0u32)
+    let own: Vec<pe_render.CutRecord> = []
+    // Every group's ranges lie behind those of the groups before it.
+    let before: Vec<u32> = []
+    let bones = 0u32
+    for g in c.groups {
+        before.push(bones)
+        for list in g.bones { bones += list.len().to_u32() }
+    }
+    for row in 0u64..rows {
+        if c.cuts.elements[row].nodes[1u64] == 0u32 { continue }
+        let .Some((g, span)) = c.ledger.row(row) else { assert false; return }
+        assert c.cuts.elements[row].slot.to_u64() == g && c.cuts.elements[row].nodes == span
+        own.clear()
+        pe_render.cut_records(c.groups[g], span[0u64], row.to_u32(), mut own)
+        for i in 0u64..own.len() { wanted[span[0u64].to_u64() + i] = own[i] }
+        let first = before[g]
+        for i in 0u64..c.groups[g].bones.len() {
+            let n = c.groups[g].bones[i].len().to_u32()
+            joints[(span[0u64].to_u64() + i) * 2u64] = first
+            joints[(span[0u64].to_u64() + i) * 2u64 + 1u64] = n
+            first += n
+        }
+        let one: Vec<pe_render.CutFloor> = [pe_render.cut_floor(c.groups[g], c.cuts.level_entry(g))]
+        assert words_of(std.pod.vec_as_bytes<pe_render.CutFloor>(one)) == all[1u64].view_of()[row * 44u64..row * 44u64 + 44u64].to_vec()
+    }
+    let words = words_of(std.pod.vec_as_bytes<pe_render.CutRecord>(wanted))
+    assert all[0u64] == words
+    // An empty table is as long as the smallest buffer.
+    if all.len() > 2u64 { assert all[2u64] == words && all[3u64].view_of()[0u64..joints.len()].to_vec() == joints }
+    let told = c.cuts.records(c.groups)
+    assert told.len() == c.cuts.nodes_end
+    for i in 0u64..told.len() { assert told[i] == wanted[i] }
+    for one in c.copies { if one.row is .Some(row) { assert (c.ledger.row(row) ?? (99u64, [0u32, 0u32])).0 == one.group } }
+}
+
+fn words_of(bytes: [u8]) -> Vec<u32> { [std.bytes.load_u32_le(bytes, i * 4u64) for i in 0u64..bytes.len() / 4u64] }
+
+/// Marks what every node chose with its row and place, and gives the rows.
+fn CellRig.mark(mut c: CellRig) -> Vec<u64> fails { pe_gpu_abi.AbiError } {
+    let status: Vec<u8> = Vec.filled<u8>(std.num.max(c.cuts.room.nodes, 1u64) * 16u64, 0u8)
+    let rows: Vec<u64> = []
+    for one in c.copies { if one.row is .Some(row) { rows.push(row) } }
+    for row in 0u64..c.ledger.shared().rows { rows.push(row) }
+    for row in rows {
+        let nodes = c.cuts.elements[row].nodes
+        for k in 0u32..nodes[1u64] {
+            let at = (nodes[0u64] + k).to_u64() * 16u64
+            for w in 0u64..4u64 {
+                let v = [row.to_u32() + 1u32, k, 3u32, 4u32][w]
+                for b in 0u64..4u64 { status[at + w * 4u64 + b] = (v >> (8u64 * b).to_u32() & 255u32).to_u8() }
+            }
+        }
+    }
+    c.r.k.dev.queue_write_buffer(c.cuts.status, 0u32, status.view_of())?
+    rows
+}
+
+fn CellRig.marked(mut c: CellRig, rows: Vec<u64>) needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let status = c.r.read([c.cuts.status])?
+    for row in rows {
+        let nodes = c.cuts.elements[row].nodes
+        for k in 0u32..nodes[1u64] {
+            let at = (nodes[0u64] + k).to_u64() * 4u64
+            assert status[0u64][at] == row.to_u32() + 1u32 && status[0u64][at + 1u64] == k && status[0u64][at + 2u64] == 3u32 && status[0u64][at + 3u64] == 4u32
+        }
+    }
+}
+
+test "the card follows the cells through growth and shrinking" {
+    provide { WgpuRaw } {
+        for round in 0u32..2u32 {
+            let groups = [cell_group(i, 200u32 + i * 131u32, i == 2u32) for i in 0u32..6u32]
+            let shared: Vec<u64> = if round == 0u32 { [] } else { [0u64, 2u64, 5u64] }
+            let .Some(c) = CellRig.of(move groups, shared)? else { return }
+            defer { WgpuRaw.context_destroy(c.r.ctx) }
+            c.check()?
+            // The opening waits for its room and draws nothing coarse.
+            c.copies = [CellCopy { group: i % 6u64 } for i in 0u64..12u64]
+            assert c.frame(true)?
+            assert c.copies.all({ one: CellCopy => one.row.is_some() }) && !c.cuts.report().moving
+            c.check()?
+            let small = c.cuts.bytes
+            // The sizes of the walk are not counted.
+            let beside = c.r.k.bytes[1u64] - small
+            // More arrive than fit. What stands keeps its rows and what it chose until the larger
+            // tables take over between two frames.
+            let rows = c.mark()?
+            for i in 0u64..150u64 { c.copies.push(CellCopy { group: i % 6u64 }) }
+            let moves = c.cuts.report().moves
+            while c.cuts.report().moves == moves { let _ = c.frame(false)? }
+            c.marked(rows)?
+            c.settle()?
+            c.check()?
+            assert c.cuts.bytes > 2u64 * small
+            // Others of the same models come and go without a change of room.
+            moves = c.cuts.report().moves
+            for turn in 0u64..6u64 {
+                c.leave({ i: u64 => (i + turn) % 5u64 != 0u64 })
+                for i in 0u64..20u64 { c.copies.push(CellCopy { group: (i * 7u64 + turn) % 6u64 }) }
+                c.settle()?
+                c.check()?
+            }
+            assert c.cuts.report().moves == moves
+            // Most leave. The rest move together into smaller tables.
+            c.leave({ i: u64 => i % 9u64 == 0u64 })
+            let few = c.mark()?
+            let large = c.cuts.bytes
+            while c.cuts.report().moves == moves { let _ = c.frame(false)? }
+            c.marked(few)?
+            c.settle()?
+            c.check()?
+            assert c.cuts.bytes < large / 2u64
+            // Nothing that was replaced stays behind.
+            assert beside < 256u64 && c.r.k.bytes[1u64] == c.cuts.bytes + beside
+        }
+    }
+}
+
+const ROW_LEAF: u32 = 96u32
+const ROW_PAGE: u32 = 32u32
+
+/// A row of eight leaves along x, one metre each, over one root.
+fn row_group(slot: u32, from: f32, simple: bool) -> art.ClusterGroup {
+    let nodes: Vec<art.ClusterNode> = [plain_node([from, 0.0f32, 0.0f32], [from + 8.0f32, 1.0f32, 1.0f32], 5.0f32, [0u32, 0u32, ROW_LEAF], [1u32, 8u32])]
+    for i in 0u32..8u32 {
+        let x = from + i.to_f32()
+        nodes.push(plain_node([x, 0.0f32, 0.0f32], [x + 1.0f32, 1.0f32, 1.0f32], 0.0f32, [ROW_PAGE, i * ROW_LEAF, ROW_LEAF], [0u32, 0u32]))
+    }
+    let g = art.ClusterGroup { slot, piece: 0u32, materials: [], roots: 1u32, pixels: 1.25f32, nodes: move nodes }
+    if simple { g.apex = [plain_level(0u32, ROW_LEAF, 500u32, 0.001f32)] }
+    g
+}
+
+fn row_clip(eye: pe_math.Vec3) -> pe_math.Mat4 {
+    pe_math.Mat4.perspective_infinite_reverse_rh(1.5707964f32, 1.0f32, 0.07f32).mul_mat4(pe_math.Mat4.from_translation(eye.scale(-1.0f32)))
+}
+
+test "a cut that skips what is out of view chooses as one that visits all" {
+    provide { WgpuRaw } {
+        let .Some(r) = CutRig.open() else { return }
+        defer { WgpuRaw.context_destroy(r.ctx) }
+        let groups = [row_group(0u32, -4.0f32, false), row_group(1u32, -9.0f32, true)]
+        // Nine nodes each, so most blocks belong to several.
+        let jobs = pe_render.CutJobs {}
+        let places: Vec<pe_math.Mat4> = []
+        for n in 0u64..40u64 {
+            let _ = jobs.add(n % 5u64 / 4u64, n.to_u32())
+            places.push(pe_math.Mat4.from_translation(pe_math.vec3(n.to_f32() * 9.0f32 - 180.0f32, 0.0f32, -6.0f32 - (n % 7u64).to_f32() * 5.0f32)))
+        }
+        let both: Vec<pe_render.Cuts> = []
+        let none: [u64; 0] = []
+        for _ in 0u32..2u32 {
+            let .Some(c) = pe_render.Cuts.new(mut r.k, groups, jobs, none, pe_render.CutSetup { budget: 3000u64, native: false, binding: 1u64 << 30u64 })? else { return }
+            c.install(mut r.k, ROW_PAGE, 1000u32, 8u32 * ROW_LEAF)?
+            both.push(move c)
+        }
+        let source = r.words("source", [i for i in 0u32..8192u32], gpu.BUF_STORAGE)?
+        let open = r.tiles(16u32, { _: f32, _: f32 => 0.0f32 })?
+        let z = pe_render.CutDepth { depth: open, wide: open }
+        let uniform = r.k.buffer(.Rest, "frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+        let from = pe_render.CutSources { uniform, indices: source }
+        let visited = [0u64, 0u64]
+        let drawn = 0u64
+        let shadows = 0u64
+        for n in 0u64..24u64 {
+            // The camera passes along the row. What it sees takes part, and more of it casts.
+            let x = -190.0f32 + n.to_f32() * 17.0f32
+            jobs.reset()
+            for row in 0u64..40u64 {
+                if std.f32.abs(places[row].w_axis.x - x) < 30.0f32 { jobs.submit(row, row.to_u32(), places[row], pe_render.CutLooks {}) }
+            }
+            let eye = pe_math.vec3(x, 1.0f32, 0.0f32)
+            r.k.dev.queue_write_buffer(uniform, 0u32, frame_bytes(row_clip(eye), eye, 128.0f32, 64.0f32).bytes.view_of())?
+            let casts: Vec<pe_render.CutCast> = []
+            for row in 0u64..40u64 {
+                if std.f32.abs(places[row].w_axis.x - x) < 70.0f32 { casts.push(pe_render.CutCast { job: row, drawn: n % 3u64 != 1u64, matrix: places[row], wind: false }) }
+            }
+            let results: Vec<Vec<Vec<u32>>> = []
+            for which in 0u64..2u64 {
+                // A row whose nodes are new is visited wherever it stands.
+                if which == 1u64 { both[which].visit_all() }
+                both[which].prepare(mut r.k, jobs, -1.0f32, false, 1.0f32)?
+                both[which].cast(mut r.k, casts)?
+                let .Some(own) = both[which].caster_tables() else { assert false; return }
+                visited[which] += both[which].tables().listed + own.listed
+                let e = pe_gpu_abi.CommandEncoder.new()
+                both[which].encode_casters(mut r.k, mut e, from, .None)?
+                for again in ([false, true]) {
+                    both[which].clear(mut e, again)
+                    e.begin_compute_pass("cut")
+                    both[which].encode(mut r.k, mut e, from, z, again, 0u64)?
+                    e.end_compute_pass()
+                }
+                r.run(e)?
+                let all = r.read([own.compacted, own.feedback, own.grants, own.commands, both[which].compacted, both[which].feedback, both[which].grants, both[which].commands, both[which].status])?
+                // What lies behind the indices of a cut is left from an earlier one.
+                for k in ([0u64, 4u64]) {
+                    let end = 0u32
+                    for d in 0u64..all[k + 3u64].len() / 5u64 { end = std.num.max(end, all[k + 3u64][d * 5u64] + all[k + 3u64][d * 5u64 + 2u64]) }
+                    all[k].truncate(end.to_u64())
+                }
+                // Of the choices only those of what takes part count.
+                let chosen: Vec<u32> = []
+                for i in 0u64..40u64 {
+                    if both[which].elements[i].instance.is_none() { continue }
+                    let nodes = both[which].elements[i].nodes
+                    for w in nodes[0u64].to_u64() * 4u64..(nodes[0u64] + nodes[1u64]).to_u64() * 4u64 { chosen.push(all[8u64][w]) }
+                }
+                all[8u64] = move chosen
+                results.push(move all)
+            }
+            for k in 0u64..9u64 { std.test.assert_eq("picture $n, table $k", digest_of(results[0u64][k]), digest_of(results[1u64][k])) }
+            drawn += results[1u64][4u64].len()
+            shadows += results[1u64][0u64].len()
+        }
+        assert drawn > 20_000u64 && shadows > 20_000u64
+        assert visited[0u64] * 3u64 < visited[1u64] * 2u64
+    }
+}
+
+test "what is hidden changes no detail of the rest" {
+    provide { WgpuRaw } {
+        let .Some(r) = CutRig.open() else { return }
+        defer { WgpuRaw.context_destroy(r.ctx) }
+        // One is drawn as a simple whole and one of those stands behind the wall. The others are
+        // drawn by their leaves, as many as the output has room for.
+        let groups = [row_group(0u32, -4.0f32, true), row_group(1u32, -9.0f32, true), row_group(2u32, -4.0f32, false)]
+        let jobs = pe_render.CutJobs {}
+        let stands = [(0u64, 12.0f32), (1u64, 12.0f32), (2u64, 10.0f32), (2u64, 16.0f32), (2u64, 25.0f32), (2u64, 40.0f32)]
+        for n in 0u64..6u64 {
+            let row = jobs.add(stands[n].0, n.to_u32())
+            jobs.submit(row, n.to_u32(), pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.0f32, -stands[n].1)), pe_render.CutLooks {})
+        }
+        let none: [u64; 0] = []
+        let .Some(c) = pe_render.Cuts.new(mut r.k, groups, jobs, none, pe_render.CutSetup { budget: 3000u64, native: false, binding: 1u64 << 30u64 })? else { return }
+        let source = r.k.buffer(.Rest, "source", 4096u64 * 4u64, gpu.BUF_STORAGE)?
+        c.install(mut r.k, ROW_PAGE, 1000u32, 8u32 * ROW_LEAF)?
+        c.prepare(mut r.k, jobs, -1.0f32, false, 1.0f32)?
+        // A wall right in front of the camera covers the left half of the picture.
+        let wall = { x: f32, _: f32 => if x < 0.5f32 { 1.0f32 } else { 0.0f32 } }
+        let z = pe_render.CutDepth { depth: r.tiles(16u32, wall)?, wide: r.tiles(2u32, wall)? }
+        let eye = pe_math.Vec3.zero()
+        let uniform = r.k.filled(.Rest, "frame", gpu.BUF_UNIFORM, frame_bytes(row_clip(eye), eye, 128.0f32, 64.0f32).bytes.view_of())?
+        let from = pe_render.CutSources { uniform, indices: source }
+        let runs: Vec<Vec<Vec<u32>>> = []
+        for again in ([false, true]) {
+            let e = pe_gpu_abi.CommandEncoder.new()
+            c.clear(mut e, again)
+            e.begin_compute_pass("cut")
+            c.encode(mut r.k, mut e, from, z, again, 0u64)?
+            e.end_compute_pass()
+            r.run(e)?
+            runs.push(r.read([c.grants, c.commands, c.status, c.feedback])?)
+        }
+        let modes = { run: Vec<Vec<u32>> => [run[0u64][k * 8u64 + 3u64] & (pe_render.CUT_APEX | pe_render.CUT_SHED | 7u32 << 13u32) for k in 0u64..6u64] }
+        let draws = { run: Vec<Vec<u32>> => [run[1u64][k * 5u64] for k in 0u64..6u64] }
+        let all = 8u32 * ROW_LEAF
+        assert modes(runs[0u64]) == [pe_render.CUT_APEX, pe_render.CUT_APEX, 0u32, 0u32, pe_render.CUT_SHED, pe_render.CUT_SHED]
+        assert draws(runs[0u64]) == [500u32, 500u32, all, all, ROW_LEAF, ROW_LEAF]
+        assert runs[0u64][3u64][18u64] == 1000u32 + 4u32 * all
+        // Hidden leaves made room for all the rest, and it stays as it was drawn.
+        assert modes(runs[1u64]) == [pe_render.CUT_APEX, 0u32, 0u32, 0u32, pe_render.CUT_SHED, pe_render.CUT_SHED]
+        let left = draws(runs[1u64])
+        assert left[0u64] == 500u32 && left[1u64] == 0u32 && left[4u64] == ROW_LEAF && left[5u64] == ROW_LEAF
+        assert left[2u64] >= ROW_LEAF && left[2u64] < all && left[3u64] >= ROW_LEAF && left[3u64] < all
+        let taken = { state: u32 => state >= 1u32 && state <= 3u32 }
+        for i in 0u64..runs[0u64][2u64].len() / 4u64 {
+            assert !taken(runs[1u64][2u64][i * 4u64 + 2u64]) || taken(runs[0u64][2u64][i * 4u64 + 2u64])
+        }
+        let told = runs[1u64][3u64].clone()
+        assert told[18u64] == runs[0u64][3u64][18u64] && told[19u64] == runs[0u64][3u64][19u64] && told[7u64] == 0u32 && told[17u64] == 2u32
+    }
+}
+
+/// A flat square of 64 m, halved up to five times over. The roots are what the first `skip`
+/// halvings leave. Each node lies on a page of its own depth.
+fn square_group(slot: u32, skip: u32, move apex: Vec<art.ClusterApex>) -> art.ClusterGroup {
+    let nodes: Vec<art.ClusterNode> = []
+    let side = 1u32 << skip
+    let step = 64.0f32 / side.to_f32()
+    let depth: Vec<[f32; 2]> = [[(k % side).to_f32() * step, (k >> skip).to_f32() * step] for k in 0u32..side * side]
+    let roots = depth.len().to_u32()
+    for d in skip..6u32 {
+        let size = 64.0f32 / (1u32 << d).to_f32()
+        let next = (nodes.len() + depth.len()).to_u32()
+        let last = d == 5u32
+        let half = size / 2.0f32
+        let finer: Vec<[f32; 2]> = []
+        for k in 0u64..depth.len() {
+            let (x, z) = (depth[k][0u64], depth[k][1u64])
+            nodes.push(plain_node([x, 0.0f32, z], [x + size, 0.2f32, z + size], if last { 0.0f32 } else { size * 0.02f32 },
+                [if d == skip { 0u32 } else { 31u32 + d }, k.to_u32() * 3u32, 3u32], if last { [0u32, 0u32] } else { [next + 4u32 * k.to_u32(), 4u32] }))
+            for q in ([[x, z], [x + half, z], [x, z + half], [x + half, z + half]]) { finer.push(q) }
+        }
+        depth = move finer
+    }
+    art.ClusterGroup { slot, piece: 0u32, materials: [], nodes: move nodes, roots, pixels: 1.25f32, apex: move apex }
+}
+
+/// What every draw of a cut covers, in order, how long each is, and the counters that do not
+/// depend on which nodes were visited.
+fn cut_told(draws: Vec<u32>, indices: Vec<u32>, feedback: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in 0u64..draws.len() / 5u64 {
+        let at = draws[k * 5u64 + 2u64].to_u64()
+        out.push(draws[k * 5u64])
+        for i in at..at + draws[k * 5u64].to_u64() { out.push(indices[i]) }
+    }
+    for k in ([7u64, 10u64, 13u64, 16u64, 17u64, 18u64, 19u64]) { out.push(feedback[k]) }
+    for k in pe_render.CUT_FIELDS..feedback.len() { out.push(feedback[k]) }
+    out
+}
+
+/// A view along `f`, whose length is kept as it is: it stretches the picture upward.
+fn along(eye: pe_math.Vec3, f: pe_math.Vec3) -> pe_math.Mat4 {
+    let s = f.cross(pe_math.Vec3.unit_y()).normalize()
+    let u = s.cross(f)
+    pe_math.Mat4 {
+        x_axis: pe_math.vec4(s.x, u.x, -f.x, 0.0f32)
+        y_axis: pe_math.vec4(s.y, u.y, -f.y, 0.0f32)
+        z_axis: pe_math.vec4(s.z, u.z, -f.z, 0.0f32)
+        w_axis: pe_math.vec4(-eye.dot(s), -eye.dot(u), eye.dot(f), 1.0f32)
+    }
+}
+
+/// Every cut is the one that a walk through all nodes makes, down to the order of its indices, and
+/// goes through few of them. Its levels stand unpacked from the third frame on, which shows
+/// nowhere.
+test "the sieve leaves out only what cannot be drawn" {
+    provide { WgpuRaw } {
+        let .Some(r) = CutRig.open() else { return }
+        defer { WgpuRaw.context_destroy(r.ctx) }
+        let groups = [square_group(0u32, 0u32, []), square_group(1u32, 2u32, [plain_level(0u32, 30_030u32, 30u32, 0.33f32), plain_level(0u32, 30_012u32, 12u32, 0.45f32)])]
+        assert groups[0u64].nodes.len() == 1365u64 && groups[0u64].places() == 1408u64 && groups[1u64].roots == 16u32
+        let jobs = pe_render.CutJobs {}
+        let places: Vec<pe_math.Mat4> = []
+        for n in 0u64..36u64 {
+            let _ = jobs.add(n / 3u64 % 2u64, n.to_u32())
+            places.push(pe_math.Mat4.from_translation(pe_math.vec3((n % 6u64).to_f32() * 64.0f32 - 192.0f32, 0.0f32, (n / 6u64).to_f32() * 64.0f32 - 192.0f32)).mul_mat4(pe_math.Mat4.from_rotation_y((n % 4u64).to_f32() * 0.3f32)))
+        }
+        let both: Vec<pe_render.Cuts> = []
+        let none: [u64; 0] = []
+        for _ in 0u32..2u32 {
+            let .Some(c) = pe_render.Cuts.new(mut r.k, groups, jobs, none, pe_render.CutSetup { budget: 1u64 << 20u64, native: false, binding: 1u64 << 30u64 })? else { return }
+            for page in 32u32..37u32 { c.install(mut r.k, page, (page - 31u32) * 4096u32, 4096u32)? }
+            both.push(move c)
+        }
+        // One takes every block that the processor lists, and knows nothing beforehand.
+        both[1u64].slow = true
+        let always: Vec<pe_render.CutBlock> = Vec.filled<pe_render.CutBlock>(both[1u64].places() / 64u64, pe_render.CutBlock { lower: [0.0f32, 0.0f32, 0.0f32, -1.0f32] })
+        r.k.dev.queue_write_buffer(both[1u64].tables().blocks, 0u32, std.pod.vec_as_bytes<pe_render.CutBlock>(always))?
+        let source = r.words("source", [i for i in 0u32..32_768u32], gpu.BUF_STORAGE)?
+        let open = r.tiles(16u32, { _: f32, _: f32 => 0.0f32 })?
+        let z = pe_render.CutDepth { depth: open, wide: open }
+        let uniform = r.k.buffer(.Rest, "frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+        let from = pe_render.CutSources { uniform, indices: source }
+        let most = 0u32
+        let least = 0xffffffffu32
+        let walked = [0u32, 0u32]
+        let levels = 0u32
+        for n in 0u64..40u64 {
+            // The camera sinks from high above to the ground, turns, and rises.
+            let height = [600.0f32, 120.0f32, 30.0f32, 6.0f32, 1.5f32][n / 4u64 % 5u64]
+            let eye = pe_math.vec3(n.to_f32() * 5.0f32 - 100.0f32, height, 20.0f32)
+            let (s, co) = std.f32.sin_cos(n.to_f32() * 0.31f32)
+            let to = pe_math.vec3(s, -0.2f32 - height * 0.004f32, co)
+            let clip = pe_math.Mat4.perspective_infinite_reverse_rh(50.0f32 * 0.017453292f32, 1.0f32, 0.07f32).mul_mat4(along(eye, to))
+            r.k.dev.queue_write_buffer(uniform, 0u32, frame_bytes(clip, eye, 1024.0f32, 1098.0f32).bytes.view_of())?
+            jobs.reset()
+            for k in 0u64..36u64 { if n % 7u64 != 3u64 || k % 5u64 != 0u64 { jobs.submit(k, k.to_u32(), places[k], pe_render.CutLooks {}) } }
+            let casts: Vec<pe_render.CutCast> = [pe_render.CutCast { job: k, drawn: true, matrix: places[k], wind: false } for k in 0u64..36u64]
+            let told: Vec<Vec<u32>> = []
+            for which in 0u64..2u64 {
+                both[which].prepare(mut r.k, jobs, -1.0f32, false, 1.0f32)?
+                both[which].cast(mut r.k, casts)?
+                let e = pe_gpu_abi.CommandEncoder.new()
+                both[which].encode_casters(mut r.k, mut e, from, .None)?
+                for again in ([false, true]) {
+                    both[which].clear(mut e, again)
+                    e.begin_compute_pass("cut")
+                    both[which].encode(mut r.k, mut e, from, z, again, 0u64)?
+                    e.end_compute_pass()
+                }
+                // Only one of them hears that every page and level was needed.
+                let asked: Option<u32> = if which == 0u64 && n > 0u64 { both[which].schedule(mut e, 1u32) } else { .None }
+                r.run(e)?
+                if asked is .Some(request) {
+                    let size = both[which].answer_bytes()
+                    let _ = r.answer_bytes(request, size)
+                    let every: Vec<u8> = Vec.filled<u8>(size, 0u8)
+                    let count = (size / 8u64 - pe_render.CUT_FIELDS) / 2u64
+                    for i in 0u64..count { every[(pe_render.CUT_FIELDS + count + i) * 4u64] = 1u8 }
+                    both[which].hear((request - 1u32).to_u64(), every.view_of())
+                }
+                let .Some(own) = both[which].caster_tables() else { assert false; return }
+                let all = r.read([own.commands, own.compacted, own.feedback, both[which].commands, both[which].compacted, both[which].feedback, own.walk, both[which].tables().walk])?
+                assert all[2u64][7u64] == 0u32 && all[5u64][7u64] == 0u32
+                walked[which] += all[7u64][3u64]
+                if which == 0u64 { levels += all[5u64][16u64] }
+                let sum = 0u32
+                for k in 0u64..36u64 { sum += all[3u64][k * 5u64] / 3u32 }
+                if which == 0u64 { most = std.num.max(most, sum); least = std.num.min(least, sum) }
+                let line = cut_told(all[0u64], all[1u64], all[2u64])
+                line.append_copy(cut_told(all[3u64], all[4u64], all[5u64]))
+                told.push(move line)
+            }
+            std.test.assert_eq("picture $n", digest_of(told[0u64]), digest_of(told[1u64]))
+        }
+        assert most > 2000u32 && least < 200u32
+        assert walked[0u64] * 2u32 < walked[1u64] && levels > 100u32
+        let held = both[0u64].report()
+        assert held.kept_levels == 2u64 && held.kept_indices == 42u64 && both[1u64].report().kept_levels == 0u64
+    }
+}

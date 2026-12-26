@@ -1,0 +1,304 @@
+/// The cut of clustered models on the real card.
+///
+/// Numbers from Rust are those of `crates/render/src/refinement.rs` at `01d63e8e`, for the models
+/// in `tests/fixtures/cut-models.bin` and the same placements, cameras and pages.
+namespace pe.ffi.wgpu
+
+/// The models of the fixture, and their triangles as they lie in the renderer's buffer.
+struct CutModels {
+    groups: Vec<art.ClusterGroup>
+    source: Vec<u32>
+    pages: Vec<CutPage>
+}
+
+/// Where the runs and the triangles of a page lie, and how many of those it has.
+@derive(Copy)
+struct CutPage { id: u32, runs: u32, first: u32, triangles: u32 }
+
+fn CutModels.load() -> CutModels needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.json.Bad } {
+    let bytes = std.sys.Fs.read("tests/fixtures/cut-models.bin")?
+    let word = { at: u64 => std.bytes.load_u32_le(bytes.view_of(), at * 4u64) }
+    assert word(0u64) == 0x31545543u32
+    let text = std.text.from_utf8_lossy(bytes.view_of()[16u64..16u64 + word(1u64).to_u64()])
+    let plain = word(2u64).to_u64()
+    let at = 4u64 + (word(1u64).to_u64() + 3u64) / 4u64
+    let source: Vec<u32> = [word(at + i / 2u64) >> (16u64 * (i % 2u64)).to_u32() & 0xffffu32 for i in 0u64..plain]
+    at += (plain + 1u64) / 2u64
+    let pages: Vec<CutPage> = []
+    for _ in 0u32..word(3u64) {
+        let count = word(at + 1u64)
+        let runs = (count.to_u64() + 255u64) / 256u64
+        let begin = source.len().to_u32()
+        for i in 0u64..runs { source.push(word(at + 2u64 + runs - i)) }
+        for i in 0u64..count.to_u64() { source.push(word(at + 3u64 + runs + i)) }
+        pages.push(CutPage { id: word(at), runs: begin, first: begin + runs.to_u32(), triangles: count })
+        at += 3u64 + runs + count.to_u64()
+    }
+    CutModels { groups: art.cluster_groups(text)?, source: move source, pages: move pages }
+}
+
+/// Mixes words into one number.
+@overflow(wrap)
+fn digest_on(start: u64, words: [u32]) -> u64 {
+    let h = start
+    for w in words { h = (h ^ w.to_u64()) * 0x100000001b3u64 }
+    h
+}
+fn digest_of(words: [u32]) -> u64 { digest_on(0xcbf29ce484222325u64, words) }
+
+/// A test's renderer: a card with the memory that the cut asks for.
+struct CutRig { ctx: u64, k: pe_render.Keeper, asked: u32 = 100u32 }
+
+fn CutRig.open() -> Option<CutRig> needs { WgpuRaw } {
+    let c = Card.open(0u32)?
+    .Some(CutRig { ctx: c.ctx, k: pe_render.Keeper.new(4u32, 4u32, 1u64 << 31u64) })
+}
+
+/// Sends what was recorded, and waits until nothing uses it any more.
+fn CutRig.run(mut r: CutRig, e: pe_gpu_abi.CommandEncoder) needs { WgpuRaw, std.test.Asserts } fails { pe_gpu_abi.AbiError } {
+    let sent = r.k.submit(e)?
+    send(r.ctx, mut r.k.dev)
+    assert r.k.dev.complete_fence(sent)
+}
+
+/// The words of some buffers as they are at present.
+fn CutRig.read(mut r: CutRig, from: [pe_gpu_abi.Buffer]) -> Vec<Vec<u32>> needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let e = pe_gpu_abi.CommandEncoder.new()
+    let first = r.asked
+    for b in from {
+        let copy = r.k.buffer(.Rest, "read", b.size, gpu.BUF_MAP_READ)?
+        e.copy_buffer_to_buffer(b, 0u32, copy, 0u32, b.size.to_u32())
+        e.read_later(r.asked, copy, 0u32, b.size.to_u32())
+        r.asked += 1u32
+        r.k.release_buffer(.Rest, copy)
+    }
+    let sent = r.k.submit(e)?
+    send(r.ctx, mut r.k.dev)
+    let out: Vec<Vec<u32>> = []
+    for i in 0u64..from.len() { out.push(answer(r.ctx, first + i.to_u32(), from[i].size / 4u64)) }
+    assert r.k.dev.complete_fence(sent)
+    out
+}
+
+/// The bytes of an answer that the cut asked for.
+fn CutRig.answer_bytes(r: CutRig, request: u32, size: u64) -> Vec<u8> needs { WgpuRaw, std.test.Asserts } {
+    let bytes = Vec.filled<u8>(size, 0u8)
+    for _ in 0..5000 {
+        let n = WgpuRaw.take_readback(r.ctx, request, mut bytes.items.slice_mut(0u64, size))
+        if n != -3i64 {
+            assert n == size.to_i64()
+            break
+        }
+        let _ = WgpuRaw.context_poll_timeout(r.ctx, 0u64, 1u32)
+    }
+    bytes
+}
+
+fn CutRig.words(mut r: CutRig, label: str, words: [u32], usage: u32) -> pe_gpu_abi.Buffer fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let bytes = Vec.with_capacity<u8>(words.len() * 4u64)
+    for w in words { bytes.push_u32_le(w) }
+    r.k.filled(.Rest, label, usage, bytes.view_of())?
+}
+
+/// Depth in tiles, `side` across, with the depth that each has by its place on the screen.
+fn CutRig.tiles(mut r: CutRig, side: u32, depth: |f32, f32| -> f32) -> pe_gpu_abi.ImageView fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let texels: Vec<f32> = []
+    for i in 0u32..side * side { texels.push(depth(((i % side).to_f32() + 0.5f32) / side.to_f32(), ((i / side).to_f32() + 0.5f32) / side.to_f32())) }
+    let (image, seen) = r.k.seen(.Rest, "tiles", pe_gpu_abi.ImageDesc { width: side, height: side, format: pe_gpu_abi.FMT_R32FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST }, pe_gpu_abi.VIEW_2D)?
+    r.k.dev.write_image(image, 0u32, [0u32, 0u32, 0u32], [side, side, 1u32], side * 4u32, side, float_bytes(texels).view_of())?
+    seen
+}
+
+fn turned(c: f32, s: f32, k: f32, at: pe_math.Vec3) -> pe_math.Mat4 {
+    pe_math.Mat4.from_cols(pe_math.vec4(c * k, 0.0f32, -s * k, 0.0f32), pe_math.vec4(0.0f32, k, 0.0f32, 0.0f32), pe_math.vec4(s * k, 0.0f32, c * k, 0.0f32), pe_math.vec4(at.x, at.y, at.z, 1.0f32))
+}
+
+fn cut_place(n: u64) -> pe_math.Mat4 {
+    let turns = [[1.0f32, 0.0f32], [0.6f32, 0.8f32], [0.0f32, 1.0f32], [-0.8f32, 0.6f32]]
+    let sizes = [1.0f32, 1.5f32, 0.5f32]
+    let t = turns[n % 4u64]
+    turned(t[0u64], t[1u64], sizes[n % 3u64], pe_math.vec3((n % 6u64).to_f32() * 4.0f32 - 10.0f32, 0.0f32, -(n / 6u64).to_f32() * 6.0f32))
+}
+
+/// The indices of the first `rows` draws, one draw after the other, in one number, and how many.
+fn drawn_by(draws: [u32], indices: [u32], rows: u64) -> (u64, u32) {
+    let h = 0xcbf29ce484222325u64
+    let n = 0u32
+    for k in 0u64..rows {
+        let at = draws[k * 5u64 + 2u64].to_u64()
+        h = digest_on(h, indices[at..at + draws[k * 5u64].to_u64()])
+        n += draws[k * 5u64]
+    }
+    (h, n)
+}
+
+fn told_in_words(pages: [u64]) -> u64 {
+    let words: Vec<u32> = [pages[i].to_u32() for i in 0u64..pages.len()]
+    digest_of(words)
+}
+
+fn frame_bytes(clip: pe_math.Mat4, eye: pe_math.Vec3, side: f32, scale: f32) -> pe_render.FrameBlock {
+    let f = pe_render.FrameBlock.new()
+    f.matrix(pe_render.OFF_FRAME_CLIP, clip)
+    f.matrix(pe_render.OFF_FRAME_PREVIOUS, clip)
+    f.row(pe_render.OFF_FRAME_EYE, pe_math.vec4(eye.x, eye.y, eye.z, 1.0f32))
+    f.row(pe_render.OFF_FRAME_SCREEN, pe_math.vec4(side, side, 0.0f32, 0.0f32))
+    f.row(pe_render.OFF_FRAME_LENS, pe_math.vec4(scale, 0.0f32, 0.0f32, 0.0f32))
+    f
+}
+
+/// What one run of a picture came to, as numbers over its grants, counters, draws and indices, then
+/// the nodes chosen and the indices drawn.
+fn told_line(tables: Vec<Vec<u32>>, rows: u64) -> str {
+    let (h, n) = drawn_by(tables[3u64], tables[4u64], rows)
+    "${digest_of(tables[1u64])} ${digest_of(tables[2u64])} ${digest_of(tables[3u64].view_of()[0u64..rows * 5u64])} $h ${tables[2u64][0u64]} $n"
+}
+
+fn chosen(tables: Vec<Vec<u32>>, nodes: u64) -> u64 { digest_of(tables[0u64].view_of()[0u64..nodes]) }
+
+/// The next line that the Rust renderer wrote.
+struct RustLines { lines: Vec<str>, at: u64 = 0u64 }
+
+fn RustLines.same(mut r: RustLines, line: str) needs { std.test.Asserts } {
+    std.test.assert_eq("line ${r.at + 1u64} of cut-pictures.txt", line, r.lines[r.at])
+    r.at += 1u64
+}
+
+test "the tables of the shared models are those of the Rust renderer" {
+    provide { std.sys.SystemFs } {
+        let m = CutModels.load()?
+        let records: Vec<pe_render.CutRecord> = []
+        let blocks: Vec<pe_render.CutBlock> = []
+        let floors: Vec<pe_render.CutFloor> = []
+        for i in 0u64..m.groups.len() {
+            let start = records.len()
+            pe_render.cut_records(m.groups[i], start.to_u32(), i.to_u32() + 5u32, mut records)
+            pe_render.cut_blocks(records.view_of()[start..records.len()], start.to_u32(), !m.groups[i].bones.is_empty(), mut blocks)
+            floors.push(pe_render.cut_floor(m.groups[i], 100u32 + i.to_u32()))
+        }
+        assert records.len() == 448u64 && blocks.len() == 7u64
+        assert digest_of(words_of(std.pod.vec_as_bytes<pe_render.CutRecord>(records))) == 0x7b10746014a70ef5u64
+        assert digest_of(words_of(std.pod.vec_as_bytes<pe_render.CutBlock>(blocks))) == 0x3af06da2fe5b8e77u64
+        assert digest_of(words_of(std.pod.vec_as_bytes<pe_render.CutFloor>(floors))) == 0xbb05123dfb430ff4u64
+    }
+}
+
+@overflow(wrap)
+fn next_dice(seed: u32) -> u32 { seed * 1664525u32 + 1013904223u32 }
+
+test "the clumps of a crumpled sheet are those of the Rust renderer" {
+    let seed = 7u32
+    let vertices: Vec<art.ModelVertex> = []
+    for i in 0u32..65u32 * 65u32 {
+        let x = i % 65u32
+        let y = i / 65u32
+        seed = next_dice(seed)
+        let height = ((seed >> 8u32) % 64u32).to_f32() * (if y < 32u32 { 0.0f32 } else { 0.03125f32 })
+        let v = art.ModelVertex.new(pe_math.vec3(x.to_f32() * 0.25f32, y.to_f32() * 0.25f32, height), pe_math.Vec3.unit_z(), pe_math.Vec2.zero())
+        v.joints = [(x / 16u32).to_u16(), 1u16, 0u16, 0u16]
+        v.weights = if x % 16u32 == 0u32 && y % 9u32 == 0u32 { [200u8, 55u8, 0u8, 0u8] } else { [255u8, 0u8, 0u8, 0u8] }
+        vertices.push(v)
+    }
+    let indices: Vec<u32> = []
+    for i in 0u32..64u32 * 64u32 {
+        let a = i / 64u32 * 65u32 + i % 64u32
+        for k in ([a, a + 1u32, a + 65u32, a + 1u32, a + 66u32, a + 65u32]) { indices.push(k) }
+    }
+    let wanted = [(false, 0u32, 166u64, 0x088988dac2f538bdu64), (false, 12000u32, 166u64, 0xa0af2e8e4b3e2ebdu64), (true, 24576u32, 513u64, 0x9b4978b702651b7eu64)]
+    for (skinned, closed, count, digest) in wanted {
+        let c = pe_render.level_clumps(vertices, indices, skinned, closed)
+        assert c.len() == count && digest_of(words_of(std.pod.vec_as_bytes<pe_render.CutClump>(c))) == digest
+    }
+}
+
+/// Twelve pictures from 2, 9, 40 and 200 m of 24 copies of the models, seen past half a wall, with
+/// casters, joints and wind. A page leaves and comes back elsewhere. Every number in the file comes
+/// from a run of the Rust renderer.
+test "the cut of twelve pictures is that of the Rust renderer" {
+    provide { WgpuRaw, std.sys.SystemFs } {
+        let .Some(r) = CutRig.open() else { return }
+        defer { WgpuRaw.context_destroy(r.ctx) }
+        let m = CutModels.load()?
+        // A second place for one page.
+        let moved = m.pages[8u64]
+        let second = m.source.len().to_u32()
+        for i in moved.runs..moved.first + moved.triangles { m.source.push(m.source[i.to_u64()]) }
+        let source = r.words("source", m.source, gpu.BUF_STORAGE)?
+        let jobs = pe_render.CutJobs {}
+        for n in 0u64..24u64 { let _ = jobs.add(n % 3u64, n.to_u32()) }
+        let none: [u64; 0] = []
+        let .Some(c) = pe_render.Cuts.new(mut r.k, m.groups, jobs, none, pe_render.CutSetup { budget: 60_000u64, binding: 1u64 << 30u64 })? else { assert false; return }
+        let rust = RustLines { lines: std.text.from_utf8_lossy(std.sys.Fs.read("tests/fixtures/cut-pictures.txt")?.view_of()).split("\n") }
+        rust.same("made ${c.sizing.whole} ${c.sizing.floors} ${c.sizing.largest} ${c.output} ${c.front()} ${c.bytes}")
+        for p in m.pages { c.install(mut r.k, p.id, p.first, p.triangles)? }
+        let poses = [pe_math.Mat4.identity(), pe_math.Mat4.from_cols(pe_math.vec4(0.6f32, 0.8f32, 0.0f32, 0.0f32), pe_math.vec4(-0.8f32, 0.6f32, 0.0f32, 0.0f32), pe_math.vec4(0.0f32, 0.0f32, 1.0f32, 0.0f32), pe_math.vec4(0.25f32, 0.0f32, 0.125f32, 1.0f32))]
+        let numbers: Vec<f32> = []
+        for p in poses { for _ in 0u32..2u32 { for v in ([p.x_axis, p.y_axis, p.z_axis, p.w_axis]) { for x in ([v.x, v.y, v.z, v.w]) { numbers.push(x) } } } }
+        let joints = r.k.filled(.Rest, "joints", gpu.BUF_STORAGE, float_bytes(numbers).view_of())?
+        let wall = { x: f32, _: f32 => if x < 0.5f32 { 0.0078125f32 } else { 0.0f32 } }
+        let z = pe_render.CutDepth { depth: r.tiles(128u32, wall)?, wide: r.tiles(16u32, wall)? }
+        let uniform = r.k.buffer(.Rest, "frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+        let from = pe_render.CutSources { uniform, indices: source, joints: .Some(joints) }
+        let away = [2.0f32, 2.0f32, 2.0f32, 9.0f32, 9.0f32, 9.0f32, 40.0f32, 40.0f32, 200.0f32, 9.0f32, 2.0f32, 2.0f32]
+        for frame in 0u64..12u64 {
+            if frame == 4u64 { c.evict(mut r.k, moved.id)? }
+            if frame == 7u64 { c.install(mut r.k, moved.id, second + moved.first - moved.runs, moved.triangles)? }
+            let eye = pe_math.vec3(0.5f32, 1.5f32, away[frame])
+            let clip = pe_math.Mat4.from_cols(pe_math.vec4(1.0f32, 0.0f32, 0.0f32, 0.0f32), pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 0.0f32), pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -1.0f32), pe_math.vec4(-eye.x, -eye.y, 0.0625f32, eye.z))
+            r.k.dev.queue_write_buffer(uniform, 0u32, frame_bytes(clip, eye, 1024.0f32, 512.0f32).bytes.view_of())?
+            jobs.reset()
+            for n in 0u64..24u64 {
+                if n % 7u64 == frame % 7u64 { continue }
+                let style = pe_render.CutStyle { program: 1u32, master: 1u32, deferred: true }
+                jobs.submit(n, n.to_u32() + 3u32, cut_place(n), pe_render.CutLooks { style, joint_base: if n % 3u64 == 2u64 { 1u32 } else { 0u32 }, vis_eligible: n % 4u64 == 1u64, foliage: n % 5u64 == 0u64 })
+                jobs.set_wind(n, n % 11u64 == 4u64)
+            }
+            c.keep_first(mut r.k, frame > 1u64)?
+            c.sight(1024.0f32 * 1024.0f32)
+            c.by_clumps(frame > 1u64)
+            c.prepare(mut r.k, jobs, -1.0f32, frame > 5u64, if frame == 9u64 { 2.0f32 } else { 1.0f32 })?
+            let casts: Vec<pe_render.CutCast> = []
+            if frame % 4u64 != 3u64 { for n in 0u64..24u64 { casts.push(pe_render.CutCast { job: n, drawn: (n + frame) % 3u64 != 0u64, matrix: cut_place(n), wind: n % 11u64 == 4u64 }) } }
+            c.cast(mut r.k, casts)?
+            let turn = c.turn(clip)
+            let e = pe_gpu_abi.CommandEncoder.new()
+            c.encode_casters(mut r.k, mut e, from, .None)?
+            let first: Vec<pe_gpu_abi.Buffer> = []
+            for again in ([false, true]) {
+                c.clear(mut e, again)
+                e.begin_compute_pass("cut")
+                c.encode(mut r.k, mut e, from, z, again, 0u64)?
+                e.end_compute_pass()
+                if !again {
+                    for b in ([c.status, c.grants, c.feedback, c.commands]) {
+                        let copy = r.k.buffer(.Rest, "first", b.size, STORED)?
+                        e.copy_buffer_to_buffer(b, 0u32, copy, 0u32, b.size.to_u32())
+                        first.push(copy)
+                    }
+                }
+            }
+            let .Some(request) = c.schedule(mut e, 1u32) else { assert false; return }
+            r.run(e)?
+            c.hear((request - 1u32).to_u64(), r.answer_bytes(request, c.answer_bytes()))
+            let nodes = c.nodes_end * 4u64
+            let rows = c.elements.len()
+            first.push(c.compacted)
+            let own = r.read(first)?
+            rust.same("first $frame ${chosen(own, nodes)} ${told_line(own, rows)}")
+            first.truncate(4u64)
+            for b in first { r.k.release_buffer(.Rest, b) }
+            let (indices, draws) = c.latest()
+            let again = r.read([c.status, c.grants, c.feedback, draws, indices])?
+            rust.same("again $frame ${chosen(again, nodes)} ${told_line(again, rows)}")
+            let .Some(own) = c.caster_tables() else { assert false; return }
+            rust.same("casters $frame ${told_line(r.read([own.status, own.grants, own.feedback, own.commands, own.compacted])?, rows)}")
+            let wanted: Vec<u32> = []
+            for d in c.demand() { wanted.push(d.0); wanted.push(d.1) }
+            let state = c.report()
+            rust.same("state $frame ${std.f32.to_bits(c.scale())} ${turn.turn} ${turn.rests} ${again[2u64][20u64]} ${state.kept_levels} ${state.kept_indices} ${told_in_words(c.need().needed)} ${told_in_words(c.seen().needed)} ${wanted.len()} ${digest_of(wanted)} ${c.bytes} ${std.f32.to_bits(own.scale)}")
+        }
+        let t = c.tables()
+        let all = r.read([t.nodes, t.blocks, t.floors])?
+        rust.same("tables ${digest_of(all[0u64])} ${digest_of(all[1u64])} ${digest_of(all[2u64])}")
+    }
+}

@@ -1,0 +1,302 @@
+/// A placement whose roots and finer levels come as pages. It draws what is there, asks for what
+/// is not, and what it draws is never out of place.
+///
+/// Port of the tests in `crates/render/src/cut_stream_tests.rs`.
+namespace pe.ffi.wgpu
+
+const PIECE_LEAVES: u32 = 32u32
+const PIECE_ROOT: u32 = 33u32
+const PIECE_FINE: u32 = 34u32
+const PIECE_PAGES: u64 = 35u64
+const PIECE_LEVELS: u64 = 2u64
+const PIECE_MISSING: u32 = 0x8000_0000u32
+
+fn plain_node(min: [f32; 3], max: [f32; 3], error: f32, geometry: [u32; 3], children: [u32; 2]) -> art.ClusterNode {
+    art.ClusterNode { min, max, error, geometry, children }
+}
+
+fn plain_level(page: u32, first: u32, count: u32, error: f32) -> art.ClusterApex { art.ClusterApex { page, first, count, error, closed: 0u32 } }
+
+/// One root with `count` indices that is `error` off, over four leaves, a finer level in a page
+/// and the last one in the foundation.
+fn piece_group(count: u32, error: f32) -> art.ClusterGroup {
+    let lo = [-1.0f32; 3]
+    let hi = [1.0f32; 3]
+    let nodes: Vec<art.ClusterNode> = [plain_node(lo, hi, error, [PIECE_ROOT, 0u32, count], [1u32, 4u32])]
+    for i in 0u32..4u32 { nodes.push(plain_node(lo, hi, 0.0f32, [PIECE_LEAVES, i * 150u32, 150u32], [0u32, 0u32])) }
+    art.ClusterGroup {
+        slot: 0u32, piece: 0u32, materials: [], roots: 1u32, pixels: 1.0f32, nodes: move nodes
+        apex: [plain_level(PIECE_FINE, 0u32, 240u32, 0.02f32), plain_level(0u32, 6u32, 30u32, 0.4f32)]
+    }
+}
+
+/// The words of a page at `at`: the vertex group of each run of triangles, last first, then a word
+/// for every triangle.
+fn page_words(mut d: Vec<u32>, at: u64, triangles: u32, group: u32) {
+    let runs = (triangles.to_u64() + 255u64) / 256u64
+    for k in 0u64..runs { d[at + runs - 1u64 - k] = group + k.to_u32() }
+    for t in 0u32..triangles {
+        let c = t * 3u32 % 768u32
+        d[at + runs + t.to_u64()] = c | (c + 1u32) << 10u32 | (c + 2u32) << 20u32
+    }
+}
+
+/// What a page drew: the corners of `n` triangles in the group.
+fn page_corners(group: u32, n: u32) -> Vec<u32> { [group << 10u32 | k % 768u32 for k in 0u32..n * 3u32] }
+
+struct PieceRig {
+    r: CutRig
+    cuts: pe_render.Cuts
+    jobs: pe_render.CutJobs
+    source: pe_gpu_abi.Buffer
+    uniform: pe_gpu_abi.Buffer
+    z: pe_render.CutDepth
+}
+
+struct PieceLook {
+    mode: u32
+    /// Where the drawn indices start, behind those that stand unpacked
+    first: u32
+    drawn: Vec<u32>
+    feedback: Vec<u32>
+}
+
+fn PieceLook.asked(l: PieceLook, page: u32) -> u32 { l.feedback[pe_render.CUT_FIELDS + page.to_u64()] }
+fn PieceLook.held(l: PieceLook, page: u32) -> bool { l.feedback[pe_render.CUT_FIELDS + PIECE_PAGES + PIECE_LEVELS + page.to_u64()] != 0u32 }
+
+fn PieceRig.of(group: art.ClusterGroup) -> Option<PieceRig> needs { WgpuRaw, std.test.Asserts } fails { pe_render.CutRefused, pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let .Some(r) = CutRig.open() else { return .None }
+    let jobs = pe_render.CutJobs {}
+    let row = jobs.add(0u64, 0u32)
+    jobs.submit(row, 0u32, pe_math.Mat4.identity(), pe_render.CutLooks {})
+    let none: [u64; 0] = []
+    let groups = [group.copied()]
+    let .Some(cuts) = pe_render.Cuts.new(mut r.k, groups, jobs, none, pe_render.CutSetup { budget: 6000u64, native: false, binding: 1u64 << 30u64 })? else { return .None }
+    let words: Vec<u32> = [i for i in 0u32..4096u32]
+    page_words(mut words, 1000u64, 200u32, 7u32)
+    page_words(mut words, 2000u64, 100u32, 8u32)
+    page_words(mut words, 3000u64, 80u32, 9u32)
+    let source = r.words("source", words, gpu.BUF_STORAGE)?
+    let open = { _: f32, _: f32 => 0.0f32 }
+    let z = pe_render.CutDepth { depth: r.tiles(250u32, open)?, wide: r.tiles(32u32, open)? }
+    let uniform = r.k.buffer(.Rest, "frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+    .Some(PieceRig { r: move r, cuts: move cuts, jobs: move jobs, source, uniform, z })
+}
+
+fn PieceRig.load(mut p: PieceRig, page: u32) fails { pe_gpu_abi.AbiError } {
+    let at = [[1001u32, 200u32], [2001u32, 100u32], [3001u32, 80u32]][(page - PIECE_LEAVES).to_u64()]
+    p.cuts.install(mut p.r.k, page, at[0u64], at[1u64])?
+}
+
+fn PieceRig.empty(mut p: PieceRig) fails { pe_gpu_abi.AbiError } {
+    for page in ([PIECE_LEAVES, PIECE_ROOT, PIECE_FINE]) { p.cuts.evict(mut p.r.k, page)? }
+}
+
+/// Draws the model this far to the side and away. The picture is 1000 pixels wide for a metre at a
+/// metre away. With `tell` the cut hears what the card says of it.
+fn PieceRig.look(mut p: PieceRig, side: f32, away: f32, again: bool, tell: bool) -> PieceLook needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    p.jobs.reset()
+    p.jobs.submit(0u64, 0u32, pe_math.Mat4.from_translation(pe_math.vec3(side, 0.0f32, -away)), pe_render.CutLooks {})
+    p.cuts.prepare(mut p.r.k, p.jobs, -1.0f32, false, 1.0f32)?
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(1.5707964f32, 1.0f32, 0.07f32)
+    p.r.k.dev.queue_write_buffer(p.uniform, 0u32, frame_bytes(clip, pe_math.Vec3.zero(), 2000.0f32, 1000.0f32).bytes.view_of())?
+    let from = pe_render.CutSources { uniform: p.uniform, indices: p.source }
+    let e = pe_gpu_abi.CommandEncoder.new()
+    for second in ([false, true]) {
+        if second && !again { continue }
+        p.cuts.unpack(mut p.r.k, mut e, p.source)?
+        p.cuts.clear(mut e, second)
+        e.begin_compute_pass("cut")
+        p.cuts.encode(mut p.r.k, mut e, from, p.z, second, 0u64)?
+        e.end_compute_pass()
+    }
+    let asked: Option<u32> = if tell { p.cuts.schedule(mut e, 1u32) } else { .None }
+    p.r.run(e)?
+    if asked is .Some(request) { p.cuts.hear((request - 1u32).to_u64(), p.r.answer_bytes(request, p.cuts.answer_bytes())) }
+    let (indices, draws) = p.cuts.latest()
+    let all = p.r.read([draws, indices, p.cuts.grants, p.cuts.feedback])?
+    let first = all[0u64][2u64]
+    let n = all[0u64][0u64]
+    PieceLook { mode: all[2u64][3u64], first, drawn: all[1u64].view_of()[first.to_u64()..(first + n).to_u64()].to_vec(), feedback: all[3u64].clone() }
+}
+
+test "what is there stands in for what is still to come" {
+    provide { WgpuRaw } {
+        let .Some(p) = PieceRig.of(piece_group(300u32, 0.01f32))? else { return }
+        defer { WgpuRaw.context_destroy(p.r.ctx) }
+        for again in ([false, true]) {
+            p.empty()?
+            // Near by, all of it is missing. The last level is always there.
+            let l = p.look(0.0f32, 4.0f32, again, false)?
+            assert l.drawn == [k for k in 6u32..36u32]
+            // The roots come first.
+            assert l.asked(PIECE_ROOT) >= PIECE_MISSING && l.asked(PIECE_FINE) == pe_render.CUT_SPARE && l.feedback[7u64] == 0u32
+            // The finer level is closer to what is wanted.
+            p.load(PIECE_FINE)?
+            l = p.look(0.0f32, 4.0f32, again, false)?
+            assert l.drawn == page_corners(9u32, 80u32)
+            assert l.asked(PIECE_ROOT) >= PIECE_MISSING && l.held(PIECE_FINE) && l.feedback[7u64] == 0u32
+            // With its root there, and then the leaves, the cut is drawn.
+            p.load(PIECE_ROOT)?
+            l = p.look(0.0f32, 4.0f32, again, false)?
+            assert l.drawn == page_corners(8u32, 100u32)
+            assert l.held(PIECE_ROOT) && !l.held(PIECE_FINE) && l.asked(PIECE_LEAVES) >= PIECE_MISSING
+            p.load(PIECE_LEAVES)?
+            l = p.look(0.0f32, 4.0f32, again, false)?
+            assert l.drawn == page_corners(7u32, 200u32)
+            // The leaves need no root. It is the first to go if room is short.
+            assert l.held(PIECE_LEAVES) && !l.held(PIECE_ROOT) && l.feedback[7u64] == 0u32
+            p.cuts.evict(mut p.r.k, PIECE_ROOT)?
+            l = p.look(0.0f32, 4.0f32, again, false)?
+            assert l.drawn == page_corners(7u32, 200u32)
+            assert l.asked(PIECE_ROOT) == pe_render.CUT_SPARE
+        }
+    }
+}
+
+test "a level that is not there leaves the finer picture as it is" {
+    provide { WgpuRaw } {
+        let .Some(p) = PieceRig.of(piece_group(300u32, 0.01f32))? else { return }
+        defer { WgpuRaw.context_destroy(p.r.ctx) }
+        p.load(PIECE_ROOT)?
+        p.load(PIECE_LEAVES)?
+        // Far enough for the finer level, which is on its way: the cut stays.
+        let l = p.look(0.0f32, 30.0f32, true, false)?
+        assert l.drawn == page_corners(8u32, 100u32) && l.mode & (pe_render.CUT_APEX | pe_render.CUT_SHED) == 0u32
+        // Nothing is missing in the picture.
+        assert l.asked(PIECE_FINE) > pe_render.CUT_SPARE && l.asked(PIECE_FINE) < PIECE_MISSING && l.held(PIECE_ROOT)
+        p.load(PIECE_FINE)?
+        l = p.look(0.0f32, 30.0f32, true, false)?
+        assert l.drawn == page_corners(9u32, 80u32) && l.mode & pe_render.CUT_APEX != 0u32
+        assert l.held(PIECE_FINE) && !l.held(PIECE_ROOT) && !l.held(PIECE_LEAVES)
+        // Shortly before the roots are due they are held, or asked for.
+        l = p.look(0.0f32, 24.0f32, true, false)?
+        assert l.drawn == page_corners(9u32, 80u32) && l.held(PIECE_ROOT)
+        p.cuts.evict(mut p.r.k, PIECE_ROOT)?
+        l = p.look(0.0f32, 24.0f32, true, false)?
+        assert l.drawn == page_corners(9u32, 80u32)
+        assert l.asked(PIECE_ROOT) > pe_render.CUT_SPARE && l.asked(PIECE_ROOT) < PIECE_MISSING
+        // Out of sight nothing is due, and what would be handy is asked for.
+        l = p.look(0.0f32, -30.0f32, true, false)?
+        assert l.drawn.is_empty() && l.asked(PIECE_ROOT) == pe_render.CUT_SPARE
+    }
+}
+
+test "a level that is exact enough shows while the cut waits for pages" {
+    provide { WgpuRaw } {
+        // The root is far coarser than the finer level, and smaller.
+        let .Some(p) = PieceRig.of(piece_group(150u32, 0.1f32))? else { return }
+        defer { WgpuRaw.context_destroy(p.r.ctx) }
+        // In the middle of the picture, where the level is clear before the walk, and across its
+        // edge, where a cut may be smaller.
+        for round in 0u64..4u64 {
+            let again = round % 2u64 == 1u64
+            let (side, away) = if round < 2u64 { (0.0f32, 30.0f32) } else { (45.0f32, 45.0f32) }
+            p.empty()?
+            p.load(PIECE_ROOT)?
+            let l = p.look(side, away, again, false)?
+            assert l.drawn == page_corners(8u32, 50u32) && l.asked(PIECE_LEAVES) >= PIECE_MISSING
+            p.load(PIECE_FINE)?
+            l = p.look(side, away, again, false)?
+            assert l.drawn == page_corners(9u32, 80u32)
+            assert l.held(PIECE_FINE) && !l.held(PIECE_ROOT) && l.feedback[7u64] == 0u32
+            // Whether the cut is smaller shows once the leaves are there. Nothing has to leave for
+            // that.
+            assert l.asked(PIECE_LEAVES) == (if side == 0.0f32 { 0u32 } else { pe_render.CUT_SPARE })
+            p.load(PIECE_LEAVES)?
+            l = p.look(side, away, again, false)?
+            assert l.drawn == page_corners(9u32, 80u32) && l.held(PIECE_FINE) && !l.held(PIECE_LEAVES)
+            // From close by the level is too coarse as well.
+            p.cuts.evict(mut p.r.k, PIECE_LEAVES)?
+            l = p.look(0.0f32, 4.0f32, again, false)?
+            assert l.drawn == page_corners(8u32, 50u32) && l.asked(PIECE_LEAVES) >= PIECE_MISSING
+        }
+    }
+}
+
+test "a level stands unpacked while its page stays" {
+    provide { WgpuRaw } {
+        let .Some(p) = PieceRig.of(piece_group(300u32, 0.01f32))? else { return }
+        defer { WgpuRaw.context_destroy(p.r.ctx) }
+        for page in ([PIECE_LEAVES, PIECE_ROOT, PIECE_FINE]) { p.load(page)? }
+        let front = p.cuts.front().to_u32()
+        assert front == 320u32
+        let stands = { l: PieceLook => l.mode & pe_render.CUT_KEPT != 0u32 && l.first < front }
+        // Far enough for the finer level, and farther still for the last.
+        for round in 0u64..2u64 {
+            let away = if round == 0u64 { 30.0f32 } else { 1000.0f32 }
+            let wanted: Vec<u32> = if round == 0u64 { page_corners(9u32, 80u32) } else { [k for k in 6u32..36u32] }
+            let first = p.look(0.0f32, away, false, true)?
+            assert !stands(first) && first.first >= front && first.drawn == wanted
+            for again in ([false, true]) {
+                let next = p.look(0.0f32, away, again, true)?
+                assert stands(next) && next.drawn == wanted
+                // Its page is still asked for, as the vertices lie there.
+                assert next.held(PIECE_FINE) == (round == 0u64)
+            }
+        }
+        let held = p.cuts.report()
+        assert held.kept_levels == 2u64 && held.kept_indices == 270u64
+        // The indices of a second run lie elsewhere, and so do its levels.
+        p.cuts.keep_first(mut p.r.k, true)?
+        let apart = p.look(0.0f32, 30.0f32, true, false)?
+        assert stands(apart) && apart.drawn == page_corners(9u32, 80u32)
+        p.cuts.keep_first(mut p.r.k, false)?
+        // The page goes and comes back elsewhere.
+        p.cuts.evict(mut p.r.k, PIECE_FINE)?
+        let left = p.cuts.report()
+        assert left.kept_levels == 1u64 && left.kept_indices == 30u64
+        let words: Vec<u32> = [i for i in 0u32..4096u32]
+        page_words(mut words, 2500u64, 80u32, 11u32)
+        p.source = p.r.words("source", words, gpu.BUF_STORAGE)?
+        p.cuts.unbind(mut p.r.k)
+        p.cuts.install(mut p.r.k, PIECE_FINE, 2501u32, 80u32)?
+        // It is unpacked anew before anything draws it.
+        let moved = p.look(0.0f32, 30.0f32, true, false)?
+        assert stands(moved) && moved.drawn == page_corners(11u32, 80u32)
+    }
+}
+
+test "the levels that nobody has drawn for the longest time make room for others" {
+    provide { WgpuRaw } {
+        let .Some(r) = CutRig.open() else { return }
+        defer { WgpuRaw.context_destroy(r.ctx) }
+        let group = piece_group(300u32, 0.01f32)
+        let sizes = [90u32, 60u32, 30u32]
+        group.apex = [plain_level(0u32, k.to_u32() * 100u32, sizes[k], 0.1f32 * (k + 1u64).to_f32()) for k in 0u64..3u64]
+        let groups = [move group]
+        let module = r.k.dev.create_shader_module("levels", pe_render.linked_text(pe_render.WGSL_REFINEMENT, pe_render.TextOptions {})?)?
+        let kept = pe_render.CutKept.new(mut r.k.dev, module, groups, [true], PIECE_PAGES, 128u64)?
+        assert kept.room == 128u64 && kept.len() == 3u64 && kept.entry(0u64) == PIECE_PAGES.to_u32()
+        let none: Vec<u32> = Vec.filled<u32>((PIECE_PAGES + 3u64) * 2u64, 0u32)
+        let addresses = r.words("addresses", none, STORED)?
+        let source = r.words("source", [i for i in 0u32..400u32], gpu.BUF_STORAGE)?
+        let out = r.words("levels", Vec.filled<u32>(128u64, 0u32), STORED)?
+        let offsets: Vec<[u32; 2]> = Vec.filled<[u32; 2]>(PIECE_PAGES, [0u32, 1u32])
+        // Marks of the three levels, the frame, and which of them stand there then. The first two
+        // do not fit together, and the small one goes beside either. While nothing else wants the
+        // room, what nobody draws stays.
+        let turns: [([u64; 3], u64, [bool; 3]); 5] = [
+            ([1u64, 1u64, 0u64], 1u64, [true, false, false])
+            ([1u64, 50u64, 50u64], 50u64, [true, false, true])
+            ([1u64, 100u64, 100u64], 100u64, [false, true, true])
+            ([1u64, 100u64, 100u64], 1000u64, [false, true, true])
+            ([1000u64, 1000u64, 100u64], 1000u64, [false, true, false])
+        ]
+        for turn in turns {
+            let needed: Vec<u64> = Vec.filled<u64>(PIECE_PAGES, 0u64)
+            for m in turn.0 { needed.push(m) }
+            kept.follow(mut r.k.dev, addresses, offsets, needed, turn.1)?
+            let e = pe_gpu_abi.CommandEncoder.new()
+            kept.unpack_into(mut r.k, mut e, source, [out])?
+            r.run(e)?
+            let all = r.read([addresses, out])?
+            for k in 0u64..3u64 {
+                let at = (PIECE_PAGES + k) * 2u64
+                assert (all[0u64][at + 1u64] == 1u32) == turn.2[k]
+                if !turn.2[k] { continue }
+                for j in 0u32..sizes[k] { assert all[1u64][(all[0u64][at] + j).to_u64()] == k.to_u32() * 100u32 + j }
+            }
+        }
+    }
+}
