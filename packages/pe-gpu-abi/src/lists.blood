@@ -186,7 +186,17 @@ pub fn CommandEncoder.place_in_tree(mut e: CommandEncoder, tlas: Tlas, first: u3
 }
 
 /// Build the trees of `models`.
-pub fn CommandEncoder.build_models(mut e: CommandEncoder, models: [TreeBuild]) {
+pub fn CommandEncoder.build_models(mut e: CommandEncoder, models: [TreeBuild]) { e.build_trees(models, .None, 0u32) }
+
+/// Build the trees of `models`, and then the tree over the first `used` places of `tlas`. In one
+/// command the card finishes the models first. With `build_models` and then `build_instances` in one
+/// list, Metal may read models that are not built yet, and rays then meet nothing.
+pub fn CommandEncoder.build_models_and_instances(mut e: CommandEncoder, models: [TreeBuild], tlas: Tlas, used: u32) {
+    if models.is_empty() { e.build_instances(tlas, used) } else { e.build_trees(models, .Some(tlas), used) }
+}
+
+/// `tlas` goes into the last command. A command holds some 8,500 models of one part.
+priv fn CommandEncoder.build_trees(mut e: CommandEncoder, models: [TreeBuild], tlas: Option<Tlas>, used: u32) {
     let at: u64 = 0u64
     while at < models.len() {
         let words: u64 = 3u64
@@ -216,9 +226,15 @@ pub fn CommandEncoder.build_models(mut e: CommandEncoder, models: [TreeBuild]) {
                 e.stream.push_word(p.first_index)
             }
         }
-        e.stream.push_word(0u32)
-        e.stream.push_word(0u32)
         at = to
+        if tlas is .Some(tree) && at == models.len() {
+            e.used_leases.push(tree.lease)
+            e.stream.push_word(tree.id)
+            e.stream.push_word(used)
+        } else {
+            e.stream.push_word(0u32)
+            e.stream.push_word(0u32)
+        }
     }
 }
 
