@@ -103,11 +103,13 @@ pub fn SimState.digest(s: SimState, rules: str, plugins: pe_plugin.PluginStateSt
 
 /// Atomic single-tick simulation step: stages `Arcade`, `module` AND `plugins` so any `ScriptError`
 /// (e.g. `BudgetExceeded`, `PoolExhausted`) or a plugin that fails leaves all three rolled back!
+/// `walk` is lent to the plugins and comes back as it was, also if the tick fails.
 pub fn SimState.step<M: GameplayModule, P: PluginSet>(
     mut s: SimState,
     commands: [Command],
     mut module: M,
     mut plugins: P,
+    mut walk: WalkGround,
     max_steps: u64,
 ) -> Result<SimStep, str> {
     if !(s.result is .None) {
@@ -122,11 +124,13 @@ pub fn SimState.step<M: GameplayModule, P: PluginSet>(
     // As with the poses: what never changes is handed on and not copied
     let staged_set = PluginSet.copy_without_tables(plugins)
     PluginSet.move_tables(mut staged_set, mut plugins)
+    PluginSet.swap_walk(mut staged_set, mut walk)
     let events = Vec.new<SimEvent>()
     let receipts = Vec.new<Receipt>()
     let ended = staged_play.step_tick(
         mut staged_mod, mut staged_set, next_tick, s.player, s.seed, commands, max_steps, mut events, mut receipts,
     )
+    PluginSet.swap_walk(mut staged_set, mut walk)
     if ended is .Err(why) {
         staged_play.poses.roll_back()
         std.mem.swap(mut staged_play.poses, mut s.play.poses)

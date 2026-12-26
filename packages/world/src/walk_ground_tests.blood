@@ -1,0 +1,204 @@
+/// Ways in a running game (`walk_ground.blood`). Two people walk past each other around a pier. The
+/// digests and the places are from `main`, which plays the same level.
+namespace world
+
+priv const WALKS_GAME: str = r#"{"schema":1,"id":"walks","name":"Walks","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{"waterY":-2},"terrain":@TERRAIN,"play":{"state":{},"controls":{"move":false},"navigation":@WAYS}}"#
+
+priv const WALKS_WAYS: str = r#"{"bounds":[-6,-4,6,4],"cell":0.5}"#
+
+priv const WALKS_SCENE: str = r#"{"schema":1,"scene":"main","entities":[
+{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}},
+{"id":"east","name":"east","components":{"Transform":{"translation":[-4.25,0.9,0.25]},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},
+{"id":"pier","name":"pier","components":{"Transform":{"translation":[0,1,0]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[1,1,1]}}}},
+{"id":"west","name":"west","components":{"Transform":{"translation":[4.25,0.9,0.25]},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}}
+]}"#
+
+priv const WALKS_DIGESTS: [str; 4] = [
+    "ed76e45d8581a7213f70982a259fb119342b120052d75b397451555eea25d736",
+    "483eb5b4ff7ad943f6d6fda7222c8aae05e3d36d7e4b977ab7dab606e74ff6e8",
+    "7328def10896a3766b9902c00c0032e66e2936b2d7b6ee15f44a58cec3a235d7",
+    "d2ad5f01abbd8b54cdb8db3af26ab8ddb96e96f099e638388f6a60fe6a8a96fc",
+]
+
+/// The tick, and where both stand after it
+priv const WALKS_PLACES: [(u32, [f32; 3], [f32; 3]); 4] = [
+    (60u32, [-1.7146447f32, 0.9f32, 1.2853553f32], [2.0437603f32, 0.9f32, 0.9562396f32]),
+    (120u32, [-0.2897943f32, 0.9f32, 2.3299391f32], [-0.19107288f32, 0.9f32, 1.7214209f32]),
+    (180u32, [1.8323429f32, 0.9f32, 1.3353814f32], [-2.4637456f32, 0.9f32, 0.9689496f32]),
+    (240u32, [4.2424045f32, 0.9f32, 0.25751936f32], [-4.25f32, 0.9f32, 0.25f32]),
+]
+
+priv fn read_walks(terrain: str, ways: str) -> Reading {
+    let texts = ProjectTexts.new(WALKS_GAME.replace("@TERRAIN", terrain).replace("@WAYS", ways))
+    let _ = texts.scenes.insert("main", WALKS_SCENE)
+    let _ = texts.scripts.insert("game", "")
+    read_project(texts)
+}
+
+priv fn walks_level() -> Project {
+    let r = read_walks(r#"{"form":"flat"}"#, WALKS_WAYS)
+    assert r.issues.is_empty()
+    r.project.clone_project()
+}
+
+/// Both people with their goals
+priv fn walks_goals() -> Vec<WalkGoal> {
+    [
+        WalkGoal { actor: "east", profile: "walk", to: [4.25f32, 0.0f32, 0.25f32], speed: 3.0f32 },
+        WalkGoal { actor: "west", profile: "walk", to: [-4.25f32, 0.0f32, 0.25f32], speed: 2.5f32, priority: 2.0f32 },
+    ]
+}
+
+/// A set that sends both on their way before the physics of each tick. In the tick `fails_at` it does
+/// so and then fails.
+struct Herd {
+    walk: WalkGround
+    walkers: Walkers
+    fails_at: u32
+}
+
+impl PluginSet for Herd {
+    fn start(_like: Herd, _project: Project, _seed: u32, _terrain: Terrain) -> Result<Herd, Vec<Issue>> {
+        .Ok(Herd { walk: WalkGround.none(), walkers: Walkers.new(), fails_at: 0u32 })
+    }
+
+    fn duplicate(s: Herd) -> Herd {
+        Herd { walk: WalkGround.none(), walkers: s.walkers.clone(), fails_at: s.fails_at }
+    }
+
+    fn swap_walk(mut s: Herd, mut walk: WalkGround) { std.mem.swap(mut s.walk, mut walk) }
+
+    fn run(
+        mut s: Herd, phase: pe_plugin.SimPhase, at: PluginTick, _terrain: Terrain,
+        mut physics: Physics, mut _poses: Poses,
+    ) -> Result<(), str> {
+        if !(phase is .PrePhysics) { return .Ok(()) }
+        if !s.walk.has_profile("walk") || s.walk.has_profile("crawl") { return .Err("the mesh was not lent") }
+        let goals = walks_goals()
+        let steps = s.walk.travel(mut s.walkers, physics, at.tick, goals.view_of())
+        for i in 0u64..goals.len() {
+            let .Some(by) = steps[i] else { return .Err("${goals[i].actor} knows no way") }
+            let motion = CharacterMove.default()
+            motion.displacement = by
+            physics.apply(goals[i].actor, .MoveAndSlide { request: motion })?
+        }
+        if at.tick == s.fails_at { .Err("told to") } else { .Ok(()) }
+    }
+
+    fn refresh(mut _s: Herd, _terrain: Terrain, _physics: Physics, _poses: Poses) -> Result<(), str> { .Ok(()) }
+
+    fn step_physics(_s: Herd, mut physics: Physics, terrain: Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(_s: Herd) -> pe_plugin.PluginStateStore { pe_plugin.PluginStateStore.new() }
+
+    fn query(
+        _s: Herd, _id: str, _method: str, _args_json: str, _at: PluginTick, _terrain: Terrain,
+        _physics: Physics, _poses: Poses,
+    ) -> Result<str, str> { .Err("asks nothing") }
+
+    fn query_rows(
+        _s: Herd, _id: str, _method: str, _args_json: str, _at: PluginTick, _terrain: Terrain,
+        _physics: Physics, _poses: Poses,
+    ) -> Result<PluginRows, str> { .Err("asks nothing") }
+
+    fn command(
+        mut _s: Herd, _id: str, _method: str, _args_json: str, _at: PluginTick, _terrain: Terrain,
+        mut _physics: Physics, mut _poses: Poses,
+    ) -> Result<str, str> { .Err("asks nothing") }
+}
+
+priv fn herd() -> Herd { Herd { walk: WalkGround.none(), walkers: Walkers.new(), fails_at: 0u32 } }
+
+priv fn stands_at(run: Run<StillModule, Herd>, id: str, place: [f32; 3]) -> bool {
+    let .Some(pose) = run.state.play.physics.pose(id) else { return false }
+    for k in 0u64..3u64 { if std.f32.abs(pose.translation[k] - place[k]) > 0.0001f32 { return false } }
+    true
+}
+
+test "the state of a level with ways is that of main" {
+    let run = match Run.start(walks_level(), "", StillModule.new(), 1u32) { .Ok(r) => move r, .Err(why) => { std.test.assert_eq("start", why, ""); return } }
+    assert run.walk.has_profile("walk") && !run.walk.has_profile("fly")
+    std.test.assert_eq("tick 0", run.digest(), WALKS_DIGESTS[0u64])
+    for tick in 1u32..4u32 {
+        assert run.step() is .Ok(_)
+        std.test.assert_eq("tick ${tick}", run.digest(), WALKS_DIGESTS[tick.to_u64()])
+    }
+}
+
+test "two people walk past each other as on main, also after going back" {
+    let run = match Run.start_with(walks_level(), "", StillModule.new(), herd(), 1u32) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    for (tick, east, west) in WALKS_PLACES {
+        while run.state.tick < tick { assert run.step() is .Ok(_) }
+        assert stands_at(run, "east", east) && stands_at(run, "west", west)
+        // It was lent for the tick only
+        assert run.walk.is_there() && !run.plugins.walk.is_there()
+    }
+    let end = run.digest()
+    let child = match run.fork(130u32) { .Ok(c) => move c, .Err(_) => { assert false; return } }
+    assert child.walk.is_there() && !child.plugins.walk.is_there()
+    while child.state.tick < 240u32 { assert child.step() is .Ok(_) }
+    std.test.assert_eq("the branch", child.digest(), end)
+    assert run.seek(70u32) is .Ok(_) && run.seek(240u32) is .Ok(_)
+    std.test.assert_eq("again", run.digest(), end)
+}
+
+test "a tick that fails gives the mesh back" {
+    let run = match Run.start_with(walks_level(), "", StillModule.new(), herd(), 1u32) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert run.step() is .Ok(_)
+    let before = run.digest()
+    run.plugins.fails_at = 2u32
+    assert run.step() is .Err(_)
+    assert run.walk.is_there() && run.state.tick == 1u32
+    std.test.assert_eq("nothing happened", run.digest(), before)
+    run.plugins.fails_at = 0u32
+    while run.state.tick < 60u32 { assert run.step() is .Ok(_) }
+    let (_, east, west) = WALKS_PLACES[0u64]
+    assert stands_at(run, "east", east) && stands_at(run, "west", west)
+}
+
+test "nobody knows a way without a mesh, or in a size that it does not have" {
+    let physics = match Physics.new(PhysicsConfig.default()) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+    let walkers = Walkers.new()
+    let goals = walks_goals()
+    let steps = WalkGround.none().travel(mut walkers, physics, 1u32, goals.view_of())
+    assert steps.len() == 2u64 && steps[0u64] is .None && steps[1u64] is .None
+
+    let run = match Run.start(walks_level(), "", StillModule.new(), 1u32) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    let crawling = [WalkGoal { actor: "east", profile: "crawl", to: [4.25f32, 0.0f32, 0.25f32], speed: 3.0f32 }]
+    let none = run.walk.travel(mut walkers, run.state.play.physics, 1u32, crawling)
+    assert none.len() == 1u64 && none[0u64] is .None
+}
+
+test "a level whose ways cannot be right does not start" {
+    // Settings that are wrong are an issue of the project
+    let wrong = read_walks(r#"{"form":"flat"}"#, r#"{"bounds":[-6,-4,6,4],"cels":1}"#)
+    assert wrong.issues.len() == 1u64 && wrong.issues[0u64].path == "game.play.navigation"
+
+    let hills = read_walks(r#"{"form":"hills"}"#, WALKS_WAYS)
+    assert hills.issues.is_empty()
+    match Run.start(hills.project, "", StillModule.new(), 1u32) {
+        .Ok(_) => { assert false }
+        .Err(why) => { assert why.starts_with("game.play.navigation: this version finds ways on flat ground only") }
+    }
+    let gone = read_walks(r#"{"form":"flat"}"#, r#"{"bounds":[-6,-4,6,4],"cell":0.5,"blockers":["door"]}"#)
+    match Run.start(gone.project, "", StillModule.new(), 1u32) {
+        .Ok(_) => { assert false }
+        .Err(why) => { std.test.assert_eq("a door that is not there", why, "game.play.navigation: unknown navigation blocker door") }
+    }
+}
+
+test "a live edit makes the mesh anew" {
+    let run = match Run.start(walks_level(), "", StillModule.new(), 1u32) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert run.step() is .Ok(_)
+    let old = match run.walk.mesh() { .Some(m) => m.revision.clone(), .None => "" }
+    let next = walks_level()
+    if next.find_entity("pier") is .Some(i) { next.scene.entities[i].transform.translation = [0.0f32, 1.0f32, 1.0f32] }
+    assert run.swap_scene(next, .Preserve) is .Ok(_)
+    assert run.walk.mesh() is .Some(m) && m.revision != old
+    let still = walks_level()
+    if still.game.play is .Some(p) { let quiet = p.clone_play(); quiet.navigation_json = .None; still.game.play = .Some(move quiet) }
+    assert run.swap_scene(still, .Preserve) is .Ok(_)
+    assert !run.walk.is_there() && !run.snapshot_json().contains("\"navigation\"")
+}
