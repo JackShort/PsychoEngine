@@ -1,0 +1,58 @@
+/// Takes the files of the open project into its history, and cleans that up. See `workspace.blood` for
+/// the commands.
+namespace engine
+
+/// The project in the folder, if its files are the same before and after they are read.
+fn read_unchanged(root: str, found: pe_codec.SortedMap<str>) -> Result<Project, EngineFault> needs { std.sys.Fs } {
+    let p = read_project_dir(root)?
+    if !changed_files(found, project_file_digests(root)?).is_empty() {
+        return .Err(EngineFault.new("disk_changed", "The files were changed while they were read. Read `workspace.status` first."))
+    }
+    .Ok(move p)
+}
+
+/// Saves the history and, in the same transaction, that the folder has the files of `st`. A save that did
+/// not end is over with that. Says whether saving `revision` would change a file.
+fn note_files_read(mut st: ProjectStore, mut to: ProjectFolder, revision: str) -> Result<bool, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let before = to.unfinished.take()
+    match note_and_compare(st, to, revision) {
+        .Ok(more) => {
+            let left = Vec.new<StoreNotice>()
+            for i in 0u64..to.notices.len() {
+                let code = to.notices[i].code
+                if code != "files_differ" && code != "disk_conflict" && code != "save_incomplete" { left.push(to.notices[i].clone_notice()) }
+            }
+            to.notices = move left
+            .Ok(more)
+        }
+        .Err(f) => {
+            to.unfinished = move before
+            .Err(f)
+        }
+    }
+}
+
+priv fn note_and_compare(st: ProjectStore, to: ProjectFolder, revision: str) -> Result<bool, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let texts = revision_texts(st, to, revision)?
+    let plan = match texts.plan_save(to.root) { .Ok(plan) => move plan, .Err(faults) => return .Err(files_fault(faults)) }
+    write_store(to.handle, st, true, "")?
+    .Ok(!plan.is_empty())
+}
+
+/// Another program that reads the history keeps the space. Then the next call gives it back.
+fn compact_history(to: ProjectFolder) -> Result<(u64, u64), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let before = history_bytes(to.root)
+    if pe.ffi.sqlite.run(to.handle, "VACUUM; PRAGMA wal_checkpoint(TRUNCATE);") is .Err(e) {
+        return .Err(EngineFault.new("project_in_use", "The history keeps its free space, as somebody else uses it: ${e.message}. Ask again with a new requestKey."))
+    }
+    .Ok((before, history_bytes(to.root)))
+}
+
+priv fn history_bytes(root: str) -> u64 needs { std.sys.Fs } {
+    let sum = 0u64
+    for name in ["venom.sqlite", "venom.sqlite-wal"] {
+        let stat = std.sys.Fs.stat("${root}/.engine/${name}") catch { _ => continue }
+        sum += stat.len
+    }
+    sum
+}

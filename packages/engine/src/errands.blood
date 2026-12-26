@@ -8,6 +8,15 @@ pub service Errands {
     fn keep(root: str, file: pe_plugin.KeptFile) -> Result<(), EngineFault>
     /// Write a revision into the files of the project, or go on with that if it did not end.
     fn save(mut st: ProjectStore, mut to: ProjectFolder, revision: str) -> Result<FilesSaved, EngineFault>
+    /// What the files of the project are now: a digest for each.
+    fn look(root: str) -> Result<pe_codec.SortedMap<str>, EngineFault>
+    /// Read the project from its files, which must still be as `look` has found them.
+    fn read_files(root: str, found: pe_codec.SortedMap<str>) -> Result<Project, EngineFault>
+    /// Save the history, with the files of `st` as those that the folder has. Says whether saving
+    /// `revision` would change one of them.
+    fn note_files(mut st: ProjectStore, mut to: ProjectFolder, revision: str) -> Result<bool, EngineFault>
+    /// Give space of the history back that it does not need. The bytes that it had and has now.
+    fn compact(to: ProjectFolder) -> Result<(u64, u64), EngineFault>
     /// Make a new project in a folder of its own, and answer `project.create`.
     fn create(what: NewProject) -> Result<str, EngineFault>
 }
@@ -17,10 +26,14 @@ pub layer Errands.Folderless: Errands {
     fn run(_root: str, _ask: pe_plugin.Ask) -> pe_plugin.Answer { refusal(EngineFault.new("no_folder", "This project has no folder, so its files cannot be read.")) }
     fn keep(_root: str, _file: pe_plugin.KeptFile) -> Result<(), EngineFault> { .Err(EngineFault.new("no_folder", "This project has no folder to store files in.")) }
     fn save(mut _st: ProjectStore, mut _to: ProjectFolder, _revision: str) -> Result<FilesSaved, EngineFault> { .Err(no_folder()) }
+    fn look(_root: str) -> Result<pe_codec.SortedMap<str>, EngineFault> { .Err(no_folder()) }
+    fn read_files(_root: str, _found: pe_codec.SortedMap<str>) -> Result<Project, EngineFault> { .Err(no_folder()) }
+    fn note_files(mut _st: ProjectStore, mut _to: ProjectFolder, _revision: str) -> Result<bool, EngineFault> { .Err(no_folder()) }
+    fn compact(_to: ProjectFolder) -> Result<(u64, u64), EngineFault> { .Err(no_folder()) }
     fn create(_what: NewProject) -> Result<str, EngineFault> { .Err(EngineFault.new("no_folder", "This host has no files, so it cannot create a project.")) }
 }
 
-fn no_folder() -> EngineFault { EngineFault.new("no_folder", "This service has no folder of a project to save into. Start it with `--project DIR`.") }
+fn no_folder() -> EngineFault { EngineFault.new("no_folder", "This service has no folder of a project. Start it with `--project DIR`.") }
 
 pub fn refusal(f: EngineFault) -> pe_plugin.Answer { .Refused { code: f.code.clone(), message: f.message.clone(), details: f.detail_json.clone() } }
 
@@ -102,6 +115,10 @@ pub layer Errands.Folder(libraries: Vec<pe_script.ScriptLibrary>): Errands needs
         write_store(to.handle, st, false, "")?
         save_or_go_on(mut st, mut to, revision)
     }
+    fn look(root: str) -> Result<pe_codec.SortedMap<str>, EngineFault> { project_file_digests(root) }
+    fn read_files(root: str, found: pe_codec.SortedMap<str>) -> Result<Project, EngineFault> { read_unchanged(root, found) }
+    fn note_files(mut st: ProjectStore, mut to: ProjectFolder, revision: str) -> Result<bool, EngineFault> { note_files_read(mut st, mut to, revision) }
+    fn compact(to: ProjectFolder) -> Result<(u64, u64), EngineFault> { compact_history(to) }
     fn create(what: NewProject) -> Result<str, EngineFault> { create_in_folder(what) }
 }
 
