@@ -921,3 +921,164 @@ test "origin/main 8aa169cd5 & 342480d83: live hand pose reload, Bake Pose, Shadi
     assert near3(fresh_b2.state.play.sdk.actors[fs_i].translation, run_b.state.play.sdk.actors[rs_i].translation, 1e-3f32)
     assert near3(fresh_b2.state.play.sdk.actors[fl_i].translation, run_b.state.play.sdk.actors[rl_i].translation, 1e-3f32)
 }
+
+// ===========================================================================
+// 599cf247c: `world::rearranged::Rearranged` (`crates/world/src/rearranged.rs`)
+// ===========================================================================
+
+priv fn make_rearranged_fixture() -> Project {
+    let g = Game.default("rearranged-test", "Rearranged Test")
+    let sc = SceneData.new("main")
+
+    let desk = Entity.new("desk", "Desk")
+    desk.visual = .Some(VisualSpec.default())
+    sc.entities.push(move desk)
+
+    let lamp = Entity.new("lamp", "Lamp")
+    lamp.parent = .Some("desk")
+    lamp.visual = .Some(VisualSpec.default())
+    sc.entities.push(move lamp)
+
+    let bulb = Entity.new("bulb", "Bulb")
+    bulb.parent = .Some("lamp")
+    let bl = LightSpec.default()
+    bl.color = "#ffffff"
+    bl.lumens = 100.0f32
+    bl.radius = 2.0f32
+    bulb.light = .Some(move bl)
+    sc.entities.push(move bulb)
+
+    let crate_e = Entity.new("crate", "Crate")
+    crate_e.visual = .Some(VisualSpec.default())
+    sc.entities.push(move crate_e)
+
+    Project.new(move g, move sc)
+}
+
+priv fn str_vec_eq_slice(v: Vec<str>, want: [str]) -> bool {
+    if v.len() != want.len() { return false }
+    for i in 0u64..want.len() {
+        if v[i] != want[i] { return false }
+    }
+    true
+}
+
+test "origin/main 599cf247c: rearranged it_names_what_moved_with_all_that_hangs_on_it" {
+    let old = make_rearranged_fixture()
+
+    // Unchanged project -> Some(empty)
+    let .Some(same) = Rearranged.between(old, old) else { assert false; return }
+    assert same.changed.is_empty() && same.moved.is_empty() && !same.shares(old)
+
+    // Moving desk carries lamp and bulb along; bulb has Light so shares() is true
+    let p_desk = old.clone_project()
+    p_desk.scene.entities[0u64].transform.translation = [1.0f32, 0.0f32, 0.0f32]
+    let .Some(r_desk) = Rearranged.between(old, p_desk) else { assert false; return }
+    let want_ch: [str; 1] = ["desk"]
+    let want_mv: [str; 3] = ["bulb", "desk", "lamp"]
+    assert str_vec_eq_slice(r_desk.changed, want_ch)
+    assert str_vec_eq_slice(r_desk.moved, want_mv)
+    assert r_desk.shares(p_desk)
+
+    // Painting lamp changes only look, moves nothing, shares nothing
+    let p_look = old.clone_project()
+    if p_look.scene.entities[1u64].visual is .Some(v) {
+        let v2 = v.clone_visual()
+        v2.color = "#ff0000"
+        p_look.scene.entities[1u64].visual = .Some(move v2)
+    }
+    let .Some(r_look) = Rearranged.between(old, p_look) else { assert false; return }
+    let want_lamp: [str; 1] = ["lamp"]
+    let empty_s: [str; 0] = []
+    assert str_vec_eq_slice(r_look.changed, want_lamp)
+    assert str_vec_eq_slice(r_look.moved, empty_s)
+    assert !r_look.shares(p_look)
+
+    // Scaling crate is rearrangeable and does not share light/geometry
+    let p_scale = old.clone_project()
+    p_scale.scene.entities[3u64].transform.scale = [2.0f32, 2.0f32, 2.0f32]
+    let .Some(r_scale) = Rearranged.between(old, p_scale) else { assert false; return }
+    assert !r_scale.shares(p_scale)
+
+    // Renaming crate -> None
+    let p_name = old.clone_project()
+    p_name.scene.entities[3u64].name = "Box"
+    assert Rearranged.between(old, p_name) is .None
+
+    // Changing crate visual size -> None
+    let p_size = old.clone_project()
+    if p_size.scene.entities[3u64].visual is .Some(v) {
+        let v2 = v.clone_visual()
+        v2.size = [2.0f32, 2.0f32, 2.0f32]
+        p_size.scene.entities[3u64].visual = .Some(move v2)
+    }
+    assert Rearranged.between(old, p_size) is .None
+
+    // Changing bulb light lumens -> None
+    let p_light = old.clone_project()
+    if p_light.scene.entities[2u64].light is .Some(l) {
+        let l2 = l.clone_light()
+        l2.lumens = 5.0f32
+        p_light.scene.entities[2u64].light = .Some(move l2)
+    }
+    assert Rearranged.between(old, p_light) is .None
+
+    // Removing an entity -> None
+    let p_fewer = old.clone_project()
+    let _ = p_fewer.scene.entities.pop() catch { NotFound => Entity.new("", "") }
+    assert Rearranged.between(old, p_fewer) is .None
+
+    // Changing visual.opacity or nested visual part roughness/color/metallic
+    let p_op = old.clone_project()
+    if p_op.scene.entities[1u64].visual is .Some(v) {
+        let v2 = v.clone_visual()
+        v2.opacity = 0.5f32
+        p_op.scene.entities[1u64].visual = .Some(move v2)
+    }
+    assert Rearranged.between(old, p_op) is .None
+
+    let p_part_base = old.clone_project()
+    if p_part_base.scene.entities[3u64].visual is .Some(v) {
+        let v2 = v.clone_visual()
+        v2.parts.push(VisualSpec.default())
+        p_part_base.scene.entities[3u64].visual = .Some(move v2)
+    }
+    let p_part_edit = p_part_base.clone_project()
+    if p_part_edit.scene.entities[3u64].visual is .Some(v) {
+        let v2 = v.clone_visual()
+        v2.parts[0u64].color = "#00ff00"
+        v2.parts[0u64].roughness = 0.2f32
+        v2.parts[0u64].metallic = 0.9f32
+        v2.parts[0u64].translation = [0.25f32, 0.0f32, 0.0f32]
+        p_part_edit.scene.entities[3u64].visual = .Some(move v2)
+    }
+    let .Some(r_part) = Rearranged.between(p_part_base, p_part_edit) else { assert false; return }
+    let want_crate: [str; 1] = ["crate"]
+    assert str_vec_eq_slice(r_part.changed, want_crate) && r_part.moved.is_empty()
+
+    // Budgets / environment / body changes -> None
+    let p_bud = old.clone_project()
+    let b = Budgets.default()
+    b.entities = .Some(128u64)
+    p_bud.game.budgets = .Some(move b)
+    assert Rearranged.between(old, p_bud) is .None
+
+    let p_env = old.clone_project()
+    p_env.game.environment.fog = 0.25f32
+    assert Rearranged.between(old, p_env) is .None
+
+    // Shared flags (`has_prop`, `has_clearing`, `plugin_data`) mark `shares() == true` when moved
+    let p_prop0 = old.clone_project()
+    p_prop0.scene.entities[3u64].has_prop = true
+    let p_prop1 = p_prop0.clone_project()
+    p_prop1.scene.entities[3u64].transform.translation = [3.0f32, 0.0f32, 0.0f32]
+    let .Some(r_prop) = Rearranged.between(p_prop0, p_prop1) else { assert false; return }
+    assert r_prop.shares(p_prop1)
+
+    // `entity_world_matrix` composes parent chain + root terrain height
+    let p_mat = old.clone_project()
+    p_mat.scene.entities[0u64].transform.translation = [2.0f32, 0.0f32, 0.0f32]
+    p_mat.scene.entities[1u64].transform.translation = [1.0f32, 1.0f32, 0.0f32]
+    let wm = entity_world_matrix(p_mat, p_mat.scene.entities[1u64])
+    assert std.f32.abs(wm.w_axis.x - 3.0f32) < 1e-5f32 && std.f32.abs(wm.w_axis.y - 1.0f32) < 1e-5f32
+}

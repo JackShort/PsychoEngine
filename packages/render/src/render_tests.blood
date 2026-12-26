@@ -792,8 +792,8 @@ test "origin/main 8cb8a1e02: hair forward pass, conditional level compile, Beer-
     need.note_program(.Hair)
     assert !need.is_empty() && need.hair
 
-    // 3. Hair Beer-Lambert thickness self-shadowing under lamps (`092300546`)
-    assert HAIR_STOP == 150.0f32 && HAIR_SPREAD == 0.02f32
+    // 3. Hair Beer-Lambert thickness self-shadowing under lamps (`092300546`, updated `736491d4b`)
+    assert HAIR_STOP == 300.0f32 && HAIR_SPREAD == 0.02f32
     let black_takes = hair_takes(pe_math.Vec3.new(0.02f32, 0.02f32, 0.02f32))
     let blonde_takes = hair_takes(pe_math.Vec3.new(0.75f32, 0.62f32, 0.35f32))
     assert black_takes.x > blonde_takes.x
@@ -1631,4 +1631,501 @@ test "origin/main 585ebc808: ForwardFeatures lamp/shape specialization, foresee_
     with_first_probe.has_reflection_probes = true
     let r_probe = plan_live_surface_reconcile(cur_shape, true, with_first_probe, false, true, false, false, false)
     assert r_probe.base_pipelines_rebuilt && (r_probe.next_shape.forward.raw_mask() & FWD_ABSENT_REFLECTION_BOXES) == 0u32
+}
+
+// ===========================================================================
+// 736491d4b: Hair Light Absorption Over Half the Distance (`lamp_shadow_tests.rs`)
+// ===========================================================================
+
+test "origin/main 736491d4b: hair_shades_itself_by_its_thickness_under_a_lamp (HAIR_STOP=300, 1mm offset, 0.03 tolerance)" {
+    // Exact geometry & dyes of `crates/render/src/lamp_shadow_tests.rs` (`736491d4b`)
+    assert HAIR_STOP == 300.0f32
+    assert HAIR_LAMP_OFFSET_M == 0.001f32
+    assert HAIR_LAMP_TEST_TOLERANCE == 0.03f32
+    let linked = link_shader(HAIR_SURFACE_BODY_WGSL, ShaderLinkOpts {
+        lighting: true, enable_f16: false, disable_derivative_uniformity: true, ray_query: false,
+    })
+    assert linked.contains("const HAIR_STOP: f32 = 300.0;")
+
+    // Physical distances documented in `docs/materials.md` (`736491d4b`):
+    // black hair holds ~2/3 (drops to 1/e = 0.3679) within 1/300 m = 3.33 mm (~3.5 mm),
+    // pale hair within 5..10 mm.
+    let black_3_5mm = hair_thickness_transmittance(pe_math.Vec3.zero(), 0.0035f32)
+    assert black_3_5mm.x > 0.30f32 && black_3_5mm.x < 0.40f32
+    let pale_dye = pe_math.Vec3.new(0.72f32, 0.50f32, 0.26f32)
+    let pale_takes = hair_takes(pale_dye)
+    let inv_r = 1.0f32 / pale_takes.x
+    let inv_b = 1.0f32 / pale_takes.z
+    assert inv_b > 0.0045f32 && inv_b < 0.0065f32 && inv_r > 0.008f32 && inv_r < 0.010f32
+
+    // Mirror `hair_shades_itself_by_its_thickness_under_a_lamp`:
+    // 2 dyes x 4 blocks (`DEPTHS = [4mm, 12mm, 24mm, 24mm behind opaque panel]`) x 3 RGB channels.
+    let depths: [f32; 4] = [0.004f32, 0.012f32, 0.024f32, 0.024f32]
+    let dyes: [pe_math.Vec3; 2] = [
+        pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        pe_math.Vec3.new(0.72f32, 0.50f32, 0.26f32),
+    ]
+    let lamp_pos = pe_math.Vec3.new(0.0f32, 1.6f32, 1.6f32)
+    // Spot shadow map texel footprint at ~1.6 m from lamp (`2 * 1.6 * tan(30 deg) / 1024 ≈ 1.8 mm`)
+    let texel_m = 2.0f32 * 1.6f32 * std.f32.tan(0.5235988f32) / 1024.0f32
+    let worst = 0.0f32
+    let worst_if_old_150 = 0.0f32
+
+    for d in 0u64..2u64 {
+        let dye = dyes[d]
+        for k in 0u64..4u64 {
+            let deep = depths[k]
+            let opaque_blocker = k == 3u64
+            let p = pe_math.Vec3.new(
+                (k.to_f32() - 1.5f32) * 0.2f32,
+                1.6f32 + (d.to_f32() - 0.5f32) * 0.24f32,
+                0.0f32,
+            )
+            let to_lamp = lamp_pos.sub(p).normalize()
+            let normal = pe_math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+            let cos_theta = pe_math.f32_clamp(normal.dot(to_lamp), 0.0f32, 1.0f32)
+
+            // Shader evaluation with ~1 mm lookup shift toward lamp (`sources.wgsl:454`)
+            let tx = hair_lamp_block_transmittance(dye, deep, texel_m, cos_theta, opaque_blocker)
+            let (want_lo, want_hi) = hair_lamp_thickness_band(dye, deep, opaque_blocker)
+
+            // Simulate linear HDR radiance measurement: `bare` (300 lm), `dark` (0.01 lm), `shaded`
+            let bare_lum = 0.8f32
+            let dark_lum = 0.02f32
+            let tx_arr: [f32; 3] = [tx.x, tx.y, tx.z]
+            let lo_arr: [f32; 3] = [want_lo.x, want_lo.y, want_lo.z]
+            let hi_arr: [f32; 3] = [want_hi.x, want_hi.y, want_hi.z]
+            let dye_arr: [f32; 3] = [dye.x, dye.y, dye.z]
+
+            for c in 0u64..3u64 {
+                let all = bare_lum - dark_lum
+                assert all > 1.0e-4f32
+                let shaded_c = dark_lum + all * tx_arr[c]
+                let share = (shaded_c - dark_lum) / all
+                let err = hair_lamp_band_error(share, lo_arr[c], hi_arr[c])
+                if err > worst { worst = err }
+
+                // Prove old HAIR_STOP=150 would fail the tightened 0.03 tolerance
+                if !opaque_blocker {
+                    let old_share = std.f32.exp(-150.0f32 * (1.0f32 - 0.75f32 * std.f32.sqrt(dye_arr[c])) * deep)
+                    let old_err = hair_lamp_band_error(old_share, lo_arr[c], hi_arr[c])
+                    if old_err > worst_if_old_150 { worst_if_old_150 = old_err }
+                }
+            }
+        }
+    }
+    assert worst < HAIR_LAMP_TEST_TOLERANCE
+    assert worst_if_old_150 > 0.15f32
+}
+
+// ===========================================================================
+// 599cf247c: Visual Placed, Held Poses, Live Rearrange & RenderGame Parity
+// ===========================================================================
+
+priv struct RenderNoopModule {
+    pub ver: u32
+}
+
+impl world.GameplayModule for RenderNoopModule {
+    fn module_id(_m: RenderNoopModule) -> str { "render-noop" }
+    fn abi_tag(_m: RenderNoopModule) -> world.ScriptAbiTag {
+        world.ScriptAbiTag.new("render-noop", "render-noop.v1", world.SCRIPT_FLAG_DETERMINISTIC)
+    }
+    fn clone_module(m: RenderNoopModule) -> RenderNoopModule { RenderNoopModule { ver: m.ver } }
+    fn snapshot_state_json(_m: RenderNoopModule) -> str { "{}" }
+    fn restore_state_json(mut _m: RenderNoopModule, _s: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn step(mut _m: RenderNoopModule, mut _ctx: world.HookCtx) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: RenderNoopModule, mut _ctx: world.HookCtx, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_world_timer(mut _m: RenderNoopModule, mut _ctx: world.HookCtx, _timer: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: RenderNoopModule, _mod: str, mut _ctx: world.HookCtx, mut _st: str, _pr: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: RenderNoopModule, _mod: str, mut _ctx: world.HookCtx, mut _st: str, _pr: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: RenderNoopModule, _mod: str, mut _ctx: world.HookCtx, mut _st: str, _pr: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: RenderNoopModule, _mod: str, mut _ctx: world.HookCtx, mut _st: str, _pr: str, _hit: world.TriggerHit) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: RenderNoopModule, _mod: str, mut _ctx: world.HookCtx, mut _st: str, _pr: str, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: RenderNoopModule, _mod: str, mut _ctx: world.HookCtx, mut _st: str, _pr: str, _timer: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: RenderNoopModule, _mod: str, mut _ctx: world.HookCtx, mut _rows: [world.BehaviorRow]) -> Result<(), world.ScriptError> { .Ok(()) }
+}
+
+priv fn make_desk_project(x: f32, color: str) -> world.Project {
+    let g = world.Game.default("visual-placed-test", "Visual Placed Test")
+    let sc = world.SceneData.new("main")
+
+    let desk = world.Entity.new("desk", "Desk")
+    desk.transform.translation = [x, 0.0f32, 0.0f32]
+    let dv = world.VisualSpec.default()
+    dv.kind = "model"
+    dv.asset = .Some("desk")
+    dv.color = color.clone()
+    desk.visual = .Some(move dv)
+    sc.entities.push(move desk)
+
+    let lamp = world.Entity.new("lamp", "Lamp")
+    lamp.parent = .Some("desk")
+    lamp.transform.translation = [1.0f32, 1.0f32, 0.0f32]
+    let lv = world.VisualSpec.default()
+    lv.kind = "model"
+    lv.asset = .Some("desk")
+    lamp.visual = .Some(move lv)
+    sc.entities.push(move lamp)
+
+    let tree = world.Entity.new("tree", "Tree")
+    tree.transform.translation = [-2.0f32, 0.0f32, 0.0f32]
+    let tv = world.VisualSpec.default()
+    tv.kind = "model"
+    tv.asset = .Some("desk")
+    tree.visual = .Some(move tv)
+    sc.entities.push(move tree)
+
+    world.Project.new(move g, move sc)
+}
+
+priv fn make_desk_manifest() -> VisualManifest {
+    let m = VisualManifest.empty()
+    m.models.push(VisualManifestModel.simple("desk", 0u32, 3u32))
+    m.slots.push(0u32)
+    m.slots.push(0u32)
+    m.slots.push(0u32)
+    m
+}
+
+priv fn sort_f32_vec(mut xs: Vec<f32>) {
+    let n = xs.len()
+    let i = 1u64
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn f32_vec_near(a: Vec<f32>, want: [f32]) -> bool {
+    if a.len() != want.len() { return false }
+    for i in 0u64..want.len() {
+        if std.f32.abs(a[i] - want[i]) > 1.0e-5f32 { return false }
+    }
+    true
+}
+
+priv fn look_visual_state(
+    mut plan: VisualPlanner,
+    mut mesh: TracedMesh,
+    manifest: VisualManifest,
+    t: f32,
+) -> (Vec<f32>, Vec<f32>, bool) {
+    plan.extract(manifest, t, |_id| .None)
+    let heard = mesh.refit_instances(plan.traced_updates.view_of())
+    plan.traced_sent += 1u64
+    let drawn = Vec.with_capacity<f32>(plan.objects.len())
+    for i in 0u64..plan.objects.len() {
+        drawn.push(plan.objects[i].current.w_axis.x)
+    }
+    let traced = Vec.new<f32>()
+    for i in 0u64..mesh.placed.len() {
+        if mesh.placed[i].active {
+            traced.push(mesh.placed[i].world.w_axis.x)
+        }
+    }
+    sort_f32_vec(mut drawn)
+    sort_f32_vec(mut traced)
+    (move drawn, move traced, heard)
+}
+
+test "origin/main 599cf247c: an_object_is_held_and_placed_anew_in_the_scene_that_is_there" {
+    let p = make_desk_project(2.0f32, "#ffffff")
+    let m = make_desk_manifest()
+    let .Ok((plan, mesh)) = VisualPlanner.new(p, m, false) else { assert false; return }
+
+    // Initial extract: nothing moved so traced scene hears nothing
+    let (d0, t0, h0) = look_visual_state(mut plan, mut mesh, m, 0.1f32)
+    let at2: [f32; 3] = [-2.0f32, 2.0f32, 3.0f32]
+    assert f32_vec_near(d0, at2) && f32_vec_near(t0, at2) && !h0
+
+    // What hangs on the object (lamp) follows the hand, and rays meet both there
+    let held_x = |x: f32| -> [HeldPose; 1] {
+        [HeldPose {
+            id: "desk", asset: .None,
+            translation: [x, 0.0f32, 0.0f32],
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            scale: [1.0f32, 1.0f32, 1.0f32],
+        }]
+    }
+    plan.hold(p, m, held_x(3.0f32))
+    let (d3, t3, h3) = look_visual_state(mut plan, mut mesh, m, 0.2f32)
+    let at3: [f32; 3] = [-2.0f32, 3.0f32, 4.0f32]
+    assert f32_vec_near(d3, at3) && f32_vec_near(t3, at3) && h3
+
+    plan.hold(p, m, held_x(4.0f32))
+    let (d4, t4, h4) = look_visual_state(mut plan, mut mesh, m, 0.3f32)
+    let at4: [f32; 3] = [-2.0f32, 4.0f32, 5.0f32]
+    assert f32_vec_near(d4, at4) && f32_vec_near(t4, at4) && h4
+
+    // A hand that rests costs the traced scene nothing
+    plan.hold(p, m, held_x(4.0f32))
+    let (_d4b, _t4b, h4b) = look_visual_state(mut plan, mut mesh, m, 0.4f32)
+    assert !h4b
+
+    // Releasing restores original pose and updates traced scene ("nothing was written")
+    let no_held: [HeldPose; 0] = []
+    plan.hold(p, m, no_held)
+    let (dr, tr, hr) = look_visual_state(mut plan, mut mesh, m, 0.5f32)
+    assert f32_vec_near(dr, at2) && f32_vec_near(tr, at2) && hr
+
+    // A new guest stands beside them while held; picking (`own`) sees through it; rays ignore it
+    let new_guest = |x: f32, asset: str| -> [HeldPose; 1] {
+        [HeldPose {
+            id: "+1", asset: .Some(asset.clone()),
+            translation: [x, 0.0f32, 0.0f32],
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            scale: [1.0f32, 1.0f32, 1.0f32],
+        }]
+    }
+    plan.hold(p, m, new_guest(5.0f32, "desk"))
+    let (dg5, tg5, hg5) = look_visual_state(mut plan, mut mesh, m, 0.6f32)
+    let all5: [f32; 4] = [-2.0f32, 2.0f32, 3.0f32, 5.0f32]
+    assert f32_vec_near(dg5, all5) && f32_vec_near(tg5, at2) && !hg5
+    let own_cnt = 0u32
+    for di in 0u64..plan.opaque.draws.len() {
+        let drw = plan.opaque.draws[di]
+        let runs = plan.own(drw.inst_start, drw.inst_end, plan.opaque_instances.view_of())
+        for ri in 0u64..runs.len() { own_cnt += runs[ri].len() }
+    }
+    assert own_cnt == 3u32 && plan.guests() == 1u64
+
+    plan.hold(p, m, new_guest(6.0f32, "desk"))
+    let (dg6, tg6, hg6) = look_visual_state(mut plan, mut mesh, m, 0.7f32)
+    let all6: [f32; 4] = [-2.0f32, 2.0f32, 3.0f32, 6.0f32]
+    assert f32_vec_near(dg6, all6) && f32_vec_near(tg6, at2) && !hg6
+
+    // Unknown asset ("sofa") is not loaded, so only scene objects draw
+    plan.hold(p, m, new_guest(6.0f32, "sofa"))
+    let (dsf, _, _) = look_visual_state(mut plan, mut mesh, m, 0.8f32)
+    assert f32_vec_near(dsf, at2)
+
+    plan.hold(p, m, new_guest(6.0f32, "desk"))
+
+    // The project now has desk at x=4 painted red
+    let next = make_desk_project(4.0f32, "#ff0000")
+    let .Some(change) = world.Rearranged.between(p, next) else { assert false; return }
+    plan.hold(p, m, held_x(4.0f32))
+    let _ = look_visual_state(mut plan, mut mesh, m, 0.9f32)
+    let all_ids = change.all_ids()
+    let .Ok(.Some(told)) = plan.rearrange(next, m, all_ids.view_of()) else { assert false; return }
+    assert told.len() == 2u64
+    let saw_red_desk = false
+    for i in 0u64..told.len() {
+        if told[i].world is .Some(wm) {
+            if std.f32.abs(wm.w_axis.x - 4.0f32) < 1.0e-5f32 && told[i].tint.y < 0.01f32 {
+                saw_red_desk = true
+            }
+        }
+    }
+    assert saw_red_desk
+    assert plan.guests() == 0u64 && plan.roots.len() == 3u64
+
+    // After rearrange + let go: previous == current ("nothing flew there"), next look is silent
+    plan.hold(next, m, no_held)
+    let (da, _, _) = look_visual_state(mut plan, mut mesh, m, 1.0f32)
+    assert f32_vec_near(da, at4)
+    for i in 0u64..plan.objects.len() {
+        let ca = plan.objects[i].current.to_cols_array()
+        let pa = plan.objects[i].previous.to_cols_array()
+        for k in 0u64..16u64 { assert ca[k] == pa[k] }
+    }
+    let (db, tb, hb) = look_visual_state(mut plan, mut mesh, m, 1.1f32)
+    assert f32_vec_near(db, at4) && f32_vec_near(tb, at4) && !hb
+
+    // Matches a freshly built planner root-for-root
+    let .Ok((fresh, _)) = VisualPlanner.new(next, m, false) else { assert false; return }
+    assert plan.roots.len() == fresh.roots.len()
+    for i in 0u64..plan.roots.len() {
+        assert plan.roots[i].fallback.w_axis.x == fresh.roots[i].fallback.w_axis.x
+        assert plan.roots[i].parts[0u64].finish_color[0u64] == fresh.roots[i].parts[0u64].finish_color[0u64]
+        assert plan.roots[i].parts[0u64].finish_color[1u64] == fresh.roots[i].parts[0u64].finish_color[1u64]
+        assert plan.roots[i].parts[0u64].finish_color[2u64] == fresh.roots[i].parts[0u64].finish_color[2u64]
+    }
+
+    // What takes another scene (opacity change) is refused and leaves state untouched
+    let other = make_desk_project(9.0f32, "#ff0000")
+    if other.scene.entities[1u64].visual is .Some(lv) {
+        let lv2 = lv.clone_visual()
+        lv2.opacity = 0.5f32
+        other.scene.entities[1u64].visual = .Some(move lv2)
+    }
+    let two_ids: [str; 2] = ["desk", "lamp"]
+    let .Ok(refused) = plan.rearrange(other, m, two_ids) else { assert false; return }
+    assert refused is .None
+    let (dc, _, _) = look_visual_state(mut plan, mut mesh, m, 1.2f32)
+    assert f32_vec_near(dc, at4)
+
+    // `HeldPose.from_json` enforces camelCase & `deny_unknown_fields`
+    let ok_json = "[{\"id\":\"desk\",\"translation\":[1,2,3],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]}]"
+    let .Ok(parsed) = parse_held_poses_json(ok_json) else { assert false; return }
+    assert parsed.len() == 1u64 && parsed[0u64].id == "desk" && (parsed[0u64].asset is .None)
+    let bad_json = "[{\"id\":\"desk\",\"extra\":1,\"translation\":[1,2,3],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]}]"
+    assert parse_held_poses_json(bad_json) is .Err(_)
+}
+
+test "origin/main 599cf247c: RenderGame swap_scene epoch preservation, levels reset & LiveSceneRenderer rearrange_scene" {
+    let p0 = make_desk_project(2.0f32, "#ffffff")
+    let .Ok(game) = RenderGame.new(p0, "", RenderNoopModule { ver: 1u32 }) else { assert false; return }
+    let .Ok(rend) = LiveSceneRenderer.new(p0, make_desk_manifest(), false) else { assert false; return }
+
+    let epoch0 = game.renderer_epoch
+    assert game.rearranged is .None
+
+    // Rearrange-only swap preserves `renderer_epoch` (particles & histories keep going!)
+    let p1 = make_desk_project(4.0f32, "#ff0000")
+    let .Ok(swap1) = game.swap_scene(p1, .Preserve) else { assert false; return }
+    assert swap1.rearranged && game.renderer_epoch == epoch0
+    assert swap1.to_json().contains("\"rearranged\":true")
+
+    // Guards: film capture, tick mismatch, fault
+    rend.film_in_progress = true
+    assert rend.rearrange_scene(game, 0u32) is .Err(_)
+    rend.film_in_progress = false
+    assert rend.rearrange_scene(game, 99u32) is .Err(_)
+    rend.fault = .Some("gpu lost")
+    assert rend.rearrange_scene(game, 0u32) is .Err(_)
+    rend.fault = .None
+
+    // Happy-path `rearrange_scene` bumps `modelGeneration`, invalidates live inspector & reference
+    let .Ok(.Some(rec1)) = rend.rearrange_scene(game, 0u32) else { assert false; return }
+    assert rec1.model_generation == 1u64 && rec1.entities == 3u64 && rec1.rearranged == 2u64
+    assert !rend.reference_valid && !rend.live_inspector_valid
+    let rec_json = rec1.to_json()
+    assert rec_json.contains("\"modelGeneration\":1") && rec_json.contains("\"rearranged\":2")
+
+    // Moving a decal / bend_volume triggers rebuild counters; moving an emitter or render_target returns None
+    let p_dec0 = p1.clone_project()
+    p_dec0.scene.entities[0u64].has_decal = true
+    p_dec0.scene.entities[0u64].has_bend_volume = true
+    let .Ok(game_d) = RenderGame.new(p_dec0, "", RenderNoopModule { ver: 1u32 }) else { assert false; return }
+    let .Ok(rend_d) = LiveSceneRenderer.new(p_dec0, make_desk_manifest(), false) else { assert false; return }
+    let p_dec1 = p_dec0.clone_project()
+    p_dec1.scene.entities[0u64].transform.translation = [5.0f32, 0.0f32, 0.0f32]
+    assert game_d.swap_scene(p_dec1, .Preserve) is .Ok(_)
+    assert rend_d.rearrange_scene(game_d, 0u32) is .Ok(.Some(_))
+    assert rend_d.decals_rebuilds == 1u64 && rend_d.bends_rebuilds == 1u64
+
+    // Moving an entity with `has_emitter` falls back to `Ok(None)` (full replaceScene)
+    let p_em0 = p1.clone_project()
+    p_em0.scene.entities[1u64].has_emitter = true
+    let .Ok(game_e) = RenderGame.new(p_em0, "", RenderNoopModule { ver: 1u32 }) else { assert false; return }
+    let .Ok(rend_e) = LiveSceneRenderer.new(p_em0, make_desk_manifest(), false) else { assert false; return }
+    let p_em1 = p_em0.clone_project()
+    p_em1.scene.entities[0u64].transform.translation = [6.0f32, 0.0f32, 0.0f32]
+    assert game_e.swap_scene(p_em1, .Preserve) is .Ok(_)
+    let .Ok(em_res) = rend_e.rearrange_scene(game_e, 0u32) else { assert false; return }
+    assert em_res is .None
+
+    // Structural change (rename) sets `rearranged: None` and advances `renderer_epoch`
+    let p2 = p1.clone_project()
+    p2.scene.entities[0u64].name = "Workbench"
+    let .Ok(swap2) = game.swap_scene(p2, .Preserve) else { assert false; return }
+    assert !swap2.rearranged && game.renderer_epoch == epoch0 + 1u64
+    let .Ok(r_none) = rend.rearrange_scene(game, 0u32) else { assert false; return }
+    assert r_none is .None
+
+    // `RenderCameraOptions.held` flows through `LiveSceneRenderer.draw_visuals`
+    let cam = RenderCameraOptions.default()
+    cam.held.push(HeldPose {
+        id: "desk", asset: .None,
+        translation: [7.0f32, 0.0f32, 0.0f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+    })
+    assert rend.draw_visuals(game, cam)
+    if rend.visuals is .Some(v) {
+        assert v.planner.objects.len() == 3u64
+        assert std.f32.abs(v.planner.objects[0u64].current.w_axis.x - 7.0f32) < 1.0e-5f32
+        assert std.f32.abs(v.planner.objects[1u64].current.w_axis.x - 8.0f32) < 1.0e-5f32
+    } else {
+        assert false
+    }
+
+    // `levels.rs`: `switch_level` clears `rearranged` and advances `renderer_epoch`
+    assert game.switch_level(p0, "", RenderNoopModule { ver: 1u32 }) is .Ok(_)
+    assert game.rearranged is .None && game.renderer_epoch == epoch0 + 2u64
+
+    // `visual_cells.rs` & `visual_placed.rs` edge guards:
+    // 1. Cell root initializes with `hand: None, placed: false`, blocks guests & `rearrange`
+    let m_cell = make_desk_manifest()
+    let _ = m_cell.cells.insert("desk", 0u32)
+    let .Ok((p_cell, _)) = VisualPlanner.new(p0, m_cell, false) else { assert false; return }
+    let cell_ent = world.Entity.new("cell_prop", "CellProp")
+    let cv = world.VisualSpec.default()
+    cv.kind = "model"
+    cv.asset = .Some("desk")
+    cell_ent.visual = .Some(move cv)
+    let .Ok(ci) = p_cell.add_cell_root(p0, cell_ent, world.CellCoord.new(1i32, 0i32, 0i32), m_cell) else {
+        assert false; return
+    }
+    assert (p_cell.roots[ci].hand is .None) && !p_cell.roots[ci].placed
+    let g_one: [HeldPose; 1] = [HeldPose {
+        id: "+cell", asset: .Some("desk"),
+        translation: [1.0f32, 0.0f32, 0.0f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+    }]
+    p_cell.hold(p0, m_cell, g_one)
+    assert p_cell.guests() == 0u64
+    let one_id: [str; 1] = ["desk"]
+    let .Ok(cell_r) = p_cell.rearrange(p1, m_cell, one_id) else { assert false; return }
+    assert cell_r is .None
+
+    // 2. Skinned or paged models are not admitted as editor guests; `has_baked_light` / nonzero `origin` / `pres_sim_roots` refuse `rearrange`
+    let m_skin = make_desk_manifest()
+    m_skin.models[0u64].has_skins = true
+    let .Ok((p_skin, _)) = VisualPlanner.new(p0, m_skin, false) else { assert false; return }
+    p_skin.hold(p0, m_skin, g_one)
+    assert p_skin.guests() == 0u64
+
+    let m_baked = make_desk_manifest()
+    m_baked.has_baked_light = true
+    let .Ok((p_baked, _)) = VisualPlanner.new(p0, m_baked, false) else { assert false; return }
+    let .Ok(br) = p_baked.rearrange(p1, m_baked, one_id) else { assert false; return }
+    assert br is .None
+
+    let .Ok((p_orig, _)) = VisualPlanner.new(p0, make_desk_manifest(), false) else { assert false; return }
+    p_orig.origin = pe_math.Vec3.new(100.0f32, 0.0f32, 0.0f32)
+    let .Ok(or_) = p_orig.rearrange(p1, make_desk_manifest(), one_id) else { assert false; return }
+    assert or_ is .None
+
+    let .Ok((p_psim, _)) = VisualPlanner.new(p0, make_desk_manifest(), false) else { assert false; return }
+    p_psim.pres_sim_roots.push(0u64)
+    let .Ok(pr_) = p_psim.rearrange(p1, make_desk_manifest(), one_id) else { assert false; return }
+    assert pr_ is .None
+
+    // 3. `Visuals.own_draws` splits runs cleanly when a guest sorts in the middle, and hidden wandering roots withdraw from traced mesh
+    let .Ok(vis_own) = Visuals.new(p0, make_desk_manifest(), false) else { assert false; return }
+    let g_mid: [HeldPose; 1] = [HeldPose {
+        id: "+mid", asset: .Some("desk"),
+        translation: [1.0f32, 0.0f32, 0.0f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+    }]
+    vis_own.hold(p0, make_desk_manifest(), g_mid)
+    vis_own.planner.extract(make_desk_manifest(), 0.1f32, |_id| .None)
+    let own_draws = vis_own.own_draws()
+    let own_total = 0u32
+    for i in 0u64..own_draws.len() { own_total += own_draws[i].instances.len() }
+    assert own_total == 3u32 && vis_own.planner.guests() == 1u64
+
+    // Hide wandering desk root -> traced scene withdraws its instance
+    vis_own.hold(p0, make_desk_manifest(), [HeldPose {
+        id: "desk", asset: .None,
+        translation: [3.0f32, 0.0f32, 0.0f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+    }])
+    assert vis_own.planner.roots[0u64].wanders()
+    vis_own.planner.roots[0u64].visible = false
+    vis_own.planner.extract(make_desk_manifest(), 0.2f32, |_id| .None)
+    assert vis_own.traced.refit_instances(vis_own.planner.traced_updates.view_of())
+    assert !vis_own.traced.placed[0u64].active
 }

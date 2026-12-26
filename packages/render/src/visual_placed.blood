@@ -1,0 +1,1627 @@
+/// Objects that stand elsewhere than when their scene was made: those that a hand holds in the
+/// editor, and those that a live change has placed anew (`599cf247c`).
+///
+/// Direct 1:1 pure-Venom parity port of:
+/// - `crates/render/src/visual_placed.rs` (`HeldPose`, `Held`, `MOST_NEW`, `Replaced`, `hold`, `add`,
+///   `guests`, `let_go`, `own`, `rearrange`, `Root::wanders`, `Visuals::{hold, rearrange}`)
+/// - `crates/render/src/visual.rs` (`Root::{new, of}`, `Planner::{grasp}`, `wanders`, `Visuals::own_draws`)
+/// - `crates/render/src/visual_ready.rs` (`Root::stand` honoring `root.hand`)
+/// - `crates/render/src/visual_cells.rs` (cell root initialization with `hand: None, placed: false`)
+/// - `crates/render/src/lib.rs` & `levels.rs` (`RenderGame.rearranged`, `swap_scene`, `switch_level`)
+/// - `crates/render/src/render.rs` (`RenderCameraOptions.held` + `visuals.hold` before draw)
+/// - `crates/render/src/replacement.rs` (`LiveSceneRenderer.rearrange_scene`)
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, `@deterministic`).
+namespace pe_render
+
+/// New objects that a hand can show at once (`visual_placed.rs::MOST_NEW`).
+pub const MOST_NEW_HELD: u64 = 32u64
+
+/// Tag base for scene visual roots (`visual.rs::Root::new`: `2000 + index`).
+pub const VISUAL_ROOT_TAG_BASE: u32 = 2000u32
+
+// ---------------------------------------------------------------------------
+// 1. Hex Color & Matrix Helpers
+// ---------------------------------------------------------------------------
+
+priv fn hex_nibble(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u32() }
+    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u32() }
+    else { 0u32 }
+}
+
+priv fn srgb_byte_to_linear(v: u32) -> f32 {
+    let c = (v & 255u32).to_f32() * (1.0f32 / 255.0f32)
+    if c <= 0.04045f32 {
+        c * (1.0f32 / 12.92f32)
+    } else {
+        std.f32.pow((c + 0.055f32) * (1.0f32 / 1.055f32), 2.4f32)
+    }
+}
+
+/// Parses `#RRGGBB` into linear RGB `[f32; 3]` (defaulting to `[1, 1, 1]` on malformed text).
+@deterministic
+pub fn parse_hex_linear_rgb(hex: str) -> [f32; 3] {
+    let b: [u8] = hex
+    if b.len() != 7u64 || b[0u64] != 35u8 {
+        return [1.0f32, 1.0f32, 1.0f32]
+    }
+    let r = (hex_nibble(b[1u64]) << 4u32) | hex_nibble(b[2u64])
+    let g = (hex_nibble(b[3u64]) << 4u32) | hex_nibble(b[4u64])
+    let bl = (hex_nibble(b[5u64]) << 4u32) | hex_nibble(b[6u64])
+    [srgb_byte_to_linear(r), srgb_byte_to_linear(g), srgb_byte_to_linear(bl)]
+}
+
+@deterministic
+priv fn mat4_is_finite(m: pe_math.Mat4) -> bool {
+    let c = m.to_cols_array()
+    for i in 0u64..16u64 {
+        if !std.f32.is_finite(c[i]) { return false }
+    }
+    true
+}
+
+@deterministic
+priv fn mat4_exact_eq(a: pe_math.Mat4, b: pe_math.Mat4) -> bool {
+    let ca = a.to_cols_array()
+    let cb = b.to_cols_array()
+    for i in 0u64..16u64 {
+        if ca[i] != cb[i] { return false }
+    }
+    true
+}
+
+@deterministic
+priv fn vec3_exact_eq(a: pe_math.Vec3, b: pe_math.Vec3) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+@deterministic
+priv fn visual_local_matrix(v: world.VisualSpec) -> pe_math.Mat4 {
+    let t = pe_math.Vec3.new(v.translation[0u64], v.translation[1u64], v.translation[2u64])
+    let q = pe_math.Quat.from_xyzw(
+        v.rotation[0u64], v.rotation[1u64], v.rotation[2u64], v.rotation[3u64],
+    ).normalize()
+    let s = pe_math.Vec3.new(v.scale[0u64], v.scale[1u64], v.scale[2u64])
+    pe_math.Mat4.from_scale_rotation_translation(s, q, t)
+}
+
+@deterministic
+priv fn presentation_matrix(state: world.Presentation) -> pe_math.Mat4 {
+    let t = pe_math.Vec3.new(state.translation[0u64], state.translation[1u64], state.translation[2u64])
+    let q = pe_math.Quat.from_xyzw(
+        state.rotation[0u64], state.rotation[1u64], state.rotation[2u64], state.rotation[3u64],
+    ).normalize()
+    let s = pe_math.Vec3.new(state.scale[0u64], state.scale[1u64], state.scale[2u64])
+    pe_math.Mat4.from_scale_rotation_translation(s, q, t)
+}
+
+priv fn eq_opt_str_r(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x == y
+        _ => false
+    }
+}
+
+priv fn eq_opt_u32_r(a: Option<u32>, b: Option<u32>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x == y
+        _ => false
+    }
+}
+
+priv fn str_slice_contains(xs: [str], target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 2. Editor Held Poses (`visual_placed.rs::{HeldPose, Held, Replaced}`)
+// ---------------------------------------------------------------------------
+
+/// Where a hand holds an object, as its `Transform` in the project would say it.
+/// It lasts for one picture, and nothing but the picture knows of it
+/// (`crates/render/src/visual_placed.rs::HeldPose`, `599cf247c`).
+@derive(Eq, Show)
+pub struct HeldPose {
+    pub id: str
+    /// The model of an object that the project does not have yet. It shows if the scene has loaded
+    /// this model for something else, and if the model has no skin.
+    pub asset: Option<str>
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+}
+
+pub fn HeldPose.clone_pose(h: HeldPose) -> HeldPose {
+    HeldPose {
+        id: h.id.clone()
+        asset: match h.asset { .Some(a) => .Some(a.clone()), .None => .None }
+        translation: h.translation
+        rotation: h.rotation
+        scale: h.scale
+    }
+}
+
+priv fn json_read_f32_3(v: std.json.Value) -> Option<[f32; 3]> {
+    if v is .List { items } {
+        if items.len() != 3u64 { return .None }
+        let out: [f32; 3] = [0.0f32; 3]
+        for i in 0u64..3u64 {
+            match items[i].as_f64() {
+                .Some(f) => { out[i] = f.to_f32() }
+                .None => return .None
+            }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn json_read_f32_4(v: std.json.Value) -> Option<[f32; 4]> {
+    if v is .List { items } {
+        if items.len() != 4u64 { return .None }
+        let out: [f32; 4] = [0.0f32; 4]
+        for i in 0u64..4u64 {
+            match items[i].as_f64() {
+                .Some(f) => { out[i] = f.to_f32() }
+                .None => return .None
+            }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// Parses one `HeldPose` object enforcing `#[serde(rename_all = "camelCase", deny_unknown_fields)]`.
+pub fn HeldPose.from_json(v: std.json.Value) -> Result<HeldPose, str> {
+    let .Object { keys, values } = v else {
+        return .Err("held pose must be a JSON object")
+    }
+    let id: Option<str> = .None
+    let asset: Option<str> = .None
+    let translation: Option<[f32; 3]> = .None
+    let rotation: Option<[f32; 4]> = .None
+    let scale: Option<[f32; 3]> = .None
+    let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+    for i in 0u64..n {
+        let k = keys[i]
+        let val = values[i]
+        if k == "id" {
+            match val.as_str() {
+                .Some(s) => { id = .Some(s.clone()) }
+                .None => return .Err("held pose id must be a string")
+            }
+        } else if k == "asset" {
+            match val {
+                .Null => { asset = .None }
+                .Str { value } => { asset = .Some(value.clone()) }
+                _ => return .Err("held pose asset must be a string or null")
+            }
+        } else if k == "translation" {
+            match json_read_f32_3(val) {
+                .Some(a) => { translation = .Some(a) }
+                .None => return .Err("held pose translation must be [f32; 3]")
+            }
+        } else if k == "rotation" {
+            match json_read_f32_4(val) {
+                .Some(a) => { rotation = .Some(a) }
+                .None => return .Err("held pose rotation must be [f32; 4]")
+            }
+        } else if k == "scale" {
+            match json_read_f32_3(val) {
+                .Some(a) => { scale = .Some(a) }
+                .None => return .Err("held pose scale must be [f32; 3]")
+            }
+        } else {
+            return .Err("unknown field in held pose: ${k}")
+        }
+    }
+    let .Some(id_v) = id else { return .Err("missing held pose id") }
+    let .Some(t_v) = translation else { return .Err("missing held pose translation") }
+    let .Some(r_v) = rotation else { return .Err("missing held pose rotation") }
+    let .Some(s_v) = scale else { return .Err("missing held pose scale") }
+    .Ok(HeldPose {
+        id: move id_v
+        asset: move asset
+        translation: t_v
+        rotation: r_v
+        scale: s_v
+    })
+}
+
+/// Parses a JSON array of `HeldPose` entries (such as the `held` field of camera draw options).
+pub fn parse_held_poses_json(text: str) -> Result<Vec<HeldPose>, str> {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err("invalid held poses JSON") }
+    let .List { items } = v else { return .Err("held poses must be a JSON array") }
+    let out = Vec.with_capacity<HeldPose>(items.len())
+    for i in 0u64..items.len() {
+        out.push(HeldPose.from_json(items[i])?)
+    }
+    .Ok(move out)
+}
+
+/// An object in a hand, and the roots that follow it. One that is new has a root of its own,
+/// which stands behind those of the scene (`visual_placed.rs::Held`).
+pub struct Held {
+    pub id: str
+    pub asset: Option<str>
+    pub roots: Vec<u64>
+}
+
+/// The place and the look that a tree of the traced scene starts with (`visual_placed.rs::Replaced`).
+@derive(Copy, Eq, Show)
+pub struct Replaced {
+    pub slot: u64
+    /// `.None` where the first picture says it (`part.on_nodes`).
+    pub world: Option<pe_math.Mat4>
+    pub tint: pe_math.Vec3
+    pub emission: f32
+}
+
+// ---------------------------------------------------------------------------
+// 3. Visual Manifest & Traced Mesh Instances (`traced.rs` + `art::visual`)
+// ---------------------------------------------------------------------------
+
+pub struct VisualManifestModel {
+    pub source: str
+    pub page: Option<u32>
+    pub has_skins: bool
+    pub index_start: u32
+    pub index_count: u32
+    pub base_color: [f32; 4]
+    pub roughness: f32
+    pub metallic: f32
+    pub emission: f32
+}
+
+pub fn VisualManifestModel.simple(source: str, index_start: u32, index_count: u32) -> VisualManifestModel {
+    VisualManifestModel {
+        source: source.clone()
+        page: .None
+        has_skins: false
+        index_start
+        index_count
+        base_color: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        roughness: 0.5f32
+        metallic: 0.0f32
+        emission: 0.0f32
+    }
+}
+
+pub fn VisualManifestModel.clone_model(m: VisualManifestModel) -> VisualManifestModel {
+    VisualManifestModel {
+        source: m.source.clone()
+        page: m.page
+        has_skins: m.has_skins
+        index_start: m.index_start
+        index_count: m.index_count
+        base_color: m.base_color
+        roughness: m.roughness
+        metallic: m.metallic
+        emission: m.emission
+    }
+}
+
+pub struct VisualManifest {
+    pub models: Vec<VisualManifestModel>
+    pub slots: Vec<u32>
+    pub has_baked_light: bool
+    pub cells: pe_codec.SortedMap<u32>
+}
+
+pub fn VisualManifest.empty() -> VisualManifest {
+    VisualManifest {
+        models: Vec.new<VisualManifestModel>()
+        slots: Vec.new<u32>()
+        has_baked_light: false
+        cells: pe_codec.SortedMap.new<u32>()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TracedInstance {
+    pub slot: u64
+    pub model_slot: u32
+    pub world: pe_math.Mat4
+    pub tint: pe_math.Vec3
+    pub emission: f32
+    pub active: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct TracedUpdate {
+    pub slot: u64
+    pub world: pe_math.Mat4
+    pub tint: pe_math.Vec3
+    pub emission: f32
+    pub active: bool
+}
+
+/// Resident TLAS instance list of the traced scene (`crates/render/src/traced.rs::Mesh`).
+pub struct TracedMesh {
+    pub placed: Vec<TracedInstance>
+}
+
+pub fn TracedMesh.empty() -> TracedMesh {
+    TracedMesh { placed: Vec.new<TracedInstance>() }
+}
+
+/// Applies per-frame TLAS updates; returns `true` iff any traced instance was updated
+/// (`traced.rs::Mesh::refit_instances(...).is_some()`).
+pub fn TracedMesh.refit_instances(mut mesh: TracedMesh, updates: [TracedUpdate]) -> bool {
+    if updates.len() == 0u64 { return false }
+    let changed = false
+    for i in 0u64..updates.len() {
+        let u = updates[i]
+        if u.slot < mesh.placed.len() {
+            let cur = mesh.placed[u.slot]
+            if cur.active != u.active
+                || !mat4_exact_eq(cur.world, u.world)
+                || !vec3_exact_eq(cur.tint, u.tint)
+                || cur.emission != u.emission
+            {
+                mesh.placed[u.slot] = TracedInstance {
+                    slot: u.slot
+                    model_slot: cur.model_slot
+                    world: u.world
+                    tint: u.tint
+                    emission: u.emission
+                    active: u.active
+                }
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// 4. Visual Part, Root, Stand, and Planner (`visual.rs`, `visual_ready.rs`,
+//    `visual_cells.rs`, `visual_placed.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct VisualPart {
+    pub slot: u32
+    pub local: pe_math.Mat4
+    pub finish_color: [f32; 4]
+    pub roughness: f32
+    pub metallic: f32
+    pub emission: f32
+    pub explicit_roughness: bool
+    pub explicit_metallic: bool
+    pub form_broken: bool
+    pub gi: bool
+    pub on_nodes: bool
+    pub section_mask: u32
+    pub override_layer: Option<u32>
+    pub paints_dirty: bool
+    pub rest_valid: bool
+    pub held_valid: bool
+    pub broken_told: bool
+    pub stamped: bool
+    pub drawn: bool
+    pub previous_world: pe_math.Mat4
+    pub trees: Vec<u64>
+    pub told_frame: Option<u64>
+    pub told_active: bool
+    pub told_world: pe_math.Mat4
+    pub told_tint: pe_math.Vec3
+}
+
+pub fn VisualPart.withdraw(
+    mut part: VisualPart,
+    wanders: bool,
+    traced_sent: u64,
+    mut updates: Vec<TracedUpdate>,
+) {
+    if !wanders || part.trees.is_empty() || !part.told_active { return }
+    for i in 0u64..part.trees.len() {
+        updates.push(TracedUpdate {
+            slot: part.trees[i]
+            world: part.told_world
+            tint: part.told_tint
+            emission: part.emission
+            active: false
+        })
+    }
+    part.told_frame = .Some(traced_sent)
+    part.told_active = false
+}
+
+/// Where an actor stands and what it shows, before anything is drawn (`visual_ready.rs::Stand`).
+@derive(Copy, Eq, Show)
+pub struct RootStand {
+    pub parent: pe_math.Mat4
+    pub visible: bool
+    pub opacity: f32
+    pub tint: [f32; 3]
+    pub seconds: f32
+    pub driven: bool
+}
+
+/// One visual actor in the scene planner (`visual.rs::Root` + `visual_cells.rs` + `visual_placed.rs`).
+pub struct VisualRoot {
+    pub id: str
+    pub tag: u32
+    pub controller: Option<str>
+    pub movable: bool
+    pub relative: pe_math.Mat4
+    pub fallback: pe_math.Mat4
+    pub visible: bool
+    pub hidden: bool
+    pub home_cell: Option<world.CellCoord>
+    pub home_far: bool
+    pub parts: Vec<VisualPart>
+    pub breaks: bool
+    pub broken: bool
+    pub last_parent: pe_math.Mat4
+    pub look_cached: bool
+    pub dress_cached: bool
+    pub beat_epoch: u32
+    /// Where a hand holds it in the editor (`visual.rs` + `visual_ready.rs`).
+    pub hand: Option<pe_math.Mat4>
+    /// Whether a hand or a live change has moved it since the scene was made (`visual_placed.rs`).
+    pub placed: bool
+}
+
+/// Whether it can stand elsewhere than when its scene was made (`visual_placed.rs::Root::wanders`).
+@inline
+@deterministic
+pub fn VisualRoot.wanders(r: VisualRoot) -> bool {
+    !(r.controller is .None) || r.placed
+}
+
+/// Whether its own controls decide how it moves, not those of a parent (`visual_ready.rs::Root::direct`).
+@inline
+pub fn VisualRoot.direct(r: VisualRoot) -> bool {
+    match r.controller {
+        .Some(c) => c == r.id
+        .None => false
+    }
+}
+
+/// Computes `RootStand` for this frame, letting an editor hand override `parent`
+/// (`visual_ready.rs::Root::stand`, `599cf247c`).
+pub fn VisualRoot.stand(
+    r: VisualRoot,
+    seconds: f32,
+    lookup: str -> Option<world.Presentation>,
+) -> RootStand {
+    let driven_pose: Option<world.Presentation> = match r.controller {
+        .Some(cid) => lookup(cid)
+        .None => .None
+    }
+    let stand = match driven_pose {
+        .Some(st) => RootStand {
+            parent: presentation_matrix(st).mul_mat4(r.relative)
+            visible: true
+            opacity: 1.0f32
+            tint: [1.0f32, 1.0f32, 1.0f32]
+            seconds
+            driven: true
+        }
+        .None => RootStand {
+            parent: r.fallback
+            visible: r.visible
+            opacity: 1.0f32
+            tint: [1.0f32, 1.0f32, 1.0f32]
+            seconds
+            driven: false
+        }
+    }
+    if r.hand is .Some(held) {
+        stand.parent = held
+    }
+    stand
+}
+
+/// Whether nothing of this root shows in this frame (`visual_ready.rs::Root::absent`).
+pub fn VisualRoot.absent(r: VisualRoot, stand: RootStand) -> bool {
+    let lost = !(r.home_cell is .None) && r.movable && !stand.driven
+    lost || !stand.visible || (!r.direct() && !r.visible) || stand.opacity <= 0.0f32
+}
+
+priv fn entity_is_driven(e: world.Entity) -> bool {
+    match e.body {
+        .Some(b) => !(b.kind is .Static)
+        .None => false
+    }
+}
+
+/// Resolves placement anchor (`controller`, `relative`, `fallback`, `movable`) for `entity`.
+priv fn resolve_anchor(p: world.Project, entity: world.Entity) -> (Option<str>, bool, pe_math.Mat4, pe_math.Mat4) {
+    let fallback = world.entity_world_matrix(p, entity)
+    if entity_is_driven(entity) {
+        return (.Some(entity.id.clone()), true, pe_math.Mat4.identity(), fallback)
+    }
+    let cur_idx: Option<u64> = match entity.parent {
+        .Some(pid) => p.find_entity(pid)
+        .None => .None
+    }
+    let steps: u64 = 0u64
+    let limit = p.scene.entities.len()
+    while cur_idx is .Some(pi) && steps < limit {
+        steps += 1u64
+        let anc = p.scene.entities[pi]
+        if entity_is_driven(anc) {
+            let anc_m = world.entity_world_matrix(p, anc)
+            let rel = mat4_inverse(anc_m).mul_mat4(fallback)
+            return (.Some(anc.id.clone()), true, rel, fallback)
+        }
+        cur_idx = match anc.parent {
+            .Some(pid) => p.find_entity(pid)
+            .None => .None
+        }
+    }
+    (.None, false, pe_math.Mat4.identity(), fallback)
+}
+
+priv fn attach_visual_parts(
+    mut parts: Vec<VisualPart>,
+    v: world.VisualSpec,
+    parent_local: pe_math.Mat4,
+    manifest: VisualManifest,
+    next_slot: world.VisualSpec -> Option<u32>,
+) -> Result<(), str> {
+    let local = parent_local.mul_mat4(visual_local_matrix(v))
+    if v.parts.is_empty() {
+        let .Some(slot) = next_slot(v) else { return .Err("missing visual model slot") }
+        let rgb = parse_hex_linear_rgb(v.color)
+        let em = if slot.to_u64() < manifest.models.len() { manifest.models[slot.to_u64()].emission } else { 0.0f32 }
+        parts.push(VisualPart {
+            slot
+            local
+            finish_color: [rgb[0u64], rgb[1u64], rgb[2u64], v.opacity]
+            roughness: v.roughness
+            metallic: v.metallic
+            emission: em
+            explicit_roughness: true
+            explicit_metallic: true
+            form_broken: false
+            gi: v.gi
+            on_nodes: false
+            section_mask: 0xffff_ffffu32
+            override_layer: .None
+            paints_dirty: false
+            rest_valid: false
+            held_valid: false
+            broken_told: false
+            stamped: false
+            drawn: false
+            previous_world: pe_math.Mat4.identity()
+            trees: Vec.new<u64>()
+            told_frame: .None
+            told_active: false
+            told_world: pe_math.Mat4.identity()
+            told_tint: pe_math.Vec3.one()
+        })
+        return .Ok(())
+    }
+    for i in 0u64..v.parts.len() {
+        attach_visual_parts(mut parts, v.parts[i], local, manifest, next_slot)?
+    }
+    .Ok(())
+}
+
+/// Constructs an actor root for `entity` with all of its parts (`visual.rs::Root::of`, `599cf247c`).
+pub fn VisualRoot.of(
+    p: world.Project,
+    entity: world.Entity,
+    tag: u32,
+    manifest: VisualManifest,
+    next_slot: world.VisualSpec -> Option<u32>,
+) -> Result<VisualRoot, str> {
+    let .Some(v) = entity.visual else { return .Err("an actor without a look") }
+    let (controller, movable, relative, fallback) = resolve_anchor(p, entity)
+    let parts = Vec.new<VisualPart>()
+    attach_visual_parts(mut parts, v, pe_math.Mat4.identity(), manifest, next_slot)?
+    .Ok(VisualRoot {
+        id: entity.id.clone()
+        tag
+        controller: move controller
+        movable
+        relative
+        fallback
+        visible: true
+        hidden: false
+        home_cell: .None
+        home_far: false
+        parts: move parts
+        breaks: false
+        broken: false
+        last_parent: fallback
+        look_cached: false
+        dress_cached: false
+        beat_epoch: 0u32
+        hand: .None
+        placed: false
+    })
+}
+
+/// Drawn object record emitted by `VisualPlanner.extract` (mirrors `visual.rs::Object`).
+@derive(Copy, Eq, Show)
+pub struct DrawnVisualObject {
+    pub current: pe_math.Mat4
+    pub previous: pe_math.Mat4
+    /// Lower 24 bits hold `root.tag` (`visual_placed.rs::own`).
+    pub meta0: u32
+    pub color: [f32; 4]
+}
+
+/// Half-open instance index range `[start, end)`.
+@derive(Copy, Eq, Show)
+pub struct InstanceRange {
+    pub start: u32
+    pub end: u32
+}
+
+pub fn InstanceRange.len(r: InstanceRange) -> u32 {
+    if r.end > r.start { r.end - r.start } else { 0u32 }
+}
+
+/// Visual scene planner with editor held-pose tracking, live rearrangement, and traced-scene refit
+/// (`crates/render/src/{visual.rs, visual_cells.rs, visual_placed.rs, visual_ready.rs}`, `599cf247c`).
+pub struct VisualPlanner {
+    pub origin: pe_math.Vec3
+    pub roots: Vec<VisualRoot>
+    /// What a hand holds in the editor (`visual.rs::Planner::grasp`).
+    pub grasp: Vec<Held>
+    /// Number of non-cell scene roots (`self.cells.shared`).
+    pub cells_shared: u64
+    /// Whether streamed cell loading is enabled for this project (`world::levels::stream::enabled`).
+    pub stream_enabled: bool
+    /// Root indices driven by presentation cloth/hair sim (`pres_sim.moves_root || needs_pose`).
+    pub pres_sim_roots: Vec<u64>
+    pub traced_sent: u64
+    pub traced_updates: Vec<TracedUpdate>
+    pub objects: Vec<DrawnVisualObject>
+    pub opaque: VisualBatch
+    pub transparent: VisualBatch
+    pub opaque_instances: Vec<u32>
+    pub transparent_instances: Vec<u32>
+    pub dynamic_shadow_casters: Vec<u32>
+}
+
+/// An entity that belongs to no project (`visual_placed.rs::nobody`).
+priv fn nobody_entity() -> world.Entity {
+    world.Entity.new("", "")
+}
+
+/// Clones `entity` at another `Transform` (`visual_placed.rs::at`).
+priv fn entity_at(entity: world.Entity, there: world.Transform) -> world.Entity {
+    let copy = entity.clone_entity()
+    copy.transform = there
+    copy
+}
+
+/// Builds a `VisualPlanner` and its initial traced-scene instance table from `p` and `manifest`.
+pub fn VisualPlanner.new(
+    p: world.Project,
+    manifest: VisualManifest,
+    stream_enabled: bool,
+) -> Result<(VisualPlanner, TracedMesh), str> {
+    let roots = Vec.new<VisualRoot>()
+    let slot_cursor = Vec.filled<u64>(1u64, 0u64)
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        if !(e.visual is .None) {
+            let root = VisualRoot.of(p, e, VISUAL_ROOT_TAG_BASE + i.to_u32(), manifest, |_v| {
+                let k = slot_cursor[0u64]
+                if k < manifest.slots.len() {
+                    slot_cursor[0u64] = k + 1u64
+                    .Some(manifest.slots[k])
+                } else {
+                    .None
+                }
+            })?
+            roots.push(move root)
+        }
+    }
+    if slot_cursor[0u64] < manifest.slots.len() {
+        return .Err("unconsumed visual manifest slots")
+    }
+
+    // Build initial traced instances for rigid opaque GI-participating parts
+    let traced = TracedMesh.empty()
+    for ri in 0u64..roots.len() {
+        let fb = roots[ri].fallback
+        for pi in 0u64..roots[ri].parts.len() {
+            let part = roots[ri].parts[pi]
+            if part.gi && part.finish_color[3u64] >= 1.0f32 {
+                let w = fb.mul_mat4(part.local)
+                let tint = pe_math.Vec3.new(
+                    part.finish_color[0u64], part.finish_color[1u64], part.finish_color[2u64],
+                )
+                let tslot = traced.placed.len()
+                traced.placed.push(TracedInstance {
+                    slot: tslot
+                    model_slot: part.slot
+                    world: w
+                    tint
+                    emission: part.emission
+                    active: true
+                })
+                roots[ri].parts[pi].trees.push(tslot)
+                roots[ri].parts[pi].told_active = true
+                roots[ri].parts[pi].told_world = w
+                roots[ri].parts[pi].told_tint = tint
+            }
+        }
+    }
+
+    let shared_count = roots.len()
+    let plan = VisualPlanner {
+        origin: pe_math.Vec3.zero()
+        roots: move roots
+        grasp: Vec.new<Held>()
+        cells_shared: shared_count
+        stream_enabled
+        pres_sim_roots: Vec.new<u64>()
+        traced_sent: 0u64
+        traced_updates: Vec.new<TracedUpdate>()
+        objects: Vec.new<DrawnVisualObject>()
+        opaque: VisualBatch.new()
+        transparent: VisualBatch.new()
+        opaque_instances: Vec.new<u32>()
+        transparent_instances: Vec.new<u32>()
+        dynamic_shadow_casters: Vec.new<u32>()
+    }
+    .Ok((move plan, move traced))
+}
+
+/// Appends a streamed cell root behind scene roots (`crates/render/src/visual_cells.rs`, `599cf247c`).
+pub fn VisualPlanner.add_cell_root(
+    mut plan: VisualPlanner,
+    p: world.Project,
+    entity: world.Entity,
+    cell: world.CellCoord,
+    manifest: VisualManifest,
+) -> Result<u64, str> {
+    let tag = VISUAL_ROOT_TAG_BASE + plan.roots.len().to_u32()
+    let root = VisualRoot.of(p, entity, tag, manifest, |v| {
+        let found = match v.asset {
+            .Some(a) => manifest.cells.get_view(a)
+            .None => manifest.cells.get_view(v.kind)
+        }
+        match found {
+            .Some(s) => .Some(s.to_owned())
+            .None => .None
+        }
+    })?
+    root.home_cell = .Some(cell)
+    root.hand = .None
+    root.placed = false
+    let idx = plan.roots.len()
+    plan.roots.push(move root)
+    .Ok(idx)
+}
+
+/// How many roots at the end of the list are only in a hand (`visual_placed.rs::Planner::guests`).
+pub fn VisualPlanner.guests(plan: VisualPlanner) -> u64 {
+    let sum: u64 = 0u64
+    for i in 0u64..plan.grasp.len() {
+        if !(plan.grasp[i].asset is .None) {
+            sum += plan.grasp[i].roots.len()
+        }
+    }
+    sum
+}
+
+/// Drops guest roots and clears editor hand overrides (`visual_placed.rs::Planner::let_go`).
+pub fn VisualPlanner.let_go(mut plan: VisualPlanner) {
+    let g = plan.guests()
+    let keep = plan.roots.len() - g
+    while plan.roots.len() > keep {
+        let _ = plan.roots.pop() catch { NotFound => break }
+    }
+    for i in 0u64..plan.grasp.len() {
+        if plan.grasp[i].asset is .None {
+            for j in 0u64..plan.grasp[i].roots.len() {
+                let ri = plan.grasp[i].roots[j]
+                if ri < plan.roots.len() {
+                    plan.roots[ri].hand = .None
+                }
+            }
+        }
+    }
+    plan.grasp.clear()
+}
+
+/// Adds a temporary guest root showing a model already loaded in the scene. It counts for no light
+/// and no ray (`visual_placed.rs::Planner::add`).
+priv fn add_guest_root(
+    mut plan: VisualPlanner,
+    p: world.Project,
+    manifest: VisualManifest,
+    asset: str,
+) -> Option<u64> {
+    let new_cnt = plan.guests()
+    // The cells of a streamed world number their own roots behind those of the scene.
+    if new_cnt >= MOST_NEW_HELD
+        || (plan.roots.len() - new_cnt) > plan.cells_shared
+        || plan.stream_enabled
+    {
+        return .None
+    }
+    let found_slot: Option<u32> = .None
+    for i in 0u64..manifest.models.len() {
+        let m = manifest.models[i]
+        if m.source == asset && (m.page is .None) && !m.has_skins {
+            found_slot = .Some(i.to_u32())
+            break
+        }
+    }
+    let .Some(slot) = found_slot else { return .None }
+    let entity = nobody_entity()
+    let vis = world.VisualSpec.default()
+    vis.kind = "model"
+    vis.asset = .Some(asset.clone())
+    vis.gi = false
+    entity.visual = .Some(move vis)
+    let tag = VISUAL_ROOT_TAG_BASE + p.scene.entities.len().to_u32() + new_cnt.to_u32()
+    let .Ok(root) = VisualRoot.of(p, entity, tag, manifest, |_v| .Some(slot)) else { return .None }
+    let idx = plan.roots.len()
+    plan.roots.push(move root)
+    .Some(idx)
+}
+
+priv fn entity_reaches_ancestor(p: world.Project, id: str, target_id: str) -> bool {
+    let cur: Option<u64> = p.find_entity(id)
+    let steps: u64 = 0u64
+    let lim = p.scene.entities.len()
+    while cur is .Some(ci) && steps < lim {
+        steps += 1u64
+        let e = p.scene.entities[ci]
+        if e.id == target_id { return true }
+        cur = match e.parent {
+            .Some(pid) => p.find_entity(pid)
+            .None => .None
+        }
+    }
+    false
+}
+
+/// Draw these objects, and all that hangs on them, where a hand holds them
+/// (`visual_placed.rs::Planner::hold`, `599cf247c`).
+pub fn VisualPlanner.hold(
+    mut plan: VisualPlanner,
+    p: world.Project,
+    manifest: VisualManifest,
+    held: [HeldPose],
+) {
+    if held.len() == 0u64 && plan.grasp.is_empty() {
+        return
+    }
+    let needs_rebuild = plan.grasp.len() != held.len()
+    if !needs_rebuild {
+        for i in 0u64..held.len() {
+            if plan.grasp[i].id != held[i].id || !eq_opt_str_r(plan.grasp[i].asset, held[i].asset) {
+                needs_rebuild = true
+                break
+            }
+        }
+    }
+    if needs_rebuild {
+        plan.let_go()
+        for i in 0u64..held.len() {
+            let h = held[i]
+            let r_list = Vec.new<u64>()
+            match h.asset {
+                .Some(asset) => {
+                    if add_guest_root(mut plan, p, manifest, asset) is .Some(gi) {
+                        r_list.push(gi)
+                    }
+                }
+                .None => {
+                    for ri in 0u64..plan.roots.len() {
+                        if (plan.roots[ri].home_cell is .None)
+                            && entity_reaches_ancestor(p, plan.roots[ri].id, h.id)
+                        {
+                            r_list.push(ri)
+                        }
+                    }
+                }
+            }
+            plan.grasp.push(Held {
+                id: h.id.clone()
+                asset: match h.asset { .Some(a) => .Some(a.clone()), .None => .None }
+                roots: move r_list
+            })
+        }
+    }
+    for i in 0u64..held.len() {
+        let h = held[i]
+        let there = world.Transform {
+            translation: h.translation
+            rotation: h.rotation
+            scale: h.scale
+        }
+        let shift = if h.asset is .None {
+            match p.find_entity(h.id) {
+                .Some(ei) => {
+                    let ent = p.scene.entities[ei]
+                    world.entity_world_matrix(p, entity_at(ent, there))
+                        .mul_mat4(mat4_inverse(world.entity_world_matrix(p, ent)))
+                }
+                .None => world.entity_world_matrix(p, entity_at(nobody_entity(), there))
+            }
+        } else {
+            world.entity_world_matrix(p, entity_at(nobody_entity(), there))
+        }
+        if !mat4_is_finite(shift) {
+            continue
+        }
+        for j in 0u64..plan.grasp[i].roots.len() {
+            let ri = plan.grasp[i].roots[j]
+            if ri < plan.roots.len() {
+                let fb = plan.roots[ri].fallback
+                plan.roots[ri].hand = .Some(shift.mul_mat4(fb))
+                plan.roots[ri].placed = true
+            }
+        }
+    }
+}
+
+/// The parts of a run of instances that show the scene itself. A hand has to see what is
+/// behind the new object that it holds (`visual_placed.rs::Planner::own`, `599cf247c`).
+pub fn VisualPlanner.own(
+    plan: VisualPlanner,
+    inst_start: u32,
+    inst_end: u32,
+    instances: [u32],
+) -> Vec<InstanceRange> {
+    let out = Vec.new<InstanceRange>()
+    if inst_end <= inst_start { return out }
+    let g = plan.guests()
+    if g == 0u64 {
+        out.push(InstanceRange { start: inst_start, end: inst_end })
+        return out
+    }
+    let first = plan.roots[plan.roots.len() - g].tag
+    let in_run = false
+    let run_start: u32 = inst_start
+    let idx = inst_start
+    while idx < inst_end {
+        let obj_idx = instances[idx.to_u64()].to_u64()
+        let is_own = obj_idx < plan.objects.len()
+            && (plan.objects[obj_idx].meta0 & 0x00ff_ffffu32) < first
+        if is_own && !in_run {
+            run_start = idx
+            in_run = true
+        } else if !is_own && in_run {
+            out.push(InstanceRange { start: run_start, end: idx })
+            in_run = false
+        }
+        idx += 1u32
+    }
+    if in_run {
+        out.push(InstanceRange { start: run_start, end: inst_end })
+    }
+    out
+}
+
+priv fn u64_vec_contains(xs: [u64], v: u64) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+priv fn parts_compatible(a: VisualPart, b: VisualPart) -> bool {
+    a.slot == b.slot
+        && a.form_broken == b.form_broken
+        && a.gi == b.gi
+        && a.section_mask == b.section_mask
+        && eq_opt_u32_r(a.override_layer, b.override_layer)
+        && a.finish_color[3u64] == b.finish_color[3u64]
+}
+
+/// Take over the places and the colours that `ids` have in `p`, and keep all else as it is.
+/// `.None`, and nothing done, if one of them takes a new scene
+/// (`visual_placed.rs::Planner::rearrange`, `599cf247c`).
+pub fn VisualPlanner.rearrange(
+    mut plan: VisualPlanner,
+    p: world.Project,
+    manifest: VisualManifest,
+    ids: [str],
+) -> Result<Option<Vec<Replaced>>, str> {
+    if !vec3_exact_eq(plan.origin, pe_math.Vec3.zero())
+        || (plan.roots.len() - plan.guests()) > plan.cells_shared
+        || manifest.has_baked_light
+    {
+        return .Ok(.None)
+    }
+
+    let fresh_idx = Vec.new<u64>()
+    let fresh_roots = Vec.new<VisualRoot>()
+    for ri in 0u64..plan.roots.len() {
+        let root_id = plan.roots[ri].id
+        if !str_slice_contains(ids, root_id) { continue }
+        let tag = plan.roots[ri].tag
+        if tag < VISUAL_ROOT_TAG_BASE { return .Ok(.None) }
+        let index = (tag - VISUAL_ROOT_TAG_BASE).to_u64()
+        if index >= p.scene.entities.len() { return .Ok(.None) }
+        let entity = p.scene.entities[index]
+        if entity.id != root_id || (entity.visual is .None) {
+            return .Ok(.None)
+        }
+        let existing_slots = Vec.with_capacity<u32>(plan.roots[ri].parts.len())
+        for k in 0u64..plan.roots[ri].parts.len() {
+            existing_slots.push(plan.roots[ri].parts[k].slot)
+        }
+        let cur_s = Vec.filled<u64>(1u64, 0u64)
+        let new_root = VisualRoot.of(p, entity, tag, manifest, |_v| {
+            let k = cur_s[0u64]
+            if k < existing_slots.len() {
+                cur_s[0u64] = k + 1u64
+                .Some(existing_slots[k])
+            } else {
+                .None
+            }
+        })?
+        if !eq_opt_str_r(new_root.controller, plan.roots[ri].controller)
+            || new_root.visible != plan.roots[ri].visible
+            || new_root.parts.len() != plan.roots[ri].parts.len()
+            || u64_vec_contains(plan.pres_sim_roots.view_of(), ri)
+        {
+            return .Ok(.None)
+        }
+        for k in 0u64..plan.roots[ri].parts.len() {
+            if !parts_compatible(plan.roots[ri].parts[k], new_root.parts[k]) {
+                return .Ok(.None)
+            }
+        }
+        fresh_idx.push(ri)
+        fresh_roots.push(move new_root)
+    }
+
+    // All checks passed — commit cleanly!
+    plan.let_go()
+    let told = Vec.new<Replaced>()
+    for fi in 0u64..fresh_idx.len() {
+        let ri = fresh_idx[fi]
+        let nr = fresh_roots[fi]
+        plan.roots[ri].relative = nr.relative
+        plan.roots[ri].fallback = nr.fallback
+        plan.roots[ri].last_parent = nr.fallback
+        plan.roots[ri].look_cached = false
+        plan.roots[ri].dress_cached = false
+        plan.roots[ri].beat_epoch = 0u32
+        plan.roots[ri].placed = true
+        for k in 0u64..plan.roots[ri].parts.len() {
+            let np = nr.parts[k]
+            plan.roots[ri].parts[k].local = np.local
+            plan.roots[ri].parts[k].finish_color = np.finish_color
+            plan.roots[ri].parts[k].roughness = np.roughness
+            plan.roots[ri].parts[k].metallic = np.metallic
+            plan.roots[ri].parts[k].explicit_roughness = np.explicit_roughness
+            plan.roots[ri].parts[k].explicit_metallic = np.explicit_metallic
+            plan.roots[ri].parts[k].paints_dirty = false
+            plan.roots[ri].parts[k].rest_valid = false
+            plan.roots[ri].parts[k].held_valid = false
+            plan.roots[ri].parts[k].told_frame = .None
+            plan.roots[ri].parts[k].broken_told = false
+            plan.roots[ri].parts[k].stamped = false
+            // It has not come from where it was, so it leaves no trace on its way.
+            plan.roots[ri].parts[k].drawn = false
+            let tint = pe_math.Vec3.new(
+                np.finish_color[0u64], np.finish_color[1u64], np.finish_color[2u64],
+            )
+            let world_m = nr.fallback.mul_mat4(np.local)
+            let on_nodes = plan.roots[ri].parts[k].on_nodes
+            let em = plan.roots[ri].parts[k].emission
+            for ti in 0u64..plan.roots[ri].parts[k].trees.len() {
+                told.push(Replaced {
+                    slot: plan.roots[ri].parts[k].trees[ti]
+                    world: if !on_nodes { .Some(world_m) } else { .None }
+                    tint
+                    emission: em
+                })
+            }
+        }
+    }
+    .Ok(.Some(move told))
+}
+
+/// Extracts drawn objects, opaque/transparent batches, dynamic shadow casters, and incremental
+/// traced-scene TLAS updates for one frame (`visual.rs::Planner::extract`, `599cf247c`).
+pub fn VisualPlanner.extract(
+    mut plan: VisualPlanner,
+    manifest: VisualManifest,
+    seconds: f32,
+    lookup: str -> Option<world.Presentation>,
+) {
+    plan.objects.clear()
+    plan.opaque.pending.clear()
+    plan.transparent.pending.clear()
+    plan.opaque_instances.clear()
+    plan.transparent_instances.clear()
+    plan.traced_updates.clear()
+    plan.dynamic_shadow_casters.clear()
+
+    for ri in 0u64..plan.roots.len() {
+        let stand = plan.roots[ri].stand(seconds, lookup)
+        let absent = plan.roots[ri].absent(stand)
+        plan.roots[ri].hidden = absent
+        let wanders = plan.roots[ri].wanders()
+        if absent {
+            plan.roots[ri].look_cached = false
+            for pi in 0u64..plan.roots[ri].parts.len() {
+                plan.roots[ri].parts[pi].withdraw(wanders, plan.traced_sent, mut plan.traced_updates)
+            }
+            continue
+        }
+        plan.roots[ri].last_parent = stand.parent
+        let tag_meta = plan.roots[ri].tag & 0x00ff_ffffu32
+        let root_breaks = plan.roots[ri].breaks
+        for pi in 0u64..plan.roots[ri].parts.len() {
+            let p_slot = plan.roots[ri].parts[pi].slot
+            let p_local = plan.roots[ri].parts[pi].local
+            let p_color = plan.roots[ri].parts[pi].finish_color
+            let world_m = stand.parent.mul_mat4(p_local)
+            let prev_m = if plan.roots[ri].parts[pi].drawn {
+                plan.roots[ri].parts[pi].previous_world
+            } else {
+                world_m
+            }
+            plan.roots[ri].parts[pi].previous_world = world_m
+            plan.roots[ri].parts[pi].drawn = true
+
+            let obj_idx = plan.objects.len().to_u32()
+            plan.objects.push(DrawnVisualObject {
+                current: world_m
+                previous: prev_m
+                meta0: tag_meta
+                color: p_color
+            })
+            let (idx_start, idx_count) = if p_slot.to_u64() < manifest.models.len() {
+                (manifest.models[p_slot.to_u64()].index_start, manifest.models[p_slot.to_u64()].index_count)
+            } else {
+                (0u32, 3u32)
+            }
+            let pending = PendingVisualDraw {
+                start: idx_start
+                count: idx_count
+                object: obj_idx
+                distance: world_m.w_axis.z
+                masked: false
+                program: .Plain
+                custom_master: 0u32
+                deferred: false
+            }
+            if p_color[3u64] < 1.0f32 {
+                plan.transparent.pending.push(pending)
+            } else {
+                plan.opaque.pending.push(pending)
+            }
+
+            if wanders {
+                plan.dynamic_shadow_casters.push(obj_idx)
+            }
+
+            let part_on_nodes = plan.roots[ri].parts[pi].on_nodes
+            if !plan.roots[ri].parts[pi].trees.is_empty() && (wanders || root_breaks || part_on_nodes) {
+                let tint = pe_math.Vec3.new(
+                    p_color[0u64] * stand.tint[0u64],
+                    p_color[1u64] * stand.tint[1u64],
+                    p_color[2u64] * stand.tint[2u64],
+                )
+                let already_same = match plan.roots[ri].parts[pi].told_frame {
+                    .Some(_) => plan.roots[ri].parts[pi].told_active
+                        && mat4_exact_eq(plan.roots[ri].parts[pi].told_world, world_m)
+                        && vec3_exact_eq(plan.roots[ri].parts[pi].told_tint, tint)
+                    .None => false
+                }
+                if !already_same {
+                    let em = plan.roots[ri].parts[pi].emission
+                    for ti in 0u64..plan.roots[ri].parts[pi].trees.len() {
+                        plan.traced_updates.push(TracedUpdate {
+                            slot: plan.roots[ri].parts[pi].trees[ti]
+                            world: world_m
+                            tint
+                            emission: em
+                            active: true
+                        })
+                    }
+                    plan.roots[ri].parts[pi].told_frame = .Some(plan.traced_sent)
+                    plan.roots[ri].parts[pi].told_active = true
+                    plan.roots[ri].parts[pi].told_world = world_m
+                    plan.roots[ri].parts[pi].told_tint = tint
+                }
+            }
+        }
+    }
+
+    plan.opaque.compile(mut plan.opaque_instances, false)
+    plan.transparent.compile(mut plan.transparent_instances, true)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Visuals Wrapper (`visual.rs` + `visual_placed.rs::impl Visuals`)
+// ---------------------------------------------------------------------------
+
+/// Scene-only draw run produced by `Visuals.own_draws` (excluding editor guest objects).
+@derive(Copy, Eq, Show)
+pub struct OwnVisualDraw {
+    pub first_index: u32
+    pub index_count: u32
+    pub instances: InstanceRange
+    pub custom_master: u32
+}
+
+/// Complete scene visuals owner combining `VisualPlanner` and `TracedMesh`.
+pub struct Visuals {
+    pub planner: VisualPlanner
+    pub traced: TracedMesh
+}
+
+pub fn Visuals.new(
+    p: world.Project,
+    manifest: VisualManifest,
+    stream_enabled: bool,
+) -> Result<Visuals, str> {
+    let (planner, traced) = VisualPlanner.new(p, manifest, stream_enabled)?
+    .Ok(Visuals { planner: move planner, traced: move traced })
+}
+
+pub fn Visuals.hold(
+    mut v: Visuals,
+    project: world.Project,
+    manifest: VisualManifest,
+    held: [HeldPose],
+) {
+    v.planner.hold(project, manifest, held)
+}
+
+/// Applies live rearrangement to the planner and updates initial traced instances
+/// (`visual_placed.rs::Visuals::rearrange`, `599cf247c`).
+pub fn Visuals.rearrange(
+    mut v: Visuals,
+    project: world.Project,
+    manifest: VisualManifest,
+    ids: [str],
+) -> Result<bool, str> {
+    let .Some(told) = v.planner.rearrange(project, manifest, ids)? else { return .Ok(false) }
+    // The next picture tells the traced scene. This is for one that is assembled anew.
+    for i in 0u64..told.len() {
+        let rep = told[i]
+        if rep.slot < v.traced.placed.len() {
+            let cur = v.traced.placed[rep.slot]
+            v.traced.placed[rep.slot] = TracedInstance {
+                slot: cur.slot
+                model_slot: cur.model_slot
+                world: match rep.world { .Some(w) => w, .None => cur.world }
+                tint: rep.tint
+                emission: rep.emission
+                active: cur.active
+            }
+        }
+    }
+    .Ok(true)
+}
+
+/// Yields opaque + transparent draws filtered through `Planner.own` so picking sees behind
+/// editor guest models (`visual.rs:4998`, `599cf247c`).
+pub fn Visuals.own_draws(v: Visuals) -> Vec<OwnVisualDraw> {
+    let out = Vec.new<OwnVisualDraw>()
+    for i in 0u64..v.planner.opaque.draws.len() {
+        let d = v.planner.opaque.draws[i]
+        let runs = v.planner.own(d.inst_start, d.inst_end, v.planner.opaque_instances.view_of())
+        for r in 0u64..runs.len() {
+            out.push(OwnVisualDraw {
+                first_index: d.first_index
+                index_count: d.index_count
+                instances: runs[r]
+                custom_master: d.custom_master
+            })
+        }
+    }
+    for i in 0u64..v.planner.transparent.draws.len() {
+        let d = v.planner.transparent.draws[i]
+        let runs = v.planner.own(d.inst_start, d.inst_end, v.planner.transparent_instances.view_of())
+        for r in 0u64..runs.len() {
+            out.push(OwnVisualDraw {
+                first_index: d.first_index
+                index_count: d.index_count
+                instances: runs[r]
+                custom_master: d.custom_master
+            })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 6. RenderGame (`lib.rs`, `levels.rs`), RenderCameraOptions (`render.rs`),
+//    and LiveSceneRenderer (`replacement.rs::rearrange_scene`)
+// ---------------------------------------------------------------------------
+
+/// Per-frame draw options extending camera parameters with editor `held` poses (`render.rs::Camera`).
+pub struct RenderCameraOptions {
+    pub eye: [f32; 3]
+    pub target: [f32; 3]
+    pub fov: f32
+    pub seconds: f32
+    /// Objects that a hand holds in the editor, for this picture alone (`render.rs:105`).
+    pub held: Vec<HeldPose>
+}
+
+pub fn RenderCameraOptions.default() -> RenderCameraOptions {
+    RenderCameraOptions {
+        eye: [0.0f32, 52.0f32, 59.0f32]
+        target: [0.0f32, 0.0f32, 0.0f32]
+        fov: 49.0f32
+        seconds: 0.0f32
+        held: Vec.new<HeldPose>()
+    }
+}
+
+/// Receipt emitted by `RenderGame.swap_scene` (`crates/render/src/lib.rs:426`, `599cf247c`).
+pub struct SwapSceneReceipt {
+    pub tick: u32
+    pub rearranged: bool
+    pub epoch: u64
+    pub pose_mode: world.PoseMode
+    pub baked_ops: Vec<world.SettledPoseOp>
+}
+
+pub fn SwapSceneReceipt.to_json(r: SwapSceneReceipt) -> str {
+    let jb = world.JsonBuf.with_capacity(256u64)
+    jb.push_raw("{\"tick\":")
+    jb.push_u32(r.tick)
+    jb.push_raw(",\"rearranged\":")
+    jb.push_bool(r.rearranged)
+    jb.push_raw(",\"epoch\":")
+    jb.push_u64(r.epoch)
+    jb.push_raw(",\"poseMode\":")
+    let pm = match r.pose_mode {
+        .Authored => "authored"
+        .Preserve => "preserve"
+        .BakeSettled => "bakeSettled"
+    }
+    jb.push_str(pm)
+    jb.push_raw(",\"bakedOps\":[")
+    for i in 0u64..r.baked_ops.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(r.baked_ops[i].to_json())
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+/// Live game session owner matching `crates/render/src/lib.rs::Game` + `levels.rs` (`599cf247c`).
+pub struct RenderGame<M> {
+    pub renderer_epoch: u64
+    pub swap_epoch: u64
+    pub project: world.Project
+    pub run: world.Run<M>
+    /// What the last change of the scene moved or painted, if that was all it did.
+    pub rearranged: Option<world.Rearranged>
+}
+
+pub fn RenderGame.new<M: world.GameplayModule>(
+    project: world.Project,
+    script_source: str,
+    move module: M,
+) -> Result<RenderGame<M>, str> {
+    let run = world.Run.from_project(project, script_source, move module)?
+    .Ok(RenderGame {
+        renderer_epoch: 1u64
+        swap_epoch: 0u64
+        project: project.clone_project()
+        run: move run
+        rearranged: .None
+    })
+}
+
+pub fn RenderGame.tick<M: world.GameplayModule>(g: RenderGame<M>) -> u32 {
+    g.run.state.tick
+}
+
+/// Swaps the authored scene into a running `RenderGame`, computing `Rearranged.between` and
+/// preserving `renderer_epoch` (particles/histories) whenever only places or surface looks changed
+/// (`crates/render/src/lib.rs::Game::swap_scene`, `599cf247c`).
+pub fn RenderGame.swap_scene<M: world.GameplayModule>(
+    mut g: RenderGame<M>,
+    next_project: world.Project,
+    pose_mode: world.PoseMode,
+) -> Result<SwapSceneReceipt, str> {
+    let baked_ops = g.run.swap_scene(next_project, pose_mode)?
+    let next_effective = match g.run.template() {
+        .Some(p) => move p
+        .None => next_project.clone_project()
+    }
+    g.rearranged = world.Rearranged.between(g.project, next_effective)
+    g.project = move next_effective
+    g.swap_epoch += 1u64
+    // Particles and the like go on when only some objects moved.
+    if g.rearranged is .None {
+        g.renderer_epoch += 1u64
+    }
+    .Ok(SwapSceneReceipt {
+        tick: g.run.state.tick
+        rearranged: !(g.rearranged is .None)
+        epoch: g.swap_epoch
+        pose_mode
+        baked_ops: move baked_ops
+    })
+}
+
+/// Switches to another level project, resetting `rearranged: None` (`crates/render/src/levels.rs:157`).
+pub fn RenderGame.switch_level<M: world.GameplayModule>(
+    mut g: RenderGame<M>,
+    level_project: world.Project,
+    script_source: str,
+    move module: M,
+) -> Result<(), str> {
+    let next_run = world.Run.from_project(level_project, script_source, move module)?
+    g.project = level_project.clone_project()
+    g.run = move next_run
+    g.rearranged = .None
+    g.renderer_epoch += 1u64
+    .Ok(())
+}
+
+/// Receipt emitted by `LiveSceneRenderer.rearrange_scene` (`replacement.rs:661`, `599cf247c`).
+@derive(Copy, Eq, Show)
+pub struct RearrangeReceipt {
+    pub tick: u32
+    pub model_generation: u64
+    pub entities: u64
+    pub rearranged: u64
+    pub swap_ms: f64
+}
+
+pub fn RearrangeReceipt.to_json(r: RearrangeReceipt) -> str {
+    let jb = world.JsonBuf.with_capacity(192u64)
+    jb.push_raw("{\"tick\":")
+    jb.push_u32(r.tick)
+    jb.push_raw(",\"modelGeneration\":")
+    jb.push_u64(r.model_generation)
+    jb.push_raw(",\"entities\":")
+    jb.push_u64(r.entities)
+    jb.push_raw(",\"rearranged\":")
+    jb.push_u64(r.rearranged)
+    jb.push_raw(",\"swapMs\":")
+    jb.push_f64(r.swap_ms)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Live-edit scene state coordinator implementing `render.rs` `held` draw injection and
+/// `replacement.rs::Renderer::rearrange_scene` (`599cf247c`).
+pub struct LiveSceneRenderer {
+    pub visuals: Option<Visuals>
+    pub manifest: VisualManifest
+    pub model_generation: u64
+    pub film_in_progress: bool
+    pub fault: Option<str>
+    pub levels_configured: bool
+    pub decals_rebuilds: u64
+    pub bends_rebuilds: u64
+    pub reference_valid: bool
+    pub live_inspector_valid: bool
+}
+
+pub fn LiveSceneRenderer.new(
+    project: world.Project,
+    move manifest: VisualManifest,
+    levels_configured: bool,
+) -> Result<LiveSceneRenderer, str> {
+    let vis = Visuals.new(project, manifest, levels_configured)?
+    .Ok(LiveSceneRenderer {
+        visuals: .Some(move vis)
+        manifest: move manifest
+        model_generation: 0u64
+        film_in_progress: false
+        fault: .None
+        levels_configured
+        decals_rebuilds: 0u64
+        bends_rebuilds: 0u64
+        reference_valid: true
+        live_inspector_valid: true
+    })
+}
+
+/// Applies per-frame editor `camera.held` poses and extracts visual draws + traced refits
+/// (`crates/render/src/render.rs:2412`, `599cf247c`).
+pub fn LiveSceneRenderer.draw_visuals<M: world.GameplayModule>(
+    mut r: LiveSceneRenderer,
+    game: RenderGame<M>,
+    camera: RenderCameraOptions,
+) -> bool {
+    let taken = std.mem.replace(mut r.visuals, Option<Visuals>.None)
+    let .Some(vis) = taken else { return false }
+    vis.hold(game.project, r.manifest, camera.held.view_of())
+    vis.planner.extract(r.manifest, camera.seconds, |id| {
+        match game.run.state.play.sdk.find_actor(id) {
+            .Some(ai) => {
+                let a = game.run.state.play.sdk.actors[ai]
+                .Some(world.Presentation {
+                    translation: a.translation
+                    rotation: a.rotation
+                    scale: a.scale
+                })
+            }
+            .None => .None
+        }
+    })
+    let heard = vis.traced.refit_instances(vis.planner.traced_updates.view_of())
+    vis.planner.traced_sent += 1u64
+    r.visuals = .Some(move vis)
+    heard
+}
+
+/// Follow a change of the scene that only moved or painted objects. Meshes, textures, light
+/// and what the picture remembers stay as they are. Without an answer (`.Ok(.None)`) nothing was
+/// done, and the change takes full `replaceScene`
+/// (`crates/render/src/replacement.rs::Renderer::rearrange_scene`, `599cf247c`).
+pub fn LiveSceneRenderer.rearrange_scene<M: world.GameplayModule>(
+    mut r: LiveSceneRenderer,
+    game: RenderGame<M>,
+    expected_tick: u32,
+) -> Result<Option<RearrangeReceipt>, str> {
+    if r.film_in_progress {
+        return .Err("A film capture is in progress")
+    }
+    if game.tick() != expected_tick {
+        return .Err("Scene replacement tick mismatch")
+    }
+    if r.fault is .Some(reason) {
+        return .Err(reason.clone())
+    }
+    let .Some(change) = game.rearranged else { return .Ok(.None) }
+    let project = game.project
+    if r.levels_configured
+        || project.game.plugin_configs.contains("levels")
+        || change.shares(project)
+    {
+        return .Ok(.None)
+    }
+    let moved_has_decal = false
+    let moved_has_bend = false
+    for i in 0u64..change.moved.len() {
+        if project.find_entity(change.moved[i]) is .Some(ei) {
+            let e = project.scene.entities[ei]
+            if e.has_render_target || e.has_emitter {
+                return .Ok(.None)
+            }
+            if e.has_decal { moved_has_decal = true }
+            if e.has_bend_volume { moved_has_bend = true }
+        }
+    }
+    let ids = change.all_ids()
+    let taken = std.mem.replace(mut r.visuals, Option<Visuals>.None)
+    if taken is .Some(vis) {
+        let res = vis.rearrange(project, r.manifest, ids.view_of())
+        r.visuals = .Some(move vis)
+        match res {
+            .Ok(done) => if !done { return .Ok(.None) }
+            .Err(e) => return .Err(e)
+        }
+    }
+    if moved_has_decal {
+        r.decals_rebuilds += 1u64
+    }
+    if moved_has_bend {
+        r.bends_rebuilds += 1u64
+    }
+    if r.model_generation < 0xffff_ffff_ffff_ffffu64 {
+        r.model_generation += 1u64
+    }
+    r.reference_valid = false
+    r.live_inspector_valid = false
+    .Ok(.Some(RearrangeReceipt {
+        tick: expected_tick
+        model_generation: r.model_generation
+        entities: project.scene.entities.len()
+        rearranged: ids.len()
+        swap_ms: 0.0
+    }))
+}

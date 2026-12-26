@@ -159,12 +159,35 @@ priv fn eq_light_exact(a: LightSpec, b: LightSpec) -> bool {
         && a.shadow == b.shadow
 }
 
+priv fn eq_opt_f32_3(a: Option<[f32; 3]>, b: Option<[f32; 3]>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => eq_f32_3(x, y)
+        _ => false
+    }
+}
+
+priv fn eq_opt_f32_4(a: Option<[f32; 4]>, b: Option<[f32; 4]>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => eq_f32_4(x, y)
+        _ => false
+    }
+}
+
+priv fn eq_opt_u64(a: Option<u64>, b: Option<u64>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x == y
+        _ => false
+    }
+}
+
 priv fn eq_shape(a: Shape, b: Shape) -> bool {
     match (a, b) {
         (.Sphere { radius: r1 }, .Sphere { radius: r2 }) => r1 == r2
         (.Box { half_extents: h1 }, .Box { half_extents: h2 }) => eq_f32_3(h1, h2)
         (.Capsule { radius: r1, half_height: hh1 }, .Capsule { radius: r2, half_height: hh2 }) => r1 == r2 && hh1 == hh2
-        (.Cylinder { radius: r1, half_height: hh1 }, .Cylinder { radius: r2, half_height: hh2 }) => r1 == r2 && hh1 == hh2
         (.Mesh { vertices: v1, triangles: t1 }, .Mesh { vertices: v2, triangles: t2 }) => {
             if v1.len() != v2.len() || t1.len() != t2.len() { return false }
             for i in 0u64..v1.len() { if !eq_f32_3(v1[i], v2[i]) { return false } }
@@ -180,17 +203,39 @@ priv fn eq_shape(a: Shape, b: Shape) -> bool {
 priv fn eq_body(a: Body, b: Body) -> bool {
     a.kind == b.kind
         && eq_shape(a.shape, b.shape)
-        && a.mass == b.mass
-        && a.friction == b.friction
-        && a.restitution == b.restitution
-        && a.sensor == b.sensor
         && a.enabled == b.enabled
-        && a.terrain == b.terrain
+        && a.sensor == b.sensor
         && a.layer == b.layer
         && a.mask == b.mask
+        && a.group == b.group
+        && a.terrain == b.terrain
+        && a.mass == b.mass
+        && eq_opt_f32_3(a.inertia, b.inertia)
+        && eq_opt_f32_4(a.inertia_orientation, b.inertia_orientation)
+        && eq_f32_3(a.center_of_mass, b.center_of_mass)
+        && a.friction == b.friction
+        && a.restitution == b.restitution
+        && a.gravity_scale == b.gravity_scale
+        && a.linear_damping == b.linear_damping
+        && a.angular_damping == b.angular_damping
         && eq_f32_3(a.velocity, b.velocity)
         && eq_f32_3(a.angular_velocity, b.angular_velocity)
+        && a.lock_rotation == b.lock_rotation
+        && a.ccd == b.ccd
+        && a.can_sleep == b.can_sleep
+        && a.buoyancy == b.buoyancy
+        && eq_opt_str(a.surface, b.surface)
         && eq_opt_str(a.frame, b.frame)
+}
+
+priv fn eq_budgets(a: Budgets, b: Budgets) -> bool {
+    a.target == b.target
+        && eq_opt_str(a.profile, b.profile)
+        && eq_opt_u64(a.sdk_slots, b.sdk_slots)
+        && eq_opt_u64(a.entities, b.entities)
+        && eq_opt_u64(a.bodies, b.bodies)
+        && eq_opt_u64(a.pairs, b.pairs)
+        && a.render_tier == b.render_tier
 }
 
 priv fn eq_entity_exact(a: Entity, b: Entity) -> bool {
@@ -327,6 +372,12 @@ priv fn bare_project_eq(old: Project, new: Project) -> bool {
     {
         return false
     }
+    let budgets_ok = match (g1.budgets, g2.budgets) {
+        (.None, .None) => true
+        (.Some(b1), .Some(b2)) => eq_budgets(b1, b2)
+        _ => false
+    }
+    if !budgets_ok { return false }
     let terr_ok = match (g1.terrain, g2.terrain) {
         (.None, .None) => true
         (.Some(t1), .Some(t2)) => eq_terrain(t1, t2)
@@ -406,4 +457,51 @@ pub fn Rearranged.shares(r: Rearranged, new: Project) -> bool {
         }
     }
     false
+}
+
+/// Evaluates an entity's local `Mat4` (adding terrain ground height when `entity.parent is .None`).
+@deterministic
+priv fn entity_local_matrix(terrain: Terrain, e: Entity) -> pe_math.Mat4 {
+    let t = e.transform
+    let pos = pe_math.Vec3.new(t.translation[0u64], t.translation[1u64], t.translation[2u64])
+    if e.parent is .None {
+        pos.y += terrain.height(pos.x, pos.z)
+    }
+    let rot = pe_math.Quat.from_xyzw(
+        t.rotation[0u64], t.rotation[1u64], t.rotation[2u64], t.rotation[3u64],
+    ).normalize()
+    let scl = pe_math.Vec3.new(t.scale[0u64], t.scale[1u64], t.scale[2u64])
+    pe_math.Mat4.from_scale_rotation_translation(scl, rot, pos)
+}
+
+/// Evaluates an entity's world `Mat4` along its parent chain iteratively (bounded by
+/// `project.scene.entities.len() + 1` so cycles cannot loop and deep hierarchies never
+/// overflow the stack — exact mirror of `art::scene::entity_matrix`).
+@deterministic
+pub fn entity_world_matrix(project: Project, entity: Entity) -> pe_math.Mat4 {
+    let terrain = project.game.terrain_or_default()
+    let max_steps = project.scene.entities.len() + 1u64
+    let chain = Vec.with_capacity<pe_math.Mat4>(8u64)
+    chain.push(entity_local_matrix(terrain, entity))
+    let cur_idx: Option<u64> = match entity.parent {
+        .Some(pid) => project.find_entity(pid)
+        .None => .None
+    }
+    let steps: u64 = 1u64
+    while cur_idx is .Some(pi) && steps < max_steps {
+        steps += 1u64
+        let pe = project.scene.entities[pi]
+        chain.push(entity_local_matrix(terrain, pe))
+        cur_idx = match pe.parent {
+            .Some(pid) => project.find_entity(pid)
+            .None => .None
+        }
+    }
+    let idx = chain.len() - 1u64
+    let acc = chain[idx]
+    while idx > 0u64 {
+        idx -= 1u64
+        acc = acc.mul_mat4(chain[idx])
+    }
+    acc
 }
