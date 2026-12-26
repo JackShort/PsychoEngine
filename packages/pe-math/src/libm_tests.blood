@@ -1,0 +1,219 @@
+/// Each digest was made on `main` with the real `libm` 0.2.16. One that differs says which part is
+/// wrong: "small angles" the two kernels, "angles of a game" the near reduction, "wide angles" and
+/// "quarter turns" the one after it, and the last two of each group the special cases.
+namespace pe_math
+
+priv const DIGEST_START: u64 = 14695981039346656037u64
+
+/// Where a line of test numbers comes from. Every line takes a million of them.
+@derive(Copy, Eq, Show)
+priv enum Numbers { Small, Game, Wide, Quarters, Tiny, SineLimits, ArcGame, Any }
+
+@deterministic
+@inline
+@overflow(wrap)
+priv fn next_number(s: u64) -> u64 {
+    s * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+/// From 0 up to but not including 1.
+@deterministic
+@inline
+priv fn unit_number(r: u64) -> f64 {
+    (r >> 11u64).to_f64() / 9007199254740992.0
+}
+
+@deterministic
+@inline
+@overflow(wrap)
+priv fn fold_f64(h: u64, x: f64) -> u64 {
+    let bits = if x != x { 0x7ff8000000000000u64 } else { std.f64.to_bits(x) }
+    (h ^ bits) * 1099511628211u64
+}
+
+@deterministic
+@inline
+@overflow(wrap)
+priv fn fold_f32(h: u64, x: f32) -> u64 {
+    let bits = if x != x { 0x7fc00000u32 } else { std.f32.to_bits(x) }
+    (h ^ bits.to_u64()) * 1099511628211u64
+}
+
+/// A number whose upper half is one below, at or one above a limit between two branches.
+@deterministic
+priv fn number_at_limit(limit: u64, r: u64) -> f64 {
+    let high = limit + (r >> 40u64) % 3u64 - 1u64
+    std.f64.from_bits(((r >> 63u64) << 63u64) | (high << 32u64) | ((r >> 20u64) & 0xffffffffu64))
+}
+
+@deterministic
+priv fn make_number(from: Numbers, r: u64) -> f64 {
+    match from {
+        .Small => (unit_number(r) * 2.0 - 1.0) * 0.7853981633974483
+        .Game => unit_number(r) * 20.0 - 10.0
+        .Wide => unit_number(r) * 3000000.0 - 1500000.0
+        .Quarters => {
+            let x = (1u64 + (r >> 45u64)).to_f64() * 1.5707963267948966
+            std.f64.from_bits((std.f64.to_bits(x) + ((r >> 20u64) & 15u64) - 7u64) | (((r >> 30u64) & 1u64) << 63u64))
+        }
+        .Tiny => std.f64.from_bits((r & 0x800fffffffffffffu64) | ((983u64 + ((r >> 52u64) & 31u64)) << 52u64))
+        .SineLimits => {
+            let limits: [u64; 11] = [
+                0x3e46a09eu64, 0x3fe921fbu64, 0x3ff921fbu64, 0x4002d97cu64, 0x400921fbu64, 0x400f6a7au64,
+                0x4012d97cu64, 0x4015fdbcu64, 0x401921fbu64, 0x401c463bu64, 0x413921f9u64,
+            ]
+            number_at_limit(limits[(r >> 34u64) % 11u64], r)
+        }
+        .ArcGame => unit_number(r) * 8.0 - 4.0
+        .Any => std.f64.from_bits(r)
+    }
+}
+
+priv fn sine_digest(from: Numbers) -> u64 {
+    let r = 12345u64
+    let h = DIGEST_START
+    for _ in 0u32..1000000u32 {
+        r = next_number(r)
+        let (s, c) = libm_sin_cos(make_number(from, r))
+        h = fold_f64(fold_f64(h, s), c)
+    }
+    h
+}
+
+priv fn arc_digest(from: Numbers) -> u64 {
+    let r = 12345u64
+    let h = DIGEST_START
+    for _ in 0u32..1000000u32 {
+        r = next_number(r)
+        let y = make_number(from, r)
+        r = next_number(r)
+        h = fold_f64(h, libm_atan2(y, make_number(from, r)))
+    }
+    h
+}
+
+test "libm sine: small angles" {
+    assert sine_digest(.Small) == 0x6b7e6ecccdd4d7eau64
+}
+
+test "libm sine: angles of a game" {
+    assert sine_digest(.Game) == 0x1da39891541fef49u64
+}
+
+test "libm sine: wide angles" {
+    assert sine_digest(.Wide) == 0xb735ec8d6618d624u64
+}
+
+test "libm sine: close to quarter turns" {
+    assert sine_digest(.Quarters) == 0xf97571c684bdc416u64
+}
+
+test "libm sine: tiny angles" {
+    assert sine_digest(.Tiny) == 0xa6fd43b59ee927b3u64
+}
+
+test "libm sine: at the limits between branches" {
+    assert sine_digest(.SineLimits) == 0xa55996d45e401474u64
+}
+
+
+test "libm sine: zeros, infinities and numbers around an eighth of a turn" {
+    let odd: [f64; 8] = [
+        0.0, std.f64.from_bits(1u64), 0.785398163397448, 0.7853981633974483,
+        0.785398163397449, 1.5707963267948966, 3.141592653589793, std.f64.from_bits(0x7ff0000000000000u64),
+    ]
+    let h = DIGEST_START
+    for i in 0u64..8u64 {
+        let (s, c) = libm_sin_cos(odd[i])
+        h = fold_f64(fold_f64(h, s), c)
+        let (s, c) = libm_sin_cos(-odd[i])
+        h = fold_f64(fold_f64(h, s), c)
+    }
+    assert h == 0x9560bc7ef353062du64
+}
+
+test "libm atan2: points of a game" {
+    assert arc_digest(.ArcGame) == 0xb66aeea9329782a9u64
+}
+
+test "libm atan2: any two numbers" {
+    assert arc_digest(.Any) == 0x2f5782f5cee1ff56u64
+}
+
+
+test "libm atan2: at the limits between branches" {
+    let limits: [u64; 7] = [
+        0x3e400000u64, 0x3fdc0000u64, 0x3fe60000u64, 0x3ff30000u64, 0x40038000u64, 0x43f00000u64, 0x44100000u64,
+    ]
+    let r = 12345u64
+    let h = DIGEST_START
+    for _ in 0u32..1000000u32 {
+        r = next_number(r)
+        let x = if ((r >> 30u64) & 1u64) == 0u64 { 1.0 } else { -1.0 }
+        h = fold_f64(h, libm_atan2(number_at_limit(limits[(r >> 34u64) % 7u64], r), x))
+    }
+    assert h == 0x75ee7f1ab99678f8u64
+}
+
+test "libm atan2: zeros, infinities, no numbers and their signs" {
+    // 0, the smallest number, 1e-300, 0.4375, 0.6875, 1, 1.1875, 2.4375, 1e300, the largest, infinity
+    let sizes: [u64; 11] = [
+        0u64, 1u64, 0x01a56e1fc2f8f359u64, 0x3fdc000000000000u64, 0x3fe6000000000000u64, 0x3ff0000000000000u64,
+        0x3ff3000000000000u64, 0x4003800000000000u64, 0x7e37e43c8800759cu64, 0x7fefffffffffffffu64, 0x7ff0000000000000u64,
+    ]
+    let odd: [f64; 23] = [0.0; 23]
+    for i in 0u64..11u64 {
+        odd[i * 2u64] = std.f64.from_bits(sizes[i])
+        odd[i * 2u64 + 1u64] = -std.f64.from_bits(sizes[i])
+    }
+    odd[22u64] = std.f64.from_bits(0x7ff8000000000000u64)
+    let h = DIGEST_START
+    for i in 0u64..23u64 {
+        for j in 0u64..23u64 { h = fold_f64(h, libm_atan2(odd[i], odd[j])) }
+    }
+    assert h == 0xc7924528a17c0825u64
+}
+
+test "libm sine in f32: angles of a game" {
+    let r = 12345u64
+    let h = DIGEST_START
+    for _ in 0u32..1000000u32 {
+        r = next_number(r)
+        let (s, c) = libm_sin_cos_f32((unit_number(r) * 200.0 - 100.0).to_f32())
+        h = fold_f32(fold_f32(h, s), c)
+    }
+    assert h == 0x4528ca7b37679abdu64
+}
+
+test "libm sine in f32: numbers of every size" {
+    // One in each 4096 neighbours, both signs, infinities and no numbers. Left out are those from
+    // 421,657,440 on, where the library answers
+    let r = 12345u64
+    let h = DIGEST_START
+    for i in 0u32..1048576u32 {
+        r = next_number(r)
+        let bits = i * 4096u32 + (r >> 52u64).to_u32()
+        let size = bits & 0x7fffffffu32
+        if size >= 0x4dc90fdbu32 && size < 0x7f800000u32 { continue }
+        let (s, c) = libm_sin_cos_f32(std.f32.from_bits(bits))
+        h = fold_f32(fold_f32(h, s), c)
+    }
+    assert h == 0xb55889037fc4cde0u64
+}
+
+test "libm sine in f32: at the limits between branches" {
+    let limits: [u32; 9] = [
+        0x00000000u32, 0x39800000u32, 0x3f490fdau32, 0x4016cbe3u32, 0x407b53d1u32,
+        0x40afeddfu32, 0x40e231d5u32, 0x4dc90fd8u32, 0x7f800000u32,
+    ]
+    let h = DIGEST_START
+    for i in 0u64..9u64 {
+        for step in 0u32..3u32 {
+            for sign in 0u32..2u32 {
+                let (s, c) = libm_sin_cos_f32(std.f32.from_bits((limits[i] + step) | (sign << 31u32)))
+                h = fold_f32(fold_f32(h, s), c)
+            }
+        }
+    }
+    assert h == 0xfa265ce723c40241u64
+}
