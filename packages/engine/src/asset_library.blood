@@ -1,0 +1,250 @@
+/// The assets that somebody keeps on this computer for later use, beside their projects. Each item is
+/// named after its record, and each file after its bytes, so nothing in here ever changes. An item stays
+/// with its project unless it was added for all projects of its owner (`scope: "actor"`).
+namespace engine
+
+/// Where the library is. The host says it, as it knows the folders of the user.
+pub struct AssetLibrary {
+    /// Empty if there is none.
+    pub home: str
+}
+
+pub fn AssetLibrary.new() -> AssetLibrary { AssetLibrary { home: "" } }
+
+/// What came from a marketplace has its own terms, and its originals, which this version cannot keep yet.
+priv fn check_sources_wanted(asset: AssetRecord, args: std.json.Value) -> Result<(), EngineFault> {
+    if !j_opt_bool(args, "includeSources", false) || asset_origins(asset).is_empty() { return .Ok(()) }
+    .Err(EngineFault.new("not_ported", "this version cannot keep the originals of a marketplace yet. Leave out includeSources to keep the asset alone"))
+}
+
+fn is_library_command(op: str) -> bool { op == "library.add" || op == "library.search" || op == "library.inspect" || op == "library.use" }
+
+fn EngineService.use_library(mut svc: EngineService, op: str, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let args = parse_json_obj(args_json)?
+    let grant = if op == "library.add" { pe_plugin.Grant.Acquire } else if op == "library.use" { pe_plugin.Grant.Stage } else { pe_plugin.Grant.Read }
+    let sess = svc.session_with(args, grant)?
+    if svc.library.home.is_empty() { return .Err(EngineFault.new("no_library", "This host keeps no library of assets.")) }
+    let owner = pe_codec.digest_str(svc.actor)
+    let shelf = "${svc.library.home}/library/${owner}"
+    if op == "library.add" { return svc.add_to_library(sess, shelf, args, args_json) }
+    if op == "library.search" { return svc.search_library(sess, shelf, args) }
+    let key = j_req_str(args, "item")?
+    if op == "library.use" { return svc.use_from_library(sess, shelf, key, args, args_json) }
+    let item = library_item(shelf, key, svc.actor)?
+    .Ok(std.json.encode<std.json.Value>(svc.describe_item(sess, key, item)?))
+}
+
+/// An item as it was written, if it is whole and belongs to `actor`.
+priv fn library_item(shelf: str, key: str, actor: str) -> Result<std.json.Value, EngineFault> needs { Errands } {
+    if !is_hex_64(key) { return .Err(EngineFault.new("invalid_request", "expected full BLAKE3 digest")) }
+    let .Some(bytes) = Errands.library_read(shelf, "items/${key}.json")? else { return .Err(EngineFault.new("not_found", "there is no item '${key}' in the library")) }
+    let broken = || EngineFault.new("damaged_file", "library metadata integrity failure")
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch { _ => return .Err(broken()) }
+    let item = match parse_json_obj(text) { .Ok(v) => move v, .Err(_) => return .Err(broken()) }
+    if json_digest(item) != key || (j_opt_str(item, "owner") ?? "") != actor || j_opt_u64(item, "version", 0u64)? != 1u64 { return .Err(broken()) }
+    .Ok(move item)
+}
+
+/// The bytes of a file in the library, which must be those of its name.
+priv fn library_file(shelf: str, digest: str) -> Result<Vec<u8>, EngineFault> needs { Errands } {
+    if !is_hex_64(digest) { return .Err(EngineFault.new("invalid_request", "expected full BLAKE3 digest")) }
+    let .Some(bytes) = Errands.library_read(shelf, "content/${digest}")? else { return .Err(EngineFault.new("missing_file", "a file of this item is gone from the library")) }
+    if pe_codec.digest(bytes.view_of()) != digest { return .Err(EngineFault.new("digest_mismatch", "content digest mismatch, no change was applied")) }
+    .Ok(move bytes)
+}
+
+priv fn item_asset(item: std.json.Value) -> AssetRecord {
+    let name = j_opt_str(item, "name") ?? ""
+    match item.get_view("asset") { .Some(v) => asset_view(name, v), .None => asset_view(name, empty_object()) }
+}
+
+/// The files that belong to an asset beside its own: their digests and formats.
+priv fn attached_files(asset: AssetRecord) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    if texts_of(object_value(asset.settings_json), "files") is .Ok(names) {
+        for i in 0u64..names.len() { if attached_file(names[i]) is .Some(file) { out.push(file) } }
+    }
+    out
+}
+
+/// A stored file of the open project.
+priv fn EngineService.project_bytes(svc: EngineService, digest: str, format: str) -> Result<Option<Vec<u8>>, EngineFault> needs { Errands } {
+    match Errands.run(svc.store.root_label, pe_plugin.Ask.Stored { digest: digest.clone(), format: format.clone() }) {
+        .Bytes { bytes } => .Ok(.Some(bytes.clone()))
+        .Refused { code, message, details: _ } => .Err(EngineFault.new(code, message))
+        _ => .Ok(.None)
+    }
+}
+
+/// Whether the session may use the item in this project.
+priv fn EngineService.may_use(svc: EngineService, sess: Session, item: std.json.Value, asset: AssetRecord) -> Result<(), EngineFault> {
+    if (j_opt_str(item, "scope") ?? "") != "actor" && (j_opt_str(item, "location") ?? "") != pe_codec.digest_str(svc.store.root_label) {
+        let whose = empty_object()
+        set_member(mut whose, "project", text_value(j_opt_str(item, "project") ?? ""))
+        return .Err(EngineFault.with_detail("library_scope", "This item is restricted to its original project", std.json.encode<std.json.Value>(whose)))
+    }
+    if asset_origins(asset).is_empty() { return .Ok(()) }
+    sess.require_grant(.Acquire)?
+    svc.check_marketplace_terms(sess)
+}
+
+/// Whether the person has agreed to the marketplace's terms for this project.
+priv fn EngineService.check_marketplace_terms(svc: EngineService, sess: Session) -> Result<(), EngineFault> {
+    let p = svc.store.read_revision(svc.store.branch_head(sess.branch)?)?
+    verify_fab_consent(svc.fab_consent, p.game.id, svc.store.root_label, svc.actor)
+}
+
+/// What a client is told of an item.
+priv fn EngineService.describe_item(svc: EngineService, sess: Session, key: str, item: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let asset = item_asset(item)
+    let allowed = svc.may_use(sess, item, asset)
+    let out = empty_object()
+    set_member(mut out, "item", text_value(key))
+    set_member(mut out, "id", text_value(asset.id))
+    set_member(mut out, "format", text_value(asset.format))
+    for name in ["scope", "project", "revision", "tags"] { set_member(mut out, name, match item.get_view(name) { .Some(v) => v.clone(), .None => std.json.Value.Null }) }
+    set_member(mut out, "digest", text_value(asset.digest))
+    set_member(mut out, "bytes", std.json.Value.from_u64(asset.bytes))
+    set_member(mut out, "settings", text_value(request_hash(asset.settings_json)))
+    let origins = asset_origins(asset)
+    let sources = Vec.new<std.json.Value>()
+    for i in 0u64..origins.len() {
+        let from = empty_object()
+        set_member(mut from, "provider", text_value(origins[i].provider))
+        set_member(mut from, "title", text_value(origins[i].title))
+        set_member(mut from, "seller", text_value(origins[i].seller))
+        set_member(mut from, "uid", text_value(origins[i].uid))
+        set_member(mut from, "digest", text_value(origins[i].digest))
+        set_member(mut from, "license", text_value(origins[i].license))
+        set_member(mut from, "url", text_value(origins[i].url))
+        set_member(mut from, "retained", std.json.Value.Bool { value: false })
+        sources.push(move from)
+    }
+    set_member(mut out, "sources", list_value(move sources))
+    set_member(mut out, "license", text_value(asset.license))
+    set_member(mut out, "author", text_value(asset.author))
+    set_member(mut out, "eligible", std.json.Value.Bool { value: allowed.is_ok() })
+    let hindrance = std.json.Value.Null
+    if allowed is .Err(f) {
+        hindrance = object_value(f.detail_json)
+        set_member(mut hindrance, "code", text_value(f.code))
+        set_member(mut hindrance, "message", text_value(f.message))
+        set_member(mut hindrance, "ok", std.json.Value.Bool { value: false })
+        set_member(mut hindrance, "operation", text_value("library.use"))
+    }
+    set_member(mut out, "unavailable", move hindrance)
+    let use = object_value("{\"integration\":true}")
+    set_member(mut use, "gameDistribution", std.json.Value.Bool { value: asset.distribute })
+    set_member(mut use, "rawDelivery", std.json.Value.Bool { value: false })
+    set_member(mut out, "permittedUse", move use)
+    .Ok(move out)
+}
+
+/// `library.add`: keeps an asset of the project, as one revision has it.
+priv fn EngineService.add_to_library(mut svc: EngineService, sess: Session, shelf: str, args: std.json.Value, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let op = "library.add"
+    let request = extract_request_key(args)?
+    if svc.store.check_receipt(svc.actor, op, request, request_hash(args_json))? is .Some(prev) { return .Ok(prev) }
+    let revision = match j_opt_str(args, "revision") { .Some(r) => r, .None => svc.store.branch_head(sess.branch)? }
+    let p = svc.store.read_revision(revision)?
+    let name = j_req_str(args, "id")?
+    let .Some(asset) = p.assets.get_view(name) else { return .Err(EngineFault.new("not_found", "unknown asset")) }
+    let scope = j_opt_str(args, "scope") ?? "project"
+    if scope != "project" && scope != "actor" { return .Err(EngineFault.new("invalid_request", "choose project or actor")) }
+    let tags = texts_of(args, "tags")?
+    let fits = tags.len() <= 32u64
+    for i in 0u64..tags.len() { if tags[i].is_empty() || tags[i].len() > 128u64 { fits = false } }
+    if !fits { return .Err(EngineFault.new("invalid_request", "at most 32 tags of 1–128 bytes")) }
+    if !asset_origins(asset).is_empty() { svc.check_marketplace_terms(sess)? }
+    check_sources_wanted(asset, args)?
+
+    let .Some(bytes) = svc.project_bytes(asset.digest, asset.format)? else { return .Err(EngineFault.new("missing_file", "source ${asset.source} is missing from the project folder")) }
+    Errands.library_keep(shelf, "content/${asset.digest}", bytes)?
+    // One that is missing does not harm the asset itself
+    let more_files = attached_files(asset)
+    for i in 0u64..more_files.len() {
+        let (digest, format) = more_files[i]
+        if svc.project_bytes(digest, format) is .Ok(.Some(more)) { Errands.library_keep(shelf, "content/${digest}", more)? }
+    }
+    let item = object_value("{\"version\":1}")
+    set_member(mut item, "owner", text_value(svc.actor))
+    set_member(mut item, "scope", text_value(scope))
+    set_member(mut item, "project", text_value(p.game.id))
+    set_member(mut item, "location", text_value(pe_codec.digest_str(svc.store.root_label)))
+    set_member(mut item, "revision", text_value(revision))
+    set_member(mut item, "name", text_value(name))
+    set_member(mut item, "tags", texts_value(tags.view_of()))
+    set_member(mut item, "asset", object_value(asset.to_json()))
+    set_member(mut item, "sources", list_value(Vec.new<std.json.Value>()))
+    let key = json_digest(item)
+    Errands.library_keep(shelf, "items/${key}.json", std.bytes.of_str(std.json.encode<std.json.Value>(item)))?
+
+    let out = std.json.encode<std.json.Value>(svc.describe_item(sess, key, item)?)
+    let _ = svc.store.emit_event(op, svc.actor, "{\"item\":\"${key}\",\"revision\":\"${revision}\",\"asset\":\"${name}\",\"scope\":\"${scope}\"}")
+    svc.store.save_receipt(svc.actor, op, request, request_hash(args_json), out)
+    .Ok(out)
+}
+
+/// `library.search`: the items that fit, page by page.
+priv fn EngineService.search_library(svc: EngineService, sess: Session, shelf: str, args: std.json.Value) -> Result<str, EngineFault> needs { Errands } {
+    let format = j_opt_str(args, "format")
+    let digest = j_opt_str(args, "digest")
+    let words = std.text.split_whitespace(std.text.lower(j_opt_str(args, "query") ?? ""))
+    let keys = Errands.library_items(shelf)?
+    let rows = Vec.new<str>()
+    for i in 0u64..keys.len() {
+        let item = library_item(shelf, keys[i], svc.actor)?
+        let asset = item_asset(item)
+        if format is .Some(f) && f != asset.format { continue }
+        if digest is .Some(d) && d != asset.digest {
+            let origins = asset_origins(asset)
+            let from_it = false
+            for k in 0u64..origins.len() { if origins[k].digest == d { from_it = true } }
+            if !from_it { continue }
+        }
+        let told = svc.describe_item(sess, keys[i], item)?
+        if j_opt_bool(args, "eligible", false) && !j_opt_bool(told, "eligible", false) { continue }
+        let row = std.json.encode<std.json.Value>(told)
+        let low = std.text.lower(row)
+        let fits = true
+        for k in 0u64..words.len() { if !low.contains(words[k]) { fits = false } }
+        if fits { rows.push(row) }
+    }
+    let source = pe_codec.digest_str(std.text.join(rows, "\n"))
+    .Ok(paginate_rows(rows.view_of(), source, j_opt_str(args, "cursor"), j_opt_u64(args, "limit", 25u64)?)?.to_json())
+}
+
+/// `library.use`: an item becomes an asset of the project, under an ID that is free.
+priv fn EngineService.use_from_library(mut svc: EngineService, sess: Session, shelf: str, key: str, args: std.json.Value, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let op = "library.use"
+    if svc.answered_before(op, args, args_json)? is .Some(prev) { return .Ok(prev) }
+    let item = library_item(shelf, key, svc.actor)?
+    let asset = item_asset(item)
+    svc.may_use(sess, item, asset)?
+    let id = check_id(j_req_str(args, "id")?)?
+    let base = j_req_str(args, "base")?
+    let old = svc.store.read_revision(base)?
+    if old.assets.contains(id) { return .Err(EngineFault.new("asset_exists", "asset ID already exists. Choose another ID and use models.replace if needed")) }
+    let bytes = library_file(shelf, asset.digest)?
+    if bytes.len() != asset.bytes { return .Err(EngineFault.new("digest_mismatch", "library size mismatch")) }
+    let files = Vec.new<pe_plugin.KeptFile>()
+    files.push(pe_plugin.KeptFile { digest: asset.digest.clone(), format: asset.format.clone(), bytes: move bytes })
+    let more_files = attached_files(asset)
+    for i in 0u64..more_files.len() {
+        let (digest, format) = more_files[i]
+        match library_file(shelf, digest) {
+            .Ok(more) => files.push(pe_plugin.KeptFile { digest: digest.clone(), format: format.clone(), bytes: more.clone() })
+            .Err(_) => {}
+        }
+    }
+    let next = old.clone_project()
+    next.put_record("assets/${id}.asset.json", .Some(asset.to_json()))?
+    let details = empty_object()
+    set_member(mut details, "id", text_value(id))
+    set_member(mut details, "item", text_value(key))
+    set_member(mut details, "asset", object_value(asset.to_json()))
+    set_member(mut details, "networkBytes", std.json.Value.from_u64(0u64))
+    set_member(mut details, "prepared", std.json.Value.Bool { value: false })
+    set_member(mut details, "cacheHit", std.json.Value.Bool { value: true })
+    svc.save_with_files(sess, op, args, args_json, base, old, next, files, details)
+}
