@@ -1,0 +1,217 @@
+/// Saving into the project's files ends on the next start if the program did not get that far.
+namespace engine
+
+const CHECKOUT_DIR: str = "/tmp/pe-engine-test-checkout"
+const DOOR: str = "scripts/door.venom"
+const LAMP: str = "scripts/lamp.venom"
+
+/// A project with one script, `door`.
+fn checkout_project(name: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let root = "${CHECKOUT_DIR}/${name}"
+    let _ = try std.sys.Fs.remove_tree(root)
+    assert (try std.sys.Fs.make_dir_all("${root}/scripts")).is_ok()
+    assert write_project_dir(root, Project.blank("demo", "Demo")) is .Ok(_)
+    write_text(root, DOOR, script("old"))
+    root
+}
+
+/// A script that the project accepts, different for each `note`.
+fn script(note: str) -> str { "pub fn run(s: str, _i: str) -> Result<str, str> { .Ok(s) } // ${note}" }
+
+fn listed(paths: Vec<str>) -> str {
+    let out = ""
+    for i in 0u64..paths.len() { out = "${out}${paths[i]};" }
+    out
+}
+
+fn write_text(root: str, rel: str, text: str) needs { std.sys.Fs, std.test.Asserts } {
+    assert (try std.sys.Fs.write("${root}/${rel}", std.bytes.of_str(text))).is_ok()
+}
+
+fn open_checkout(root: str) -> Result<SqliteProjectStore, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    SqliteProjectStore.open(root, .None, "alice", .Full)
+}
+
+fn ended_well(outcome: Result<(), EngineFault>) needs { std.test.Asserts } {
+    match outcome {
+        .Ok(_) => assert true
+        .Err(f) => std.test.assert_eq("error", "${f.code}: ${f.message}", "")
+    }
+}
+
+/// Makes a revision and announces that `door` changes and `lamp` is new. Gives its id. The program
+/// "ends" there.
+fn announce(root: str) -> Result<str, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let db = open_checkout(root)?
+    let (sess, _) = db.store.open_session("alice", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all())?
+    let head = db.store.branch_head("main")?
+    let p = db.store.read_revision(head)?
+    p.scene.entities[0u64].name = "saved"
+    let rev = db.commit_tree(sess, head, .None, p, "a change to save")?
+    db.begin_checkout(rev.id, wanted_files(root)?)?
+    db.close()
+    .Ok(rev.id.clone())
+}
+
+fn wanted_files(root: str) -> Result<pe_codec.SortedMap<str>, EngineFault> needs { std.sys.Fs } {
+    let files = project_file_digests(root)?
+    let _ = files.insert(DOOR, pe_codec.digest_str(script("new")))
+    let _ = files.insert(LAMP, pe_codec.digest_str(script("lamp")))
+    .Ok(move files)
+}
+
+test "a save that did not begin to write waits for the rest" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { ended_well(waits_for_the_rest()) }
+}
+
+fn waits_for_the_rest() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = checkout_project("waits")
+    let rev = announce(root)?
+    let wanted = wanted_files(root)?
+    // Nothing is written, then one of two files. Neither is a change from outside.
+    for n in 0u64..2u64 {
+        let db = open_checkout(root)?
+        assert db.notices.len() == 1u64
+        assert db.notices[0u64].code == "save_incomplete"
+        std.test.assert_eq("waiting", listed(db.notices[0u64].paths), if n == 0u64 { "${DOOR};${LAMP};" } else { "${LAMP};" })
+        assert db.store.branch_head("main")? == rev
+        match db.unfinished {
+            .Some(save) => assert save.revision == rev && save.files.len() == wanted.len()
+            .None => assert false
+        }
+        db.close()
+        write_text(root, DOOR, script("new"))
+    }
+    let db = open_checkout(root)?
+    write_text(root, LAMP, script("lamp"))
+    db.finish_checkout(wanted)?
+    assert db.notices.is_empty() && db.unfinished is .None
+    db.close()
+    let last = open_checkout(root)?
+    assert last.notices.is_empty() && last.unfinished is .None
+    assert last.store.checkout_revision == rev
+    last.close()
+    .Ok(())
+}
+
+test "a save that only missed its last step ends by itself" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { ended_well(ends_by_itself()) }
+}
+
+fn ends_by_itself() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = checkout_project("ends")
+    let rev = announce(root)?
+    write_text(root, DOOR, script("new"))
+    write_text(root, LAMP, script("lamp"))
+    for _ in 0u64..2u64 {
+        let db = open_checkout(root)?
+        assert db.notices.is_empty() && db.unfinished is .None
+        assert db.store.checkout_revision == rev
+        assert db.store.branch_head("main")? == rev
+        db.close()
+    }
+    .Ok(())
+}
+
+test "a file that somebody else changed stops the rest of a save" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { ended_well(stops_for_others()) }
+}
+
+fn stops_for_others() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = checkout_project("others")
+    let rev = announce(root)?
+    write_text(root, DOOR, script("theirs"))
+    for _ in 0u64..2u64 {
+        let db = open_checkout(root)?
+        assert db.notices.len() == 1u64
+        assert db.notices[0u64].code == "disk_conflict"
+        assert db.notices[0u64].paths.len() == 1u64
+        assert db.notices[0u64].paths[0u64] == DOOR
+        assert db.unfinished is .None
+        assert db.store.branch_head("main")? == rev
+        db.close()
+    }
+    // It is not forgotten: with the old file back, the save can go on.
+    write_text(root, DOOR, script("old"))
+    let db = open_checkout(root)?
+    assert db.notices[0u64].code == "save_incomplete"
+    db.close()
+    .Ok(())
+}
+
+test "progress of a save counts removed files and leaves out those of others" {
+    let before = pe_codec.SortedMap.new<str>()
+    let wanted = pe_codec.SortedMap.new<str>()
+    let on_disk = pe_codec.SortedMap.new<str>()
+    let _ = before.insert("same", "1")
+    let _ = before.insert("removed", "1")
+    let _ = before.insert("kept", "1")
+    let _ = wanted.insert("same", "1")
+    let _ = wanted.insert("made", "2")
+    let _ = on_disk.insert("same", "1")
+    let _ = on_disk.insert("kept", "1")
+    let _ = on_disk.insert("unknown", "3")
+    // `removed` is gone as it should be, `kept` still has to go and `made` still has to come.
+    let progress = save_progress(before, wanted, on_disk)
+    assert progress.foreign.is_empty()
+    std.test.assert_eq("waiting", listed(progress.waiting), "kept;made;")
+    // Gone without the save.
+    let _ = on_disk.remove("same")
+    let lost = save_progress(before, wanted, on_disk)
+    assert lost.foreign.len() == 1u64 && lost.foreign[0u64] == "same"
+}
+
+test "a file of somebody else beside a finished save becomes a revision" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { ended_well(takes_the_other_file()) }
+}
+
+fn takes_the_other_file() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = checkout_project("beside")
+    let rev = announce(root)?
+    write_text(root, DOOR, script("new"))
+    write_text(root, LAMP, script("lamp"))
+    write_text(root, "scripts/theirs.venom", script("theirs"))
+    let db = open_checkout(root)?
+    assert db.notices.len() == 1u64
+    assert db.notices[0u64].code == "files_imported"
+    assert db.notices[0u64].paths.len() == 1u64
+    let head = db.store.branch_head("main")?
+    assert head != rev
+    assert db.store.read_revision(head)?.scripts.contains("theirs")
+    db.close()
+    .Ok(())
+}
+
+test "a save is only ended by the files that were announced" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { ended_well(ends_only_what_was_announced()) }
+}
+
+fn ends_only_what_was_announced() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = checkout_project("only")
+    let db = open_checkout(root)?
+    let first = db.store.branch_head("main")?
+    let wanted = wanted_files(root)?
+    // Nothing was announced, and this revision does not exist.
+    assert db.finish_checkout(wanted) is .Err(_)
+    assert db.begin_checkout("r_unknown", wanted) is .Err(_)
+    db.begin_checkout(first, wanted)?
+    assert db.finish_checkout(project_file_digests(root)?) is .Err(_)
+    db.finish_checkout(wanted)?
+    // Another program that opened the project meanwhile may have done it.
+    db.finish_checkout(wanted)?
+    write_text(root, DOOR, script("new"))
+    write_text(root, LAMP, script("lamp"))
+
+    // Somebody who has not seen the last revision must not write its files.
+    let other = open_checkout(root)?
+    let (sess, _) = other.store.open_session("alice", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all())?
+    let p = other.store.read_revision(first)?
+    let _ = other.commit_tree(sess, first, .None, p, "a second program")?
+    match db.begin_checkout(first, wanted) {
+        .Ok(_) => assert false
+        .Err(f) => assert f.code == "project_in_use"
+    }
+    other.close()
+    db.close()
+    .Ok(())
+}
