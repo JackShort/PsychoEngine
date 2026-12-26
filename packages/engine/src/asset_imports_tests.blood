@@ -43,6 +43,32 @@ test "a measured profile keeps how the light is spread, and how much there is" {
     assert p.texels[0u64] == 188u8 && p.texels[30u64 * 128u64 + 32u64] == 242u8 && p.texels[100u64 * 128u64] == 0u8
 }
 
+@overflow(wrap)
+priv fn sum_of_bytes(bytes: [u8]) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    for i in 0u64..bytes.len() { h = (h ^ bytes[i].to_u64()) * 0x100000001b3u64 }
+    h
+}
+
+test "measured profiles have the bytes that the Rust version makes" {
+    // The sum of the bytes, the bits of the solid angle and those of the lumens, as commit 01d63e8e gives them
+    let lamps: [(str, u64, u32, u32); 5] = [
+        (SIDEWAYS, 16382623834386579097u64, 1077475177u32, 1150319590u32),
+        ("TILT=NONE\n1 -1 1 3 1 1 2 0 0 0\n1 1 10\n0 45 90\n0\n50 25 0\n", 11138185091567380005u64, 1074931372u32, 1122259553u32),
+        ("TILT=NONE\n1 -1 1.5 4 3 1 2 0 0 0\n1 1 10\n0 20 75 130\n0 30 90\n5 9 3 1 4 8 2.5 1 1 7 2 0\n", 11996879210296994025u64, 1080011343u32, 1111289331u32),
+        ("TILT=NONE\n1 -1 1 3 3 1 2 0 0 0\n1 1 10\n10 45 180\n90 200 270\n50,25,3\n 9 8 7\n6 5 4.25\n", 12488494242470365775u64, 1076322938u32, 1124251113u32),
+        ("TILT=NONE\n1 -1 1 2 5 1 2 0 0 0\n1 1 10\n0 90\n0 90 180 270 360\n9 8 7 6 5 4 3 2 9 8\n", 411569121527466891u64, 1081059363u32, 1107741703u32),
+    ]
+    for i in 0u64..lamps.len() {
+        let (text, bytes, solid, lumens) = lamps[i]
+        let m = match read_ies(text) { .Ok(v) => move v, .Err(f) => { std.test.assert_eq("error", f.message, ""); return } }
+        let p = measured_profile(m)
+        std.test.assert_eq("bytes", sum_of_bytes(p.texels.view_of()), bytes)
+        std.test.assert_eq("solid angle", std.f32.to_bits(p.solid_angle), solid)
+        std.test.assert_eq("lumens", std.f32.to_bits(p.lumens), lumens)
+    }
+}
+
 test "a projected profile is the mean of the picture under each texel" {
     // White and black squares of 64 pixels
     let rgba = Vec.with_capacity<u8>(262144u64)
