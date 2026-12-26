@@ -1,5 +1,8 @@
-/// The commands of running development games: `runtime.open`, `list`, `attach`, `query`, `detach` and
-/// `close`. They answer in the shape of `main`, with less in it: a game can be looked at and no more.
+/// The commands of running development games: `runtime.open`, `list`, `attach`, `query`, `preflight`,
+/// `apply`, `detach` and `close`. They answer in the shape of `main`, with less in it.
+///
+/// `main` changes a game from one build to another. Here a player takes the texts of a revision, so
+/// `revision` and `fromRevision` stand for `build` and `fromBuild`, and nothing is built.
 ///
 /// Their request keys are kept with the games and not in the database. A game ends with its service,
 /// so an answer from before would tell of one that is gone.
@@ -19,6 +22,8 @@ fn EngineService.live_command(
     if op == "runtime.list" { return .Ok(svc.live.games.list_json()) }
     if op == "runtime.attach" { return svc.attach_to_game(args, args_json, sid) }
     if op == "runtime.query" { return svc.query_game(args, sid) }
+    if op == "runtime.preflight" { return svc.plan_change(args, revision) }
+    if op == "runtime.apply" { return svc.change_game(args, args_json, sid, revision) }
     if op == "runtime.detach" { return svc.detach_from_game(args, sid) }
     if op == "runtime.close" { return svc.close_game(args, sid) }
     .Err(EngineFault.new("unknown_operation", "operation '${op}' has no handler"))
@@ -27,9 +32,9 @@ fn EngineService.live_command(
 priv fn EngineService.open_game(mut svc: EngineService, args: std.json.Value, args_json: str, sid: str, revision: str) -> Result<str, EngineFault> {
     let key = extract_request_key(args)?
     let request = request_hash(args_json)
-    for wish in ["controls", "editable", "visible"] {
+    for wish in ["editable", "visible"] {
         if j_opt_bool(args, wish, false) {
-            return .Err(EngineFault.new("invalid_request", "this version can only look into a running game. Leave out '${wish}'"))
+            return .Err(EngineFault.new("invalid_request", "this version shows no window of a running game. Leave out '${wish}'"))
         }
     }
     let now = std.perf.now_ns()
@@ -59,17 +64,34 @@ priv fn EngineService.open_game(mut svc: EngineService, args: std.json.Value, ar
     if svc.live.games.count_running() >= MOST_LIVE_GAMES {
         return .Err(EngineFault.new("too_many_games", "${MOST_LIVE_GAMES} games run already. End one with runtime.close, runtime.list names them"))
     }
-    // What the player gets is `{"files":{...}}` of this revision, with the head of the message before it
-    let texts = svc.store.read_revision(revision)?.to_json()
-    let bytes: [u8] = texts
-    let message = "{\"id\":\"start\",\"op\":\"start\",${seed}${std.text.from_utf8_lossy(bytes[1u64..bytes.len()])}"
-    if message.len() >= LONGEST_LIVE_LINE {
-        return .Err(EngineFault.new("project_too_large", "The files of this project are longer than ${LONGEST_LIVE_LINE / 1048576u64} MB together, more than a player takes"))
-    }
+    let files = svc.files_for_player(revision)?
+    let message = "{\"id\":\"start\",\"op\":\"start\",${seed}${files},\"revision\":${json_text_of(revision)}}"
     let seed_of_ids = svc.jobs.seed.clone()
-    let at = svc.live.games.add_game(seed_of_ids, sid, revision, key, request, move message, now)
+    let at = svc.live.games.add_game(seed_of_ids, sid, revision, j_opt_bool(args, "controls", false), key, request, move message, now)
     let id = svc.live.games.games[at].id.clone()
     .Err(svc.live.games.wait_for(id, true, now))
+}
+
+/// `"files":{...}` of a revision, as a player takes them.
+priv fn EngineService.files_for_player(svc: EngineService, revision: str) -> Result<str, EngineFault> {
+    // `{"files":{...}}` without what is around it
+    let texts = svc.store.read_revision(revision)?.to_json()
+    if texts.len() + 1024u64 >= LONGEST_LIVE_LINE {
+        return .Err(EngineFault.new("project_too_large", "The files of this project are longer than ${LONGEST_LIVE_LINE / 1048576u64} MB together, more than a player takes"))
+    }
+    .Ok(inside_braces(texts))
+}
+
+/// The members of an object, without its braces.
+priv fn inside_braces(json: str) -> str {
+    let bytes: [u8] = json
+    std.text.from_utf8_lossy(bytes[1u64..bytes.len() - 1u64])
+}
+
+priv fn json_text_of(text: str) -> str {
+    let jb = JsonOut.with_capacity(text.len() + 2u64)
+    jb.push_str(text)
+    jb.into_str()
 }
 
 /// Why `runtime.open` starts no game where nothing can hold one: everything of the project that cannot
@@ -91,20 +113,23 @@ priv fn EngineService.attach_to_game(mut svc: EngineService, args: std.json.Valu
     let key = extract_request_key(args)?
     let request = request_hash(args_json)
     let access = match j_opt_str(args, "access") { .Some(a) => a, .None => "read" }
-    if access == "control" { return .Err(EngineFault.new("runtime_read_only", "this version can only look into a running game")) }
-    if access != "read" { return .Err(EngineFault.new("invalid_request", "access should be read or control")) }
+    let controls = access == "control"
+    if !controls && access != "read" { return .Err(EngineFault.new("invalid_request", "access should be read or control")) }
     for i in 0u64..svc.live.games.attachments.len() {
         let a = svc.live.games.attachments[i]
         if a.key != key { continue }
         if a.request != request { return .Err(other_request(key, "runtime.attach")) }
         let at = svc.live.games.running_place(a.game)?
-        return .Ok(svc.live.games.games[at].attached_json(a.id))
+        return .Ok(svc.live.games.games[at].attached_json(a.id, a.controls))
     }
     let game = j_req_str(args, "instance")?
     let at = svc.live.games.running_place(game)?
+    if controls && !svc.live.games.games[at].controls {
+        return .Err(EngineFault.new("runtime_read_only", "This game was opened only to look at. Open one with controls, which can be changed while it runs"))
+    }
     let id = live_id("watch", svc.jobs.seed, svc.live.games.next_number())
-    svc.live.games.attachments.push(LiveAttachment { id: id.clone(), game, session: sid.clone(), open: true, key, request })
-    .Ok(svc.live.games.games[at].attached_json(id))
+    svc.live.games.attachments.push(LiveAttachment { id: id.clone(), game, session: sid.clone(), open: true, controls, key, request })
+    .Ok(svc.live.games.games[at].attached_json(id, controls))
 }
 
 priv fn EngineService.query_game(mut svc: EngineService, args: std.json.Value, sid: str) -> Result<str, EngineFault> {
@@ -122,6 +147,120 @@ priv fn EngineService.query_game(mut svc: EngineService, args: std.json.Value, s
     let at = svc.live.games.running_place(game)?
     svc.live.games.can_wait()?
     .Err(svc.live.games.ask_game(at, "\"op\":\"look\"", std.perf.now_ns()))
+}
+
+/// Compares two revisions as a player does and starts the new one for a moment. No game is asked, so
+/// none is held up.
+priv fn EngineService.plan_change(svc: EngineService, args: std.json.Value, revision: str) -> Result<str, EngineFault> {
+    let from = j_req_str(args, "fromRevision")?
+    let mode = pose_mode_in(args)?
+    let runs = svc.played_at(from)?
+    let next = svc.played_at(revision)?
+    let change = pe_project.SceneChange.between(runs.reading.project, next.reading, mode)
+    let stops = Vec.new<world.Issue>()
+    for i in 0u64..change.stops.len() {
+        stops.push(world.Issue { path: change.stops[i].path.clone(), message: change.stops[i].message.clone() })
+    }
+    if stops.is_empty() && !change.is_empty {
+        match move next.start(.None) {
+            .Ok(_) => {}
+            .Err(more) => { stops = move more }
+        }
+    }
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"fromRevision\":")
+    jb.push_str(from)
+    jb.push_raw(",\"revision\":")
+    jb.push_str(revision)
+    jb.push_raw(",\"compatible\":")
+    jb.push_bool(stops.is_empty())
+    jb.push_raw(",\"restartRequired\":")
+    jb.push_bool(change.needs_restart)
+    jb.push_raw(",\"steps\":")
+    jb.push_raw(change.steps_json())
+    jb.push_raw(",\"issues\":")
+    jb.push_raw(pe_project.issues_json(stops))
+    jb.push_raw(",\"kept\":")
+    jb.push_raw(pe_project.issues_json(change.kept))
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+priv fn pose_mode_in(args: std.json.Value) -> Result<world.PoseMode, EngineFault> {
+    let name = j_opt_str(args, "poseMode") ?? ""
+    match pe_project.pose_mode_named(name) {
+        .Some(mode) => .Ok(mode)
+        .None => .Err(EngineFault.new("invalid_request", "poseMode should be preserve, authored or bakeSettled"))
+    }
+}
+
+/// Sends a revision to a running game. The player says whether it takes it, since it alone knows what
+/// it plays at that moment. It takes all of it or nothing.
+priv fn EngineService.change_game(mut svc: EngineService, args: std.json.Value, args_json: str, sid: str, revision: str) -> Result<str, EngineFault> {
+    let key = extract_request_key(args)?
+    let request = request_hash(args_json)
+    let _ = pose_mode_in(args)?
+    if j_opt_bool(args, "preview", false) || (args.get_view("params") is .Some(_)) {
+        return .Err(EngineFault.new("invalid_request", "this version changes no parameters of a running game. Leave out 'params' and 'preview'"))
+    }
+    let place = svc.live.games.place_of_attachment(args, sid)?
+    let watch = svc.live.games.attachments[place].id.clone()
+    let game = svc.live.games.attachments[place].game.clone()
+    if !svc.live.games.attachments[place].controls {
+        return .Err(EngineFault.new("runtime_read_only", "This attachment can only look. Changing a game needs one with the access control"))
+    }
+    if svc.live.games.given.take() is .Some(number) {
+        let said = svc.live.games.take_answer(number)?
+        return .Ok(changed_json(game, watch, said))
+    }
+    for i in 0u64..svc.live.games.changes.len() {
+        let c = svc.live.games.changes[i]
+        if c.key != key { continue }
+        if c.request != request { return .Err(other_request(key, "runtime.apply")) }
+        return match c.said {
+            .Some(said) => .Ok(changed_json(c.game, c.attachment, said))
+            .None => .Err(EngineFault.new("live_change_on_its_way", "The game has not answered to this change yet. Ask again with the same requestKey"))
+        }
+    }
+    let at = svc.live.games.running_place(game)?
+    svc.live.games.can_wait()?
+    let from = j_opt_str(args, "fromRevision") ?? svc.live.games.games[at].revision.clone()
+    let head = JsonOut.with_capacity(256u64)
+    head.push_raw("\"op\":\"change\",\"from\":")
+    head.push_str(from)
+    head.push_raw(",\"to\":")
+    head.push_str(revision)
+    head.push_raw(",\"pose\":")
+    head.push_str(j_opt_str(args, "poseMode") ?? "preserve")
+    if args.get_view("expectedTick") is .Some(given) && !(given is .Null) {
+        head.push_raw(",\"tick\":")
+        head.push_u64(j_opt_u64(args, "expectedTick", 0u64)?)
+    }
+    let files = svc.files_for_player(revision)?
+    let waits = svc.live.games.ask_game(at, "${head.into_str()},${files}", std.perf.now_ns())
+    if svc.live.games.asked is .Some(number) { svc.live.games.add_change(number, game, watch, key, request) }
+    .Err(waits)
+}
+
+/// What the player said to a change, with what undoes it.
+priv fn changed_json(game: str, attachment: str, said: str) -> str {
+    let (from, to) = match parse_json_obj(said) {
+        .Ok(v) => (j_opt_str(v, "fromRevision") ?? "", j_opt_str(v, "revision") ?? "")
+        .Err(_) => ("", "")
+    }
+    let jb = JsonOut.with_capacity(said.len() + 256u64)
+    jb.push_raw("{\"instance\":")
+    jb.push_str(game)
+    jb.push_raw(",\"compatible\":true,")
+    jb.push_raw(inside_braces(said))
+    jb.push_raw(",\"rollback\":{\"attachment\":")
+    jb.push_str(attachment)
+    jb.push_raw(",\"fromRevision\":")
+    jb.push_str(to)
+    jb.push_raw(",\"revision\":")
+    jb.push_str(from)
+    jb.push_raw(",\"poseMode\":\"preserve\"}}")
+    jb.into_str()
 }
 
 priv fn EngineService.detach_from_game(mut svc: EngineService, args: std.json.Value, sid: str) -> Result<str, EngineFault> {
@@ -223,13 +362,15 @@ priv fn LiveGameRecord.push_info(g: LiveGameRecord, mut jb: JsonOut) {
     jb.push_str(match g.state { .Starting => "starting", .Running => "running", .Ended => "ended" })
     jb.push_raw(",\"pid\":")
     jb.push_u64(g.pid.to_u64())
-    jb.push_raw(",\"controls\":false,\"editable\":false,\"visible\":false")
+    jb.push_raw(",\"controls\":")
+    jb.push_bool(g.controls)
+    jb.push_raw(",\"editable\":false,\"visible\":false")
 }
 
-priv fn LiveGameRecord.attached_json(g: LiveGameRecord, attachment: str) -> str {
+priv fn LiveGameRecord.attached_json(g: LiveGameRecord, attachment: str, controls: bool) -> str {
     let jb = JsonOut.with_capacity(384u64)
     g.push_info(mut jb)
-    jb.push_raw(",\"access\":\"read\",\"attachment\":")
+    jb.push_raw(if controls { ",\"access\":\"control\",\"attachment\":" } else { ",\"access\":\"read\",\"attachment\":" })
     jb.push_str(attachment)
     jb.push_byte(125u8)
     jb.into_str()
