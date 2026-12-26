@@ -181,12 +181,15 @@ fn hair_shades_itself_by_its_thickness_under_a_lamp() {
             for c in 0..3 {
                 let all = mean(&bare, c) - mean(&dark, c);
                 let share = (mean(&shaded, c) - mean(&dark, c)) / all;
-                let want = if k == 3 { 0. } else { (-150. * (1. - 0.75 * dye[c].sqrt()) * deep).exp() };
-                println!("dye {d}, block {k}, channel {c}: {share:.3} of {all:.4}, {want:.3} for {:.0} mm", deep * 1000.);
+                // The lookup moves a point by about a millimetre towards the lamp, so that
+                // nothing shades itself, and so finds a block that much thinner.
+                let through = |deep: f32| if k == 3 { 0. } else { (-300. * (1. - 0.75 * dye[c].sqrt()) * deep).exp() };
+                let want = [through(*deep), through(deep - 0.001)];
+                println!("dye {d}, block {k}, channel {c}: {share:.3} of {all:.4}, {want:.3?} for {:.0} mm", deep * 1000.);
                 assert!(all > 1e-4, "nothing comes through to measure");
-                worst = worst.max((share - want).abs());
+                worst = worst.max((share - share.clamp(want[0], want[1])).abs());
             }
         }
     }
-    assert!(worst < 0.08, "off by {worst}");
+    assert!(worst < 0.03, "off by {worst}");
 }
