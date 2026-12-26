@@ -69,7 +69,7 @@ pub struct Rigid {
     pub entry_idx: u32
     pub kind: BodyKind
     pub shape: Shape
-    pub mesh_tree: Option<MeshTree>
+    pub built: Built
     pub sensor: bool
     pub layer: u32
     pub mask: u32
@@ -161,7 +161,7 @@ pub fn Rigid.reach(r: Rigid) -> f64 {
     match r.shape {
         .Sphere { radius } => radius.to_f64()
         .Capsule { radius, half_height } => (half_height + radius).to_f64()
-        _ => shape_angular_radius(r.shape)
+        _ => shape_angular_radius(r.shape, r.built)
     }
 }
 
@@ -439,10 +439,10 @@ priv fn estimated_accel(bodies: [Rigid], r: Rigid, gravity: pe_math.DVec3) -> pe
 @inline(always)
 fn rigid_bounds(entries: [BodyEntry], r: Rigid) -> Bounds {
     if r.entry_idx == NONE_U32 {
-        shape_bounds(r.shape, r.mesh_tree, r.origin(), r.q)
+        shape_bounds(r.shape, r.built, r.origin(), r.q)
     } else {
         let e = entries[r.entry_idx.to_u64()]
-        shape_bounds(e.body.shape, e.mesh_tree, r.origin(), r.q)
+        shape_bounds(e.body.shape, e.built, r.origin(), r.q)
     }
 }
 
@@ -450,10 +450,10 @@ fn rigid_bounds(entries: [BodyEntry], r: Rigid) -> Bounds {
 @inline(always)
 priv fn rigid_swept_bounds(entries: [BodyEntry], r: Rigid, d: pe_math.DVec3, wdt: pe_math.DVec3) -> Bounds {
     if r.entry_idx == NONE_U32 {
-        shape_swept_bounds(r.shape, r.mesh_tree, r.origin(), r.q, d, wdt, r.com)
+        shape_swept_bounds(r.shape, r.built, r.origin(), r.q, d, wdt, r.com)
     } else {
         let e = entries[r.entry_idx.to_u64()]
-        shape_swept_bounds(e.body.shape, e.mesh_tree, r.origin(), r.q, d, wdt, r.com)
+        shape_swept_bounds(e.body.shape, e.built, r.origin(), r.q, d, wdt, r.com)
     }
 }
 
@@ -461,10 +461,10 @@ priv fn rigid_swept_bounds(entries: [BodyEntry], r: Rigid, d: pe_math.DVec3, wdt
 @inline(always)
 priv fn rigid_surface_immersion(entries: [BodyEntry], r: Rigid, orig: pe_math.DVec3, q: pe_math.DQuat, terrain: Terrain, water_y: f64) -> f64 {
     if r.entry_idx == NONE_U32 {
-        surface_immersion(r.shape, r.mesh_tree, orig, q, terrain, water_y)
+        surface_immersion(r.shape, r.built, orig, q, terrain, water_y)
     } else {
         let e = entries[r.entry_idx.to_u64()]
-        surface_immersion(e.body.shape, e.mesh_tree, orig, q, terrain, water_y)
+        surface_immersion(e.body.shape, e.built, orig, q, terrain, water_y)
     }
 }
 
@@ -479,7 +479,7 @@ priv fn rigid_reach(entries: [BodyEntry], r: Rigid) -> f64 {
             .Sphere { radius } => radius.to_f64()
             .Capsule { radius, half_height } => (half_height + radius).to_f64()
             .Box { .. } => r.reach()
-            .Mesh { .. } => shape_angular_radius(s)
+            _ => shape_angular_radius(s, entries[r.entry_idx.to_u64()].built)
         }
     }
 }
@@ -606,11 +606,11 @@ priv fn patch_at_pair(entries: [BodyEntry], bodies: [Rigid], terrain: Terrain, i
     let a = bodies[i]
     let ae = entries[a.entry_idx.to_u64()]
     if j == end {
-        surface_contacts(ae.body.shape, a.origin(), a.q, terrain, margin)
+        surface_contacts(ae.body.shape, ae.built, a.origin(), a.q, terrain, margin)
     } else {
         let b = bodies[j]
         let be = entries[b.entry_idx.to_u64()]
-        pair_contacts(ae.body.shape, ae.mesh_tree, a.origin(), a.q, be.body.shape, be.mesh_tree, b.origin(), b.q, margin)
+        pair_contacts(ae.body.shape, ae.built, a.origin(), a.q, be.body.shape, be.built, b.origin(), b.q, margin)
     }
 }
 
@@ -3346,20 +3346,20 @@ priv fn step_subset<W: pe_plugin.WaterField>(
         }
         let is_dyn = e.body.kind is .Dynamic
         let moments = if is_dyn && !e.body.lock_rotation { e.moments } else { pe_math.DVec3.zero() }
-        let inv_i = if !dvec3_is_zero(moments) { inv_inertia_world(q, moments, e.body.inertia_orientation) } else { pe_math.DMat3.zero() }
+        let inv_i = if !dvec3_is_zero(moments) { inv_inertia_world(q, moments, e.principal) } else { pe_math.DMat3.zero() }
         let com = vec3_d(e.body.center_of_mass)
         let light_shape: Shape = match e.body.shape {
             .Sphere { radius } => .Sphere { radius }
             .Box { half_extents } => .Box { half_extents }
             .Capsule { radius, half_height } => .Capsule { radius, half_height }
-            .Mesh { .. } => .Sphere { radius: 0.0f32 }
+            .Mesh { .. } | .Convex { .. } | .Compound { .. } => .Sphere { radius: 0.0f32 }
         }
         bodies.push(Rigid {
             id: ""
             entry_idx: gi_u32
             kind: e.body.kind
             shape: move light_shape
-            mesh_tree: .None
+            built: .None
             sensor: e.body.sensor
             layer: e.body.layer, mask: e.body.mask, group: e.body.group
             terrain_on: e.body.terrain
@@ -3367,7 +3367,7 @@ priv fn step_subset<W: pe_plugin.WaterField>(
             gravity_scale: e.body.gravity_scale
             linear_damping: e.body.linear_damping, angular_damping: e.body.angular_damping
             lock_rotation: e.body.lock_rotation, can_sleep: e.body.can_sleep, buoyancy: e.body.buoyancy
-            com: com, inertia_orientation: e.body.inertia_orientation
+            com: com, inertia_orientation: e.principal
             surface: .None
             p: p.add(q.mul_vec3(com)), q: q, v: v, w: av
             force: vec3_d(e.force), torque: vec3_d(e.torque)
@@ -3383,7 +3383,7 @@ priv fn step_subset<W: pe_plugin.WaterField>(
         entry_idx: NONE_U32
         kind: .Static
         shape: .Sphere { radius: 0.5f32 }
-        mesh_tree: .None
+        built: .None
         sensor: false, layer: 1u32, mask: 0xffffffffu32, group: 0u32, terrain_on: true
         friction: w.config.terrain_friction, restitution: w.config.terrain_restitution
         gravity_scale: 1.0f32, linear_damping: 0.0f32, angular_damping: 0.0f32

@@ -1,0 +1,814 @@
+/// Filled solids with flat faces: one alone (`Convex`) or several that touch but never overlap
+/// (`Compound`). What contacts need is worked out once, when a body comes in
+/// (`crates/world/src/physics/convex.rs`, `convex/compound.rs`, `convex/inertia.rs` of `main`).
+/// `hull_contacts.blood` has the contacts and casts.
+namespace world
+
+pub const MAX_PARTS: u64 = 256u64
+pub const MAX_PART_CORNERS: u64 = 16384u64
+pub const MAX_PART_TRIANGLES: u64 = 32768u64
+
+/// The gap between 1 and the next number in single precision
+priv const F32_STEP: f64 = 1.1920928955078125e-7
+/// In a table of numbers: nothing here
+priv const NO_NUMBER: u32 = 0xffffffffu32
+
+/// What a shape needs before it can be met, besides its own numbers.
+pub enum Built {
+    /// Spheres, boxes and capsules need nothing
+    None
+    Tree { tree: MeshTree }
+    Hulls { set: HullSet }
+}
+
+/// The solids of one body, in its own axes.
+pub struct HullSet {
+    hulls: Vec<Hull>
+    /// Whether they are the parts of a `Compound`, which may be a single one
+    parts: bool
+    whole: Volume
+    /// From the origin to the farthest corner
+    radius: f64
+    /// The faces of a box and of a triangle, for contacts with those
+    box_facets: Facets
+    triangle_facets: Facets
+}
+
+pub struct Hull {
+    corners: Corners
+    facets: Facets
+    triangles: Vec<[u32; 3]>
+    volume: Volume
+    /// The parts of the same body that it touches
+    touching: Vec<TouchingPart>
+}
+
+/// Where a solid has its corners, and the normal of each face.
+pub struct Corners {
+    points: Vec<pe_math.DVec3>
+    normals: Vec<pe_math.DVec3>
+}
+
+/// Which corners make its faces and edges. Triangles in one plane are one face.
+pub struct Facets {
+    faces: Vec<HullFace>
+    /// The corners of one face after the other
+    ring: Vec<u32>
+    edges: Vec<HullEdge>
+}
+
+@derive(Copy, Eq, Show)
+pub struct HullFace {
+    /// Where its corners start in `ring`. Seen from outside they go round against the clock
+    first: u32
+    count: u32
+    /// The mean of its corners
+    middle: pe_math.DVec3
+}
+
+@derive(Copy, Eq, Show)
+pub struct HullEdge {
+    a: u32
+    b: u32
+    /// The third corners of the two triangles at this edge. They tell which directions leave the
+    /// solid at the edge
+    across: [u32; 2]
+}
+
+@derive(Copy, Eq, Show)
+pub struct TouchingPart {
+    part: u32
+    slack: f64
+}
+
+/// How much room a solid of even density takes up, and where.
+@derive(Copy, Eq, Show)
+pub struct Volume {
+    size: f64
+    middle: pe_math.DVec3
+    /// How its points spread around the middle, per unit of mass
+    spread: pe_math.DMat3
+}
+
+/// An edge between two triangles while a solid is checked.
+@derive(Copy)
+priv struct SharedEdge {
+    faces: [u32; 2]
+    across: [u32; 2]
+    /// Whether the first triangle runs from the lower corner to the higher one
+    forward: bool
+    count: u32
+}
+
+@deterministic
+fn dvec3_over(v: pe_math.DVec3, s: f64) -> pe_math.DVec3 { pe_math.DVec3 { x: v.x / s, y: v.y / s, z: v.z / s } }
+
+/// `v` times itself as a tensor.
+@deterministic
+priv fn tensor_square(v: pe_math.DVec3) -> pe_math.DMat3 { pe_math.DMat3.from_cols(v.scale(v.x), v.scale(v.y), v.scale(v.z)) }
+
+@deterministic
+priv fn dmat3_sub(a: pe_math.DMat3, b: pe_math.DMat3) -> pe_math.DMat3 {
+    pe_math.DMat3.from_cols(a.x_axis.sub(b.x_axis), a.y_axis.sub(b.y_axis), a.z_axis.sub(b.z_axis))
+}
+
+// ---------------------------------------------------------------------------
+// Building and checking
+// ---------------------------------------------------------------------------
+
+/// Checks a shape and works out what contacts need. The tree of a mesh is left out, it takes longer.
+fn Shape.build(s: Shape) -> Result<Built, str> {
+    match s {
+        .Convex { vertices, triangles } => {
+            let hull = Hull.new(vertices.view_of(), triangles.view_of())?
+            let volume = hull.volume
+            let hulls = Vec.with_capacity<Hull>(1u64)
+            hulls.push(move hull)
+            .Ok(.Hulls { set: HullSet.new(move hulls, false, volume) })
+        }
+        .Compound { parts } => {
+            let set = HullSet.of_parts(parts.view_of())?
+            .Ok(.Hulls { set: move set })
+        }
+        _ => {
+            s.validate()?
+            .Ok(.None)
+        }
+    }
+}
+
+/// All that a shape needs after its checks.
+fn Built.of(s: Shape) -> Built {
+    if s is .Mesh { vertices, triangles } {
+        return .Tree { tree: MeshTree.build(vertices.view_of(), triangles.view_of()) }
+    }
+    match s.build() {
+        .Ok(built) => move built
+        .Err(_) => .None
+    }
+}
+
+priv fn HullSet.new(move hulls: Vec<Hull>, parts: bool, whole: Volume) -> HullSet {
+    let far = 0.0
+    for i in 0u64..hulls.len() {
+        for k in 0u64..hulls[i].corners.points.len() { far = pe_math.f64_max(far, hulls[i].corners.points[k].length_squared()) }
+    }
+    HullSet {
+        hulls: move hulls
+        parts: parts
+        whole: whole
+        radius: std.f64.sqrt(far)
+        box_facets: Facets.of_box()
+        triangle_facets: Facets.of_triangle()
+    }
+}
+
+/// Checks that the triangles close one convex solid, and joins those in one plane to faces.
+fn Hull.new(vertices: [[f32; 3]], indices: [[u16; 3]]) -> Result<Hull, str> {
+    let n = vertices.len()
+    let near = n >= 4u64 && n <= 256u64 && indices.len() >= 4u64 && indices.len() <= 508u64
+    if near {
+        for i in 0u64..n { if !bounded3(vertices[i], 10000.0f32) { near = false } }
+    }
+    if !near { return .Err("Convex requires 4–256 finite local vertices (±10000 m) and 4–508 triangles") }
+
+    let points = Vec.with_capacity<pe_math.DVec3>(n)
+    let sum = pe_math.DVec3.zero()
+    for i in 0u64..n {
+        let p = vec3_d(zero3(vertices[i]))
+        points.push(p)
+        sum = sum.add(p)
+    }
+    let mean = dvec3_over(sum, n.to_f64())
+    let radius = 0.0
+    for i in 0u64..n { radius = pe_math.f64_max(radius, points[i].sub(mean).length()) }
+    // A turned square whose corners are rounded to single precision is still one face
+    let slack = pe_math.f64_max(radius * 7.0e-7, 1.0e-10)
+    for i in 0u64..n {
+        for k in 0u64..i {
+            if dvec3_dist_sq(points[k], points[i]) <= 1.0e-18 { return .Err("Convex vertex ${i} is duplicated") }
+        }
+    }
+
+    let triangles = Vec.with_capacity<[u32; 3]>(indices.len())
+    let normals = Vec.with_capacity<pe_math.DVec3>(indices.len())
+    let used = Vec.filled<bool>(n, false)
+    let shared = Vec.with_capacity<SharedEdge>(indices.len() * 2u64)
+    // The number of the edge between two corners, the lower one first
+    let edge_of = Vec.filled<u32>(n * n, NO_NUMBER)
+    for f in 0u64..indices.len() {
+        let t: [u64; 3] = [indices[f][0u64].to_u64(), indices[f][1u64].to_u64(), indices[f][2u64].to_u64()]
+        if t[0u64] >= n || t[1u64] >= n || t[2u64] >= n { return .Err("Convex triangle ${f} index outside vertices") }
+        let a = points[t[0u64]]
+        let area = points[t[1u64]].sub(a).cross(points[t[2u64]].sub(a))
+        if area.length_squared() < 1.0e-24 { return .Err("Convex triangle ${f} is degenerate") }
+        let out = area.normalize()
+        if a.sub(mean).dot(out) <= slack * 0.05 {
+            return .Err("Convex triangle ${f} must wind outward around a solid interior")
+        }
+        for i in 0u64..n {
+            if points[i].sub(a).dot(out) > slack { return .Err("Convex triangle ${f} has vertices outside its supporting plane") }
+        }
+        for k in 0u64..3u64 {
+            let from = t[k]
+            let to = t[(k + 1u64) % 3u64]
+            let across = t[(k + 2u64) % 3u64].to_u32()
+            used[from] = true
+            let forward = from < to
+            let slot = if forward { from * n + to } else { to * n + from }
+            if edge_of[slot] == NO_NUMBER {
+                edge_of[slot] = shared.len().to_u32()
+                shared.push(SharedEdge { faces: [f.to_u32(), 0u32], across: [across, 0u32], forward: forward, count: 1u32 })
+                continue
+            }
+            let at = edge_of[slot].to_u64()
+            let e = shared[at]
+            if e.count >= 2u32 || e.forward == forward {
+                return .Err("Convex edge ${from}–${to} is non-manifold or inconsistently wound")
+            }
+            e.faces[1u64] = f.to_u32()
+            e.across[1u64] = across
+            e.count = 2u32
+            shared[at] = e
+        }
+        normals.push(out)
+        triangles.push([t[0u64].to_u32(), t[1u64].to_u32(), t[2u64].to_u32()])
+    }
+    for i in 0u64..n { if !used[i] { return .Err("Convex contains an unused vertex") } }
+    let closed = triangles.len() == 2u64 * n - 4u64
+    for i in 0u64..shared.len() { if shared[i].count != 2u32 { closed = false } }
+    if !closed { return .Err("Convex must be a closed triangulated surface with two faces per edge") }
+
+    // The three triangles beside each one
+    let beside = Vec.filled<[u32; 3]>(triangles.len(), [0u32, 0u32, 0u32])
+    let count = Vec.filled<u64>(triangles.len(), 0u64)
+    for i in 0u64..shared.len() {
+        for side in 0u64..2u64 {
+            let f = shared[i].faces[side].to_u64()
+            let row = beside[f]
+            row[count[f]] = shared[i].faces[1u64 - side]
+            beside[f] = row
+            count[f] += 1u64
+        }
+    }
+    let reached = Vec.filled<u32>(triangles.len(), NO_NUMBER)
+    let anywhere = |_to: u64| -> bool { true }
+    if flood(beside.view_of(), 0u64, 0u32, mut reached, anywhere) != triangles.len() {
+        return .Err("Convex must be one connected surface")
+    }
+
+    // Each triangle is compared with the first of its face, so a round edge does not become one face
+    let owner = Vec.filled<u32>(triangles.len(), NO_NUMBER)
+    let face_normals = Vec.new<pe_math.DVec3>()
+    for i in 0u64..triangles.len() {
+        if owner[i] != NO_NUMBER { continue }
+        let normal = normals[i]
+        let anchor = points[triangles[i][0u64].to_u64()]
+        let flat = |to: u64| -> bool {
+            let level = dvec3_dist_sq(normals[to], normal) < 1.0e-11
+            for k in 0u64..3u64 {
+                if std.f64.abs(points[triangles[to][k].to_u64()].sub(anchor).dot(normal)) > slack { level = false }
+            }
+            level
+        }
+        let number = face_normals.len().to_u32()
+        let _ = flood(beside.view_of(), i, number, mut owner, flat)
+        face_normals.push(normal)
+    }
+
+    // The edges in the order of their corners, and for each face which corner follows which
+    let edges = Vec.new<HullEdge>()
+    let next = Vec.filled<u32>(face_normals.len() * n, NO_NUMBER)
+    for a in 0u64..n {
+        for b in (a + 1u64)..n {
+            if edge_of[a * n + b] == NO_NUMBER { continue }
+            let e = shared[edge_of[a * n + b].to_u64()]
+            let i = owner[e.faces[0u64].to_u64()].to_u64()
+            let j = owner[e.faces[1u64].to_u64()].to_u64()
+            if i == j { continue }
+            edges.push(HullEdge { a: a.to_u32(), b: b.to_u32(), across: e.across })
+            let u = if e.forward { a } else { b }
+            let v = if e.forward { b } else { a }
+            if next[i * n + u] != NO_NUMBER || next[j * n + v] != NO_NUMBER { return .Err("Convex face has a branching boundary") }
+            next[i * n + u] = v.to_u32()
+            next[j * n + v] = u.to_u32()
+        }
+    }
+    let faces = Vec.with_capacity<HullFace>(face_normals.len())
+    let ring = Vec.with_capacity<u32>(edges.len() * 2u64)
+    for f in 0u64..face_normals.len() {
+        let most = 0u64
+        let start = n
+        for v in 0u64..n {
+            if next[f * n + v] == NO_NUMBER { continue }
+            if start == n { start = v }
+            most += 1u64
+        }
+        if start == n { return .Err("Convex face has no boundary") }
+        let first = ring.len()
+        let middle = pe_math.DVec3.zero()
+        let v = start
+        while next[f * n + v] != NO_NUMBER {
+            let after = next[f * n + v].to_u64()
+            next[f * n + v] = NO_NUMBER
+            ring.push(v.to_u32())
+            middle = middle.add(points[v])
+            v = after
+        }
+        let len = ring.len() - first
+        if v != start || len != most || len < 3u64 { return .Err("Convex face must have one continuous boundary") }
+        faces.push(HullFace { first: first.to_u32(), count: len.to_u32(), middle: dvec3_over(middle, len.to_f64()) })
+    }
+    let volume = Volume.of(mean, points.view_of(), triangles.view_of())
+    if !std.f64.is_finite(volume.size) || volume.size <= 1.0e-15 { return .Err("Convex volume must be positive (above 1e-15 m³)") }
+    .Ok(Hull {
+        corners: Corners { points: move points, normals: move face_normals }
+        facets: Facets { faces: move faces, ring: move ring, edges: move edges }
+        triangles: move triangles
+        volume: volume
+        touching: Vec.new<TouchingPart>()
+    })
+}
+
+/// Gives a number to a triangle and to all that can be reached from it over triangles that `joins`
+/// allows and that have none yet. The answer is how many got it.
+priv fn flood(beside: [[u32; 3]], from: u64, number: u32, mut owner: Vec<u32>, joins: |u64| -> bool) -> u64 {
+    let todo = Vec.new<u64>()
+    todo.push(from)
+    owner[from] = number
+    let at = 0u64
+    while at < todo.len() {
+        let i = todo[at]
+        at += 1u64
+        for k in 0u64..3u64 {
+            let j = beside[i][k].to_u64()
+            if owner[j] != NO_NUMBER || !joins(j) { continue }
+            owner[j] = number
+            todo.push(j)
+        }
+    }
+    todo.len()
+}
+
+/// The box around a part, and how exact its numbers are.
+@derive(Copy)
+priv struct PartScale {
+    around: Bounds
+    resolution: f64
+    /// From its middle to the nearest face
+    depth: f64
+}
+
+@deterministic
+priv fn PartScale.of(h: Hull) -> PartScale {
+    let around = h.around()
+    let far = dvec3_max_elem(around.min.abs().max(around.max.abs()))
+    let span = dvec3_max_elem(around.max.sub(around.min))
+    let depth = 1.0e308
+    for f in 0u64..h.facets.faces.len() {
+        depth = pe_math.f64_min(depth, h.on_face(f).sub(h.volume.middle).dot(h.corners.normals[f]))
+    }
+    PartScale {
+        around: around
+        resolution: pe_math.f64_max(F32_STEP * pe_math.f64_max(2.0 * far, 4.0 * span), 1.0e-10)
+        depth: depth
+    }
+}
+
+/// How far two parts may be apart or in each other and still count as touching. A thin part far
+/// from the origin cannot hide in another one: its own depth sets a limit.
+@deterministic
+priv fn PartScale.slack(a: PartScale, b: PartScale) -> f64 {
+    pe_math.f64_min(pe_math.f64_max(a.resolution, b.resolution), 1.0e-4 * pe_math.f64_min(a.depth, b.depth))
+}
+
+/// Checks the parts of a compound and finds those that touch each other.
+priv fn HullSet.of_parts(parts: [Shape]) -> Result<HullSet, str> {
+    if parts.len() < 1u64 || parts.len() > MAX_PARTS { return .Err("Compound requires 1–${MAX_PARTS} convex, cylinder or cone parts") }
+    let corners = 0u64
+    let triangles = 0u64
+    let hulls = Vec.with_capacity<Hull>(parts.len())
+    let scales = Vec.with_capacity<PartScale>(parts.len())
+    for i in 0u64..parts.len() {
+        let made: Result<Hull, str> = match parts[i] {
+            .Convex { vertices, triangles: faces } => {
+                corners += vertices.len()
+                triangles += faces.len()
+                if corners > MAX_PART_CORNERS || triangles > MAX_PART_TRIANGLES {
+                    return .Err("Compound requires at most ${MAX_PART_CORNERS} vertices and ${MAX_PART_TRIANGLES} triangles in total")
+                }
+                Hull.new(vertices.view_of(), faces.view_of())
+            }
+            _ => return .Err("Compound parts[${i}] must be a convex solid, cylinder or cone. Nesting is unsupported")
+        }
+        let hull = match move made {
+            .Ok(h) => move h
+            .Err(why) => return .Err("Compound parts[${i}]: ${why}")
+        }
+        let scale = PartScale.of(hull)
+        for j in 0u64..scales.len() {
+            let slack = scale.slack(scales[j])
+            let common = scale.around.max.min(scales[j].around.max).sub(scale.around.min.max(scales[j].around.min))
+            if dvec3_min_elem(common) < -slack { continue }
+            let overlap = -part_gap(hulls[j], hull)
+            if overlap > slack {
+                return .Err("Compound parts[${j}] and parts[${i}] have overlapping interiors by ${overlap} m (tolerance ${slack} m)")
+            }
+            if overlap >= -slack {
+                hull.touching.push(TouchingPart { part: j.to_u32(), slack: slack })
+                hulls[j].touching.push(TouchingPart { part: i.to_u32(), slack: slack })
+            }
+        }
+        scales.push(scale)
+        hulls.push(move hull)
+    }
+    let whole = Volume.together(hulls.view_of())
+    .Ok(HullSet.new(move hulls, true, whole))
+}
+
+// ---------------------------------------------------------------------------
+// Copies, and the solids that other shapes are for a contact
+// ---------------------------------------------------------------------------
+
+pub fn Built.duplicate(b: Built) -> Built {
+    match b {
+        .None => .None
+        .Tree { tree } => .Tree { tree: tree.clone_tree() }
+        .Hulls { set } => .Hulls { set: set.duplicate() }
+    }
+}
+
+priv fn HullSet.duplicate(s: HullSet) -> HullSet {
+    let hulls = Vec.with_capacity<Hull>(s.hulls.len())
+    for i in 0u64..s.hulls.len() { hulls.push(s.hulls[i].duplicate()) }
+    HullSet {
+        hulls: move hulls
+        parts: s.parts
+        whole: s.whole
+        radius: s.radius
+        box_facets: s.box_facets.duplicate()
+        triangle_facets: s.triangle_facets.duplicate()
+    }
+}
+
+priv fn Hull.duplicate(h: Hull) -> Hull {
+    let points = Vec.with_capacity<pe_math.DVec3>(h.corners.points.len())
+    for i in 0u64..h.corners.points.len() { points.push(h.corners.points[i]) }
+    let normals = Vec.with_capacity<pe_math.DVec3>(h.corners.normals.len())
+    for i in 0u64..h.corners.normals.len() { normals.push(h.corners.normals[i]) }
+    let triangles = Vec.with_capacity<[u32; 3]>(h.triangles.len())
+    for i in 0u64..h.triangles.len() { triangles.push(h.triangles[i]) }
+    let touching = Vec.with_capacity<TouchingPart>(h.touching.len())
+    for i in 0u64..h.touching.len() { touching.push(h.touching[i]) }
+    Hull {
+        corners: Corners { points: move points, normals: move normals }
+        facets: h.facets.duplicate()
+        triangles: move triangles
+        volume: h.volume
+        touching: move touching
+    }
+}
+
+priv fn Facets.duplicate(f: Facets) -> Facets {
+    let faces = Vec.with_capacity<HullFace>(f.faces.len())
+    for i in 0u64..f.faces.len() { faces.push(f.faces[i]) }
+    let ring = Vec.with_capacity<u32>(f.ring.len())
+    for i in 0u64..f.ring.len() { ring.push(f.ring[i]) }
+    let edges = Vec.with_capacity<HullEdge>(f.edges.len())
+    for i in 0u64..f.edges.len() { edges.push(f.edges[i]) }
+    Facets { faces: move faces, ring: move ring, edges: move edges }
+}
+
+/// Faces with `sides` corners each. `ring` and `edges` say which. An edge is its two corners, then
+/// the two across it.
+priv fn Facets.regular(sides: u64, ring: [u32], edges: [[u32; 4]]) -> Facets {
+    let out = Facets { faces: Vec.new<HullFace>(), ring: Vec.with_capacity<u32>(ring.len()), edges: Vec.with_capacity<HullEdge>(edges.len()) }
+    for i in 0u64..ring.len() {
+        if i % sides == 0u64 { out.faces.push(HullFace { first: i.to_u32(), count: sides.to_u32(), middle: pe_math.DVec3.zero() }) }
+        out.ring.push(ring[i])
+    }
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        out.edges.push(HullEdge { a: e[0u64], b: e[1u64], across: [e[2u64], e[3u64]] })
+    }
+    out
+}
+
+/// Those of a box, as `Hull.new` would make them of its twelve triangles: which of two equal axes
+/// counts depends on their order. `Corners.of_box` has its corners in the same order.
+priv fn Facets.of_box() -> Facets {
+    let ring: [u32; 24] = [
+        0u32, 3u32, 2u32, 1u32,
+        4u32, 5u32, 6u32, 7u32,
+        0u32, 1u32, 5u32, 4u32,
+        2u32, 3u32, 7u32, 6u32,
+        0u32, 4u32, 7u32, 3u32,
+        1u32, 2u32, 6u32, 5u32,
+    ]
+    let edges: [[u32; 4]; 12] = [
+        [0u32, 1u32, 2u32, 5u32], [0u32, 3u32, 2u32, 7u32], [0u32, 4u32, 5u32, 7u32], [1u32, 2u32, 0u32, 6u32],
+        [1u32, 5u32, 0u32, 6u32], [2u32, 3u32, 0u32, 6u32], [2u32, 6u32, 3u32, 1u32], [3u32, 7u32, 6u32, 0u32],
+        [4u32, 5u32, 6u32, 0u32], [4u32, 7u32, 6u32, 0u32], [5u32, 6u32, 4u32, 1u32], [6u32, 7u32, 4u32, 3u32],
+    ]
+    Facets.regular(4u64, ring, edges)
+}
+
+/// A triangle has two faces, one on each side.
+priv fn Facets.of_triangle() -> Facets {
+    let ring: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 1u32]
+    let edges: [[u32; 4]; 3] = [[0u32, 1u32, 2u32, 2u32], [1u32, 2u32, 0u32, 0u32], [2u32, 0u32, 1u32, 1u32]]
+    Facets.regular(3u64, ring, edges)
+}
+
+/// A solid where its body stands.
+@deterministic
+fn Corners.placed(c: Corners, p: pe_math.DVec3, q: pe_math.DQuat) -> Corners {
+    let out = Corners { points: Vec.with_capacity<pe_math.DVec3>(c.points.len()), normals: Vec.with_capacity<pe_math.DVec3>(c.normals.len()) }
+    for i in 0u64..c.points.len() { out.points.push(p.add(q.mul_vec3(c.points[i]))) }
+    for i in 0u64..c.normals.len() { out.normals.push(q.mul_vec3(c.normals[i])) }
+    out
+}
+
+@deterministic
+fn Corners.of_box(b: Obb) -> Corners {
+    let out = Corners { points: Vec.with_capacity<pe_math.DVec3>(8u64), normals: Vec.with_capacity<pe_math.DVec3>(6u64) }
+    let xs: [f64; 4] = [-1.0, 1.0, 1.0, -1.0]
+    let ys: [f64; 4] = [-1.0, -1.0, 1.0, 1.0]
+    for i in 0u64..8u64 {
+        let z = if i < 4u64 { -1.0 } else { 1.0 }
+        out.points.push(b.world(pe_math.DVec3 { x: xs[i % 4u64] * b.half.x, y: ys[i % 4u64] * b.half.y, z: z * b.half.z }))
+    }
+    let sides: [f64; 2] = [-1.0, 1.0]
+    for i in 0u64..2u64 { out.normals.push(b.vector(pe_math.DVec3.new(0.0, 0.0, sides[i]))) }
+    for i in 0u64..2u64 { out.normals.push(b.vector(pe_math.DVec3.new(0.0, sides[i], 0.0))) }
+    for i in 0u64..2u64 { out.normals.push(b.vector(pe_math.DVec3.new(sides[i], 0.0, 0.0))) }
+    out
+}
+
+@deterministic
+fn Corners.of_triangle(t: [pe_math.DVec3; 3]) -> Corners {
+    let out = Corners { points: Vec.with_capacity<pe_math.DVec3>(3u64), normals: Vec.with_capacity<pe_math.DVec3>(2u64) }
+    for i in 0u64..3u64 { out.points.push(t[i]) }
+    let n = t[1u64].sub(t[0u64]).cross(t[2u64].sub(t[0u64])).normalize()
+    out.normals.push(n)
+    out.normals.push(n.neg())
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Extent
+// ---------------------------------------------------------------------------
+
+/// A corner of a face.
+@deterministic
+@inline
+fn Hull.on_face(h: Hull, face: u64) -> pe_math.DVec3 {
+    h.corners.points[h.facets.ring[h.facets.faces[face].first.to_u64()].to_u64()]
+}
+
+/// The box around it in the axes of its body.
+@deterministic
+priv fn Hull.around(h: Hull) -> Bounds {
+    let out = Bounds.point(h.corners.points[0u64])
+    for i in 1u64..h.corners.points.len() { out = out.with_pt(h.corners.points[i]) }
+    out
+}
+
+@deterministic
+fn Hull.bounds(h: Hull, p: pe_math.DVec3, q: pe_math.DQuat) -> Bounds {
+    let out = Bounds.point(p.add(q.mul_vec3(h.corners.points[0u64])))
+    for i in 1u64..h.corners.points.len() { out = out.with_pt(p.add(q.mul_vec3(h.corners.points[i]))) }
+    out
+}
+
+@deterministic
+fn HullSet.bounds(s: HullSet, p: pe_math.DVec3, q: pe_math.DQuat) -> Bounds {
+    let out = s.hulls[0u64].bounds(p, q)
+    for i in 1u64..s.hulls.len() { out = out.union_b(s.hulls[i].bounds(p, q)) }
+    out
+}
+
+/// How far a corner can get at most when the solid turns by `w`.
+@deterministic
+fn HullSet.turning(s: HullSet, q: pe_math.DQuat, w: pe_math.DVec3) -> f64 {
+    let axis = q.conjugate().mul_vec3(w)
+    let most = 0.0
+    for i in 0u64..s.hulls.len() {
+        for k in 0u64..s.hulls[i].corners.points.len() {
+            most = pe_math.f64_max(most, axis.cross(s.hulls[i].corners.points[k]).length_squared())
+        }
+    }
+    std.f64.sqrt(most)
+}
+
+/// Whether what touches a part at `point` can leave towards `out`, or whether another part is there.
+/// Both are in the axes of the body. A ball that rolls over a floor of many parts would trip over
+/// their edges otherwise.
+@deterministic
+fn HullSet.is_outside(s: HullSet, part: u64, point: pe_math.DVec3, out: pe_math.DVec3) -> bool {
+    for k in 0u64..s.hulls[part].touching.len() {
+        let near = s.hulls[part].touching[k]
+        if s.hulls[near.part.to_u64()].blocks(point, out, near.slack) { return false }
+    }
+    true
+}
+
+/// Whether a point lies in a solid and `out` leads further through it.
+@deterministic
+priv fn Hull.blocks(h: Hull, point: pe_math.DVec3, out: pe_math.DVec3, slack: f64) -> bool {
+    for f in 0u64..h.facets.faces.len() {
+        if h.corners.normals[f].dot(point.sub(h.on_face(f))) > slack { return false }
+    }
+    for i in 0u64..h.corners.points.len() {
+        if out.dot(h.corners.points[i].sub(point)) > 2.0 * slack { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Mass and water
+// ---------------------------------------------------------------------------
+
+/// Adds up tetrahedra from a point inside to each triangle.
+@deterministic
+priv fn Volume.of(inside: pe_math.DVec3, points: [pe_math.DVec3], triangles: [[u32; 3]]) -> Volume {
+    let weight = 0.0
+    let first = pe_math.DVec3.zero()
+    let second = pe_math.DMat3.zero()
+    for i in 0u64..triangles.len() {
+        let a = points[triangles[i][0u64].to_u64()].sub(inside)
+        let b = points[triangles[i][1u64].to_u64()].sub(inside)
+        let c = points[triangles[i][2u64].to_u64()].sub(inside)
+        let triple = a.dot(b.cross(c))
+        let sum = a.add(b).add(c)
+        weight += triple
+        first = first.add(sum.scale(triple))
+        let squares = dmat3_add(dmat3_add(dmat3_add(tensor_square(a), tensor_square(b)), tensor_square(c)), tensor_square(sum))
+        second = dmat3_add(second, dmat3_scale(squares, triple))
+    }
+    let offset = dvec3_over(first, weight * 4.0)
+    Volume {
+        size: weight / 6.0
+        middle: inside.add(offset)
+        spread: dmat3_sub(dmat3_scale(second, 1.0 / (20.0 * weight)), tensor_square(offset))
+    }
+}
+
+/// Parts of the same density, whether they touch or not.
+@deterministic
+priv fn Volume.together(hulls: [Hull]) -> Volume {
+    let size = 0.0
+    let middle = pe_math.DVec3.zero()
+    for i in 0u64..hulls.len() {
+        let v = hulls[i].volume
+        size += v.size
+        middle = middle.add(v.middle.scale(v.size))
+    }
+    middle = dvec3_over(middle, size)
+    let spread = pe_math.DMat3.zero()
+    for i in 0u64..hulls.len() {
+        let v = hulls[i].volume
+        spread = dmat3_add(spread, dmat3_scale(dmat3_add(v.spread, tensor_square(v.middle.sub(middle))), v.size / size))
+    }
+    Volume { size: size, middle: middle, spread: spread }
+}
+
+/// The moments about `pivot` and the axes that they belong to, none if those are the body's own.
+@deterministic
+fn HullSet.mass_frame(s: HullSet, mass: f32, pivot: [f32; 3]) -> (pe_math.DVec3, Option<[f32; 4]>) {
+    let m = dmat3_add(s.whole.spread, tensor_square(s.whole.middle.sub(vec3_d(pivot))))
+    let (x, y, z) = (m.x_axis, m.y_axis, m.z_axis)
+    principal_axes(dmat3_scale(pe_math.DMat3.from_cols(
+        pe_math.DVec3.new(y.y + z.z, -x.y, -x.z),
+        pe_math.DVec3.new(-x.y, x.x + z.z, -y.z),
+        pe_math.DVec3.new(-x.z, -y.z, x.x + y.y),
+    ), mass.to_f64()))
+}
+
+/// Turns a tensor until it is diagonal, always at its largest number beside the diagonal. The axes
+/// are never sorted, so a tensor that is diagonal already keeps their order.
+@deterministic
+priv fn principal_axes(m: pe_math.DMat3) -> (pe_math.DVec3, Option<[f32; 4]>) {
+    let a: [[f64; 3]; 3] = [m.x_axis.to_array(), m.y_axis.to_array(), m.z_axis.to_array()]
+    let basis: [pe_math.DVec3; 3] = [pe_math.DVec3.unit_x(), pe_math.DVec3.unit_y(), pe_math.DVec3.unit_z()]
+    let enough = (a[0u64][0u64] + a[1u64][1u64] + a[2u64][2u64]) * 1.0e-15
+    for _ in 0u64..32u64 {
+        let p = 0u64
+        let q = 1u64
+        if std.f64.abs(a[0u64][2u64]) > std.f64.abs(a[p][q]) { q = 2u64 }
+        if std.f64.abs(a[1u64][2u64]) > std.f64.abs(a[p][q]) {
+            p = 1u64
+            q = 2u64
+        }
+        let pq = a[p][q]
+        if std.f64.abs(pq) <= enough { break }
+        let t0 = (a[q][q] - a[p][p]) / (2.0 * pq)
+        let sign = if t0 < 0.0 { -1.0 } else { 1.0 }
+        let t = sign / (std.f64.abs(t0) + std.f64.sqrt(1.0 + t0 * t0))
+        let c = 1.0 / std.f64.sqrt(1.0 + t * t)
+        let s = t * c
+        a[p][p] = a[p][p] - t * pq
+        a[q][q] = a[q][q] + t * pq
+        a[p][q] = 0.0
+        a[q][p] = 0.0
+        let k = 3u64 - p - q
+        let x = a[p][k]
+        let y = a[q][k]
+        a[p][k] = c * x - s * y
+        a[q][k] = s * x + c * y
+        a[k][p] = a[p][k]
+        a[k][q] = a[q][k]
+        let u = basis[p]
+        let v = basis[q]
+        basis[p] = u.scale(c).sub(v.scale(s))
+        basis[q] = u.scale(s).add(v.scale(c))
+    }
+    let turn = dquat_from_axes(basis[0u64], basis[1u64], basis[2u64]).normalize()
+    let axes: [f32; 4] = [turn.x.to_f32(), turn.y.to_f32(), turn.z.to_f32(), turn.w.to_f32()]
+    (pe_math.DVec3.new(a[0u64][0u64], a[1u64][1u64], a[2u64][2u64]), canonical_axes(.Some(axes)))
+}
+
+/// The rotation that takes the axes of the world to these three.
+@deterministic
+priv fn dquat_from_axes(x: pe_math.DVec3, y: pe_math.DVec3, z: pe_math.DVec3) -> pe_math.DQuat {
+    if z.z <= 0.0 {
+        let apart = y.y - x.x
+        let rest = 1.0 - z.z
+        if apart <= 0.0 {
+            let four = rest - apart
+            let inv = 0.5 / std.f64.sqrt(four)
+            return pe_math.DQuat.from_xyzw(four * inv, (x.y + y.x) * inv, (x.z + z.x) * inv, (y.z - z.y) * inv)
+        }
+        let four = rest + apart
+        let inv = 0.5 / std.f64.sqrt(four)
+        return pe_math.DQuat.from_xyzw((x.y + y.x) * inv, four * inv, (y.z + z.y) * inv, (z.x - x.z) * inv)
+    }
+    let sum = y.y + x.x
+    let rest = 1.0 + z.z
+    if sum <= 0.0 {
+        let four = rest - sum
+        let inv = 0.5 / std.f64.sqrt(four)
+        return pe_math.DQuat.from_xyzw((x.z + z.x) * inv, (y.z + z.y) * inv, four * inv, (x.y - y.x) * inv)
+    }
+    let four = rest + sum
+    let inv = 0.5 / std.f64.sqrt(four)
+    pe_math.DQuat.from_xyzw((y.z - z.y) * inv, (z.x - x.z) * inv, (x.y - y.x) * inv, four * inv)
+}
+
+/// How much of a solid lies under a surface, from 0 to 1, and the middle of that. `n` is the normal
+/// of the surface and `level` its place along it, both in the axes of the body.
+@deterministic
+fn Hull.submerged(h: Hull, n: pe_math.DVec3, level: f64) -> (f64, pe_math.DVec3) {
+    let none = pe_math.DVec3.zero()
+    let count = h.corners.points.len()
+    let depths = Vec.with_capacity<f64>(count)
+    let wet = 0u64
+    let nearest = 0u64
+    let least = 1.0e308
+    for i in 0u64..count {
+        let d = level - n.dot(h.corners.points[i])
+        depths.push(d)
+        if d > 0.0 {
+            wet += 1u64
+            if d < least {
+                nearest = i
+                least = d
+            }
+        }
+    }
+    if wet == 0u64 { return (0.0f64, none) }
+    if wet == count { return (1.0f64, h.volume.middle) }
+    // Seen from a point on the surface, the cut itself adds no volume
+    let from = h.corners.points[nearest].add(n.scale(least / n.length_squared()))
+    let six = 0.0
+    let first = none
+    for f in 0u64..h.triangles.len() {
+        let t = h.triangles[f]
+        let cut: [pe_math.DVec3; 4] = [none, none, none, none]
+        let size = 0u64
+        let i = t[2u64].to_u64()
+        for k in 0u64..3u64 {
+            let j = t[k].to_u64()
+            let a = depths[i]
+            let b = depths[j]
+            if (a > 0.0) != (b > 0.0) {
+                let s = a / (a - b)
+                cut[size] = h.corners.points[i].scale(1.0 - s).add(h.corners.points[j].scale(s)).sub(from)
+                size += 1u64
+            }
+            if b > 0.0 {
+                cut[size] = h.corners.points[j].sub(from)
+                size += 1u64
+            }
+            i = j
+        }
+        for k in 2u64..size {
+            let det = cut[0u64].dot(cut[k - 1u64].cross(cut[k]))
+            six += det
+            first = first.add(cut[0u64].add(cut[k - 1u64]).add(cut[k]).scale(det))
+        }
+    }
+    let part = six / (6.0 * h.volume.size)
+    if part <= 1.0e-12 { return (0.0f64, none) }
+    (pe_math.f64_min(part, 1.0), from.add(dvec3_over(first, 4.0 * six)))
+}

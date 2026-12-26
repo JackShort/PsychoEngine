@@ -53,6 +53,7 @@ pub enum PhysicsQuery {
 /// A question after its checks: which solid goes from where along which way, and who counts.
 struct Asked {
     shape: Shape
+    built: Built
     p: pe_math.DVec3
     q: pe_math.DQuat
     travel: pe_math.DVec3
@@ -74,12 +75,13 @@ struct Asked {
 const GROUND_PLACE: u64 = 18446744073709551615u64
 const NO_PLACE: u64 = 18446744073709551614u64
 
-fn Asked.new(shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3) -> Asked {
+fn Asked.new(shape: Shape, move built: Built, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3) -> Asked {
     let none = pe_math.DVec3.zero()
+    let space = shape_swept_bounds(shape, built, p, q, travel, none, none).grow(CAST_EPS)
     Asked {
-        shape: shape.clone_shape(), p: p, q: q, travel: travel
+        shape: shape.clone_shape(), built: move built, p: p, q: q, travel: travel
         length: travel.length()
-        space: shape_swept_bounds(shape, .None, p, q, travel, none, none).grow(CAST_EPS)
+        space: space
         layer: 0xffffffffu32, mask: 0xffffffffu32, sensors: false, ground: true
         left_out: [NO_PLACE, NO_PLACE]
         led: false
@@ -104,29 +106,29 @@ priv fn Asked.meets(a: Asked, e: BodyEntry, place: u64) -> Option<Found> {
     if !e.pose.enabled || place == a.left_out[0u64] || place == a.left_out[1u64] { return .None }
     if (e.body.layer & a.mask) == 0u32 || (e.body.mask & a.layer) == 0u32 || (e.body.sensor && !a.sensors) { return .None }
     let (at, facing) = e.stand(a.led)
-    if !a.space.intersects(shape_bounds(e.body.shape, e.mesh_tree, at, facing)) { return .None }
+    if !a.space.intersects(shape_bounds(e.body.shape, e.built, at, facing)) { return .None }
     let cast = if a.length == 0.0 {
-        e.overlap(a.shape, a.p, a.q, a.led, a.keep)
+        e.overlap(a.shape, a.built, a.p, a.q, a.led, a.keep)
     } else {
-        e.cast(a.shape, a.p, a.q, a.travel, a.led, a.keep, false)
+        e.cast(a.shape, a.built, a.p, a.q, a.travel, a.led, a.keep, false)
     }
     match cast { .Some(c) => .Some(Found.new(place, c, a.length)), .None => .None }
 }
 
 priv fn Asked.meets_ground(a: Asked, w: Physics, terrain: Terrain) -> Option<Found> {
     if !a.ground || a.layer == 0u32 || (a.mask & w.config.terrain_layer) == 0u32 { return .None }
-    match surface_cast_linear(a.shape, a.p, a.q, a.travel, terrain, a.keep) {
+    match surface_cast_linear(a.shape, a.built, a.p, a.q, a.travel, terrain, a.keep) {
         .Some(c) => .Some(Found.new(GROUND_PLACE, c, a.length))
         .None => .None
     }
 }
 
-priv fn ask(shape: Shape, translation: [f32; 3], rotation: [f32; 4], travel: pe_math.DVec3) -> Result<Asked, str> {
+priv fn ask(shape: Shape, move built: Built, translation: [f32; 3], rotation: [f32; 4], travel: pe_math.DVec3) -> Result<Asked, str> {
     check_transform(translation, rotation)?
     if shape is .Mesh { .. } {
         return .Err("Sweep and overlap require a convex shape or a compound of convex solids, cylinders and cones")
     }
-    .Ok(Asked.new(shape, vec3_d(translation), quat_d(rotation), travel))
+    .Ok(Asked.new(shape, move built, vec3_d(translation), quat_d(rotation), travel))
 }
 
 priv fn ask_ray(origin: [f32; 3], direction: [f32; 3], distance: f32) -> Result<Asked, str> {
@@ -134,20 +136,20 @@ priv fn ask_ray(origin: [f32; 3], direction: [f32; 3], distance: f32) -> Result<
         return .Err("Ray requires a finite direction and nonnegative distance up to 100 km")
     }
     let .Some(unit) = dvec3_try_normalize(vec3_d(direction)) else { return .Err("Ray direction must be nonzero") }
-    ask(.Sphere { radius: 0.0f32 }, origin, IDENTITY_QUAT, unit.scale(distance.to_f64()))
+    ask(.Sphere { radius: 0.0f32 }, .None, origin, IDENTITY_QUAT, unit.scale(distance.to_f64()))
 }
 
 priv fn PhysicsQuery.check(x: PhysicsQuery) -> Result<Asked, str> {
     match x {
         .Ray { origin, direction, distance, .. } => ask_ray(origin, direction, distance)
         .Sweep { shape, translation, rotation, displacement, .. } => {
-            shape.validate()?
+            let built = shape.build()?
             if !bounded3(displacement, MAX_POSITION) { return .Err("Invalid sweep displacement") }
-            ask(shape, translation, rotation, vec3_d(displacement))
+            ask(shape, move built, translation, rotation, vec3_d(displacement))
         }
         .Overlap { shape, translation, rotation, .. } => {
-            shape.validate()?
-            ask(shape, translation, rotation, pe_math.DVec3.zero())
+            let built = shape.build()?
+            ask(shape, move built, translation, rotation, pe_math.DVec3.zero())
         }
     }
 }
@@ -286,7 +288,7 @@ priv fn Physics.tree_of(w: Physics, no_static: bool, include: |BodyEntry| -> boo
 }
 
 priv fn BodyEntry.bounds(e: BodyEntry) -> Bounds {
-    shape_bounds(e.body.shape, e.mesh_tree, vec3_d(e.pose.translation), quat_d(e.pose.rotation))
+    shape_bounds(e.body.shape, e.built, vec3_d(e.pose.translation), quat_d(e.pose.rotation))
 }
 
 /// Notices a world in which bodies came, left or rose since. A moved body it cannot notice.
@@ -295,7 +297,7 @@ priv fn QueryIndex.check(x: QueryIndex, w: Physics) -> Result<(), str> {
     if same { .Ok(()) } else { .Err("The world changed after its index for queries was made") }
 }
 
-/// The bodies whose boxes may meet a region, one after the other and each once. It asks for no memory.
+/// The bodies whose boxes may meet a space, one after the other and each once. It asks for no memory.
 priv struct Near {
     /// The next body of a world without trees
     body: u64
@@ -442,17 +444,17 @@ pub fn QueryIndex.touches(x: QueryIndex, w: Physics, shape: Shape, at: [f32; 3],
     shape.validate()?
     check_transform(at, IDENTITY_QUAT)?
     if !bounded3(displacement, MAX_POSITION) { return .Err("Invalid sweep displacement") }
-    let a = Asked.new(shape, vec3_d(at), pe_math.DQuat.identity(), vec3_d(displacement))
+    let a = Asked.new(shape, .None, vec3_d(at), pe_math.DQuat.identity(), vec3_d(displacement))
     let near = Near.new()
     while x.next_near(w, a.space, mut near) is .Some(i) {
         let e = w.entries[i]
         if !e.pose.enabled || !filter.admits(e.id, e.body) || !a.space.intersects(e.bounds()) { continue }
-        if e.cast(a.shape, a.p, a.q, a.travel, false, .Any, true) is .Some(_) { return .Ok(true) }
+        if e.cast(a.shape, a.built, a.p, a.q, a.travel, false, .Any, true) is .Some(_) { return .Ok(true) }
     }
     .Ok(false)
 }
 
-/// Where the vertical line through a place meets a face of a mesh.
+/// Where the vertical line through a place meets a face of a mesh or the top of a part of a compound.
 @derive(Copy, Eq, Show)
 pub struct VerticalFace {
     /// The place of the body in `Physics.entries`.
@@ -462,8 +464,8 @@ pub struct VerticalFace {
     pub normal: [f32; 3]
 }
 
-/// Every face of a mesh above or below a place, body by body in the order of their names. A ray
-/// tells only the nearest one of each body.
+/// Every face of a mesh and every top of a part of a compound above or below a place, body by body in
+/// the order of their names. A ray tells only the nearest one of each body.
 pub fn QueryIndex.vertical_faces(x: QueryIndex, w: Physics, px: f32, pz: f32, filter: QueryFilter) -> Result<Vec<VerticalFace>, str> {
     x.check(w)?
     let out = Vec.new<VerticalFace>()
@@ -498,10 +500,14 @@ pub fn QueryIndex.vertical_faces(x: QueryIndex, w: Physics, px: f32, pz: f32, fi
 }
 
 priv fn BodyEntry.faces_on(e: BodyEntry, line: Bounds, entry: u64, mut out: Vec<VerticalFace>) {
-    let .Mesh { vertices, triangles } = e.body.shape else { return }
-    let .Some(tree) = e.mesh_tree else { return }
     let p = vec3_d(e.pose.translation)
     let q = quat_d(e.pose.rotation)
+    if e.built is .Hulls { set } {
+        if set.parts { set.tops_on(p, q, line, entry, mut out) }
+        return
+    }
+    let .Mesh { vertices, triangles } = e.body.shape else { return }
+    let .Tree { tree } = e.built else { return }
     let into = q.conjugate()
     let found = Vec.new<u64>()
     tree.collect_overlapping(line.transform(into, into.mul_vec3(p).neg()).grow(CAST_EPS), mut found)

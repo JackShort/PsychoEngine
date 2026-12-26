@@ -22,6 +22,10 @@ pub fn Shape.validate(s: Shape) -> Result<(), str> {
         .Box { half_extents } => shape_size(half_extents[0u64]) && shape_size(half_extents[1u64]) && shape_size(half_extents[2u64])
         .Capsule { radius, half_height } => shape_size(radius) && physics_within(half_height, 0.0f32, 1000.0f32)
         .Mesh { vertices, triangles } => return check_mesh(vertices.view_of(), triangles.view_of())
+        .Convex { .. } | .Compound { .. } => {
+            let _ = s.build()?
+            true
+        }
     }
     if fits { return .Ok(()) }
     .Err("Shape dimensions must be 0.001–1000 m. Capsule halfHeight may be zero")
@@ -44,6 +48,25 @@ priv fn check_mesh(vertices: [[f32; 3]], triangles: [[u16; 3]]) -> Result<(), st
     .Ok(())
 }
 
+priv fn check_moments(i: [f32; 3]) -> Result<(), str> {
+    let v = vec3_d(i)
+    let most = pe_math.f64_max(v.x, pe_math.f64_max(v.y, v.z))
+    let fits = 2.0 * most <= (v.x + v.y + v.z) * (1.0 + 1.0e-7)
+    for k in 0u64..3u64 { if !physics_within(i[k], 1.0e-12f32, 1.0e13f32) { fits = false } }
+    if fits { return .Ok(()) }
+    .Err("Expected positive local principal moments 1e-12–1e13 kg m² satisfying the triangle inequalities")
+}
+
+/// The moments that follow from the solids of a body have to fit too: those of a splinter do not.
+fn Body.check_solids(b: Body, built: Built) -> Result<(), str> {
+    if !(b.kind is .Dynamic) || !(b.inertia is .None) { return .Ok(()) }
+    if built is .Hulls { .. } {
+        let (moments, _) = b.mass_frame(built)
+        return check_moments(arr_f32(moments))
+    }
+    .Ok(())
+}
+
 /// Mass properties that a body states instead of leaving them to its shape.
 fn Body.check_mass(b: Body) -> Result<(), str> {
     if !physics_within(b.mass, 0.001f32, 1.0e6f32) { return .Err("Mass must be 0.001–1000000 kg") }
@@ -52,15 +75,7 @@ fn Body.check_mass(b: Body) -> Result<(), str> {
             return .Err("inertiaOrientation requires explicit inertia and a unit XYZW quaternion")
         }
     }
-    if b.inertia is .Some(i) {
-        let v = vec3_d(i)
-        let most = pe_math.f64_max(v.x, pe_math.f64_max(v.y, v.z))
-        let fits = 2.0 * most <= (v.x + v.y + v.z) * (1.0 + 1.0e-7)
-        for k in 0u64..3u64 { if !physics_within(i[k], 1.0e-12f32, 1.0e13f32) { fits = false } }
-        if !fits {
-            return .Err("Expected positive local principal moments 1e-12–1e13 kg m² satisfying the triangle inequalities")
-        }
-    }
+    if b.inertia is .Some(i) { check_moments(i)? }
     if !bounded3(b.center_of_mass, 1000.0f32) { return .Err("Expected local centerOfMass in metres within ±1000") }
     .Ok(())
 }
@@ -126,8 +141,9 @@ fn Body.check_around(b: Body) -> Result<(), str> {
 }
 
 pub fn Body.validate(b: Body) -> Result<(), str> {
-    b.shape.validate()?
-    b.check_around()
+    let built = b.shape.build()?
+    b.check_around()?
+    b.check_solids(built)
 }
 
 /// Why a world refuses `ccd` where it would matter. With it, `main` stops a fast body at whatever is

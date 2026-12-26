@@ -863,7 +863,7 @@ pub fn round_triangle(round: Round, tri: [pe_math.DVec3; 3]) -> Contact {
 }
 
 @deterministic
-priv fn filter_mesh_normal(
+fn filter_mesh_normal(
     tree: MeshTree,
     mp: pe_math.DVec3,
     mq: pe_math.DQuat,
@@ -1005,7 +1005,7 @@ priv fn poly_manifold_mesh(
 // ---------------------------------------------------------------------------
 
 @deterministic
-pub fn shape_bounds(shape: Shape, tree: Option<MeshTree>, p: pe_math.DVec3, q: pe_math.DQuat) -> Bounds {
+pub fn shape_bounds(shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math.DQuat) -> Bounds {
     match shape {
         .Sphere { radius } => Bounds.point(p).grow(radius.to_f64())
         .Capsule { radius, half_height } => {
@@ -1021,16 +1021,23 @@ pub fn shape_bounds(shape: Shape, tree: Option<MeshTree>, p: pe_math.DVec3, q: p
             Bounds { min: p.sub(ext), max: p.add(ext) }
         }
         .Mesh { .. } => {
-            match tree {
-                .Some(t) => t.bounds().transform(q, p)
-                .None => Bounds.point(p)
+            match built {
+                .Tree { tree } => tree.bounds().transform(q, p)
+                _ => Bounds.point(p)
+            }
+        }
+        .Convex { .. } | .Compound { .. } => {
+            match built {
+                .Hulls { set } => set.bounds(p, q)
+                _ => Bounds.point(p)
             }
         }
     }
 }
 
 @deterministic
-pub fn shape_angular_radius(shape: Shape) -> f64 {
+pub fn shape_angular_radius(shape: Shape, built: Built) -> f64 {
+    if built is .Hulls { set } { return set.radius }
     match shape {
         .Box { half_extents } => vec3_d(half_extents).length()
         .Capsule { half_height, .. } => half_height.to_f64()
@@ -1039,8 +1046,9 @@ pub fn shape_angular_radius(shape: Shape) -> f64 {
 }
 
 @deterministic
-pub fn shape_angular_travel(shape: Shape, q: pe_math.DQuat, w: pe_math.DVec3) -> f64 {
+pub fn shape_angular_travel(shape: Shape, built: Built, q: pe_math.DQuat, w: pe_math.DVec3) -> f64 {
     if dvec3_is_zero(w) { return 0.0 }
+    if built is .Hulls { set } { return set.turning(q, w) }
     match shape {
         .Capsule { half_height, .. } => half_height.to_f64() * w.cross(q.mul_vec3(pe_math.DVec3.unit_y())).length()
         .Box { half_extents } => {
@@ -1059,26 +1067,26 @@ pub fn shape_angular_travel(shape: Shape, q: pe_math.DQuat, w: pe_math.DVec3) ->
 @deterministic
 pub fn shape_swept_bounds(
     shape: Shape,
-    tree: Option<MeshTree>,
+    built: Built,
     p: pe_math.DVec3,
     q: pe_math.DQuat,
     d: pe_math.DVec3,
     w: pe_math.DVec3,
     center: pe_math.DVec3,
 ) -> Bounds {
-    let b = shape_bounds(shape, tree, p, q)
+    let b = shape_bounds(shape, built, p, q)
     let swept = b.union_b(b.translated(d))
     if dvec3_is_zero(w) {
         return swept
     }
     let out = match shape {
         .Mesh { .. } => {
-            let r = match tree { .Some(t) => t.radius, .None => 0.0 }
+            let r = match built { .Tree { tree } => tree.radius, _ => 0.0 }
             swept.grow(pe_math.f64_min(w.length() * r, 2.0 * r))
         }
         _ => {
-            let rad = shape_angular_radius(shape)
-            swept.grow(pe_math.f64_min(shape_angular_travel(shape, q, w), 2.0 * rad))
+            let rad = shape_angular_radius(shape, built)
+            swept.grow(pe_math.f64_min(shape_angular_travel(shape, built, q, w), 2.0 * rad))
         }
     }
     if dvec3_is_zero(center) {
@@ -1090,7 +1098,7 @@ pub fn shape_swept_bounds(
 
 /// Terrain surface contacts matching `crates/world/src/physics/surface.rs::contacts`.
 @deterministic
-pub fn surface_contacts(shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat, t: Terrain, margin: f64) -> Patch {
+pub fn surface_contacts(shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math.DQuat, t: Terrain, margin: f64) -> Patch {
     let patch = Patch.empty()
     if t.form is .Void { return patch }
     let flat = t.is_flat_plane()
@@ -1172,19 +1180,23 @@ pub fn surface_contacts(shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat, t: Ter
             }
         }
         .Mesh { .. } => {}
+        .Convex { .. } | .Compound { .. } => {
+            if built is .Hulls { set } { set.on_ground(p, q, t, flat, margin, mut patch) }
+        }
     }
     patch
 }
 
 @deterministic
-pub fn surface_immersion(shape: Shape, tree: Option<MeshTree>, p: pe_math.DVec3, q: pe_math.DQuat, t: Terrain, level: f64) -> f64 {
+pub fn surface_immersion(shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math.DQuat, t: Terrain, level: f64) -> f64 {
+    if built is .Hulls { set } { return set.immersion(p, q, t, level) }
     let x = p.x.to_f32()
     let z = p.z.to_f32()
     if !t.water_at(x, z) { return 0.0 }
     if t.ground(x, z) is .Some(g) {
         if g.to_f64() >= level { return 0.0 }
     }
-    let b = shape_bounds(shape, tree, p, q)
+    let b = shape_bounds(shape, built, p, q)
     let h = pe_math.f64_clamp((level - b.min.y) / (b.max.y - b.min.y), 0.0, 1.0)
     match shape {
         .Sphere { .. } => h * h * (3.0 - 2.0 * h)
@@ -1198,6 +1210,7 @@ pub enum Prim {
     Poly { p: Poly }
 }
 
+/// A shape for `prim_separation`. A mesh, a convex solid and a compound have none, see `hull_contacts`.
 @deterministic
 pub fn shape_primitive(shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat) -> Prim {
     match shape {
@@ -1207,7 +1220,7 @@ pub fn shape_primitive(shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat) -> Prim
             .Round { r: Round { a: p.sub(h), b: p.add(h), r: radius.to_f64() } }
         }
         .Box { half_extents } => .Poly { p: .Box { obb: Obb.new(p, q, vec3_d(half_extents)) } }
-        .Mesh { .. } => .Round { r: Round { a: p, b: p, r: 0.0 } }
+        .Mesh { .. } | .Convex { .. } | .Compound { .. } => .Round { r: Round { a: p, b: p, r: 0.0 } }
     }
 }
 
@@ -1331,15 +1344,18 @@ priv fn gather_mesh_contacts(
 /// Narrow-phase pair contact generation matching `crates/world/src/physics/geometry.rs::contacts`.
 @deterministic
 pub fn pair_contacts(
-    shape_a: Shape, tree_a: Option<MeshTree>, pa: pe_math.DVec3, qa: pe_math.DQuat,
-    shape_b: Shape, tree_b: Option<MeshTree>, pb: pe_math.DVec3, qb: pe_math.DQuat,
+    shape_a: Shape, built_a: Built, pa: pe_math.DVec3, qa: pe_math.DQuat,
+    shape_b: Shape, built_b: Built, pb: pe_math.DVec3, qb: pe_math.DQuat,
     margin: f64,
 ) -> Patch {
+    if (built_a is .Hulls { .. }) || (built_b is .Hulls { .. }) {
+        return hull_contacts(shape_a, built_a, pa, qa, shape_b, built_b, pb, qb, margin)
+    }
     let patch = Patch.empty()
     match shape_a {
         .Mesh { vertices, triangles } => {
             if shape_b is .Mesh { .. } { return patch }
-            if tree_a is .Some(ta) {
+            if built_a is .Tree { tree: ta } {
                 gather_mesh_contacts(shape_b, pb, qb, vertices.view_of(), triangles.view_of(), ta, pa, qa, margin, true, mut patch)
             }
             return patch
@@ -1348,7 +1364,7 @@ pub fn pair_contacts(
     }
     match shape_b {
         .Mesh { vertices, triangles } => {
-            if tree_b is .Some(tb) {
+            if built_b is .Tree { tree: tb } {
                 gather_mesh_contacts(shape_a, pa, qa, vertices.view_of(), triangles.view_of(), tb, pb, qb, margin, false, mut patch)
             }
             return patch
