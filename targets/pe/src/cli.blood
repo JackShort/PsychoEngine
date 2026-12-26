@@ -814,8 +814,14 @@ priv fn resolve_home_dir() -> str needs { std.sys.Env } {
 
 /// Where the engine keeps what belongs to the user and to no project, such as the library of assets.
 /// Empty if the system names no folder for that.
-fn user_state_folder() -> str needs { std.sys.Env } {
+fn user_state_folder(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("ENGINE_STATE") is .Some(told) { if !told.is_empty() { return told } }
+    // An installed version stands beside the others in `versions`, and all of them share one state
+    if std.sys.Fs.exists("${home}/distribution.json") catch { _ => false } {
+        if engine.rsplit_once_byte(home.replace("\\", "/"), 47u8) is .Some((versions, _)) && versions.ends_with("/versions") {
+            return "${versions[0u64..versions.len() - 9u64]}/state"
+        }
+    }
     for name in ["XDG_STATE_HOME", "LOCALAPPDATA", "HOME", "USERPROFILE"] {
         if std.sys.Env.var(name) is .Some(base) { if !base.is_empty() { return "${base}/.psychoengine/state" } }
     }
@@ -1012,7 +1018,7 @@ needs { engine.Errands,
     // Assemble EngineService + register all selected Tier 1 compiled AuthorPlugins
     let home = resolve_home_dir()
     let svc = engine.EngineService.with_actor_and_grants(actor, grants, home, engine.Project.blank("pe-session", "PsychoEngine"))
-    svc.library.home = user_state_folder()
+    svc.library.home = user_state_folder(home)
     let reg_summary = match register_stock_plugins(mut svc.plugins, filter) {
         .Ok(s) => move s
         .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
