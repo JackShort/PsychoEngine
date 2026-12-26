@@ -48,11 +48,15 @@ priv fn tell_time(mut svc: engine.EngineService) needs { std.sys.Clock } {
     svc.jobs.now = if ns > 0i64 { ns.to_u64() / 1_000_000_000u64 } else { 0u64 }
 }
 
-/// Without a project there is no place to work in, and without a worker nobody to do it. Then
-/// `build.create` says so.
+/// The jobs of the project that the service was started with.
 fn ServiceJobs.new(mut svc: engine.EngineService, opts: DaemonOptions) -> ServiceJobs needs { std.sys.Fs } {
-    let root = match opts.project_dir { .Some(p) => p.clone(), .None => "" }
-    let worker: Option<JobWorker> = match opts.job_worker {
+    ServiceJobs.at(match opts.project_dir { .Some(p) => p.clone(), .None => "" }, mut svc, opts.job_worker)
+}
+
+/// The jobs of the project in this folder. Without a folder there is no place to work in, and without a
+/// worker nobody to do it. Then `build.create` says so.
+fn ServiceJobs.at(root: str, mut svc: engine.EngineService, wanted: Option<JobWorker>) -> ServiceJobs needs { std.sys.Fs } {
+    let worker: Option<JobWorker> = match wanted {
         .Some(w) => if root.len() > 0u64 { .Some(JobWorker { program: w.program.clone(), args: w.args.clone() }) } else { .None }
         .None => .None
     }
@@ -67,7 +71,7 @@ fn ServiceJobs.new(mut svc: engine.EngineService, opts: DaemonOptions) -> Servic
         // What cannot be cleared away now can be next time.
         let _ = engine.sweep_forgotten_work_dirs(root, unfinished.view_of(), svc.jobs.now)
     }
-    ServiceJobs { runner: engine.JobRunner.new(root), publishing: Vec.new<Publishing>(), worker: move worker, root, save_at: 0u64, looked_at: 0u64, sweep_at: 0u64 }
+    ServiceJobs { runner: engine.JobRunner.new(root), publishing: Vec.new<Publishing>(), worker: move worker, root: root.clone(), save_at: 0u64, looked_at: 0u64, sweep_at: 0u64 }
 }
 
 /// How long the service may sleep without keeping a job waiting.

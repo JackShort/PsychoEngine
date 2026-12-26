@@ -1,0 +1,54 @@
+/// A project that a running service has open: its history, its jobs and its games, with everything that
+/// has to end in the right order. The connections and the time belong to the service.
+namespace pe
+
+struct OpenProject {
+    /// Its one full path. Empty for a project that is only in memory, which has no `db` either.
+    folder: str
+    svc: engine.EngineService
+    db: Option<engine.SqliteProjectStore>
+    jobs: ServiceJobs
+    games: LiveHost
+}
+
+/// Begins to work on a project whose database is open. It has to end with `end`, which the compiler sees to.
+fn OpenProject.begin(folder: str, move svc: engine.EngineService, move db: Option<engine.SqliteProjectStore>, opts: DaemonOptions) -> OpenProject
+needs { std.sys.Fs } {
+    let own = move svc
+    let root = match db { .Some(d) => d.root.clone(), .None => "" }
+    let jobs = ServiceJobs.at(root, mut own, opts.job_worker)
+    let games = LiveHost.new(mut own, opts)
+    OpenProject { folder: folder.clone(), svc: move own, db: move db, jobs: move jobs, games: move games }
+}
+
+/// How long the service may sleep, at most, without keeping a job or a game of this project waiting.
+fn OpenProject.may_sleep_ns(p: OpenProject, now_ns: u64) -> u64 { p.games.may_sleep_ns(p.svc, now_ns, p.jobs.may_sleep_ns()) }
+
+/// One look at its jobs and games. With `ends` nothing new begins, and whoever waits for a game hears that.
+fn OpenProject.turn(mut p: OpenProject, mut poller: std.sys.Poller, now_ns: u64, ends: bool)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, pe.ffi.sqlite.SqliteRaw } {
+    if ends {
+        p.games.stop(mut p.svc, mut poller)
+        return
+    }
+    p.jobs.turn(mut p.svc, p.db)
+    p.games.turn(mut p.svc, mut poller, now_ns)
+}
+
+/// Stops its players, gives its jobs back to the queue for the next service, and saves. Returns why
+/// something is not saved.
+fn OpenProject.end(move p: OpenProject, mut poller: std.sys.Poller) -> Option<engine.EngineFault>
+needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.SqliteRaw } {
+    let OpenProject { folder: _, svc, db, jobs, games } = move p
+    let own = move svc
+    let players = move games
+    players.stop(mut own, mut poller)
+    players.end(mut poller)
+    jobs.end(mut own)
+    let unsaved = save_changes(db, mut own)
+    if db is .Some(d) {
+        let _ = d.wal_checkpoint()
+        close_project_database(d, mut own)
+    }
+    unsaved
+}
