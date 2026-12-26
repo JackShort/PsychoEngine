@@ -1,0 +1,362 @@
+/// What a player keeps from one run of a game to the next, on the disk. The files and the rules are
+/// those of the players on `main`: `tests/fixtures/progress.json` holds all of them to one list.
+namespace pe_player_desktop
+
+/// A game may return progress on every tick. The file is written this often at most.
+const PROGRESS_EVERY_MS: u64 = 1000u64
+
+@derive(Copy, Eq, Show)
+pub enum ProgressMode {
+    None,
+    /// There was no room, or nobody may write there. It lasts as long as the game.
+    Memory,
+    Persistent,
+}
+
+/// What the interface sees as `u.game.progress`.
+pub struct ProgressStatus {
+    pub mode: ProgressMode
+    pub serial: u64
+    /// `newer`, `damaged`, `size`, or nothing.
+    pub reason: str
+    /// Sections that a later version of the game wrote. They were left alone.
+    pub newer: Vec<str>
+}
+
+/// One of the two files, or what only this session holds.
+struct ProgressFile {
+    build: str
+    serial: u64
+    index: u64
+    hash: u32
+    sections: Vec<world.ProgressSection>
+}
+
+/// What the pointer says. A damaged one says nothing, and the newer file counts then.
+struct ProgressHead {
+    form: u64
+    serial: u64
+    index: u64
+    hash: Option<u32>
+}
+
+/// What counts now.
+struct FoundProgress {
+    document: Option<ProgressFile>
+    /// The document lives only in memory.
+    ours: bool
+    /// The highest serial that was ever written.
+    head: u64
+    index: Option<u64>
+    /// A later engine wrote it.
+    blocked: bool
+    damaged: bool
+}
+
+pub struct Progress {
+    pub game: str
+    pub build: str
+    pub folder: SaveFolder
+    pub status: ProgressStatus
+    memory: Option<ProgressFile>
+    /// The document that this run was given last, and the last one that it wrote itself.
+    offered: u64
+    own: u64
+}
+
+fn ProgressStatus.of(mode: ProgressMode, serial: u64) -> ProgressStatus {
+    ProgressStatus { mode, serial, reason: "", newer: Vec.new<str>() }
+}
+
+pub fn ProgressStatus.text(s: ProgressStatus) -> str {
+    let out = world.JsonBuf.with_capacity(96u64)
+    let mode = match s.mode { .None => "none", .Memory => "memory", .Persistent => "persistent" }
+    out.push_raw("{\"mode\":\"${mode}\"")
+    if s.mode != .None {
+        out.push_raw(",\"serial\":")
+        out.push_u64(s.serial)
+    }
+    if s.reason.len() > 0u64 {
+        out.push_raw(",\"reason\":")
+        out.push_str(s.reason)
+    }
+    if !s.newer.is_empty() {
+        out.push_raw(",\"newer\":[")
+        for i in 0u64..s.newer.len() {
+            if i > 0u64 { out.push_raw(",") }
+            out.push_str(s.newer[i])
+        }
+        out.push_raw("]")
+    }
+    out.push_raw("}")
+    out.into_str()
+}
+
+pub fn Progress.new(game: str, build: str, move folder: SaveFolder) -> Progress {
+    Progress {
+        game: game.clone()
+        build: build.clone()
+        folder: move folder
+        status: ProgressStatus.of(.None, 0u64)
+        memory: .None
+        offered: 0u64
+        own: 0u64
+    }
+}
+
+/// The document for the run that starts now, if there is one. `resumed` marks one for a run that
+/// knew an older document.
+pub fn Progress.offer(mut p: Progress, resumed: bool) -> Option<world.ProgressDocument> needs { std.sys.Fs } {
+    let found = p.look()
+    let status = match found.document {
+        .Some(d) => ProgressStatus.of(if found.ours { .Memory } else { .Persistent }, d.serial)
+        .None => ProgressStatus.of(.None, 0u64)
+    }
+    if found.blocked { status.reason = "newer" }
+    else if found.damaged { status.reason = "damaged" }
+    p.status = move status
+    match found.document {
+        .Some(d) => {
+            p.offered = d.serial
+            .Some(world.ProgressDocument { serial: d.serial, sections: d.sections.clone(), resumed })
+        }
+        .None => .None
+    }
+}
+
+/// Stores what a run returned. If there is a newer document that the run did not know, it is given
+/// back for the run to join, and nothing is stored.
+pub fn Progress.store(mut p: Progress, write: world.ProgressWrite) -> Option<world.ProgressDocument> needs { std.sys.Fs } {
+    let found = p.look()
+    if found.blocked {
+        p.status = ProgressStatus.of(.None, 0u64)
+        p.status.reason = "newer"
+        return .None
+    }
+    let now = serial_of(found.document)
+    if !found.ours && now > std.num.max(p.own, write.read) {
+        if now > p.offered { return p.offer(true) }
+        return .None
+    }
+    // A section that this version does not know stays. One that a later version of the game wrote is
+    // not written over.
+    let next = match found.document { .Some(d) => d.sections.clone(), .None => Vec.new<world.ProgressSection>() }
+    let newer = Vec.new<str>()
+    let changed = found.ours
+    for i in 0u64..write.sections.len() {
+        let part = write.sections[i].clone()
+        match place_of_section(next.view_of(), part.name) {
+            .None => {
+                next.push(move part)
+                changed = true
+            }
+            .Some(at) => {
+                if next[at].version > part.version { newer.push(part.name.clone()) }
+                else if next[at].version != part.version || next[at].data != part.data {
+                    next[at].version = part.version
+                    next[at].data = part.data.clone()
+                    changed = true
+                }
+            }
+        }
+    }
+    let status = ProgressStatus.of(.Persistent, now)
+    if !changed { p.own = now }
+    else {
+        let file = ProgressFile { build: p.build.clone(), serial: found.head + 1u64, index: if found.index == .Some(0u64) { 1u64 } else { 0u64 }, hash: 0u32, sections: move next }
+        let (text, hash) = file.text(p.game)
+        if text.len() > world.PROGRESS_MAX_BYTES {
+            p.status.reason = "size"
+            return .None
+        }
+        file.hash = hash
+        status.serial = file.serial
+        if p.write(found, file, text) {
+            p.own = file.serial
+            p.memory = .None
+        } else {
+            status.mode = .Memory
+            p.memory = .Some(move file)
+        }
+    }
+    status.newer = move newer
+    p.status = move status
+    .None
+}
+
+fn Progress.key(p: Progress, name: str) -> str { "game.${p.game}.progress-v1.${name}" }
+
+fn Progress.look(p: Progress) -> FoundProgress needs { std.sys.Fs } {
+    let kept = serial_of(p.memory)
+    let found = FoundProgress { document: p.memory.clone(), ours: true, head: kept, index: .None, blocked: false, damaged: false }
+    let .Some(raw) = p.folder.get(p.key("head")) else { return found }
+    let head = ProgressHead.read(raw)
+    if head.form > world.PROGRESS_FORMAT {
+        found.document = .None
+        found.blocked = true
+        return found
+    }
+    let disk = p.newest(head)
+    match disk {
+        .Some(d) => { found.index = .Some(d.index) }
+        .None => {
+            found.index = .Some(head.index)
+            found.damaged = true
+        }
+    }
+    let now = serial_of(disk)
+    found.head = std.num.max(found.head, std.num.max(head.serial, now))
+    if (disk is .Some(_)) && now >= kept {
+        found.document = move disk
+        found.ours = false
+    }
+    found
+}
+
+/// The file that the pointer names. If that one is damaged, the newest whole one that is no newer
+/// than the pointer: a file without a pointer was never finished.
+priv fn Progress.newest(p: Progress, head: ProgressHead) -> Option<ProgressFile> needs { std.sys.Fs } {
+    let named = p.file(head.index)
+    if named is .Some(d) && d.serial == head.serial && head.hash == .Some(d.hash) { return named }
+    let other = p.file(1u64 - head.index)
+    let most = if head.serial > 0u64 { head.serial } else { MOST_GENERATIONS }
+    let (a, b) = (serial_up_to(named, most), serial_up_to(other, most))
+    if a == 0u64 && b == 0u64 { .None } else if a > b { named } else { other }
+}
+
+/// One of the two files, if it is whole.
+priv fn Progress.file(p: Progress, index: u64) -> Option<ProgressFile> needs { std.sys.Fs } {
+    let .Some(text) = p.folder.get(p.key("${index}")) else { return .None }
+    let .Some(hash) = sealed_hash(text) else { return .None }
+    let read = progress_file(text, p.game, index, hash) catch { _ => .None }
+    read
+}
+
+/// The file first, then the pointer. The last document of another version stays once more as
+/// `before`, and files that can't be read stay as `damaged`.
+priv fn Progress.write(p: Progress, found: FoundProgress, file: ProgressFile, text: str) -> bool needs { std.sys.Fs } {
+    if found.damaged {
+        for i in 0u64..2u64 {
+            if p.folder.get(p.key("${i}")) is .Some(raw) { if !p.folder.set(p.key("damaged.${i}"), raw) { return false } }
+        }
+    } else if !found.ours {
+        if found.document is .Some(old) && old.build != p.build {
+            let .Some(raw) = p.folder.get(p.key("${old.index}")) else { return false }
+            if !p.folder.set(p.key("before"), raw) { return false }
+        }
+    }
+    let key = p.key("${file.index}")
+    if !p.folder.set(key, text) { return false }
+    let back = p.folder.get(key) ?? ""
+    if back != text { return false }
+    p.folder.set(p.key("head"), "{\"format\":1,\"serial\":${file.serial},\"index\":${file.index},\"hash\":\"${hash_text(file.hash)}\"}")
+}
+
+/// The text of a file, and its checksum at the end.
+priv fn ProgressFile.text(f: ProgressFile, game: str) -> (str, u32) {
+    let out = world.JsonBuf.with_capacity(512u64)
+    out.push_raw("{\"format\":1,\"game\":")
+    out.push_str(game)
+    out.push_raw(",\"build\":")
+    out.push_str(f.build)
+    out.push_raw(",\"serial\":")
+    out.push_u64(f.serial)
+    out.push_raw(",\"index\":")
+    out.push_u64(f.index)
+    out.push_raw(",\"sections\":")
+    world.push_progress_sections(mut out, f.sections.view_of())
+    let hash = checksum(out.bytes.view_of())
+    out.push_raw(",\"hash\":\"${hash_text(hash)}\"}")
+    (out.into_str(), hash)
+}
+
+priv fn progress_file(text: str, game: str, index: u64, hash: u32) -> Option<ProgressFile> fails { std.json.Bad } {
+    let all: [u8] = text
+    let c = std.json.Cursor.new(all)
+    if c.u64_or("format", 0u64)? != world.PROGRESS_FORMAT || c.str_or("game", "")? != game { return .None }
+    if c.field("index")?.as_u64()? != index { return .None }
+    let serial = c.u64_or("serial", 0u64)?
+    if serial == 0u64 || serial > MOST_GENERATIONS { return .None }
+    let inner = std.text.from_utf8_lossy(c.field("sections")?.raw()?)
+    match world.read_progress_sections(inner) {
+        .Ok(sections) => .Some(ProgressFile { build: c.str_or("build", "")?, serial, index, hash, sections: sections.clone() })
+        .Err(_) => .None
+    }
+}
+
+priv fn ProgressHead.read(text: str) -> ProgressHead {
+    let blank = ProgressHead { form: 0u64, serial: 0u64, index: 0u64, hash: .None }
+    let read = progress_head(text) catch { _ => return blank }
+    read
+}
+
+priv fn progress_head(text: str) -> ProgressHead fails { std.json.Bad } {
+    let all: [u8] = text
+    let c = std.json.Cursor.new(all)
+    // The whole text first, so that a pointer that was cut off says nothing at all.
+    let _ = c.raw()?
+    let serial = c.u64_or("serial", 0u64)?
+    ProgressHead {
+        form: c.u64_or("format", 0u64)?
+        serial: if serial > MOST_GENERATIONS { 0u64 } else { serial }
+        index: if c.u64_or("index", 0u64)? == 1u64 { 1u64 } else { 0u64 }
+        hash: hash_of_text(c.str_or("hash", "")?)
+    }
+}
+
+priv fn serial_of(file: Option<ProgressFile>) -> u64 { match file { .Some(f) => f.serial, .None => 0u64 } }
+
+/// 0 for a file that is newer than `most`.
+priv fn serial_up_to(file: Option<ProgressFile>, most: u64) -> u64 {
+    let serial = serial_of(file)
+    if serial <= most { serial } else { 0u64 }
+}
+
+priv fn place_of_section(sections: [world.ProgressSection], name: str) -> Option<u64> {
+    for i in 0u64..sections.len() { if sections[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Between the store and the run. Each call may give a document to hand to the run. `now` is a clock
+/// in milliseconds that never goes back.
+pub struct ProgressKeeper {
+    pub progress: Progress
+    waiting: Option<world.ProgressWrite>
+    last: Option<u64>
+    foreign: bool
+}
+
+pub fn ProgressKeeper.new(move progress: Progress) -> ProgressKeeper {
+    ProgressKeeper { progress: move progress, waiting: .None, last: .None, foreign: false }
+}
+
+/// A run starts, or goes on from a save. Call it once the new one is there. The progress of this
+/// player has no business in a recording from somebody else, which is `foreign`.
+pub fn ProgressKeeper.start(mut k: ProgressKeeper, resumed: bool, foreign: bool, now: u64) -> Option<world.ProgressDocument> needs { std.sys.Fs } {
+    // The run that this could go to has ended.
+    let _ = k.flush(now)
+    k.foreign = foreign
+    k.progress.own = 0u64
+    if foreign { .None } else { k.progress.offer(resumed) }
+}
+
+/// What the game returned since the last frame.
+pub fn ProgressKeeper.take(mut k: ProgressKeeper, move write: world.ProgressWrite, now: u64) -> Option<world.ProgressDocument> needs { std.sys.Fs } {
+    if !k.foreign { k.waiting = .Some(move write) }
+    k.tick(now)
+}
+
+/// Once per frame.
+pub fn ProgressKeeper.tick(mut k: ProgressKeeper, now: u64) -> Option<world.ProgressDocument> needs { std.sys.Fs } {
+    let due = match k.last { .Some(t) => now >= t + PROGRESS_EVERY_MS, .None => true }
+    if due { k.flush(now) } else { .None }
+}
+
+/// Before the player closes the game or leaves the run.
+pub fn ProgressKeeper.flush(mut k: ProgressKeeper, now: u64) -> Option<world.ProgressDocument> needs { std.sys.Fs } {
+    let waiting = k.waiting.clone()
+    let .Some(write) = waiting else { return .None }
+    k.waiting = .None
+    k.last = .Some(now)
+    k.progress.store(write)
+}
