@@ -1,0 +1,89 @@
+/// `pe __job <folder>`: works on one job of a running service, in a process of its own. The service
+/// starts it from the folder of the project and reads what it says (`engine.JobLines`).
+///
+/// It writes only into its folder. A build is in `out` there, and the service moves it to its place.
+namespace pe
+
+/// This program itself, for the jobs of a service that it runs.
+fn own_worker() -> Option<JobWorker> needs { std.sys.Process } {
+    let program = std.sys.Process.self_path() catch { _ => return .None }
+    .Some(JobWorker { program, args: Vec.new<str>() })
+}
+
+/// Returns the exit code. The last line that it says is the result of the job or its error.
+fn run_job_worker(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pe.ffi.codecs.CodecsRaw } {
+    if args.len() != 1u64 {
+        std.sys.Stdio.eprintln("pe __job works for a running pe serve and needs the folder of a job")
+        return 2u8
+    }
+    // Windows opens long paths only if they are full ones.
+    let folder = std.sys.Fs.resolve(args[0u64]) catch { _ => args[0u64].clone() }
+    let line = engine.JsonOut.with_capacity(256u64)
+    let code: u8 = 0u8
+    match work_in(folder) {
+        .Ok(result_json) => {
+            line.push_raw("{\"result\":")
+            line.push_raw(result_json)
+        }
+        .Err(f) => {
+            code = 1u8
+            line.push_raw("{\"error\":{\"code\":")
+            line.push_str(f.code)
+            line.push_raw(",\"message\":")
+            line.push_str(f.message)
+            line.push_raw(",\"detail\":")
+            line.push_raw(if f.detail_json.len() > 0u64 { f.detail_json } else { "{}" })
+            line.push_raw(",\"recovery\":\"Correct what the message names, then start the job again with a new requestKey\"}")
+        }
+    }
+    line.push_byte(125u8)
+    if tell_service(line.into_str()) is .Err(_) { return 1u8 }
+    code
+}
+
+/// One line for the service. If that is gone, nobody wants the job any more.
+priv fn tell_service(line: str) -> Result<(), engine.EngineFault> needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${line}\n") catch {
+        _ => return .Err(engine.EngineFault.new("service_gone", "nobody reads what this process says"))
+    }
+    .Ok(())
+}
+
+priv fn work_in(folder: str) -> Result<str, engine.EngineFault> needs { std.sys.Fs, std.sys.Stdio, pe.ffi.codecs.CodecsRaw } {
+    let text = std.sys.Fs.read_text("${folder}/input.json") catch {
+        _ => return .Err(engine.EngineFault.new("job_input", "cannot read '${folder}/input.json'"))
+    }
+    let input = engine.parse_json_obj(text)?
+    let operation = engine.j_req_str(input, "operation")?
+    if operation == "build.create" { return build_revision(folder, input) }
+    .Err(engine.EngineFault.new("unknown_operation", "this version has no work for '${operation}'"))
+}
+
+/// Packs the project of a revision as `pe pack` packs one from its files.
+priv fn build_revision(folder: str, input: std.json.Value) -> Result<str, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Stdio, pe.ffi.codecs.CodecsRaw } {
+    let revision = engine.j_req_str(input, "revision")?
+    let project = engine.Project.from_json(engine.j_req_str(input, "project")?)?
+    let _ = tell_service("{\"progress\":{\"phase\":\"pack\"}}")?
+    let opts = engine.ExportOptions.from_profile("portable", false, .None)?
+    let bundle = engine.pack_project_bundle(project, pe_codec.SortedMap.new<Vec<u8>>(), opts)?
+    let _ = engine.verify_packed_bundle(bundle)?
+    let _ = tell_service("{\"progress\":{\"phase\":\"write\"}}")?
+    let out = "${folder}/${engine.BUILD_OUT}"
+    let bytes = bundle.write_dir(out)?
+    // From these a later change of the project gets its draft without a whole build.
+    bundle.parts.write_dir(out)?
+    let jb = engine.JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"build\":")
+    jb.push_str(bundle.build_id)
+    jb.push_raw(",\"revision\":")
+    jb.push_str(revision)
+    jb.push_raw(",\"manifestSha256\":")
+    jb.push_str(bundle.manifest_sha256)
+    jb.push_raw(",\"files\":")
+    jb.push_u64(bundle.files.len())
+    jb.push_raw(",\"bytes\":")
+    jb.push_u64(bytes)
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
