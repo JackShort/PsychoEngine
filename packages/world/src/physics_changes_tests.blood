@@ -128,6 +128,108 @@ test "changes of place that main refuses are refused with its sentence" {
     assert change_told("wall", .Enabled { enabled: false }) == "ok"
 }
 
+test "turns, pushes at a place and filters that main refuses are refused with its sentence" {
+    assert change_told("wall", .Rotation { rotation: [0.0f32, 0.6f32, 0.0f32, 0.8f32] }) == "ok"
+    assert change_told("crate", .Rotation { rotation: [0.0f32, 0.0f32, 0.0f32, 0.0f32] }) == PLACE
+    let up = [0.0f32, 1.0f32, 0.0f32]
+    let far = [0.0f32, 200001.0f32, 0.0f32]
+    assert change_told("lift", .ImpulseAt { impulse: up, point: up }) == PUSH
+    assert change_told("crate", .ImpulseAt { impulse: up, point: far }) == "Invalid impulse point"
+    assert change_told("wall", .ForceAt { force: up, point: up }) == PUSH
+    assert change_told("crate", .ForceAt { force: up, point: far }) == "Invalid force point"
+    // The arm makes the torque too large, not the force
+    assert change_told("crate", .ForceAt { force: [0.0f32, 9.0e7f32, 0.0f32], point: [90000.0f32, 0.0f32, 0.0f32] }) == "Invalid force, torque or impulse"
+    assert change_told("crate", .CollisionFilter { layer: .Some(0u32), mask: .None, group: .None }) == "Collision layer must be nonzero"
+    assert change_told("wall", .CollisionFilter { layer: .None, mask: .Some(0u32), group: .Some(3u32) }) == "ok"
+}
+
+priv fn mass_told(id: str, patch: MassProperties) -> str needs { std.test.Asserts } {
+    change_told(id, .MassProperties { patch: patch })
+}
+
+test "mass properties that main refuses are refused with its sentence" {
+    let none = MassProperties.default()
+    let nothing = "Expected mass, centerOfMass, inertia or autoInertia. Cannot specify both inertia and autoInertia"
+    let moments = [1.0f32, 1.0f32, 1.0f32]
+    assert mass_told("crate", none) == nothing
+    let m = none
+    m.auto_inertia = true
+    assert mass_told("lift", m) == "Changing mass properties requires a dynamic body"
+    assert mass_told("crate", m) == "ok"
+    m.inertia = .Some(moments)
+    assert mass_told("crate", m) == nothing
+    m = none
+    m.mass = .Some(0.0f32)
+    assert mass_told("crate", m) == "Mass must be 0.001–1000000 kg"
+    // Axes alone are refused, even if the body has moments of its own
+    m = none
+    m.inertia_orientation = .Some([0.0f32, 0.6f32, 0.0f32, 0.8f32])
+    assert mass_told("odd", m) == "inertiaOrientation requires explicit inertia and a unit XYZW quaternion"
+    m.inertia = .Some(moments)
+    assert mass_told("odd", m) == "ok"
+    m.inertia = .Some([1.0f32, 1.0f32, 3.0f32])
+    assert mass_told("odd", m) == "Expected positive local principal moments 1e-12–1e13 kg m² satisfying the triangle inequalities"
+    m = none
+    m.center_of_mass = .Some([0.0f32, 1001.0f32, 0.0f32])
+    assert mass_told("crate", m) == "Expected local centerOfMass in metres within ±1000"
+}
+
+test "a body that has to keep its momentum but must not turn takes no new centre of mass" {
+    let w = world_to_change()
+    assert w.apply("stiff", .Velocity { v: [1.0f32, 0.0f32, 0.0f32] }) is .Ok(_)
+    let m = MassProperties.default()
+    m.center_of_mass = .Some([0.0f32, 0.5f32, 0.0f32])
+    m.keep = .Momentum
+    let before = w.fingerprint()
+    let told = match w.apply("stiff", .MassProperties { patch: m }) { .Ok(_) => "ok", .Err(why) => why }
+    assert told == "Cannot conserve angular momentum about the new center while rotation is locked"
+    assert w.fingerprint() == before
+}
+
+test "a turn keeps the place that a led body is on its way to" {
+    let w = world_to_change()
+    let aside = [0.0f32, 0.6f32, 0.0f32, 0.8f32]
+    assert w.apply("lift", .KinematicTarget { translation: [5.0f32, 5.5f32, 0.0f32], rotation: UPRIGHT }) is .Ok(_)
+    assert w.apply("lift", .Rotation { rotation: aside }) is .Ok(_)
+    let (_, i) = w.find_body("lift")
+    assert w.entries[i].pose.rotation == unit_quat(aside)
+    let kept = false
+    if w.entries[i].target is .Some((to, facing)) { kept = to == [5.0f32, 5.5f32, 0.0f32] && facing == unit_quat(aside) }
+    assert kept
+}
+
+test "the same mass again wakes nobody, another one does" {
+    let w = world_to_change()
+    let (_, i) = w.find_body("crate")
+    w.entries[i].pose.sleeping = true
+    let m = MassProperties.of(w.entries[i].body)
+    assert w.apply("crate", .MassProperties { patch: m }) is .Ok(_)
+    assert w.entries[i].pose.sleeping
+    m.mass = .Some(2.0f32)
+    assert w.apply("crate", .MassProperties { patch: m }) is .Ok(_)
+    assert !w.entries[i].pose.sleeping
+    // The moments follow
+    assert w.entries[i].moments == compute_inertia(w.entries[i].body)
+}
+
+/// What the reader says to one action.
+priv fn action_read(text: str) -> str {
+    let v = std.json.decode<std.json.Value>(text) catch { _ => return "no JSON" }
+    let found = Vec.new<Issue>()
+    let action = BodyAction.from_json(move v, "a", mut found)
+    if !found.is_empty() { return "${found[0u64].path} ${found[0u64].message}" }
+    if action is .None { "nothing" } else { "ok" }
+}
+
+test "actions of a script are read with the names of main" {
+    assert action_read("{\"type\":\"wake\"}") == "ok"
+    assert action_read("{\"type\":\"rotation\",\"value\":[0,0,0,1]}") == "ok"
+    assert action_read("{\"type\":\"collisionFilter\",\"value\":{\"mask\":3}}") == "ok"
+    assert action_read("{\"type\":\"impulseAt\",\"value\":{\"impulse\":[0,1,0]}}") == "a.value.point is missing"
+    assert action_read("{\"type\":\"wheel\",\"value\":{}}") == "a.type this version cannot do wheels yet"
+    assert action_read("{\"type\":\"force\"}") == "a.value is missing"
+}
+
 test "what an impulse throws too fast goes on at the limit, and all numbers are those of main" {
     let w = world_to_change()
     assert w.apply("crate", .AngularImpulse { w: [3.0f32, -1.0f32, 0.0f32] }) is .Ok(_)

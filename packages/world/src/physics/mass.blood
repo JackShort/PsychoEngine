@@ -1,0 +1,129 @@
+/// Mass properties that change while the world runs (`crates/world/src/physics/mass.rs`). A pose
+/// always tells where the origin of a body is. Its velocity is that of the centre of mass, in world
+/// coordinates.
+namespace world
+
+/// Which part of its motion a body keeps when its mass changes.
+@derive(Copy, Eq, Show)
+pub enum MassKeep {
+    /// Every point of it goes on as fast as before.
+    Velocity
+    /// Its momentum, and its angular momentum about any fixed point.
+    Momentum
+}
+
+/// New mass properties. What is left out stays, but `inertia` and its axes come and go together.
+@derive(Copy, Eq, Show)
+pub struct MassProperties {
+    pub mass: Option<f32>
+    pub inertia: Option<[f32; 3]>
+    pub inertia_orientation: Option<[f32; 4]>
+    pub center_of_mass: Option<[f32; 3]>
+    /// The moments follow from the shape and the mass again.
+    pub auto_inertia: bool
+    pub keep: MassKeep
+}
+
+pub fn MassProperties.default() -> MassProperties {
+    MassProperties {
+        mass: .None, inertia: .None, inertia_orientation: .None, center_of_mass: .None
+        auto_inertia: false, keep: .Velocity
+    }
+}
+
+/// Those of a body.
+pub fn MassProperties.of(b: Body) -> MassProperties {
+    MassProperties {
+        mass: .Some(b.mass), inertia: b.inertia, inertia_orientation: b.inertia_orientation
+        center_of_mass: .Some(b.center_of_mass), auto_inertia: b.inertia is .None, keep: .Velocity
+    }
+}
+
+pub fn MassProperties.is_empty(m: MassProperties) -> bool {
+    m.mass is .None && m.inertia is .None && m.inertia_orientation is .None && m.center_of_mass is .None && !m.auto_inertia
+}
+
+/// Where the centre of mass is in the world.
+fn BodyEntry.center(e: BodyEntry) -> pe_math.DVec3 {
+    vec3_d(e.pose.translation).add(quat_d(e.pose.rotation).mul_vec3(vec3_d(e.body.center_of_mass)))
+}
+
+/// The principal axes of a body that is turned by `q`.
+fn Body.axes(b: Body, q: pe_math.DQuat) -> pe_math.DQuat {
+    match b.inertia_orientation { .Some(o) => q.mul_quat(quat_d(o)), .None => q }
+}
+
+/// A vector times a tensor that is diagonal in these axes. `main` goes through the axes wherever a
+/// body changes between ticks, so `inv_inertia_world` would end in other last digits.
+@deterministic
+fn turn_tensor(axes: pe_math.DQuat, diagonal: pe_math.DVec3, v: pe_math.DVec3) -> pe_math.DVec3 {
+    axes.mul_vec3(diagonal.mul(axes.conjugate().mul_vec3(v)))
+}
+
+pub fn Physics.center_of_mass(w: Physics, id: str) -> Option<[f32; 3]> {
+    let (found, i) = w.find_body(id)
+    if found { .Some(zero3(arr_f32(w.entries[i].center()))) } else { .None }
+}
+
+/// The moments about the principal axes in kg m².
+pub fn Physics.principal_inertia(w: Physics, id: str) -> Option<[f32; 3]> {
+    let (found, i) = w.find_body(id)
+    if found { .Some(arr_f32(w.entries[i].moments)) } else { .None }
+}
+
+/// Gives a body other mass properties. Whether anything changed is the answer, and `Physics.touch`
+/// has to follow then.
+fn BodyEntry.change_mass(mut e: BodyEntry, edit: MassProperties) -> Result<bool, str> {
+    if !(e.body.kind is .Dynamic) { return .Err("Changing mass properties requires a dynamic body") }
+    if edit.is_empty() || (!(edit.inertia is .None) && edit.auto_inertia) {
+        return .Err("Expected mass, centerOfMass, inertia or autoInertia. Cannot specify both inertia and autoInertia")
+    }
+    let next = e.body.clone_body()
+    if edit.mass is .Some(m) { next.mass = m }
+    if edit.center_of_mass is .Some(c) { next.center_of_mass = c }
+    // Axes count only with moments of their own. Alone they are refused, whatever the body has
+    let stated = !(edit.inertia is .None) || !(edit.inertia_orientation is .None)
+    if edit.auto_inertia || stated {
+        next.inertia = edit.inertia
+        next.inertia_orientation = edit.inertia_orientation
+    }
+    next.check_mass()?
+    next.check_around()?
+    next.canonicalize()
+    let same = next.mass == e.body.mass && next.center_of_mass == e.body.center_of_mass
+        && next.inertia == e.body.inertia && next.inertia_orientation == e.body.inertia_orientation
+    if same { return .Ok(false) }
+
+    let moments = compute_inertia(next)
+    let q = quat_d(e.pose.rotation)
+    let shift = q.mul_vec3(vec3_d(next.center_of_mass).sub(vec3_d(e.body.center_of_mass)))
+    let v = vec3_d(e.pose.velocity)
+    let spin = vec3_d(e.pose.angular_velocity)
+    match edit.keep {
+        .Velocity => { v = v.add(spin.cross(shift)) }
+        .Momentum => {
+            let p = v.scale(e.body.mass.to_f64())
+            let around = turn_tensor(e.body.axes(q), e.moments, spin).sub(shift.cross(p))
+            spin = turn_tensor(next.axes(q), dvec3_recip(moments), around)
+            if next.lock_rotation && !dvec3_is_zero(spin) {
+                return .Err("Cannot conserve angular momentum about the new center while rotation is locked")
+            }
+            let m = next.mass.to_f64()
+            v = pe_math.DVec3.new(p.x / m, p.y / m, p.z / m)
+        }
+    }
+    // A force that waits for the tick pulls at the old centre of mass
+    let twist = if next.lock_rotation { pe_math.DVec3.zero() } else { vec3_d(e.torque).sub(shift.cross(vec3_d(e.force))) }
+    let velocity = zero3(arr_f32(v))
+    let angular_velocity = zero3(arr_f32(spin))
+    let torque = zero3(arr_f32(twist))
+    next.check_motion(velocity, angular_velocity)?
+    if !bounded3(torque, MAX_FORCE) { return .Err("Torque about new center exceeds limit") }
+
+    e.body = move next
+    e.moments = moments
+    e.pose.velocity = velocity
+    e.pose.angular_velocity = angular_velocity
+    e.torque = torque
+    .Ok(true)
+}
