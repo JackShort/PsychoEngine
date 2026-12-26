@@ -1,0 +1,116 @@
+/// The text of a state, which its digest is made from. The two texts below are those of `main` for
+/// `tests/fixtures/first-game` after 0 and 1 ticks (`tests/fixtures/first-game.states`).
+namespace world
+
+priv const CONFIG: str = "{\"gravity\":[0.0,-9.81,0.0],\"substeps\":4,\"iterations\":4,\"terrainLayer\":1,\"terrainFriction\":0.7,\"terrainRestitution\":0.0,\"joints\":[]}"
+priv const CRATE: str = "{\"kind\":\"dynamic\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.5,0.5,0.5]},\"enabled\":true,\"sensor\":false,\"layer\":1,\"mask\":4294967295,\"terrain\":true,\"mass\":1.0,\"friction\":0.6,\"restitution\":0.0,\"gravityScale\":1.0,\"linearDamping\":0.0,\"angularDamping\":0.0,\"velocity\":[0.0,0.0,0.0],\"angularVelocity\":[0.0,0.0,0.0],\"lockRotation\":false,\"ccd\":false,\"canSleep\":true,\"buoyancy\":1.5}"
+priv const FLOOR: str = "{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[5.0,0.5,5.0]},\"enabled\":true,\"sensor\":false,\"layer\":1,\"mask\":4294967295,\"terrain\":true,\"mass\":1.0,\"friction\":0.6,\"restitution\":0.0,\"gravityScale\":1.0,\"linearDamping\":0.0,\"angularDamping\":0.0,\"velocity\":[0.0,0.0,0.0],\"angularVelocity\":[0.0,0.0,0.0],\"lockRotation\":false,\"ccd\":false,\"canSleep\":true,\"buoyancy\":0.0}"
+
+/// A camera that opens the game, and in the tick after it.
+priv fn lens_text(cut: str) -> str {
+    "{\"eye\":[0.0,3.0,9.0],\"target\":[0.0,1.0,0.0],\"fov\":50.0,\"roll\":0.0,\"cut\":${cut},\"focus\":0.0}"
+}
+
+/// A body at a height, falling at a speed.
+priv fn body_text(body: str, y: str, speed: str) -> str {
+    "{\"body\":${body},\"pose\":{\"translation\":[0.0,${y},0.0],\"rotation\":[0.0,0.0,0.0,1.0],\"velocity\":[0.0,${speed},0.0],\"angularVelocity\":[0.0,0.0,0.0],\"enabled\":true,\"sleeping\":false,\"grounded\":false,\"support\":null},\"force\":[0.0,0.0,0.0],\"torque\":[0.0,0.0,0.0],\"quiet\":0,\"target\":null}"
+}
+
+priv fn pose_text(y: str, seconds: str) -> str {
+    "{\"translation\":[0.0,${y},0.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0],\"visible\":true,\"clip\":null,\"seconds\":${seconds},\"tint\":[1.0,1.0,1.0],\"emission\":1.0,\"opacity\":1.0}"
+}
+
+/// The whole state. Only what the first tick changes is a parameter.
+priv fn state_text(tick: str, cut: str, y: str, speed: str, seconds: str) -> str {
+    "{\"tick\":${tick},\"limit\":600,\"seed\":1,\"player\":0,\"result\":null,\"play\":{\"state\":{\"n\":0},\"ui\":{},\"camera\":${lens_text(cut)},\"previousCamera\":${lens_text("true")},\"controls\":{},\"physics\":{\"config\":${CONFIG},\"bodies\":{\"crate\":${body_text(CRATE, y, speed)},\"floor\":${body_text(FLOOR, "0.5", "0.0")}},\"events\":[]},\"poses\":{\"crate\":${pose_text(y, seconds)},\"floor\":${pose_text("0.5", seconds)}},\"previous\":{\"crate\":${pose_text("4.0", "0.0")},\"floor\":${pose_text("0.5", "0.0")}},\"hits\":{}},\"orders\":0}"
+}
+
+/// The first game, built by hand, so that this test does not depend on the reader of projects.
+priv fn first_game() -> Project {
+    let sc = SceneData.new("main")
+    let eye = Entity.new("camera", "Camera")
+    eye.transform.translation = [0.0f32, 3.0f32, 9.0f32]
+    eye.camera = .Some(CameraSpec { target: [0.0f32, 1.0f32, 0.0f32], fov: 50.0f32, near_meters: .None, far_meters: .None })
+    sc.entities.push(move eye)
+
+    let box_body = Body.default()
+    box_body.shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+    box_body.buoyancy = 1.5f32
+    let crate_e = Entity.new("crate", "Crate")
+    crate_e.transform.translation = [0.0f32, 4.0f32, 0.0f32]
+    crate_e.body = .Some(move box_body)
+    sc.entities.push(move crate_e)
+
+    let floor_body = Body.default()
+    floor_body.kind = .Static
+    floor_body.shape = .Box { half_extents: [5.0f32, 0.5f32, 5.0f32] }
+    let floor_e = Entity.new("floor", "Floor")
+    floor_e.transform.translation = [0.0f32, 0.5f32, 0.0f32]
+    floor_e.body = .Some(move floor_body)
+    sc.entities.push(move floor_e)
+
+    let g = Game.default("first-game", "First game")
+    g.tick_limit = 600u32
+    g.environment.water_y = -10.0f32
+    g.terrain = .Some(Terrain.flat(0.0f32))
+    let play = Play.default()
+    play.state_json = "{\"n\":0}"
+    g.play = .Some(move play)
+    Project.new(move g, move sc)
+}
+
+test "a state is written as main writes it" {
+    let .Ok(run) = Run.start(first_game(), "", StillModule.new(), 1u32) else { assert false; return }
+    let at_0 = state_text("0", "true", "4.0", "0.0", "0.0")
+    assert first_difference(at_0, run.state.snapshot_json()) == ""
+    assert run.digest() == "c5e8b5ca97feb4d10b3848f776385ac229f7cb700c0549b51f96d4a77c97291b"
+
+    assert run.step_n(1u32) is .Ok(1u32)
+    let at_1 = state_text("1", "false", "3.9986372", "-0.16349983", "0.016666668")
+    assert first_difference(at_1, run.state.snapshot_json()) == ""
+    assert run.digest() == "773e6611b965fde25931bfe54cbc9bc254fb421c51ff4d5fcddb9641e5f1046c"
+}
+
+test "held controls are written by name in thousandths" {
+    let .Ok(run) = Run.start(first_game(), "", StillModule.new(), 1u32) else { assert false; return }
+    for (input, wanted) in [
+        ("{\"moveX\":1,\"record\":1}", "{\"moveX\":1000,\"record\":1000}"),
+        ("{\"moveY\":-0.2504,\"moveX\":0.0004}", "{\"moveY\":-250}"),
+        ("{}", "{}"),
+    ] {
+        assert run.state.play.apply_input_json(input) is .Ok(())
+        assert run.state.snapshot_json().contains("\"controls\":${wanted},\"physics\":")
+    }
+    // The script gets what the text says, not a finer number that a replay would not know
+    assert run.state.play.apply_input_json("{\"moveY\":-0.2504}") is .Ok(())
+    assert run.state.play.controls.move_y == -0.25f32
+
+    // Nothing of a wrong input is taken
+    assert run.state.play.apply_input_json("{\"moveY\":0.5,\"moveX\":1.5}") is .Err(_)
+    assert run.state.play.controls.move_y == -0.25f32
+}
+
+test "the text names the sdk once the script uses it, and who was in at the end" {
+    let .Ok(run) = Run.start(first_game(), "", StillModule.new(), 1u32) else { assert false; return }
+    assert !run.state.snapshot_json().contains("\"sdk\"")
+    let level = Arcade.bare(Physics.default(), Terrain.default(), -10.0f32, SdkStore.new("yard"), "{}")
+    let state = SimState.new(move level, 1u32, 600u32, 0u8)
+    assert state.snapshot_json().contains("\"hits\":{},\"sdk\":{\"world\":\"yard\",")
+
+    run.state.result = .Some(MatchEnd { winner: .Some(0u8), reason: "home", tick: 7u32, active: [1u64] })
+    assert run.state.snapshot_json().contains(
+        "\"result\":{\"winner\":0,\"reason\":\"home\",\"tick\":7,\"active\":[1]},\"play\":"
+    )
+}
+
+test "the first difference is named by its path" {
+    let a = "{\"play\":{\"poses\":{\"crate\":{\"at\":[0.0,3.5,0.0],\"clip\":\"a\\\"},b\"}},\"orders\":0}}"
+    assert first_difference(a, a.clone()) == ""
+    assert first_difference(a, a.replace("3.5", "3.25")).starts_with("play.poses.crate.at[1]: wanted `3.5,0.0]")
+    // Brackets and commas inside a string are not the text's own
+    assert first_difference(a, a.replace("b\"", "c\"")).starts_with("play.poses.crate.clip: wanted `\"a")
+    assert first_difference(a, a.replace("\"orders\":0", "\"orders\":1")).starts_with("play.orders: wanted `0}}`, found `1}}`")
+    assert first_difference(a, a.replace("\"orders\"", "\"order\"")).starts_with("play: wanted `\"orders\"")
+    assert first_difference("{\"n\":1}", "{\"n\":1") == "n: wanted `1}`, found `1` (character 6)"
+    assert first_difference("", "x") == "the text: wanted the end, found `x` (character 0)"
+}
