@@ -403,6 +403,9 @@ impl Valve{
 struct Readback{
     busy:[bool;PIPELINE_DEPTH],
     latest:Vec<u32>,
+    /// Nonzero mesh requests from the latest feedback, in page order.
+    /// The full feedback includes sparse holes and levels after the mesh pages.
+    requests:Vec<(u32,u32)>,
     frame:u64,
     samples:u64,
     skipped:u64,
@@ -422,6 +425,23 @@ struct Readback{
     /// Counters of the last cut of the sun's casters, and its frame.
     casters:Vec<u32>,
     cast:u64,
+}
+impl Readback{
+    fn note_requests(&mut self,keys:&[u32],pages:usize,frame:u64){
+        let newest=frame>self.frame;
+        if newest{self.requests.clear()}
+        for (page,&key) in keys.iter().enumerate(){
+            if key==0{continue}
+            if key>SPARE{self.missed[page]=self.missed[page].max(frame)}
+            if newest&&page<pages{self.requests.push((key,page as u32))}
+        }
+    }
+    fn pending(&self,pages:&BTreeSet<u32>,offsets:&[[u32;2]],out:&mut Vec<(u32,u32)>){
+        // Residency can change after the readback, even between two requests.
+        for &(key,page) in &self.requests{
+            if offsets[page as usize][1]==0&&pages.contains(&page){out.push((key,page))}
+        }
+    }
 }
 pub(crate) struct Cuts{
     pub elements:Vec<Element>,
@@ -997,7 +1017,8 @@ impl Cuts{
         let reader=self.ring[slot].clone();
         let frame=self.frame;
         // The levels lie behind the pages.
-        let count=self.offsets.len()+self.kept.len();
+        let pages=self.offsets.len();
+        let count=pages+self.kept.len();
         encoder.copy_buffer_to_buffer(&self.feedback,0,&reader,0,self.feedback.size());
         let cast=self.casters.as_ref().map(|c|c.made);
         if let Some(c)=&self.casters{encoder.copy_buffer_to_buffer(&c.feedback,0,&reader,self.feedback.size(),c.feedback.size());}
@@ -1027,9 +1048,7 @@ impl Cuts{
                     }
                     casters::ask(&mut v,&casters,count);
                 }
-                for (page,&key) in v.iter().skip(FIELDS).take(count).enumerate(){
-                    if key>SPARE{s.missed[page]=s.missed[page].max(frame);}
-                }
+                s.note_requests(&v[FIELDS..FIELDS+count],pages,frame);
                 if frame>s.frame{
                     s.frame=frame;s.latest=v;
                     s.cast=cast.unwrap_or(0);
@@ -1071,12 +1090,13 @@ impl Cuts{
             p.draw_indexed_indirect(&self.commands,rows+(i*COMMAND)as u64);
         }
     }
+    fn append_demand(&self,out:&mut Vec<(u32,u32)>){
+        self.readback.lock().unwrap().pending(&self.pages,&self.offsets,out);
+    }
     pub fn demand(&self)->Vec<(u32,u32)>{
-        let s=self.readback.lock().unwrap();
-        self.pages.iter().filter_map(|&p|{
-            let key=*s.latest.get(FIELDS+p as usize)?;
-            (key>0&&self.offsets[p as usize][1]==0).then_some((key,p))
-        }).collect()
+        let mut out=Vec::new();
+        self.append_demand(&mut out);
+        out
     }
     pub fn triangles(&self)->usize{
         let s=self.readback.lock().unwrap();
@@ -1191,6 +1211,29 @@ pub(crate) fn words(raw:&[u8])->Vec<u32>{
 
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn sparse_requests_follow_the_newest_cut_and_live_residency(){
+        let mut read=super::Readback{missed:vec![0;8],..Default::default()};
+        let pages=std::collections::BTreeSet::from([1,3,5,6]);
+        let mut offsets=[[0;2];7];
+        let keys=[0,super::SPARE,100,0,0,124,143,200];
+        read.note_requests(&keys,7,10);
+        read.frame=10;
+        // An older read can inform residency but cannot replace newer requests.
+        read.note_requests(&[0,0,0,245,0,0,0,0],7,8);
+        assert_eq!(read.missed[3],8);
+        assert_eq!(read.missed[7],10);
+        let mut pending=vec![];
+        offsets[5][1]=1;
+        read.pending(&pages,&offsets,&mut pending);
+        assert_eq!(pending,[(super::SPARE,1),(143,6)]);
+        offsets[5][1]=0;
+        pending.clear();
+        read.pending(&pages,&offsets,&mut pending);
+        assert_eq!(pending,[(super::SPARE,1),(124,5),(143,6)]);
+        read.note_requests(&[0;8],7,11);
+        assert!(read.requests.is_empty());
+    }
     use super::*;
     use art::refinement::Node;
     #[test]
@@ -1413,7 +1456,8 @@ impl crate::stream::Resources{
         self.visuals.as_mut().is_some_and(|v|v.fit_pool(q))
     }
     pub(crate) fn pending_pages(&self)->Vec<u32>{
-        let mut requested=self.cuts().flat_map(|(c,_)|c.demand()).collect::<Vec<_>>();
+        let mut requested=Vec::new();
+        for (cut,_) in self.cuts(){cut.append_demand(&mut requested)}
         let [models,later]=self.visuals.as_ref().map(|v|v.missing_models()).unwrap_or_default();
         let handy=self.visuals.iter().flat_map(|v|v.handy()).collect::<Vec<_>>();
         if requested.is_empty()&&models.is_empty()&&later.is_empty()&&handy.is_empty(){return self.requests.clone()}

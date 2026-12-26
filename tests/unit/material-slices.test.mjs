@@ -40,7 +40,7 @@ function stream(requests,{pages=0,prepare=decoded,slow=false}={}){
     functions('nextGeneration','selectLevel'),
     functions('nextMaterial','connectOptions'),
     functions('backgroundError','state'),
-    ';({tick:stream,unseen:streamUnseen,reset:nextGeneration,status:earlyMaterials})'
+    ';({pageFile,tick:stream,unseen:streamUnseen,reset:nextGeneration,status:earlyMaterials})'
   ].join('\n'),ctx)
   return {ctx,...api,events,packets,warnings}
 }
@@ -382,4 +382,20 @@ test('a hidden tab goes on loading what the menu waits for, until it is seen or 
   assert.equal(timers.size,0,'it stops once the menu has its maps')
   assert.equal(events.filter(e=>e[0]==='full').length,2)
   assert.equal(events.filter(e=>e[0]==='get').length,2,'other maps wait for a camera')
+})
+
+test('mesh requests index sparse IDs once per catalogue and follow live switches',()=>{
+  const {ctx,pageFile}=stream([])
+  const a={id:73090,name:'facade'},b={id:73090,name:'rooftop'}
+  let scans=0
+  const first=ctx.scenery.pages=[a,{id:0,name:'start'},b]
+  first[Symbol.iterator]=function(){scans++;return Array.prototype[Symbol.iterator].call(this)}
+  assert.equal(pageFile(0).name,'start')
+  assert.equal(pageFile(1),undefined)
+  assert.equal(pageFile(a.id),a)
+  ctx.scenery.pages=[b]
+  assert.equal(pageFile(a.id),b)
+  ctx.scenery.pages=first
+  assert.equal(pageFile(a.id),a)
+  assert.equal(scans,1)
 })

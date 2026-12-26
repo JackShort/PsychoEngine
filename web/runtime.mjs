@@ -576,7 +576,7 @@ async function connect() {
 // ones arrive while the cells still show their form from afar.
 async function openingModels(generation){
   await Promise.all([...(renderer.cellPages?.(g)??[])].map(async id=>{
-    const file=scenery.pages.find(p=>p.id===id),url=levelPrefix+'scenery/'+file.name+'.mesh'
+    const file=pageFile(id),url=levelPrefix+'scenery/'+file.name+'.mesh'
     held.add(id)
     try{
       const bytes=await asset(url)
@@ -811,6 +811,20 @@ function blockFormat(){return renderer?.virtualFormat?.()??0}
 const packetKind=bytes=>bytes[0]===77&&bytes[1]===76&&bytes[3]===49?bytes[2]:0
 const prepared=bytes=>packetKind(bytes)===86||encoded(bytes) // MLV1, MLB1
 const encoded=bytes=>packetKind(bytes)===66
+// Page IDs can be sparse. Scanning a whole city for every request
+// costs more than dispatching the reads. Opening and live swaps may
+// retain different catalogues, each immutable for its own generation.
+const pageFiles=new WeakMap()
+function pageFile(id){
+  const pages=scenery.pages
+  let files=pageFiles.get(pages)
+  if(!files){
+    files=new Map()
+    for(const file of pages)if(!files.has(file.id))files.set(file.id,file)
+    pageFiles.set(pages,files)
+  }
+  return files.get(id)
+}
 // Hand the oldest finished read, or its next rows, to the renderer.
 function upload() {
   if (!complete.length) return false
@@ -834,7 +848,7 @@ function upload() {
      else{
        failed.add(id)
        if(extra)detailJobs.delete(-1-id)
-       const page = id>=0 ? scenery.pages.find(p=>p.id===id) : null
+       const page = id>=0 ? pageFile(id) : null
        const name = page ? page.name+'.mesh' : `material-${-1-id}-${file}`
        const url = page ? levelPrefix+'scenery/'+page.name+'.mesh' : levelPrefix+'materials/'+(-1-id)+'-'+file+'.mat'
        // Only the completion queue uses negative material IDs. Retrying
@@ -944,7 +958,7 @@ function stream(earlyOnly=false) {
   for (const id of renderer.requests()) {
     if (pages >= playPages) break
     if (held.has(id) || failed.has(id)) continue
-    const file = scenery.pages.find(p=>p.id===id)
+    const file = pageFile(id)
     if (!file) continue
     held.add(id)
     pages++
