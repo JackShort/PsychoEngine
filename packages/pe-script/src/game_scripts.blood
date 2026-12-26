@@ -72,10 +72,11 @@ pub fn script_namespace(name: str) -> str {
     if listed(text, ["std", "pe", "pe_game_entry", "blood", "world"]) { "${text}_script" } else { text }
 }
 
-/// Look over a file: whether it may run, and which functions and types it has.
-priv fn survey(file: GameFile, is_world: bool, is_behavior: bool) -> Result<Declared, str> {
+/// Look over a file: which functions and types it has. What it may not do or lacks goes to `wrong`.
+priv fn survey(file: GameFile, is_world: bool, is_behavior: bool, mut wrong: Vec<str>) -> Declared {
     let list = tokens(file.text)
-    if refused_in(list) is .Some(x) { return .Err("${file.name}.venom:${x.line}: ${x.why}") }
+    let told: Vec<str> = []
+    for x in refusals_in(list) { told.push("${file.name}.venom:${x.line}: ${x.why}") }
     let d = Declared { funcs: [], types: [] }
     let depth = 0u32
     for i in 0u64..list.len() {
@@ -86,23 +87,25 @@ priv fn survey(file: GameFile, is_world: bool, is_behavior: bool) -> Result<Decl
         let open = i > 0u64 && list[i - 1u64].text == "pub"
         let name = list[i + 1u64].text
         if t.text == "struct" || t.text == "enum" {
-            if (name == "State" || name == "Params") && !open { return .Err("${file.name}.venom:${t.line}: write `pub ${t.text} ${name}`, so that the engine can keep it") }
+            if (name == "State" || name == "Params") && !open { told.push("${file.name}.venom:${t.line}: write `pub ${t.text} ${name}`, so that the engine can keep it") }
             if open { d.types.push(name.clone()) }
         }
         if t.text != "fn" || list[i + 2u64].text == "." { continue }
         let entry = name == "start" || name == "step" || name == "migrate" || name.starts_with("on_")
         if !entry || !(is_world || is_behavior) { continue }
-        if !open { return .Err("${file.name}.venom:${t.line}: write `pub fn ${name}`, so that the engine can call it") }
+        if !open { told.push("${file.name}.venom:${t.line}: write `pub fn ${name}`, so that the engine can call it") }
         d.funcs.push(name.clone())
         if !name.starts_with("on_") { continue }
         let known = (is_behavior && has_form(forms(), name)) || (is_world && has_form(world_forms(), name))
         if !known {
             let names: Vec<str> = [x.name.clone() for x in if is_behavior { forms() } else { world_forms() }]
-            return .Err("${file.name}.venom:${t.line}: there is no hook `${name}`. The hooks are ${rowed(names)}")
+            told.push("${file.name}.venom:${t.line}: there is no hook `${name}`. The hooks are ${rowed(names)}")
         }
     }
-    if is_world && !listed("step", d.funcs) { return .Err("${file.name}.venom: the script of the world needs `pub fn step(mut s: State, mut f: pe.Frame)`") }
-    .Ok(move d)
+    if is_world && !listed("step", d.funcs) { told.push("${file.name}.venom: the script of the world needs `pub fn step(mut s: State, mut f: pe.Frame)`") }
+    // Two behaviors can share a file.
+    for t in told { if !listed(t, wrong) { wrong.push(t.clone()) } }
+    d
 }
 
 priv fn has_form(list: Vec<Form>, name: str) -> bool { for x in list { if x.name == name { break true } } else { false } }
@@ -256,31 +259,27 @@ pub fn pe_game_drop(which: u64) {
 }
 "#
 
-/// Compile the scripts of a game, unless the same ones were compiled before. The error names the file of the
-/// author and the line. Files of the same `game` replace each other, so that a changed script compiles fast.
+/// Compile the scripts of a game, unless the same ones were compiled before. The error has a line for each
+/// mistake, with the file of the author and the line in it. Files of the same `game` replace each other, so that a changed script compiles fast.
 pub fn compile_game(opts: CompileOptions, scripts: GameScripts) -> Result<CompiledGame, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .Some(m) = scripts.find(scripts.main) else { return .Err("missing script ${scripts.main}") }
+    let wrong: Vec<str> = []
     for i in 0u64..scripts.files.len() {
         if !world.valid_id(scripts.files[i].name) { return .Err("${std.json.encode(scripts.files[i].name)} is no name of a script") }
         for k in 0u64..i {
             if script_namespace(scripts.files[i].name) == script_namespace(scripts.files[k].name) { return .Err("the scripts ${scripts.files[k].name} and ${scripts.files[i].name} have the same name in code") }
         }
         let used = i == m || (for b in scripts.behaviors { if b.1 == scripts.files[i].name { break true } } else { false })
-        if !used { if survey(scripts.files[i], false, false) is .Err(e) { return .Err(e.clone()) } }
+        if !used { let _ = survey(scripts.files[i], false, false, mut wrong) }
     }
-    let main = match survey(scripts.files[m], true, false) {
-        .Ok(d) => move d
-        .Err(e) => { return .Err(move e) }
-    }
+    let main = survey(scripts.files[m], true, false, mut wrong)
     let behaviors: Vec<Declared> = []
     for b in scripts.behaviors {
-        let .Some(i) = scripts.find(b.1) else { return .Err("behavior ${b.0}: missing script ${b.1}") }
-        if i == m { return .Err("behavior ${b.0}: ${b.1} is the script of the world") }
-        match survey(scripts.files[i], false, true) {
-            .Ok(d) => behaviors.push(move d)
-            .Err(e) => { return .Err(move e) }
-        }
+        let .Some(i) = scripts.find(b.1) else { wrong.push("behavior ${b.0}: missing script ${b.1}"); continue }
+        if i == m { wrong.push("behavior ${b.0}: ${b.1} is the script of the world"); continue }
+        behaviors.push(survey(scripts.files[i], false, true, mut wrong))
     }
+    if !wrong.is_empty() { return .Err(std.text.join(wrong, "\n")) }
     let entry = entry_of(scripts, main, behaviors)
     let entry_text = std.text.from_utf8_lossy(entry.text.view_of())
     let key = game_key(opts, scripts, entry_text)
@@ -355,7 +354,7 @@ priv fn put_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoEr
 priv fn game_command(opts: CompileOptions, prefix: str, db: str, path: str) -> std.sys.Command needs { std.sys.Env } {
     let (bin, store) = chosen_toolchain(opts.compiler_bin, opts.std_store)
     let c = compiler_command(bin, store)
-    for a in ["build", "entry", "--emit", "cdylib", "--release", "--fp-strict", "--fuel", "--rt-prefix", prefix.clone(), "--db", db.clone(), "-o", path.clone()] { std.sys.arg(mut c, a) }
+    for a in ["build", "entry", "--emit", "cdylib", "--release", "--fp-strict", "--fuel", "--all-errors", "--rt-prefix", prefix.clone(), "--db", db.clone(), "-o", path.clone()] { std.sys.arg(mut c, a) }
     c
 }
 

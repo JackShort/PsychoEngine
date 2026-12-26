@@ -112,12 +112,21 @@ priv fn listed(name: str, list: [str]) -> bool { for x in list { if x == name { 
 @derive(Eq, Show)
 pub struct Refusal { pub line: u32, pub why: str }
 
-priv fn refusal(t: Token, why: str) -> Option<Refusal> { .Some(Refusal { line: t.line, why: why.clone() }) }
+/// Only the first reason of a line counts, the others mostly follow from it.
+priv fn refuse(mut out: Vec<Refusal>, t: Token, why: str) {
+    let n = out.len()
+    if n == 0u64 || out[n - 1u64].line != t.line { out.push(Refusal { line: t.line, why: why.clone() }) }
+}
 
-/// What is wrong with the text of a script, if anything is.
-pub fn confine(text: str) -> Option<Refusal> { refused_in(tokens(text)) }
+/// What is wrong first with the text of a script, if anything is.
+pub fn confine(text: str) -> Option<Refusal> {
+    let all = refusals_in(tokens(text))
+    if all.is_empty() { .None } else { .Some(all[0u64].clone()) }
+}
 
-priv fn refused_in(list: Vec<Token>) -> Option<Refusal> {
+/// All that a script may not say, line after line.
+priv fn refusals_in(list: Vec<Token>) -> Vec<Refusal> {
+    let out: Vec<Refusal> = []
     let words = ["provide", "extern", "allow_ffi", "asm", "black_box", "dbg", "Unsafe", "unsafe", "namespace", "Package", "Workspace", "test"]
     let marks = ["derive", "inline", "overflow", "caller", "deterministic", "repr", "must_use", "cold"]
     let modules = ["json", "text", "bytes", "num", "math", "f16", "f32", "f64", "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "bool", "slice"
@@ -127,28 +136,28 @@ priv fn refused_in(list: Vec<Token>) -> Option<Refusal> {
     for i in 0u64..list.len() {
         let t = list[i]
         let dotted = i > 0u64 && list[i - 1u64].text == "."
-        if t.word && !dotted && listed(t.text, words) { return refusal(t, "a script may not use `${t.text}`") }
+        if t.word && !dotted && listed(t.text, words) { refuse(mut out, t, "a script may not use `${t.text}`"); continue }
         // `layer X` declares something, and `layer` alone is a name like any other.
         if t.word && !dotted && (t.text == "layer" || t.text == "bundle") && i + 1u64 < list.len() {
             let next = list[i + 1u64]
-            if next.word && next.line == t.line && next.text != "in" && next.text != "is" { return refusal(t, "a script may not use `${t.text}`") }
+            if next.word && next.line == t.line && next.text != "in" && next.text != "is" { refuse(mut out, t, "a script may not use `${t.text}`"); continue }
         }
-        if t.text == "Unsafe" { return refusal(t, "a script may not use `Unsafe`") }
+        if t.text == "Unsafe" { refuse(mut out, t, "a script may not use `Unsafe`"); continue }
         if t.text == "@" && i + 1u64 < list.len() {
             let mark = list[i + 1u64].text
-            if !listed(mark, marks) { return refusal(t, "a script may not use `@${mark}`") }
+            if !listed(mark, marks) { refuse(mut out, t, "a script may not use `@${mark}`"); continue }
         }
         if t.text != "std" || dotted || i + 2u64 >= list.len() { continue }
-        if list[i + 1u64].text != "." { return refusal(t, "a script may only use `std` with the name of what it needs from there") }
+        if list[i + 1u64].text != "." { refuse(mut out, t, "a script may only use `std` with the name of what it needs from there"); continue }
         let name = list[i + 2u64].text
         if name == "mem" {
             let what = if i + 4u64 < list.len() { list[i + 4u64].text.clone() } else { "" }
-            if !listed(what, memory) { return refusal(t, "a script may not use `std.mem.${what}`") }
+            if !listed(what, memory) { refuse(mut out, t, "a script may not use `std.mem.${what}`"); continue }
             continue
         }
-        if name == "rand" || name == "uuid" { return refusal(t, "a script may not use `std.${name}`: draw numbers with f.draw(), which gives the same ones on every machine") }
-        if name == "time" || name == "perf" { return refusal(t, "a script may not use `std.${name}`: count f.tick, since a game runs in the same way at any speed") }
-        if !listed(name, modules) { return refusal(t, "a script may not use `std.${name}`: files, the network, threads and the machine belong to the engine") }
+        if name == "rand" || name == "uuid" { refuse(mut out, t, "a script may not use `std.${name}`: draw numbers with f.draw(), which gives the same ones on every machine"); continue }
+        if name == "time" || name == "perf" { refuse(mut out, t, "a script may not use `std.${name}`: count f.tick, since a game runs in the same way at any speed"); continue }
+        if !listed(name, modules) { refuse(mut out, t, "a script may not use `std.${name}`: files, the network, threads and the machine belong to the engine"); continue }
     }
-    .None
+    out
 }
