@@ -1,0 +1,293 @@
+/// A project whose texts are the only truth: the history, the comparison, the merge and the gestures.
+namespace engine
+
+/// Runs a batch on a project. Empty if it was done, or the code and what is wrong.
+fn changed_by(mut p: Project, ops: str) -> str {
+    let args = std.json.Value.parse("{\"ops\":${ops}}") catch { _ => return "the test has bad JSON" }
+    match move apply_patch_batch(mut p, args) { .Ok(_) => "", .Err(f) => "${f.code}: ${f.message} ${f.detail_json}" }
+}
+
+/// The same for a function that hands on an error.
+fn patched(mut p: Project, ops: str) -> Result<(), EngineFault> {
+    let _ = apply_patch_batch(mut p, parse_json_obj("{\"ops\":${ops}}")?)?
+    .Ok(())
+}
+
+/// `p` after a batch that has to work.
+fn with_ops(p: Project, ops: str) -> Project needs { std.test.Asserts } {
+    let next = p.clone_project()
+    std.test.assert_eq("ops", changed_by(mut next, ops), "")
+    move next
+}
+
+/// The bell yard with fields that no version knows.
+priv fn odd_yard() -> Project needs { std.sys.Fs, std.test.Asserts } {
+    let .Some(files) = yard() else { assert false; return Project.blank("none", "None") }
+    with_unknown_fields(mut files)
+    match move Project.of_files(move files) {
+        .Ok(p) => move p
+        .Err(f) => { std.test.assert_eq("yard", f.message, ""); Project.blank("none", "None") }
+    }
+}
+
+/// The paths of the differences, one a line.
+priv fn places(a: Project, b: Project) -> str {
+    let rows = match move diff_projects(a, b) { .Ok(rows) => move rows, .Err(f) => return f.message.clone() }
+    let out = Vec.new<str>()
+    for i in 0u64..rows.len() { out.push(rows[i].path.clone()) }
+    std.text.join(out, "\n")
+}
+
+/// The code of an error and its details, or an empty text.
+priv fn wrong<T>(r: Result<T, EngineFault>) -> str {
+    match r { .Ok(_) => "", .Err(f) => "${f.code}: ${f.message} ${f.detail_json}" }
+}
+
+test "the history keeps every file to the byte" {
+    provide { std.sys.SystemFs } {
+        let p = odd_yard()
+        assert p.files.set_text("game.json", file_text_of(p.files, "game.json").replace("\n", "\r\n")) is .Ok(_)
+        assert p.files.set_text("scripts/old.psy", "return \"\u{fc}\"\n") is .Ok(_)
+        let .Ok(back) = Project.from_json(p.to_json()) else { assert false; return }
+        // Everything but the lock, which follows from the others
+        assert back.files.files.len() == p.files.files.len() - 1u64 && !back.files.files.contains("game.lock")
+        let paths = back.files.files.keys_cloned()
+        for i in 0u64..paths.len() { assert file_text_of(back.files, paths[i]) == file_text_of(p.files, paths[i]) }
+        assert back.fingerprint() == p.fingerprint() && back.to_json() == p.to_json()
+        assert back.simulation_id() == p.simulation_id()
+        assert p.source_records().contains("game.lock") && p.source_records().contains("scripts/old.psy")
+    }
+}
+
+test "a history of an earlier build is refused by name" {
+    let old = "{\"game\":{\"id\":\"a\",\"scene\":\"main\"},\"scene\":{\"scene\":\"main\",\"entities\":[]}}"
+    assert wrong(Project.from_json(old)).starts_with("old_history: ")
+    assert wrong(Project.from_json("{\"files\":{\"game.json\":7}}")).starts_with("bad_json: ")
+    assert wrong(Project.from_json("{\"files\":{}}")).starts_with("file_missing: ")
+}
+
+test "an empty project is right, and its folder gives it back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let p = Project.blank("new-game", "A \"new\" game")
+        std.test.assert_eq("faults", wrong(p.validate()), "")
+        assert p.game.id == "new-game" && p.game.name == "A \"new\" game" && p.scripts.contains("game")
+        assert p.scene.entities.len() == 1u64 && p.scene.entities[0u64].transform.translation[1u64] == 8.0f32
+
+        let dir = std.r#test.TempDir.with_prefix("pe-engine")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = "${std.r#test.TempDir.path(dir)}/Neues Spiel \u{fc}"
+        let .Ok(first) = write_project_dir(root, p) else { assert false; return }
+        let .Ok(back) = read_project_dir(root) else { assert false; return }
+        assert back.fingerprint() == p.fingerprint()
+        // What `game.lock` says fits the files as they are
+        let .Ok(again) = write_project_dir(root, back) else { assert false; return }
+        assert again.keys_cloned() == first.keys_cloned() && again.get_cloned("game.lock") == first.get_cloned("game.lock")
+
+        std.sys.Fs.write("${root}/scenes/main.scene.json", std.bytes.of_str("{\"scene\":"))?
+        let broken = wrong(read_project_dir(root))
+        assert broken.starts_with("bad_json: scenes/main.scene.json ") && broken.contains("\"paths\":[\"scenes/main.scene.json\"]")
+    }
+}
+
+test "a record is the text of its file" {
+    provide { std.sys.SystemFs } {
+        let p = odd_yard()
+        let start = p.to_json()
+        let .Some(route) = p.record("routes/ring.json") else { assert false; return }
+        assert !route.contains("\n") && route.contains("\"nobodyKnowsThis\":1")
+        assert p.record("game.lock") is .None && p.record("routes/none.json") is .None
+        assert p.record("ui/game.css") == .Some(file_text_of(p.files, "ui/game.css"))
+        // The same value again changes nothing, however it is written
+        assert p.put_record("routes/ring.json", .Some(route)) is .Ok(_)
+        assert p.to_json() == start
+
+        assert wrong(p.put_record("game.lock", .Some("{}"))).starts_with("invalid_record: ")
+        assert wrong(p.put_record("notes.txt", .Some("hello"))).starts_with("invalid_record: ")
+        assert wrong(p.put_record("scenes/main.scene.json", .None)).starts_with("invalid_record: ")
+        assert wrong(p.put_record("routes/ring.json", .Some("[1]"))).starts_with("invalid_request: ")
+        // A game cannot begin with a scene that is not there
+        let .Some(game) = p.record("game.json") else { assert false; return }
+        assert wrong(p.put_record("game.json", .Some(game.replace("\"scene\":\"main\"", "\"scene\":\"attic\"")))).starts_with("file_missing: ")
+        assert p.to_json() == start && p.game.scene == "main"
+        assert p.put_record("scenes/attic.scene.json", .Some("{\"schema\":1,\"scene\":\"attic\",\"entities\":[]}")) is .Ok(_)
+        assert p.put_record("game.json", .Some(game.replace("\"scene\":\"main\"", "\"scene\":\"attic\""))) is .Ok(_)
+        assert p.scene.scene == "attic" && p.scene.entities.is_empty()
+
+        // The three files of the interface come and go together
+        assert p.put_record("ui/game.jsx", .None) is .Ok(_)
+        assert p.ui_json == "null" && p.record("ui/config.json") is .None && p.record("ui/game.css") is .None
+        assert p.put_record("ui/game.css", .Some(".hud { color: #ffffff; }")) is .Ok(_)
+        assert p.record("ui/config.json") == .Some("{}") && p.ui_json.contains("#ffffff")
+    }
+}
+
+test "a revision may keep old faults and not add any" {
+    provide { std.sys.SystemFs } {
+        let p = odd_yard()
+        let scene = file_text_of(p.files, "scenes/main.scene.json").replace("\"id\": \"lamp\",", "\"id\": \"lamp\", \"parent\": \"gone\",")
+        assert p.files.set_text("scenes/main.scene.json", move scene) is .Ok(_)
+        let .Ok(broken) = Project.of_files(p.files.clone()) else { assert false; return }
+        assert wrong(broken.validate()).contains("there is no entity 'gone'")
+
+        let store = ProjectStore.open_in_memory("/yard", broken, "alice")
+        let .Ok((sess, _)) = store.open_session("alice", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) else { assert false; return }
+        let .Ok(first) = store.branch_head("main") else { assert false; return }
+        let named = with_ops(broken, "[{\"op\":\"rename\",\"entity\":\"bell\",\"name\":\"Old bell\"}]")
+        let .Ok(second) = store.commit_tree(sess, first, .None, named, "a name") else { assert false; return }
+        let worse = named.clone_project()
+        let .Some(text) = worse.record("scenes/main.scene.json") else { assert false; return }
+        assert worse.put_record("scenes/main.scene.json", .Some(text.replace("\"id\":\"bell\",", "\"id\":\"bell\",\"parent\":\"lost\","))) is .Ok(_)
+        let refused = wrong(store.commit_tree(sess, second.id, .None, worse, "worse"))
+        assert refused.contains("there is no entity 'lost'") && !refused.contains("'gone'")
+        let mended = with_ops(named, "[{\"op\":\"reparent\",\"entity\":\"lamp\"}]")
+        assert store.commit_tree(sess, second.id, .None, mended, "mended") is .Ok(_)
+    }
+}
+
+test "a difference has its place, also where nobody knows the field" {
+    provide { std.sys.SystemFs } {
+        let p = odd_yard()
+        assert places(p, p) == ""
+        let next = with_ops(p, "[{\"op\":\"game.set\",\"field\":\"environment.fog\",\"value\":0.2},{\"op\":\"set\",\"entity\":\"bell\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[1,2,3]},{\"op\":\"create\",\"id\":\"crate\"},{\"op\":\"script.set\",\"id\":\"spare\",\"source\":\"pub fn two() -> i64 { 2 }\"},{\"op\":\"remove\",\"entity\":\"wall\"}]")
+        assert next.put_record("routes/ring.json", .Some((p.record("routes/ring.json") ?? "").replace("\"nobodyKnowsThis\":1", "\"nobodyKnowsThis\":2"))) is .Ok(_)
+        std.test.assert_eq("places", places(p, next), "/game/environment/fog\n/routes/ring/nobodyKnowsThis\n/scene/entities/wall\n/scene/entities/bell/components/Transform/translation\n/scene/entities/crate\n/scripts/spare")
+        let .Ok(rows) = diff_projects(p, next) else { assert false; return }
+        assert rows[0u64].before_json == .Some("0.7") && rows[0u64].after_json == .Some("0.2")
+        assert rows[4u64].kind == .Add && rows[4u64].before_json is .None
+        let parts = invalidated_subsystems(p, next, rows.view_of())
+        assert parts.contains("landscape") && parts.contains("geometry") && parts.contains("rules") && parts.contains("test")
+        // Written in another way it is the same project
+        let .Ok(joined) = Project.of_files(p.files.clone()) else { assert false; return }
+        assert joined.files.set_text("game.json", p.record("game.json") ?? "") is .Ok(_)
+        assert joined.fingerprint() != p.fingerprint() && places(p, joined) == ""
+        // An entity that moves up in the list
+        let sorted = p.clone_project()
+        assert sorted.put_record("scenes/main.scene.json", .Some(first_last(p.record("scenes/main.scene.json") ?? ""))) is .Ok(_)
+        assert places(p, sorted) == "/scene/entityOrder"
+    }
+}
+
+/// A scene with its first entity at the end.
+priv fn first_last(scene: str) -> str {
+    let v = std.json.Value.parse(scene) catch { _ => return "" }
+    let items = Vec.new<std.json.Value>()
+    if v.get_view("entities") is .Some(.List { items: old }) {
+        for i in 1u64..old.len() { items.push(old[i].clone()) }
+        items.push(old[0u64].clone())
+    }
+    set_member(mut v, "entities", list_value(move items))
+    std.json.encode<std.json.Value>(v)
+}
+
+test "two changes of one project come together and lose nothing" {
+    provide { std.sys.SystemFs } {
+        let base = odd_yard()
+        let known = unknown_fields(base.files)
+        let ours = with_ops(base, "[{\"op\":\"set\",\"entity\":\"bell\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[1,2,3]},{\"op\":\"create\",\"id\":\"ours\"},{\"op\":\"remove\",\"entity\":\"wall\"},{\"op\":\"game.set\",\"field\":\"environment.fog\",\"value\":0.2}]")
+        let theirs = with_ops(base, "[{\"op\":\"rename\",\"entity\":\"bell\",\"name\":\"Old bell\"},{\"op\":\"create\",\"id\":\"theirs\"},{\"op\":\"remove\",\"entity\":\"post-left\"},{\"op\":\"game.set\",\"field\":\"environment.exposure\",\"value\":2},{\"op\":\"route.remove\",\"id\":\"miss\"},{\"op\":\"script.set\",\"id\":\"spare\",\"source\":\"pub fn two() -> i64 { 2 }\"}]")
+        let .Ok(both) = merge_projects(base, ours, theirs) else { assert false; return }
+        let now = unknown_fields(both.files)
+        for i in 0u64..3u64 { assert now[i] == known[i] }
+        std.test.assert_eq("against ours", places(ours, both), "/game/environment/exposure\n/routes/miss\n/scene/entities/post-left\n/scene/entities/bell/name\n/scene/entities/theirs\n/scripts/spare")
+        std.test.assert_eq("against theirs", places(theirs, both), "/game/environment/fog\n/scene/entities/wall\n/scene/entities/bell/components/Transform/translation\n/scene/entities/ours")
+        let count = both.scene.entities.len()
+        assert both.scene.entities[count - 2u64].id == "ours" && both.scene.entities[count - 1u64].id == "theirs"
+        // What only one side has touched is there to the byte
+        assert file_text_of(both.files, "routes/ring.json") == file_text_of(base.files, "routes/ring.json")
+        assert file_text_of(both.files, "scripts/spare.venom") == "pub fn two() -> i64 { 2 }"
+        // A merge with nothing new on one side is the other side
+        let .Ok(same) = merge_projects(base, base, theirs) else { assert false; return }
+        assert same.fingerprint() == theirs.fingerprint()
+    }
+}
+
+test "what both have changed is told with its place" {
+    provide { std.sys.SystemFs } {
+        let base = odd_yard()
+        let ours = with_ops(base, "[{\"op\":\"rename\",\"entity\":\"bell\",\"name\":\"One\"},{\"op\":\"remove\",\"entity\":\"wall\"},{\"op\":\"create\",\"id\":\"crate\",\"at\":[1,0,0]},{\"op\":\"script.set\",\"id\":\"game\",\"source\":\"pub fn one() -> i64 { 1 }\"}]")
+        let theirs = with_ops(base, "[{\"op\":\"rename\",\"entity\":\"bell\",\"name\":\"Two\"},{\"op\":\"rename\",\"entity\":\"wall\",\"name\":\"Back wall\"},{\"op\":\"create\",\"id\":\"crate\",\"at\":[2,0,0]},{\"op\":\"script.set\",\"id\":\"game\",\"source\":\"pub fn two() -> i64 { 2 }\"}]")
+        let fault = wrong(merge_projects(base, ours, theirs))
+        assert fault.starts_with("merge_conflict: ") && fault.contains("\"count\":4")
+        for place in ["/scene/entities/bell/name", "/scene/entities/wall", "/scene/entities/crate", "/scripts/game"] {
+            assert fault.contains("\"path\":\"${place}\"")
+        }
+        assert fault.contains("\"ours\":\"One\",\"theirs\":\"Two\"")
+    }
+}
+
+test "one side may sort the entities while the other adds some" {
+    provide { std.sys.SystemFs } {
+        let base = odd_yard()
+        let sorted = base.clone_project()
+        assert sorted.put_record("scenes/main.scene.json", .Some(first_last(base.record("scenes/main.scene.json") ?? ""))) is .Ok(_)
+        let more = with_ops(base, "[{\"op\":\"create\",\"id\":\"crate\"}]")
+        let .Ok(one) = merge_projects(base, sorted, more) else { assert false; return }
+        let .Ok(two) = merge_projects(base, more, sorted) else { assert false; return }
+        let count = one.scene.entities.len()
+        assert count == base.scene.entities.len() + 1u64 && two.scene.entities.len() == count
+        assert one.scene.entities[0u64].id == "floor" && one.scene.entities[count - 2u64].id == "camera"
+        for i in 0u64..count { assert one.scene.entities[i].id == two.scene.entities[i].id }
+        // Each in its own way is no order that both could mean
+        let twice = sorted.clone_project()
+        assert twice.put_record("scenes/main.scene.json", .Some(first_last(sorted.record("scenes/main.scene.json") ?? ""))) is .Ok(_)
+        assert wrong(merge_projects(base, sorted, twice)).contains("\"path\":\"/scene/entityOrder\"")
+    }
+}
+
+test "what each side took from a copy of a prefab stays away" {
+    let base = Project.blank("copies", "Copies")
+    let made = "{\"schema\":1,\"scene\":\"main\",\"entities\":[],\"instances\":{\"door\":{\"prefab\":\"door\",\"removed\":[\"bolt\"]}}}"
+    assert base.put_record("scenes/main.scene.json", .Some(made.clone())) is .Ok(_)
+    let ours = base.clone_project()
+    let theirs = base.clone_project()
+    assert ours.put_record("scenes/main.scene.json", .Some(made.replace("[\"bolt\"]", "[\"bolt\",\"knob\"]"))) is .Ok(_)
+    assert theirs.put_record("scenes/main.scene.json", .Some(made.replace("[\"bolt\"]", "[\"sign\"]"))) is .Ok(_)
+    let .Ok(both) = merge_projects(base, ours, theirs) else { assert false; return }
+    assert value_at(both.files, "scenes/main.scene.json", "instances/door/removed") == "[\"knob\",\"sign\"]"
+}
+
+test "a gesture changes its own lines" {
+    provide { std.sys.SystemFs } {
+        let p = odd_yard()
+        let path = "scenes/main.scene.json"
+        // As the engine writes it, so that only the change counts
+        let .Ok(scene) = p.files.json(path) else { assert false; return }
+        assert p.files.set_text(path, pe_project.json_text(scene)?) is .Ok(_)
+        let before = file_text_of(p.files, path)
+        let known = count_of(before, "nobodyKnowsThis")
+        let hand = HandEditorState.new()
+        hand.snap = HandSnapConfig { grid_step: 0.0f32, edge_snap_dist: 0.0f32, ground_y: .None, align_surface: false }
+        assert hand.select(["bell"], false) == .Ok(1u64)
+        assert hand.apply_transform_batch(mut p, [0.5f32, 0.0f32, 0.0f32], 0.0f32, [1.0f32, 1.0f32, 1.0f32]) == .Ok(1u64)
+        std.test.assert_eq("lines", count_lines_changed(before, file_text_of(p.files, path)), 1u64)
+        let .Ok(made) = hand.duplicate_selected(mut p, [2.0f32, 0.0f32, 0.0f32]) else { assert false; return }
+        // The copy has the field too
+        assert made.len() == 1u64 && count_of(file_text_of(p.files, path), "nobodyKnowsThis") == known + 1u64
+        assert hand.delete_selected(mut p) == .Ok(1u64) && p.find_entity_index("bell") is .None && p.find_entity_index(made[0u64]) is .Some(_)
+    }
+}
+
+test "an asset without a licence is not a free one" {
+    let p = Project.blank("rights", "Rights")
+    let digest = pe_codec.digest_str("a sound")
+    let full = "{\"digest\":\"${digest}\",\"format\":\"wav\",\"source\":\"assets/data/${digest}.wav\",\"license\":\"CC-BY-4.0\",\"author\":\"Somebody\",\"distribute\":true,\"bytes\":7,\"settings\":{}}"
+    assert p.put_record("assets/bell.asset.json", .Some(full.clone())) is .Ok(_)
+    std.test.assert_eq("faults", wrong(p.validate()), "")
+    let bare = full.replace("\"license\":\"CC-BY-4.0\",", "").replace("\"distribute\":true,", "")
+    assert p.put_record("assets/bell.asset.json", .Some(move bare)) is .Ok(_)
+    assert p.assets.get_view("bell") is .Some(a) && a.license.is_empty() && !a.distribute
+    assert wrong(p.validate()).contains("enter an author and license for asset 'bell'")
+}
+
+test "a build gets what is played and nothing else" {
+    let p = Project.blank("packed", "Packed")
+    assert p.put_record("documents/plan.json", .Some("{\"text\":\"secret plan\"}")) is .Ok(_)
+    assert p.put_record("routes/first.json", .Some("{\"steps\":[]}")) is .Ok(_)
+    assert p.files.set_text("scripts/old.psy", "return 1") is .Ok(_)
+    let world = p.played_json()
+    assert !world.contains("secret plan") && !world.contains("routes/") && !world.contains("old.psy")
+    for path in ["game.json", "scenes/main.scene.json", "scripts/game.venom", "ui/game.jsx"] { assert world.contains("\"${path}\":") }
+    // A player takes it up like any other project
+    let .Ok(back) = Project.from_json(world) else { assert false; return }
+    assert back.validate() is .Ok(_)
+}

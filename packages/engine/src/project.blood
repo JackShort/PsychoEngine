@@ -1,7 +1,5 @@
-/// Authoring `Project` document model, canonical serialization, BLAKE3 fingerprinting,
-/// source record layout (`game.json`, `scenes/*.scene.json`, `scripts/*.venom`, `assets/*.asset.json`,
-/// `materials/*.json`, `game.lock`), and cleanly scoped `std.sys.Fs` disk persistence helpers
-/// matching `crates/engine/src/project.rs` and `crates/engine/src/source.rs`.
+/// A project as the engine works on it. Its files hold everything, as texts. The fields beside them are
+/// read from those texts for whoever only looks, and nobody writes them.
 namespace engine
 
 pub struct EntityDoc {
@@ -176,12 +174,17 @@ pub fn GameConfig.clone_game(g: GameConfig) -> GameConfig {
     }
 }
 
-/// Complete immutable-by-value authoring project tree (`crates/world::Project` authoring view).
-/// Scripts are pure Venom (`.venom`, retired Psychoscript).
+/// A project: the texts of its files, and what this version reads in them. A change goes into `files`
+/// through `apply_patch_batch`, `put_record` or an `Edit`, so whatever this version does not know
+/// stays as it is.
 pub struct Project {
+    pub files: pe_project.ProjectFiles
     pub game: GameConfig
+    /// The scene that the game starts with. The others are only in `files`.
     pub scene: SceneDoc
+    /// The interface with its code as `jsx` and its style as `css`, or `null`.
     pub ui_json: str
+    /// The `.venom` ones.
     pub scripts: pe_codec.SortedMap<str>
     pub routes: pe_codec.SortedMap<str>
     pub kits: pe_codec.SortedMap<str>
@@ -194,28 +197,58 @@ pub struct Project {
 
 pub const DEFAULT_VENOM_SCRIPT: str = "pub fn step(state: str, _input: str) -> Result<str, str> {\n    .Ok(state)\n}\n"
 
+priv const BLANK_GAME: str = "{\"schema\":1,\"id\":\"blank\",\"name\":\"Untitled\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":3600,\"rules\":\"game\",\"environment\":{\"sunStrength\":3.6,\"fog\":0.7,\"exposure\":1.05},\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"terrain\":{}}"
+priv const BLANK_SCENE: str = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Opening\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0.0,8.0,16.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"Camera\":{\"target\":[0,1,0],\"fov\":52}}}]}"
+priv const BLANK_INTERFACE: str = "{\"version\":1,\"fonts\":{\"numbers\":\"builtin:mono\"},\"initial\":{\"saved\":false}}"
+priv const BLANK_VIEW: str = "function handle(event, state, ui) {}\n\nfunction view(ui) {\n  return <screen id=\"hud\"></screen>\n}\n"
+
+/// A project with a camera, a script that does nothing and an interface without anything in it.
 pub fn Project.blank(id: str, name: str) -> Project {
-    let cam = EntityDoc.new("camera", "Opening")
-    cam.transform.translation = [0.0f32, 8.0f32, 16.0f32]
-    let _ = cam.components.insert("Camera", "{\"fov\":52,\"target\":[0,1,0]}")
-    let ents = Vec.new<EntityDoc>()
-    ents.push(move cam)
+    let game = object_value(BLANK_GAME)
+    set_member(mut game, "id", text_value(id))
+    set_member(mut game, "name", text_value(name))
+    let texts = pe_codec.SortedMap.new<str>()
+    let _ = texts.insert("game.json", file_text(game))
+    let _ = texts.insert("scenes/main.scene.json", file_text(object_value(BLANK_SCENE)))
+    let _ = texts.insert("scripts/game.venom", DEFAULT_VENOM_SCRIPT.clone())
+    let _ = texts.insert("ui/config.json", file_text(object_value(BLANK_INTERFACE)))
+    let _ = texts.insert("ui/game.css", "")
+    let _ = texts.insert("ui/game.jsx", BLANK_VIEW.clone())
+    Project.seen_in(files_of(texts))
+}
 
-    let scripts = pe_codec.SortedMap.new<str>()
-    let _ = scripts.insert("game", DEFAULT_VENOM_SCRIPT.clone())
+priv fn file_text(v: std.json.Value) -> str {
+    pe_project.json_text(v) catch { _ => std.json.encode<std.json.Value>(v) }
+}
 
-    Project {
-        game: GameConfig.default_with(id, name)
-        scene: SceneDoc {
-            schema: ENGINE_API
-            scene: "main"
-            entities: move ents
-            prefabs: pe_codec.SortedMap.new<str>()
-            instances: pe_codec.SortedMap.new<PrefabInstanceDoc>()
-            recipes: pe_codec.SortedMap.new<str>()
-        }
-        ui_json: "{\"version\":1,\"fonts\":{\"numbers\":\"builtin:mono\"},\"initial\":{\"saved\":false}}"
-        scripts: move scripts
+/// Files that are not on the disk, from their texts.
+fn files_of(texts: pe_codec.SortedMap<str>) -> pe_project.ProjectFiles {
+    let files = pe_codec.SortedMap.with_capacity<pe_project.ProjectFile>(texts.len())
+    for i in 0u64..texts.len() {
+        let .Some(path) = texts.key_at(i) else { continue }
+        let .Some(text) = texts.val_at_view(i) else { continue }
+        let _ = files.insert(path.to_owned(), pe_project.ProjectFile { text: text.to_owned(), read: .None })
+    }
+    pe_project.ProjectFiles { files: move files, removed: pe_codec.SortedMap.new<str>() }
+}
+
+/// The project in these files. Without `game.json` or the scene that it starts with there is none.
+/// Anything else that is wrong stays as it is and can be repaired, `validate` tells it.
+pub fn Project.of_files(move files: pe_project.ProjectFiles) -> Result<Project, EngineFault> {
+    let game = file_value(files, "game.json")?
+    let _ = file_value(files, scene_path(check_id(j_req_str(game, "scene")?)?))?
+    .Ok(Project.seen_in(move files))
+}
+
+/// Reads all of the files anew.
+fn Project.seen_in(move files: pe_project.ProjectFiles) -> Project {
+    let paths = files.files.keys_cloned()
+    let p = Project {
+        files: move files
+        game: GameConfig.default_with("", "")
+        scene: scene_view(empty_object())
+        ui_json: "null"
+        scripts: pe_codec.SortedMap.new<str>()
         routes: pe_codec.SortedMap.new<str>()
         kits: pe_codec.SortedMap.new<str>()
         documents: pe_codec.SortedMap.new<str>()
@@ -223,6 +256,65 @@ pub fn Project.blank(id: str, name: str) -> Project {
         materials: pe_codec.SortedMap.new<str>()
         material_instances: pe_codec.SortedMap.new<str>()
         material_functions: pe_codec.SortedMap.new<str>()
+    }
+    // `game.json` says which scene counts, and comes before the scenes
+    let interface = false
+    for i in 0u64..paths.len() {
+        if paths[i].starts_with("ui/") {
+            // Its three files make one text
+            if interface { continue }
+            interface = true
+        }
+        p.look_at(paths[i])
+    }
+    move p
+}
+
+/// Reads one file anew, after it was changed, made or removed. A value of the wrong kind counts as
+/// missing.
+fn Project.look_at(mut p: Project, path: str) {
+    if path == "game.json" {
+        let before = p.game.scene.clone()
+        p.game = game_view(value_or_empty(p.files, path))
+        if p.game.scene != before { p.scene = scene_view(value_or_empty(p.files, scene_path(p.game.scene))) }
+        return
+    }
+    if path.starts_with("ui/") {
+        let text = p.files.interface_text()
+        p.ui_json = if text.is_empty() { "null" } else { move text }
+        return
+    }
+    let id = pe_project.id_in(path) ?? ""
+    if id.is_empty() { return }
+    if path.starts_with("scenes/") {
+        if id == p.game.scene { p.scene = scene_view(value_or_empty(p.files, path)) }
+        return
+    }
+    let text = p.record(path)
+    if path.starts_with("assets/") {
+        if text is .Some(_) {
+            let _ = p.assets.insert(id.clone(), asset_view(id, value_or_empty(p.files, path)))
+        } else {
+            let _ = p.assets.remove(id)
+        }
+    } else if path.starts_with("scripts/") {
+        if path.ends_with(".venom") { put_text(mut p.scripts, id, text) }
+    } else if path.starts_with("routes/") { put_text(mut p.routes, id, text) }
+    else if path.starts_with("kits/") { put_text(mut p.kits, id, text) }
+    else if path.starts_with("documents/") { put_text(mut p.documents, id, text) }
+    else if path.starts_with("materials/") { put_text(mut p.materials, id, text) }
+    else if path.starts_with("material-instances/") { put_text(mut p.material_instances, id, text) }
+    else if path.starts_with("material-functions/") { put_text(mut p.material_functions, id, text) }
+}
+
+priv fn value_or_empty(files: pe_project.ProjectFiles, path: str) -> std.json.Value {
+    match files.json(path) { .Ok(v) => move v, .Err(_) => empty_object() }
+}
+
+priv fn put_text(mut m: pe_codec.SortedMap<str>, id: str, text: Option<str>) {
+    match text {
+        .Some(t) => { let _ = m.insert(id.clone(), t.clone()) }
+        .None => { let _ = m.remove(id) }
     }
 }
 
@@ -234,6 +326,7 @@ pub fn Project.clone_project(p: Project) -> Project {
         }
     }
     Project {
+        files: p.files.clone()
         game: p.game.clone_game()
         scene: p.scene.clone_scene()
         ui_json: p.ui_json.clone()
@@ -273,19 +366,6 @@ priv fn push_str_map_raw(mut jb: JsonOut, m: pe_codec.SortedMap<str>) {
     jb.push_byte(125u8)
 }
 
-priv fn push_str_map_text(mut jb: JsonOut, m: pe_codec.SortedMap<str>) {
-    jb.push_byte(123u8)
-    for i in 0u64..m.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
-            jb.push_str(k)
-            jb.push_byte(58u8)
-            jb.push_str(v)
-        }
-    }
-    jb.push_byte(125u8)
-}
-
 pub fn push_entity_json(mut jb: JsonOut, e: EntityDoc) {
     jb.push_raw("{\"components\":")
     push_str_map_raw(mut jb, e.components)
@@ -306,69 +386,30 @@ pub fn push_entity_json(mut jb: JsonOut, e: EntityDoc) {
     jb.push_raw("}}")
 }
 
-pub fn push_asset_json(mut jb: JsonOut, a: AssetRecord) {
-    jb.push_raw("{\"author\":")
-    jb.push_str(a.author)
-    jb.push_raw(",\"bytes\":")
-    jb.push_u64(a.bytes)
-    jb.push_raw(",\"digest\":")
+/// The file of an asset in the form that the engine writes.
+pub fn AssetRecord.to_json(a: AssetRecord) -> str {
+    let jb = JsonOut.with_capacity(a.settings_json.len() + 256u64)
+    jb.push_raw("{\"digest\":")
     jb.push_str(a.digest)
-    jb.push_raw(",\"distribute\":")
-    jb.push_bool(a.distribute)
     jb.push_raw(",\"format\":")
     jb.push_str(a.format)
-    jb.push_raw(",\"id\":")
-    jb.push_str(a.id)
-    jb.push_raw(",\"license\":")
-    jb.push_str(a.license)
-    jb.push_raw(",\"settings\":")
-    let sc = pe_codec.canonicalize_json(a.settings_json) catch { std.json.Bad { .. } => "{}" }
-    jb.push_raw(sc)
     jb.push_raw(",\"source\":")
     jb.push_str(a.source)
-    jb.push_byte(125u8)
-}
-
-pub fn GameConfig.to_json(g: GameConfig) -> str {
-    let jb = JsonOut.with_capacity(512u64)
-    jb.push_raw("{\"animation\":")
-    jb.push_raw(pe_codec.canonicalize_json(g.animation_json) catch { std.json.Bad { .. } => "{}" })
-    jb.push_raw(",\"audio\":")
-    jb.push_raw(pe_codec.canonicalize_json(g.audio_json) catch { std.json.Bad { .. } => "{}" })
-    jb.push_raw(",\"exposure\":")
-    jb.push_f32(g.exposure)
-    jb.push_raw(",\"fog\":")
-    jb.push_f32(g.fog)
-    jb.push_raw(",\"grading\":")
-    jb.push_raw(pe_codec.canonicalize_json(g.grading_json) catch { std.json.Bad { .. } => "{}" })
-    jb.push_raw(",\"id\":")
-    jb.push_str(g.id)
-    jb.push_raw(",\"levels\":")
-    jb.push_raw(pe_codec.canonicalize_json(g.levels_json) catch { std.json.Bad { .. } => "{}" })
-    jb.push_raw(",\"name\":")
-    jb.push_str(g.name)
-    jb.push_raw(",\"pluginConfigs\":")
-    push_str_map_raw(mut jb, g.plugin_configs)
-    jb.push_raw(",\"requirements\":")
-    jb.push_str_list(g.requirements.view_of())
-    jb.push_raw(",\"rules\":")
-    jb.push_str(g.rules)
-    jb.push_raw(",\"scene\":")
-    jb.push_str(g.scene)
-    jb.push_raw(",\"schema\":")
-    jb.push_u64(g.schema.to_u64())
-    jb.push_raw(",\"seed\":")
-    jb.push_u64(g.seed.to_u64())
-    jb.push_raw(",\"skyAsset\":")
-    match g.sky_asset { .Some(s) => jb.push_str(s), .None => jb.push_raw("null") }
-    jb.push_raw(",\"sunStrength\":")
-    jb.push_f32(g.sun_strength)
-    jb.push_raw(",\"tickLimit\":")
-    jb.push_u64(g.tick_limit.to_u64())
+    jb.push_raw(",\"license\":")
+    jb.push_str(a.license)
+    jb.push_raw(",\"author\":")
+    jb.push_str(a.author)
+    jb.push_raw(",\"distribute\":")
+    jb.push_bool(a.distribute)
+    jb.push_raw(",\"bytes\":")
+    jb.push_u64(a.bytes)
+    jb.push_raw(",\"settings\":")
+    jb.push_raw(std.json.encode<std.json.Value>(object_value(a.settings_json)))
     jb.push_byte(125u8)
     jb.into_str()
 }
 
+/// What this version reads of the scene, for comparing.
 pub fn SceneDoc.to_json(s: SceneDoc) -> str {
     let jb = JsonOut.with_capacity(1024u64)
     jb.push_raw("{\"entities\":[")
@@ -402,40 +443,35 @@ pub fn SceneDoc.to_json(s: SceneDoc) -> str {
     jb.into_str()
 }
 
-/// Emits complete deterministic canonical JSON for `p` (keys strictly sorted).
-pub fn Project.to_json(p: Project) -> str {
-    let jb = JsonOut.with_capacity(2048u64)
-    jb.push_raw("{\"assets\":{")
-    for i in 0u64..p.assets.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if p.assets.key_at(i) is .Some(k) && p.assets.val_at_view(i) is .Some(a) {
-            jb.push_str(k)
-            jb.push_byte(58u8)
-            push_asset_json(mut jb, a)
-        }
+/// The project as the history keeps it: the text of every file under its path. `game.lock` is left
+/// out, because it follows from the others.
+pub fn Project.to_json(p: Project) -> str { texts_json(p.files, false) }
+
+/// What a build needs of the project to play it: the game, its scenes, scripts and assets, and the
+/// interface. Documents, kits, routes and materials stay at home.
+pub fn Project.played_json(p: Project) -> str { texts_json(p.files, true) }
+
+fn texts_json(files: pe_project.ProjectFiles, played: bool) -> str {
+    let jb = JsonOut.with_capacity(65536u64)
+    jb.push_raw("{\"files\":{")
+    let count = 0u64
+    for i in 0u64..files.files.len() {
+        let .Some(path) = files.files.key_at(i) else { continue }
+        let .Some(file) = files.files.val_at_view(i) else { continue }
+        if path == "game.lock" || (played && !is_played(path)) { continue }
+        if count > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(path)
+        jb.push_byte(58u8)
+        jb.push_str(file.text)
+        count += 1u64
     }
-    jb.push_raw("},\"documents\":")
-    push_str_map_raw(mut jb, p.documents)
-    jb.push_raw(",\"game\":")
-    jb.push_raw(p.game.to_json())
-    jb.push_raw(",\"kits\":")
-    push_str_map_raw(mut jb, p.kits)
-    jb.push_raw(",\"materialFunctions\":")
-    push_str_map_raw(mut jb, p.material_functions)
-    jb.push_raw(",\"materialInstances\":")
-    push_str_map_raw(mut jb, p.material_instances)
-    jb.push_raw(",\"materials\":")
-    push_str_map_raw(mut jb, p.materials)
-    jb.push_raw(",\"routes\":")
-    push_str_map_raw(mut jb, p.routes)
-    jb.push_raw(",\"scene\":")
-    jb.push_raw(p.scene.to_json())
-    jb.push_raw(",\"scripts\":")
-    push_str_map_text(mut jb, p.scripts)
-    jb.push_raw(",\"ui\":")
-    jb.push_raw(pe_codec.canonicalize_json(p.ui_json) catch { std.json.Bad { .. } => "null" })
-    jb.push_byte(125u8)
+    jb.push_raw("}}")
     jb.into_str()
+}
+
+priv fn is_played(path: str) -> bool {
+    path == "game.json" || path.starts_with("scenes/") || path.starts_with("ui/") || path.starts_with("assets/")
+        || (path.starts_with("scripts/") && path.ends_with(".venom"))
 }
 
 /// Canonical 64-hex BLAKE3 fingerprint of the entire project tree.
@@ -443,7 +479,8 @@ pub fn Project.fingerprint(p: Project) -> str {
     pe_codec.digest_str(p.to_json())
 }
 
-/// Deterministic simulation identity digest covering game settings, rules, and scene entities.
+/// Digest of everything that decides how a run goes. The rest of the project may change under a
+/// recording.
 pub fn Project.simulation_id(p: Project) -> str {
     let h = pe_codec.Blake3Hasher.new()
     h.update_str(p.game.id)
@@ -453,9 +490,21 @@ pub fn Project.simulation_id(p: Project) -> str {
     if p.scripts.get_view(p.game.rules) is .Some(src) {
         h.update_str(src)
     }
+    let game = value_or_empty(p.files, "game.json")
+    for name in ["play", "terrain", "budgets"] {
+        if game.get_view(name) is .Some(v) {
+            let raw = std.json.encode<std.json.Value>(v)
+            h.update_str(name)
+            h.update_str(pe_codec.canonicalize_json(raw) catch { std.json.Bad { .. } => raw })
+        }
+    }
     h.update_str(p.scene.to_json())
     h.finish_hex()
 }
+
+// ---------------------------------------------------------------------------
+// What the fields say about the files
+// ---------------------------------------------------------------------------
 
 priv fn parse_raw_json_map(v: std.json.Value, key: str) -> pe_codec.SortedMap<str> {
     let out = pe_codec.SortedMap.new<str>()
@@ -472,361 +521,243 @@ priv fn parse_raw_json_map(v: std.json.Value, key: str) -> pe_codec.SortedMap<st
     out
 }
 
-priv fn parse_text_map(v: std.json.Value, key: str) -> pe_codec.SortedMap<str> {
-    let out = pe_codec.SortedMap.new<str>()
-    match v.get_view(key) {
-        .Some(.Object { keys, values }) => {
-            for i in 0u64..keys.len() {
-                if values[i] is .Str { value } {
-                    let _ = out.insert(keys[i].clone(), value.clone())
-                }
-            }
+priv fn entity_view(v: std.json.Value) -> EntityDoc {
+    let id = id_of(v)
+    let e = EntityDoc.new(id, j_opt_str(v, "name") ?? id)
+    e.parent = j_opt_str(v, "parent")
+    e.tags = j_opt_str_list(v, "tags")
+    e.components = parse_raw_json_map(v, "components")
+    let _ = e.components.remove("Transform")
+    if v.get_view("components") is .Some(components) {
+        if components.get_view("Transform") is .Some(place) {
+            e.transform.translation = j_opt_f32_3(place, "translation", e.transform.translation)
+            e.transform.rotation = j_opt_f32_4(place, "rotation", e.transform.rotation)
+            e.transform.scale = j_opt_f32_3(place, "scale", e.transform.scale)
         }
-        _ => {}
     }
-    out
+    move e
 }
 
-pub fn parse_entity_doc(v: std.json.Value) -> Result<EntityDoc, EngineFault> {
-    let id = j_req_str(v, "id")?
-    let name = match j_opt_str(v, "name") { .Some(n) => n, .None => id.clone() }
-    let parent = j_opt_str(v, "parent")
-    let tags = j_opt_str_list(v, "tags")
-    let tr = world.Transform.default()
-    if v.get_view("transform") is .Some(tv) {
-        tr.translation = j_opt_f32_3(tv, "translation", tr.translation)
-        tr.rotation = j_opt_f32_4(tv, "rotation", tr.rotation)
-        tr.scale = j_opt_f32_3(tv, "scale", tr.scale)
+priv fn asset_view(id: str, v: std.json.Value) -> AssetRecord {
+    let format = j_opt_str(v, "format") ?? ""
+    let digest = j_opt_str(v, "digest") ?? ""
+    let source = j_opt_str(v, "source") ?? "assets/data/${digest}.${format}"
+    let bytes = match v.get_view("bytes") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+    AssetRecord {
+        id: id.clone()
+        format: move format
+        digest: move digest
+        bytes
+        source: move source
+        author: j_opt_str(v, "author") ?? ""
+        // Nobody has allowed what the file does not say
+        license: j_opt_str(v, "license") ?? ""
+        distribute: j_opt_bool(v, "distribute", false)
+        settings_json: j_field_json(v, "settings") ?? "{}"
     }
-    let components = parse_raw_json_map(v, "components")
-    .Ok(EntityDoc { id, name, parent, tags: move tags, transform: tr, components: move components })
 }
 
-pub fn parse_asset_record(id_fallback: str, v: std.json.Value) -> Result<AssetRecord, EngineFault> {
-    let id = match j_opt_str(v, "id") { .Some(s) => s, .None => id_fallback.clone() }
-    let format = j_req_str(v, "format")?
-    let digest = j_req_str(v, "digest")?
-    let bytes = j_opt_u64(v, "bytes", 0u64)?
-    let source = match j_opt_str(v, "source") {
-        .Some(s) => s
-        .None => "assets/data/${digest}.${format}"
+priv fn whole_number(v: std.json.Value, key: str, other: u32) -> u32 {
+    let .Some(found) = v.get_view(key) else { return other }
+    match found.as_u64() { .Some(n) if n <= 4294967295u64 => n.to_u32(), _ => other }
+}
+
+/// A value below others as JSON, such as the one at `play`, `audio`, `graphs`. `{}` if there is none.
+priv fn text_below(v: std.json.Value, way: [str]) -> str {
+    if way.len() == 0u64 { return std.json.encode<std.json.Value>(v) }
+    match v.get_view(way[0u64]) { .Some(next) => text_below(next, way[1u64..way.len()]), .None => "{}" }
+}
+
+/// The names are those of `game.json`: light and colours stand in `environment`, sounds, animations
+/// and levels in `play`.
+priv fn game_view(v: std.json.Value) -> GameConfig {
+    let g = GameConfig.default_with(j_opt_str(v, "id") ?? "", j_opt_str(v, "name") ?? "")
+    g.schema = whole_number(v, "schema", ENGINE_API)
+    g.scene = j_opt_str(v, "scene") ?? ""
+    g.seed = whole_number(v, "seed", g.seed)
+    g.tick_limit = whole_number(v, "tickLimit", g.tick_limit)
+    g.rules = j_opt_str(v, "rules") ?? ""
+    if v.get_view("environment") is .Some(around) {
+        g.sun_strength = j_opt_f64(around, "sunStrength", 3.6).to_f32()
+        g.fog = j_opt_f64(around, "fog", 0.7).to_f32()
+        g.exposure = j_opt_f64(around, "exposure", 1.05).to_f32()
+        if around.get_view("sky") is .Some(sky) { g.sky_asset = j_opt_str(sky, "asset") }
+        if around.get_view("grade") is .Some(grade) { g.grading_json = std.json.encode<std.json.Value>(grade) }
     }
-    let author = match j_opt_str(v, "author") { .Some(s) => s, .None => "local" }
-    let license = match j_opt_str(v, "license") { .Some(s) => s, .None => "CC0-1.0" }
-    let distribute = j_opt_bool(v, "distribute", true)
-    let settings_json = match j_field_json(v, "settings") { .Some(s) => s, .None => "{}" }
-    .Ok(AssetRecord { id, format, digest, bytes, source, author, license, distribute, settings_json })
+    g.requirements = j_opt_str_list(v, "requirements")
+    g.plugin_configs = parse_raw_json_map(v, "pluginConfigs")
+    g.levels_json = text_below(v, ["play", "levels"])
+    g.audio_json = text_below(v, ["play", "audio", "graphs"])
+    g.animation_json = text_below(v, ["play", "animation", "graphs"])
+    move g
 }
 
-pub fn parse_game_config(gv: std.json.Value) -> Result<GameConfig, EngineFault> {
-    let id = match j_opt_str(gv, "id") { .Some(s) => s, .None => "blank" }
-    let name = match j_opt_str(gv, "name") { .Some(s) => s, .None => "Untitled" }
-    let g = GameConfig.default_with(id, name)
-    g.schema = (j_opt_u64(gv, "schema", ENGINE_API.to_u64())?).to_u32()
-    if j_opt_str(gv, "scene") is .Some(s) { g.scene = s }
-    g.seed = (j_opt_u64(gv, "seed", 1u64)?).to_u32()
-    g.tick_limit = (j_opt_u64(gv, "tickLimit", 3600u64)?).to_u32()
-    if j_opt_str(gv, "rules") is .Some(r) { g.rules = r }
-    g.sun_strength = j_opt_f64(gv, "sunStrength", 3.6).to_f32()
-    g.fog = j_opt_f64(gv, "fog", 0.7).to_f32()
-    g.exposure = j_opt_f64(gv, "exposure", 1.05).to_f32()
-    g.sky_asset = j_opt_str(gv, "skyAsset")
-    g.requirements = j_opt_str_list(gv, "requirements")
-    g.plugin_configs = parse_raw_json_map(gv, "pluginConfigs")
-    if j_field_json(gv, "levels") is .Some(s) { g.levels_json = s }
-    if j_field_json(gv, "grading") is .Some(s) { g.grading_json = s }
-    if j_field_json(gv, "audio") is .Some(s) { g.audio_json = s }
-    if j_field_json(gv, "animation") is .Some(s) { g.animation_json = s }
-    .Ok(move g)
-}
-
-pub fn parse_scene_doc(sv: std.json.Value) -> Result<SceneDoc, EngineFault> {
-    let schema = (j_opt_u64(sv, "schema", ENGINE_API.to_u64())?).to_u32()
-    let scene = match j_opt_str(sv, "scene") { .Some(s) => s, .None => "main" }
+/// Has an entity for each one in the file, in the same order.
+priv fn scene_view(v: std.json.Value) -> SceneDoc {
     let entities = Vec.new<EntityDoc>()
-    if sv.get_view("entities") is .Some(.List { items }) {
-        for i in 0u64..items.len() {
-            entities.push(parse_entity_doc(items[i])?)
-        }
+    if v.get_view("entities") is .Some(.List { items }) {
+        for i in 0u64..items.len() { entities.push(entity_view(items[i])) }
     }
-    let prefabs = parse_raw_json_map(sv, "prefabs")
-    let recipes = parse_raw_json_map(sv, "recipes")
     let instances = pe_codec.SortedMap.new<PrefabInstanceDoc>()
-    if sv.get_view("instances") is .Some(.Object { keys, values }) {
+    if v.get_view("instances") is .Some(.Object { keys, values }) {
         for i in 0u64..keys.len() {
-            let iv = values[i]
-            let prefab = j_req_str(iv, "prefab")?
-            let overrides = parse_raw_json_map(iv, "overrides")
-            let removed = j_opt_str_list(iv, "removed")
-            let _ = instances.insert(keys[i].clone(), PrefabInstanceDoc { prefab, overrides: move overrides, removed: move removed })
+            let _ = instances.insert(keys[i].clone(), PrefabInstanceDoc {
+                prefab: j_opt_str(values[i], "prefab") ?? ""
+                overrides: parse_raw_json_map(values[i], "overrides")
+                removed: j_opt_str_list(values[i], "removed")
+            })
         }
     }
-    .Ok(SceneDoc { schema, scene, entities: move entities, prefabs: move prefabs, instances: move instances, recipes: move recipes })
+    SceneDoc {
+        schema: whole_number(v, "schema", ENGINE_API)
+        scene: j_opt_str(v, "scene") ?? ""
+        entities: move entities
+        prefabs: parse_raw_json_map(v, "prefabs")
+        instances: move instances
+        recipes: parse_raw_json_map(v, "recipes")
+    }
 }
 
+/// Takes up what `to_json` gave. Until 26 December 2026 the history kept only what this version read,
+/// so nothing can be made whole from that.
 pub fn Project.from_json(raw: str) -> Result<Project, EngineFault> {
     let v = parse_json_obj(raw)?
-    let game = match v.get_view("game") {
-        .Some(gv) => parse_game_config(gv)?
-        .None => return .Err(EngineFault.new("invalid_request", "missing game section"))
-    }
-    let scene = match v.get_view("scene") {
-        .Some(sv) => parse_scene_doc(sv)?
-        .None => return .Err(EngineFault.new("invalid_request", "missing scene section"))
-    }
-    let ui_json = match j_field_json(v, "ui") { .Some(s) => s, .None => "null" }
-    let scripts = parse_text_map(v, "scripts")
-    let routes = parse_raw_json_map(v, "routes")
-    let kits = parse_raw_json_map(v, "kits")
-    let documents = parse_raw_json_map(v, "documents")
-    let materials = parse_raw_json_map(v, "materials")
-    let material_instances = parse_raw_json_map(v, "materialInstances")
-    let material_functions = parse_raw_json_map(v, "materialFunctions")
-    let assets = pe_codec.SortedMap.new<AssetRecord>()
-    if v.get_view("assets") is .Some(.Object { keys, values }) {
-        for i in 0u64..keys.len() {
-            let rec = parse_asset_record(keys[i], values[i])?
-            let _ = assets.insert(keys[i].clone(), move rec)
+    let .Some(.Object { keys, values }) = v.get_view("files") else {
+        if v.get_view("game") is .Some(_) {
+            return .Err(EngineFault.new("old_history", "`.engine/venom.sqlite` was written by an earlier build, which kept only a part of each file. The files of the project are whole. Delete that database, and a new history begins with them."))
         }
+        return .Err(EngineFault.new("bad_json", "a saved project needs its files"))
     }
-    .Ok(Project {
-        game: move game
-        scene: move scene
-        ui_json
-        scripts: move scripts
-        routes: move routes
-        kits: move kits
-        documents: move documents
-        assets: move assets
-        materials: move materials
-        material_instances: move material_instances
-        material_functions: move material_functions
-    })
+    let texts = pe_codec.SortedMap.with_capacity<str>(keys.len())
+    for i in 0u64..keys.len() {
+        let .Str { value } = values[i] else { return .Err(EngineFault.new("bad_json", "the saved file ${keys[i]} is no text")) }
+        let _ = texts.insert(keys[i].clone(), value.clone())
+    }
+    Project.of_files(files_of(texts))
 }
 
 // ---------------------------------------------------------------------------
-// Validation & Canonical Source File Records
+// What is wrong with a project, and its files one by one
 // ---------------------------------------------------------------------------
 
+/// Everything that is wrong with the project, each with the place where it is. What only this version
+/// cannot do yet is left out.
 pub fn Project.validate_issues(p: Project) -> Vec<str> {
     let issues = Vec.new<str>()
-    if !world.valid_id(p.game.id) { issues.push("invalid game.id '${p.game.id}'") }
-    if !world.valid_id(p.game.scene) { issues.push("invalid game.scene '${p.game.scene}'") }
-    if p.scene.scene != p.game.scene { issues.push("scene.scene '${p.scene.scene}' differs from game.scene '${p.game.scene}'") }
-    if p.game.tick_limit == 0u32 { issues.push("game.tickLimit must be positive") }
-
-    // Check unique entity IDs and valid parent references
-    let seen = pe_codec.SortedMap.new<bool>()
-    for i in 0u64..p.scene.entities.len() {
-        let e = p.scene.entities[i]
-        if !world.valid_id(e.id) {
-            issues.push("invalid entity id '${e.id}'")
-        } else if seen.contains(e.id) {
-            issues.push("duplicate entity id '${e.id}'")
-        } else {
-            let _ = seen.insert(e.id.clone(), true)
-        }
+    let read = pe_project.game_project(p.files)
+    for i in 0u64..read.issues.len() {
+        if !read.issues[i].is_later() { issues.push("${read.issues[i].path} ${read.issues[i].message}") }
     }
-    for i in 0u64..p.scene.entities.len() {
-        let e = p.scene.entities[i]
-        if e.parent is .Some(par) {
-            if par == e.id {
-                issues.push("entity '${e.id}' cannot parent itself")
-            } else if !seen.contains(par) {
-                issues.push("entity '${e.id}' references unknown parent '${par}'")
-            }
-        }
-    }
-
-    // Check entry script exists & passes pure-Venom confinement
-    match p.scripts.get_view(p.game.rules) {
-        .None => issues.push("missing entry script '${p.game.rules}'")
-        .Some(src) => {
-            if pe_script.validate_confinement(src) is .Err(ce) {
-                issues.push("script '${p.game.rules}' failed confinement: ${ce.reason}")
-            }
-        }
-    }
-    for i in 0u64..p.scripts.len() {
-        if p.scripts.key_at(i) is .Some(sid) && p.scripts.val_at_view(i) is .Some(src) {
-            if !world.valid_id(sid) { issues.push("invalid script id '${sid}'") }
-            if sid != p.game.rules {
-                if pe_script.validate_confinement(src) is .Err(ce) {
-                    issues.push("script '${sid}' failed confinement: ${ce.reason}")
-                }
-            }
-        }
-    }
-
-    // Validate asset metadata
-    let asset_issues = validate_assets_list(p)
-    for i in 0u64..asset_issues.len() { issues.push(asset_issues[i].clone()) }
+    let more = p.own_issues()
+    for i in 0u64..more.len() { issues.push(more[i].clone()) }
     issues
 }
 
-pub fn Project.validate(p: Project) -> Result<(), EngineFault> {
-    let issues = p.validate_issues()
+/// What the engine itself asks of scripts and assets, beyond what a game needs to be played.
+priv fn Project.own_issues(p: Project) -> Vec<str> {
+    let issues = Vec.new<str>()
+    for i in 0u64..p.scripts.len() {
+        let .Some(id) = p.scripts.key_at(i) else { continue }
+        let .Some(source) = p.scripts.val_at_view(i) else { continue }
+        if pe_script.validate_confinement(source) is .Err(e) { issues.push("script '${id}' failed confinement: ${e.reason}") }
+    }
+    let more = validate_assets_list(p)
+    for i in 0u64..more.len() { issues.push(more[i].clone()) }
+    issues
+}
+
+pub fn Project.validate(p: Project) -> Result<(), EngineFault> { refuse_issues(p.validate_issues()) }
+
+/// Whether nothing is wrong that was not wrong in `before`. So a project with faults can be repaired
+/// step by step.
+pub fn Project.validate_since(p: Project, before: Project) -> Result<(), EngineFault> {
+    let now = p.validate_issues()
+    if now.is_empty() { return .Ok(()) }
+    refuse_issues(new_lines(now, before.validate_issues()))
+}
+
+priv fn new_lines(now: Vec<str>, before: Vec<str>) -> Vec<str> {
+    let known = std.Set.new<str>()
+    for i in 0u64..before.len() { let _ = known.insert(before[i].clone()) }
+    let out = Vec.new<str>()
+    for i in 0u64..now.len() { if !known.contains(now[i]) { out.push(now[i].clone()) } }
+    out
+}
+
+priv fn refuse_issues(issues: Vec<str>) -> Result<(), EngineFault> {
     if issues.is_empty() { return .Ok(()) }
     let jb = JsonOut.with_capacity(256u64)
     jb.push_raw("{\"issues\":")
     jb.push_str_list(issues.view_of())
     jb.push_byte(125u8)
-    .Err(EngineFault.with_detail(
-        "validation_failed",
-        "Fix the source records and retry",
-        jb.into_str(),
-    ))
+    .Err(EngineFault.with_detail("validation_failed", "Fix the source records and retry", jb.into_str()))
 }
 
-/// The folder of a record, its id and what follows the id: `scripts/door.venom` is a script called `door`.
-priv const RECORD_FOLDERS: [(str, str); 9] = [
-    ("scenes", ".scene.json"), ("scripts", ".venom"), ("routes", ".json"), ("kits", ".json"), ("documents", ".json"),
-    ("materials", ".json"), ("material-instances", ".json"), ("material-functions", ".json"), ("assets", ".asset.json"),
-]
-
-priv fn record_place(path: str) -> Option<(str, str)> {
-    for (folder, ending) in RECORD_FOLDERS {
-        if path.starts_with("$folder/") && path.ends_with(ending) {
-            let b: [u8] = path
-            let id = std.text.from_utf8_lossy(b[folder.len() + 1u64..b.len() - ending.len()])
-            return if id.contains("/") { .None } else { .Some((folder.clone(), id)) }
-        }
-    }
-    .None
+/// Changes the project as `scene.patch` says, or not at all.
+pub fn apply_patch_batch(mut p: Project, args: std.json.Value) -> Result<str, EngineFault> {
+    let files = p.files.clone()
+    let answer = apply_ops(mut files, args)?
+    let next = Project.of_files(move files)?
+    let wrong = next.own_issues()
+    if !wrong.is_empty() { refuse_issues(new_lines(wrong, p.own_issues()))? }
+    p = move next
+    .Ok(answer)
 }
 
-/// One of the records that [[Project.source_records]] writes, without `game.lock`.
+/// The text of a file, JSON without spaces. `game.lock` is none that anybody could change.
 pub fn Project.record(p: Project, path: str) -> Option<str> {
-    if path == "game.json" { return .Some(p.game.to_json()) }
-    if path == "ui/config.json" { return if p.ui_json == "null" { .None } else { .Some(p.ui_json.clone()) } }
-    let .Some((folder, id)) = record_place(path) else { return .None }
-    if folder == "scenes" { return if id == p.scene.scene { .Some(p.scene.to_json()) } else { .None } }
-    if folder == "assets" {
-        let .Some(a) = p.assets.get_view(id) else { return .None }
-        let jb = JsonOut.with_capacity(a.settings_json.len() + 256u64)
-        push_asset_json(mut jb, a)
-        return .Some(jb.into_str())
-    }
-    let found = if folder == "scripts" { p.scripts.get_view(id) }
-        else if folder == "routes" { p.routes.get_view(id) }
-        else if folder == "kits" { p.kits.get_view(id) }
-        else if folder == "documents" { p.documents.get_view(id) }
-        else if folder == "materials" { p.materials.get_view(id) }
-        else if folder == "material-instances" { p.material_instances.get_view(id) }
-        else { p.material_functions.get_view(id) }
-    match found { .Some(t) => .Some(t.to_owned()), .None => .None }
+    if path == "game.lock" { return .None }
+    let .Some(file) = p.files.files.get_view(path) else { return .None }
+    if !path.ends_with(".json") { return .Some(file.text.clone()) }
+    let v = std.json.Value.parse(file.text) catch { _ => return .Some(file.text.clone()) }
+    .Some(std.json.encode<std.json.Value>(v))
 }
 
-/// Puts a record in the place of the one with its path, or takes it away.
+/// Gives a file a new text, makes it or takes it away. In a JSON file only what differs is written
+/// anew. After an error everything is as before.
 pub fn Project.put_record(mut p: Project, path: str, text: Option<str>) -> Result<(), EngineFault> {
     let nowhere = || EngineFault.new("invalid_record", "A project has no record `$path` that a command could change.")
-    if path == "ui/config.json" { p.ui_json = text.clone() ?? "null"; return .Ok(()) }
-    if path == "game.json" {
-        let .Some(t) = text else { return .Err(nowhere()) }
-        p.game = parse_game_config(parse_json_obj(t)?)?
-        return .Ok(())
-    }
-    let .Some((folder, id)) = record_place(path) else { return .Err(nowhere()) }
-    if folder == "scenes" {
-        let .Some(t) = text else { return .Err(nowhere()) }
-        if id != p.scene.scene { return .Err(nowhere()) }
-        p.scene = parse_scene_doc(parse_json_obj(t)?)?
-        return .Ok(())
-    }
-    let _ = check_id(id)?
-    if folder == "assets" {
-        match text {
-            .Some(t) => { let _ = p.assets.insert(id.clone(), parse_asset_record(id, parse_json_obj(t)?)?) }
-            .None => { let _ = p.assets.remove(id) }
+    if path == "game.lock" || pe_project.id_in(path) is .None { return .Err(nowhere()) }
+    let .Some(t) = text else {
+        if path == "game.json" || path == scene_path(p.game.scene) { return .Err(nowhere()) }
+        if !p.files.files.contains(path) { return .Ok(()) }
+        // The interface is there with all three of its files or not at all
+        let gone: Vec<str> = if path.starts_with("ui/") { ["ui/config.json", "ui/game.css", "ui/game.jsx"] } else { [path.clone()] }
+        for i in 0u64..gone.len() {
+            if p.files.files.contains(gone[i]) && p.files.remove(gone[i]) is .Err(f) { return .Err(file_fault(f)) }
         }
+        p.look_at(path)
         return .Ok(())
     }
-    if text is .Some(t) && folder != "scripts" { let _ = parse_json_obj(t)? }
-    if folder == "scripts" { put_text(mut p.scripts, id, text) }
-        else if folder == "routes" { put_text(mut p.routes, id, text) }
-        else if folder == "kits" { put_text(mut p.kits, id, text) }
-        else if folder == "documents" { put_text(mut p.documents, id, text) }
-        else if folder == "materials" { put_text(mut p.materials, id, text) }
-        else if folder == "material-instances" { put_text(mut p.material_instances, id, text) }
-        else { put_text(mut p.material_functions, id, text) }
+    if path.ends_with(".json") {
+        let v = parse_json_obj(t)?
+        if path == "game.json" { let _ = file_value(p.files, scene_path(check_id(j_req_str(v, "scene")?)?))? }
+        if p.files.set_json(path, v) is .Err(f) { return .Err(file_fault(f)) }
+    } else if p.files.set_text(path, t.clone()) is .Err(f) {
+        return .Err(file_fault(f))
+    }
+    if path.starts_with("ui/") {
+        for part in [("ui/config.json", "{}\n"), ("ui/game.css", ""), ("ui/game.jsx", "")] {
+            if !p.files.files.contains(part.0) && p.files.set_text(part.0, part.1.clone()) is .Err(f) { return .Err(file_fault(f)) }
+        }
+    }
+    p.look_at(path)
     .Ok(())
 }
 
-priv fn put_text(mut m: pe_codec.SortedMap<str>, id: str, text: Option<str>) {
-    match text {
-        .Some(t) => { let _ = m.insert(id.clone(), t.clone()) }
-        .None => { let _ = m.remove(id) }
-    }
-}
-
-/// Emits the canonical relative file map (`source::records` parity) with `.venom` scripts & `game.lock`.
+/// The text of every file, and a `game.lock` that fits them.
 pub fn Project.source_records(p: Project) -> pe_codec.SortedMap<str> {
-    let files = pe_codec.SortedMap.new<str>()
-    let _ = files.insert("game.json", p.game.to_json())
-    let _ = files.insert("scenes/${p.scene.scene}.scene.json", p.scene.to_json())
-    if p.ui_json != "null" && p.ui_json.len() > 0u64 {
-        let _ = files.insert("ui/config.json", p.ui_json.clone())
+    let files = p.files.clone()
+    // The lock follows from the texts, not from what the disk holds
+    files.replaces(pe_codec.SortedMap.new<str>())
+    let _ = files.renew_lock(ENGINE_VERSION, pe_script.VENOM_TOOLCHAIN)
+    let out = pe_codec.SortedMap.with_capacity<str>(files.files.len())
+    for i in 0u64..files.files.len() {
+        let .Some(path) = files.files.key_at(i) else { continue }
+        let .Some(file) = files.files.val_at_view(i) else { continue }
+        let _ = out.insert(path.to_owned(), file.text.clone())
     }
-    for i in 0u64..p.scripts.len() {
-        if p.scripts.key_at(i) is .Some(k) && p.scripts.val_at_view(i) is .Some(v) {
-            let _ = files.insert("scripts/${k}.venom", v.to_owned())
-        }
-    }
-    for i in 0u64..p.routes.len() {
-        if p.routes.key_at(i) is .Some(k) && p.routes.val_at_view(i) is .Some(v) {
-            let _ = files.insert("routes/${k}.json", v.to_owned())
-        }
-    }
-    for i in 0u64..p.kits.len() {
-        if p.kits.key_at(i) is .Some(k) && p.kits.val_at_view(i) is .Some(v) {
-            let _ = files.insert("kits/${k}.json", v.to_owned())
-        }
-    }
-    for i in 0u64..p.documents.len() {
-        if p.documents.key_at(i) is .Some(k) && p.documents.val_at_view(i) is .Some(v) {
-            let _ = files.insert("documents/${k}.json", v.to_owned())
-        }
-    }
-    for i in 0u64..p.materials.len() {
-        if p.materials.key_at(i) is .Some(k) && p.materials.val_at_view(i) is .Some(v) {
-            let _ = files.insert("materials/${k}.json", v.to_owned())
-        }
-    }
-    for i in 0u64..p.material_instances.len() {
-        if p.material_instances.key_at(i) is .Some(k) && p.material_instances.val_at_view(i) is .Some(v) {
-            let _ = files.insert("material-instances/${k}.json", v.to_owned())
-        }
-    }
-    for i in 0u64..p.material_functions.len() {
-        if p.material_functions.key_at(i) is .Some(k) && p.material_functions.val_at_view(i) is .Some(v) {
-            let _ = files.insert("material-functions/${k}.json", v.to_owned())
-        }
-    }
-    for i in 0u64..p.assets.len() {
-        if p.assets.key_at(i) is .Some(k) && p.assets.val_at_view(i) is .Some(a) {
-            let jb = JsonOut.with_capacity(256u64)
-            push_asset_json(mut jb, a)
-            let _ = files.insert("assets/${k}.asset.json", jb.into_str())
-        }
-    }
-    // Build deterministic game.lock pinning content digests
-    let lock = JsonOut.with_capacity(512u64)
-    lock.push_raw("{\"schema\":1,\"engine\":")
-    lock.push_str(ENGINE_VERSION)
-    lock.push_raw(",\"tree\":")
-    lock.push_str(p.fingerprint())
-    lock.push_raw(",\"files\":{")
-    for i in 0u64..files.len() {
-        if i > 0u64 { lock.push_byte(44u8) }
-        if files.key_at(i) is .Some(k) && files.val_at_view(i) is .Some(v) {
-            lock.push_str(k)
-            lock.push_byte(58u8)
-            lock.push_str(pe_codec.digest_str(v))
-        }
-    }
-    lock.push_raw("}}")
-    let _ = files.insert("game.lock", lock.into_str())
-    files
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -874,7 +805,9 @@ priv fn parent_dir(path: str) -> Option<str> {
     }
 }
 
-/// Persists all canonical project source records atomically to `root` (`std.sys.Fs`).
+/// Writes the project into `root`, except for files that hold the same already. Gives the digest of
+/// each file. Files that the project does not have stay. A project that is open is saved with
+/// `ProjectFiles.write_files`, which looks after the work of others.
 pub fn write_project_dir(root: str, p: Project) -> Result<pe_codec.SortedMap<str>, EngineFault> needs { std.sys.Fs } {
     if (try std.sys.Fs.make_dir_all(root)).is_err() {
         return .Err(EngineFault.new("io_error", "failed to create project directory '${root}'"))
@@ -883,7 +816,10 @@ pub fn write_project_dir(root: str, p: Project) -> Result<pe_codec.SortedMap<str
     let hashes = pe_codec.SortedMap.with_capacity<str>(records.len())
     for i in 0u64..records.len() {
         if records.key_at(i) is .Some(rel) && records.val_at_view(i) is .Some(body) {
+            let _ = hashes.insert(rel.to_owned(), pe_codec.digest_str(body))
             let full = resolve_project_path(root, rel)?
+            let same = match (try std.sys.Fs.read_text(full)) { .Ok(old) => old == body, .Err(_) => false }
+            if same { continue }
             if parent_dir(full) is .Some(par) {
                 if (try std.sys.Fs.make_dir_all(par)).is_err() {
                     return .Err(EngineFault.new("io_error", "failed to create directory '${par}'"))
@@ -893,92 +829,35 @@ pub fn write_project_dir(root: str, p: Project) -> Result<pe_codec.SortedMap<str
             if (try std.sys.Fs.write(full, bytes)).is_err() {
                 return .Err(EngineFault.new("io_error", "failed to write '${full}'"))
             }
-            let _ = hashes.insert(rel.to_owned(), pe_codec.digest_str(body))
         }
     }
     .Ok(move hashes)
 }
 
-priv fn read_dir_text_map(
-    root: str,
-    subdir: str,
-    suffix: str,
-) -> Result<pe_codec.SortedMap<str>, EngineFault> needs { std.sys.Fs } {
-    let out = pe_codec.SortedMap.new<str>()
-    let dir = resolve_project_path(root, subdir)?
-    let exists = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }
-    if !exists { return .Ok(move out) }
-    let entries = std.sys.Fs.list(dir) catch {
-        _ => return .Err(EngineFault.new("io_error", "failed to list '${dir}'"))
+/// The project in the folder `root`. An error names every file that cannot be read.
+pub fn read_project_dir(root: str) -> Result<Project, EngineFault> needs { std.sys.Fs } {
+    match move pe_project.ProjectFiles.read(root) {
+        .Ok(files) => Project.of_files(move files)
+        .Err(faults) => .Err(files_fault(faults))
     }
-    for i in 0u64..entries.len() {
-        let entry = entries[i]
-        if !(entry.kind is .File) { continue }
-        if !entry.name.ends_with(suffix) { continue }
-        let nb: [u8] = entry.name
-        let id_len = nb.len() - suffix.len()
-        let key = std.text.from_utf8_lossy(nb[0u64..id_len])
-        let full = resolve_project_path(root, "${subdir}/${entry.name}")?
-        let txt = std.sys.Fs.read_text(full) catch {
-            _ => return .Err(EngineFault.new("io_error", "failed to read '${full}'"))
-        }
-        let _ = out.insert(key, txt)
-    }
-    .Ok(move out)
 }
 
-/// Reads a canonical project tree from `root` (`std.sys.Fs`).
-pub fn read_project_dir(root: str) -> Result<Project, EngineFault> needs { std.sys.Fs } {
-    let game_path = resolve_project_path(root, "game.json")?
-    let game_txt = std.sys.Fs.read_text(game_path) catch {
-        _ => return .Err(EngineFault.new("io_error", "expected game.json in project '${root}'"))
+/// One error for all of them, with the code of the first. The message names five files, the details
+/// all of them.
+fn files_fault(faults: Vec<pe_project.Fault>) -> EngineFault {
+    let text = ""
+    let paths = Vec.new<str>()
+    for i in 0u64..faults.len() {
+        paths.push(faults[i].path.clone())
+        if i > 0u64 && i < 5u64 { text = "${text}; " }
+        if i < 5u64 { text = "${text}${faults[i].path} ${faults[i].message}" }
     }
-    let game = parse_game_config(parse_json_obj(game_txt)?)?
-
-    let scene_path = resolve_project_path(root, "scenes/${game.scene}.scene.json")?
-    let scene_txt = std.sys.Fs.read_text(scene_path) catch {
-        _ => return .Err(EngineFault.new("io_error", "missing scene file '${scene_path}'"))
-    }
-    let scene = parse_scene_doc(parse_json_obj(scene_txt)?)?
-
-    let ui_path = resolve_project_path(root, "ui/config.json")?
-    let ui_exists = std.sys.Fs.exists(ui_path) catch { std.sys.IoError { .. } => false }
-    let ui_json = if ui_exists {
-        std.sys.Fs.read_text(ui_path) catch { std.sys.IoError { .. } => "null", std.Malformed => "null" }
-    } else {
-        "null"
-    }
-
-    let scripts = read_dir_text_map(root, "scripts", ".venom")?
-    let routes = read_dir_text_map(root, "routes", ".json")?
-    let kits = read_dir_text_map(root, "kits", ".json")?
-    let documents = read_dir_text_map(root, "documents", ".json")?
-    let materials = read_dir_text_map(root, "materials", ".json")?
-    let material_instances = read_dir_text_map(root, "material-instances", ".json")?
-    let material_functions = read_dir_text_map(root, "material-functions", ".json")?
-
-    let raw_assets = read_dir_text_map(root, "assets", ".asset.json")?
-    let assets = pe_codec.SortedMap.new<AssetRecord>()
-    for i in 0u64..raw_assets.len() {
-        if raw_assets.key_at(i) is .Some(k) && raw_assets.val_at_view(i) is .Some(v) {
-            let rec = parse_asset_record(k.to_owned(), parse_json_obj(v.to_owned())?)?
-            let _ = assets.insert(k.to_owned(), move rec)
-        }
-    }
-
-    .Ok(Project {
-        game: move game
-        scene: move scene
-        ui_json
-        scripts: move scripts
-        routes: move routes
-        kits: move kits
-        documents: move documents
-        assets: move assets
-        materials: move materials
-        material_instances: move material_instances
-        material_functions: move material_functions
-    })
+    if faults.len() > 5u64 { text = "${text}; and ${faults.len() - 5u64} more" }
+    let jb = JsonOut.with_capacity(128u64)
+    jb.push_raw("{\"paths\":")
+    jb.push_str_list(paths.view_of())
+    jb.push_raw("}")
+    EngineFault.with_detail(if faults.is_empty() { "bad_files" } else { faults[0u64].code }, text, jb.into_str())
 }
 
 /// Collects every cooked geometry page AND every per-model foundation part file into deduplicated

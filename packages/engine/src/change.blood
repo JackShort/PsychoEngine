@@ -1,5 +1,6 @@
-/// Semantic project diff, invalidation classification, and three-way merge with order-preserving
-/// entity-list recombination and structured `merge_conflict` reporting matching `crates/engine/src/change.rs`.
+/// What differs between two projects, which parts of the engine have to look at it again, and how two
+/// changes of the same project become one. All of it works on the values in the files, so a field that
+/// this version does not know is compared and merged like any other.
 namespace engine
 
 @derive(Copy, Eq, Show)
@@ -67,210 +68,169 @@ priv fn child_path(root: str, key: str) -> str {
     "${root}/${escape_pointer(key)}"
 }
 
-/// Normalizes a `Project` into a flat JSON object tree where `scene.entities` is keyed by `id`,
-/// `scene.entityOrder` preserves explicit order, and `scene.instances.<id>.removed` is a boolean map.
-pub fn normalize_project_json(p: Project) -> Result<std.json.Value, EngineFault> {
-    let jb = JsonOut.with_capacity(2048u64)
-    jb.push_raw("{\"assets\":{")
-    for i in 0u64..p.assets.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if p.assets.key_at(i) is .Some(k) && p.assets.val_at_view(i) is .Some(a) {
-            jb.push_str(k)
-            jb.push_byte(58u8)
-            push_asset_json(mut jb, a)
-        }
+/// Where the content of a file stands in the answers. The scene that the game starts with is `/scene`.
+priv fn place_of_file(path: str, start_scene: str) -> str {
+    if path == "game.json" { return "/game" }
+    if path == scene_path(start_scene) { return "/scene" }
+    if path == "ui/config.json" { return "/ui/config" }
+    if path == "ui/game.jsx" { return "/ui/jsx" }
+    if path == "ui/game.css" { return "/ui/css" }
+    let id = pe_project.id_in(path) ?? path
+    for (folder, name) in [("scenes/", "scenes"), ("scripts/", "scripts"), ("routes/", "routes"), ("kits/", "kits"),
+        ("documents/", "documents"), ("assets/", "assets"), ("materials/", "materials"),
+        ("material-instances/", "materialInstances"), ("material-functions/", "materialFunctions")] {
+        if !path.starts_with(folder) { continue }
+        return if path.ends_with(".psy") { "/${name}/${id}.psy" } else { "/${name}/${id}" }
     }
-    jb.push_raw("},\"documents\":{")
-    for i in 0u64..p.documents.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if p.documents.key_at(i) is .Some(k) && p.documents.val_at_view(i) is .Some(v) {
-            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
-        }
-    }
-    jb.push_raw("},\"game\":")
-    jb.push_raw(p.game.to_json())
-    jb.push_raw(",\"kits\":{")
-    for i in 0u64..p.kits.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if p.kits.key_at(i) is .Some(k) && p.kits.val_at_view(i) is .Some(v) {
-            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
-        }
-    }
-    jb.push_raw("},\"materialFunctions\":{")
-    for i in 0u64..p.material_functions.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if p.material_functions.key_at(i) is .Some(k) && p.material_functions.val_at_view(i) is .Some(v) {
-            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
-        }
-    }
-    jb.push_raw("},\"materialInstances\":{")
-    for i in 0u64..p.material_instances.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if p.material_instances.key_at(i) is .Some(k) && p.material_instances.val_at_view(i) is .Some(v) {
-            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
-        }
-    }
-    jb.push_raw("},\"materials\":{")
-    for i in 0u64..p.materials.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if p.materials.key_at(i) is .Some(k) && p.materials.val_at_view(i) is .Some(v) {
-            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
-        }
-    }
-    jb.push_raw("},\"routes\":{")
-    for i in 0u64..p.routes.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if p.routes.key_at(i) is .Some(k) && p.routes.val_at_view(i) is .Some(v) {
-            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
-        }
-    }
-    jb.push_raw("},\"scene\":{\"entities\":{")
-    // Key entities by id in sorted order
-    let by_id = pe_codec.SortedMap.new<str>()
-    let order = Vec.with_capacity<str>(p.scene.entities.len())
-    for i in 0u64..p.scene.entities.len() {
-        let e = p.scene.entities[i]
-        if by_id.contains(e.id) {
-            return .Err(EngineFault.new("validation_failed", "duplicate entity ID '${e.id}'"))
-        }
-        let ej = JsonOut.with_capacity(256u64)
-        push_entity_json(mut ej, e)
-        let _ = by_id.insert(e.id.clone(), ej.into_str())
-        order.push(e.id.clone())
-    }
-    for i in 0u64..by_id.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if by_id.key_at(i) is .Some(k) && by_id.val_at_view(i) is .Some(v) {
-            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
-        }
-    }
-    jb.push_raw("},\"entityOrder\":")
-    jb.push_str_list(order.view_of())
-    jb.push_raw(",\"instances\":{")
-    for i in 0u64..p.scene.instances.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if p.scene.instances.key_at(i) is .Some(k) && p.scene.instances.val_at_view(i) is .Some(inst) {
-            jb.push_str(k)
-            jb.push_raw(":{\"overrides\":{")
-            for oi in 0u64..inst.overrides.len() {
-                if oi > 0u64 { jb.push_byte(44u8) }
-                if inst.overrides.key_at(oi) is .Some(ok) && inst.overrides.val_at_view(oi) is .Some(ov) {
-                    jb.push_str(ok); jb.push_byte(58u8); jb.push_raw(ov)
-                }
-            }
-            jb.push_raw("},\"prefab\":")
-            jb.push_str(inst.prefab)
-            jb.push_raw(",\"removed\":{")
-            let rem_sorted = Vec.with_capacity<str>(inst.removed.len())
-            for ri in 0u64..inst.removed.len() { rem_sorted.push(inst.removed[ri].clone()) }
-            pe_codec.sort_strings(mut rem_sorted)
-            for ri in 0u64..rem_sorted.len() {
-                if ri > 0u64 { jb.push_byte(44u8) }
-                jb.push_str(rem_sorted[ri])
-                jb.push_raw(":true")
-            }
-            jb.push_raw("}}")
-        }
-    }
-    jb.push_raw("},\"prefabs\":{")
-    for i in 0u64..p.scene.prefabs.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if p.scene.prefabs.key_at(i) is .Some(k) && p.scene.prefabs.val_at_view(i) is .Some(v) {
-            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
-        }
-    }
-    jb.push_raw("},\"recipes\":{")
-    for i in 0u64..p.scene.recipes.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if p.scene.recipes.key_at(i) is .Some(k) && p.scene.recipes.val_at_view(i) is .Some(v) {
-            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
-        }
-    }
-    jb.push_raw("},\"scene\":")
-    jb.push_str(p.scene.scene)
-    jb.push_raw(",\"schema\":")
-    jb.push_u64(p.scene.schema.to_u64())
-    jb.push_raw("},\"scripts\":{")
-    for i in 0u64..p.scripts.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if p.scripts.key_at(i) is .Some(k) && p.scripts.val_at_view(i) is .Some(v) {
-            jb.push_str(k); jb.push_byte(58u8); jb.push_str(v)
-        }
-    }
-    jb.push_raw("},\"ui\":")
-    jb.push_raw(pe_codec.canonicalize_json(p.ui_json) catch { std.json.Bad { .. } => "null" })
-    jb.push_byte(125u8)
-    parse_json_obj(jb.into_str())
+    child_path("", path)
 }
 
-priv fn val_to_sorted_map(v: std.json.Value) -> pe_codec.SortedMap<str> {
-    let m = pe_codec.SortedMap.new<str>()
-    if v is .Object { keys, values } {
-        for i in 0u64..keys.len() {
-            let enc = std.json.encode<std.json.Value>(values[i])
-            let canon = pe_codec.canonicalize_json(enc) catch { std.json.Bad { .. } => enc }
-            let _ = m.insert(keys[i].clone(), canon)
-        }
-    }
-    m
+priv fn text_in(p: Project, path: str) -> Option<str> {
+    match p.files.files.get_view(path) { .Some(file) => .Some(file.text.clone()), .None => .None }
 }
 
-priv fn collect_union_keys(a: pe_codec.SortedMap<str>, b: pe_codec.SortedMap<str>) -> Vec<str> {
+/// The paths that one of the projects has, in order. `game.lock` follows from the others.
+priv fn all_paths(a: Project, b: Project, c: Project) -> Vec<str> {
     let seen = pe_codec.SortedMap.new<bool>()
-    for i in 0u64..a.len() {
-        if a.key_at(i) is .Some(k) { let _ = seen.insert(k.to_owned(), true) }
-    }
-    for i in 0u64..b.len() {
-        if b.key_at(i) is .Some(k) { let _ = seen.insert(k.to_owned(), true) }
-    }
+    note_paths(mut seen, a)
+    note_paths(mut seen, b)
+    note_paths(mut seen, c)
     seen.keys_cloned()
 }
 
-priv fn diff_values(a_opt: Option<str>, b_opt: Option<str>, root: str, mut rows: Vec<ChangeRow>) {
-    match (a_opt, b_opt) {
-        (.Some(a), .Some(b)) => {
-            if a == b { return }
-            let va_res = std.json.Value.parse(a) catch { std.json.Bad { .. } => {
-                rows.push(ChangeRow { path: root.clone(), kind: .Replace, before_json: .Some(a.clone()), after_json: .Some(b.clone()) })
-                return
-            }}
-            let vb_res = std.json.Value.parse(b) catch { std.json.Bad { .. } => {
-                rows.push(ChangeRow { path: root.clone(), kind: .Replace, before_json: .Some(a.clone()), after_json: .Some(b.clone()) })
-                return
-            }}
-            if va_res.is_object() && vb_res.is_object() {
-                let ma = val_to_sorted_map(va_res)
-                let mb = val_to_sorted_map(vb_res)
-                let keys = collect_union_keys(ma, mb)
-                for i in 0u64..keys.len() {
-                    let k = keys[i]
-                    let va: Option<str> = match ma.get_view(k) { .Some(s) => .Some(s.to_owned()), .None => .None }
-                    let vb: Option<str> = match mb.get_view(k) { .Some(s) => .Some(s.to_owned()), .None => .None }
-                    diff_values(va, vb, child_path(root, k), mut rows)
-                }
-            } else {
-                rows.push(ChangeRow { path: root.clone(), kind: .Replace, before_json: .Some(a.clone()), after_json: .Some(b.clone()) })
-            }
-        }
-        (.None, .Some(b)) => {
-            rows.push(ChangeRow { path: root.clone(), kind: .Add, before_json: .None, after_json: .Some(b.clone()) })
-        }
-        (.Some(a), .None) => {
-            rows.push(ChangeRow { path: root.clone(), kind: .Remove, before_json: .Some(a.clone()), after_json: .None })
-        }
-        (.None, .None) => {}
-    }
+priv fn note_paths(mut seen: pe_codec.SortedMap<bool>, p: Project) {
+    let names = p.files.files.keys_view()
+    for i in 0u64..names.len() { if names[i] != "game.lock" { let _ = seen.insert(names[i].clone(), true) } }
 }
 
-/// Computes semantic diff rows between two projects (`change.rs::diff`).
+priv fn value_text(v: std.json.Value) -> str { std.json.encode<std.json.Value>(v) }
+
+/// A value as JSON, if there is one.
+priv fn text_if_any(v: Option<std.json.Value>) -> Option<str> {
+    match v { .Some(found) => .Some(value_text(found)), .None => .None }
+}
+
+priv fn note_row(mut rows: Vec<ChangeRow>, path: str, before_json: Option<str>, after_json: Option<str>) {
+    let kind = if before_json is .None { ChangeKind.Add } else if after_json is .None { ChangeKind.Remove } else { ChangeKind.Replace }
+    rows.push(ChangeRow { path: path.clone(), kind, before_json: before_json.clone(), after_json: after_json.clone() })
+}
+
+/// Where a name stands. Two versions of an object have most names at nearly the same place, so the
+/// search begins at `near`.
+priv fn place_near(keys: [str], name: str, near: u64) -> Option<u64> {
+    if near < keys.len() && keys[near] == name { return .Some(near) }
+    for i in 0u64..keys.len() { if keys[i] == name { return .Some(i) } }
+    .None
+}
+
+priv fn diff_json(a: std.json.Value, b: std.json.Value, root: str, mut rows: Vec<ChangeRow>) {
+    if a is .Object { keys: old, values: before } && b is .Object { keys: new, values: after } {
+        let near = 0u64
+        for i in 0u64..old.len() {
+            let path = child_path(root, old[i])
+            let .Some(at) = place_near(new.view_of(), old[i], near) else {
+                note_row(mut rows, path, .Some(value_text(before[i])), .None)
+                continue
+            }
+            near = at + 1u64
+            diff_json(before[i], after[at], path, mut rows)
+        }
+        near = 0u64
+        for i in 0u64..new.len() {
+            if place_near(old.view_of(), new[i], near) is .Some(at) { near = at + 1u64; continue }
+            note_row(mut rows, child_path(root, new[i]), .None, .Some(value_text(after[i])))
+        }
+        return
+    }
+    if !same_json(a, b) { note_row(mut rows, root, .Some(value_text(a)), .Some(value_text(b))) }
+}
+
+/// The IDs of a scene's entities in their order, or none if one is missing or there twice.
+priv fn entity_ids(entities: [std.json.Value]) -> Option<Vec<str>> {
+    let seen = std.Set.new<str>()
+    let out = Vec.with_capacity<str>(entities.len())
+    for i in 0u64..entities.len() {
+        let id = id_of(entities[i])
+        if id.is_empty() || !seen.insert(id.clone()) { return .None }
+        out.push(move id)
+    }
+    .Some(move out)
+}
+
+priv fn places_of(ids: Vec<str>) -> std.Map<str, u64> {
+    let out = std.Map.with_capacity<str, u64>(ids.len())
+    for i in 0u64..ids.len() { out.insert(ids[i].clone(), i) }
+    move out
+}
+
+/// Those of `ids` that both others have.
+priv fn shared_ids(ids: Vec<str>, one: std.Map<str, u64>, two: std.Map<str, u64>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..ids.len() { if one.contains(ids[i]) && two.contains(ids[i]) { out.push(ids[i].clone()) } }
+    out
+}
+
+/// Like `diff_json`, with the entities by their ID and not by their place.
+priv fn diff_scene(a: std.json.Value, b: std.json.Value, root: str, mut rows: Vec<ChangeRow>) {
+    let .Some(.List { items: before }) = a.get_view("entities") else { diff_json(a, b, root, mut rows); return }
+    let .Some(.List { items: after }) = b.get_view("entities") else { diff_json(a, b, root, mut rows); return }
+    let .Some(old) = entity_ids(before.view_of()) else { diff_json(a, b, root, mut rows); return }
+    let .Some(new) = entity_ids(after.view_of()) else { diff_json(a, b, root, mut rows); return }
+    let old_places = places_of(old)
+    let new_places = places_of(new)
+    for i in 0u64..old.len() {
+        let path = child_path("${root}/entities", old[i])
+        match new_places.lookup(old[i]) {
+            .Some(at) => diff_json(before[i], after[at], path, mut rows)
+            .None => note_row(mut rows, path, .Some(value_text(before[i])), .None)
+        }
+    }
+    for i in 0u64..new.len() {
+        if !old_places.contains(new[i]) { note_row(mut rows, child_path("${root}/entities", new[i]), .None, .Some(value_text(after[i]))) }
+    }
+    let stayed = shared_ids(old, new_places, new_places)
+    let stand = shared_ids(new, old_places, old_places)
+    if stayed != stand {
+        note_row(mut rows, "${root}/entityOrder", .Some(value_text(texts_value(old.view_of()))), .Some(value_text(texts_value(new.view_of()))))
+    }
+    diff_json(without_entities(a), without_entities(b), root, mut rows)
+}
+
+priv fn without_entities(scene: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = scene else { return empty_object() }
+    let out = empty_object()
+    for i in 0u64..keys.len() { if keys[i] != "entities" { add_member(mut out, keys[i], values[i].clone()) } }
+    move out
+}
+
+/// What is different in `b`, one row for each value (`change.rs::diff`).
 pub fn diff_projects(a: Project, b: Project) -> Result<Vec<ChangeRow>, EngineFault> {
-    let na = normalize_project_json(a)?
-    let nb = normalize_project_json(b)?
-    let sa = pe_codec.canonicalize_json(std.json.encode<std.json.Value>(na)) catch { std.json.Bad { .. } => "{}" }
-    let sb = pe_codec.canonicalize_json(std.json.encode<std.json.Value>(nb)) catch { std.json.Bad { .. } => "{}" }
     let rows = Vec.new<ChangeRow>()
-    diff_values(.Some(sa), .Some(sb), "", mut rows)
+    // If the game starts elsewhere now, both scenes stand under their names
+    let start = if a.game.scene == b.game.scene { a.game.scene.clone() } else { "" }
+    let paths = all_paths(a, b, b)
+    for i in 0u64..paths.len() {
+        let path = paths[i]
+        let before = text_in(a, path)
+        let after = text_in(b, path)
+        if before == after { continue }
+        let place = place_of_file(path, start)
+        let old = file_as_value(path, before)?
+        let new = file_as_value(path, after)?
+        if old is .Some(x) && new is .Some(y) {
+            if path.starts_with("scenes/") { diff_scene(x, y, place, mut rows) } else { diff_json(x, y, place, mut rows) }
+        } else {
+            note_row(mut rows, place, text_if_any(old), text_if_any(new))
+        }
+    }
     .Ok(move rows)
+}
+
+/// The value of a JSON file. Any other is one text.
+priv fn file_as_value(path: str, text: Option<str>) -> Result<Option<std.json.Value>, EngineFault> {
+    let .Some(t) = text else { return .Ok(.None) }
+    if !path.ends_with(".json") { return .Ok(.Some(text_value(t))) }
+    .Ok(.Some(parse_json_any(t)?))
 }
 
 priv fn push_unique(mut xs: Vec<str>, tag: str) {
@@ -280,7 +240,7 @@ priv fn push_unique(mut xs: Vec<str>, tag: str) {
     xs.push(tag.clone())
 }
 
-/// Computes deterministic subsystem invalidation tags from a project diff (`change.rs::invalidated`).
+/// The parts of the engine that a change concerns (`change.rs::invalidated`).
 pub fn invalidated_subsystems(a: Project, b: Project, rows: [ChangeRow]) -> Vec<str> {
     let out = Vec.new<str>()
     if a.simulation_id() != b.simulation_id() {
@@ -294,7 +254,7 @@ pub fn invalidated_subsystems(a: Project, b: Project, rows: [ChangeRow]) -> Vec<
             push_unique(mut out, "test")
             continue
         }
-        if p.starts_with("/game/pluginConfigs/ocean") || p.starts_with("/game/sunStrength") || p.starts_with("/game/fog") || p.starts_with("/game/skyAsset") {
+        if p.starts_with("/game/pluginConfigs/ocean") || p == "/game/environment" || p.starts_with("/game/environment/") {
             push_unique(mut out, "landscape")
             push_unique(mut out, "light")
             push_unique(mut out, "history")
@@ -327,234 +287,215 @@ pub fn invalidated_subsystems(a: Project, b: Project, rows: [ChangeRow]) -> Vec<
 }
 
 // ---------------------------------------------------------------------------
-// Three-Way Semantic Merge (`change.rs::merge`)
+// Two changes of one project (`change.rs::merge`)
 // ---------------------------------------------------------------------------
 
-priv fn list_contains(xs: [str], target: str) -> bool {
-    for i in 0u64..xs.len() {
-        if xs[i] == target { return true }
-    }
-    false
+priv fn note_conflict(mut conflicts: Vec<MergeConflict>, path: str, base: Option<str>, ours: Option<str>, theirs: Option<str>) {
+    conflicts.push(MergeConflict { path: path.clone(), base_json: base.clone(), ours_json: ours.clone(), theirs_json: theirs.clone() })
 }
 
-priv fn parse_str_array(raw: str) -> Option<Vec<str>> {
-    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .None }
-    match v {
-        .List { items } => {
-            let out = Vec.with_capacity<str>(items.len())
-            for i in 0u64..items.len() {
-                match items[i] {
-                    .Str { value } => out.push(value.clone())
-                    _ => return .None
-                }
-            }
-            .Some(move out)
-        }
-        _ => .None
-    }
+priv fn copy_at(values: [std.json.Value], at: Option<u64>) -> Option<std.json.Value> {
+    match at { .Some(i) => .Some(values[i].clone()), .None => .None }
 }
 
-priv fn combine_entity_order(base_raw: str, left_raw: str, right_raw: str) -> Option<str> {
-    let b = parse_str_array(base_raw)?
-    let l = parse_str_array(left_raw)?
-    let r = parse_str_array(right_raw)?
-
-    // Reject if either side reordered pre-existing entities relative to base
-    let b_in_l = Vec.new<str>()
-    for i in 0u64..b.len() { if list_contains(l.view_of(), b[i]) { b_in_l.push(b[i].clone()) } }
-    let l_in_b = Vec.new<str>()
-    for i in 0u64..l.len() { if list_contains(b.view_of(), l[i]) { l_in_b.push(l[i].clone()) } }
-    if b_in_l.len() != l_in_b.len() { return .None }
-    for i in 0u64..b_in_l.len() { if b_in_l[i] != l_in_b[i] { return .None } }
-
-    let b_in_r = Vec.new<str>()
-    for i in 0u64..b.len() { if list_contains(r.view_of(), b[i]) { b_in_r.push(b[i].clone()) } }
-    let r_in_b = Vec.new<str>()
-    for i in 0u64..r.len() { if list_contains(b.view_of(), r[i]) { r_in_b.push(r[i].clone()) } }
-    if b_in_r.len() != r_in_b.len() { return .None }
-    for i in 0u64..b_in_r.len() { if b_in_r[i] != r_in_b[i] { return .None } }
-
-    let out = Vec.new<str>()
-    for i in 0u64..b.len() {
-        if list_contains(l.view_of(), b[i]) && list_contains(r.view_of(), b[i]) {
-            out.push(b[i].clone())
-        }
-    }
-    for i in 0u64..l.len() {
-        if !list_contains(b.view_of(), l[i]) && !list_contains(out.view_of(), l[i]) {
-            out.push(l[i].clone())
-        }
-    }
-    for i in 0u64..r.len() {
-        if !list_contains(b.view_of(), r[i]) && !list_contains(out.view_of(), r[i]) {
-            out.push(r[i].clone())
-        }
-    }
-    let jb = JsonOut.with_capacity(128u64)
-    jb.push_str_list(out.view_of())
-    .Some(jb.into_str())
-}
-
-priv fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
-    match (a, b) {
-        (.Some(x), .Some(y)) => x == y
-        (.None, .None) => true
-        _ => false
-    }
-}
-
-priv fn clone_opt_str(a: Option<str>) -> Option<str> {
-    match a { .Some(s) => .Some(s.clone()), .None => .None }
-}
-
-priv fn three_way_json(
-    base: Option<str>,
-    ours: Option<str>,
-    theirs: Option<str>,
-    root: str,
+/// What becomes of one member, entity or file: none if a side has removed it and the other has left it
+/// alone. In a conflict ours stays.
+priv fn merge_slot(
+    base: Option<std.json.Value>,
+    ours: Option<std.json.Value>,
+    theirs: Option<std.json.Value>,
+    path: str,
     mut conflicts: Vec<MergeConflict>,
-) -> Option<str> {
-    if opt_str_eq(clone_opt_str(ours), clone_opt_str(theirs)) || opt_str_eq(clone_opt_str(base), clone_opt_str(theirs)) {
-        return clone_opt_str(ours)
-    }
-    if opt_str_eq(clone_opt_str(base), clone_opt_str(ours)) {
-        return clone_opt_str(theirs)
-    }
-
-    if base is .Some(bs) && ours is .Some(ls) && theirs is .Some(rs) {
-        if root == "/scene/entityOrder" {
-            if combine_entity_order(bs, ls, rs) is .Some(combined) {
-                return .Some(combined)
-            }
+) -> Option<std.json.Value> {
+    if base is .Some(b) && ours is .Some(l) && theirs is .Some(r) { return .Some(merge_json(b, l, r, path, mut conflicts)) }
+    let good = true
+    let kept: Option<std.json.Value> = .None
+    if ours is .Some(l) {
+        kept = .Some(l.clone())
+        if theirs is .Some(r) {
+            good = same_json(l, r)
+        } else if base is .Some(b) {
+            // Theirs has removed it
+            if same_json(b, l) { kept = .None } else { good = false }
         }
-        let vb_opt = std.json.Value.parse(bs) catch { std.json.Bad { .. } => std.json.Value.Null }
-        let vl_opt = std.json.Value.parse(ls) catch { std.json.Bad { .. } => std.json.Value.Null }
-        let vr_opt = std.json.Value.parse(rs) catch { std.json.Bad { .. } => std.json.Value.Null }
-        if vb_opt.is_object() && vl_opt.is_object() && vr_opt.is_object() {
-            let mb = val_to_sorted_map(vb_opt)
-            let ml = val_to_sorted_map(vl_opt)
-            let mr = val_to_sorted_map(vr_opt)
-            let keys_seen = pe_codec.SortedMap.new<bool>()
-            for i in 0u64..mb.len() { if mb.key_at(i) is .Some(k) { let _ = keys_seen.insert(k.to_owned(), true) } }
-            for i in 0u64..ml.len() { if ml.key_at(i) is .Some(k) { let _ = keys_seen.insert(k.to_owned(), true) } }
-            for i in 0u64..mr.len() { if mr.key_at(i) is .Some(k) { let _ = keys_seen.insert(k.to_owned(), true) } }
-            let all_keys = keys_seen.keys_cloned()
-
-            let jb = JsonOut.with_capacity(256u64)
-            jb.push_byte(123u8)
-            let emitted: u64 = 0u64
-            for i in 0u64..all_keys.len() {
-                let k = all_keys[i]
-                let fb: Option<str> = match mb.get_view(k) { .Some(s) => .Some(s.to_owned()), .None => .None }
-                let fl: Option<str> = match ml.get_view(k) { .Some(s) => .Some(s.to_owned()), .None => .None }
-                let fr: Option<str> = match mr.get_view(k) { .Some(s) => .Some(s.to_owned()), .None => .None }
-                if three_way_json(fb, fl, fr, child_path(root, k), mut conflicts) is .Some(val_str) {
-                    if emitted > 0u64 { jb.push_byte(44u8) }
-                    jb.push_str(k)
-                    jb.push_byte(58u8)
-                    jb.push_raw(val_str)
-                    emitted += 1u64
-                }
-            }
-            jb.push_byte(125u8)
-            return .Some(jb.into_str())
-        }
+    } else if theirs is .Some(r) {
+        if base is .Some(b) { good = same_json(b, r) } else { kept = .Some(r.clone()) }
     }
-
-    conflicts.push(MergeConflict {
-        path: root.clone()
-        base_json: clone_opt_str(base)
-        ours_json: clone_opt_str(ours)
-        theirs_json: clone_opt_str(theirs)
-    })
-    clone_opt_str(ours)
+    if !good { note_conflict(mut conflicts, path, text_if_any(base), text_if_any(ours), text_if_any(theirs)) }
+    move kept
 }
 
-priv fn denormalize_project(v: std.json.Value) -> Result<Project, EngineFault> {
-    let game = match v.get_view("game") {
-        .Some(gv) => parse_game_config(gv)?
-        .None => return .Err(EngineFault.new("merge_conflict", "merged project missing game"))
+/// Ours with what theirs has changed since `base`. Ours keeps its order and what nobody knows, and
+/// what theirs has added comes at the end.
+priv fn merge_json(
+    base: std.json.Value,
+    ours: std.json.Value,
+    theirs: std.json.Value,
+    path: str,
+    mut conflicts: Vec<MergeConflict>,
+) -> std.json.Value {
+    if same_json(ours, theirs) || same_json(base, theirs) { return ours.clone() }
+    if same_json(base, ours) { return theirs.clone() }
+    if base is .Object { keys: old, values: before } && ours is .Object { keys, values } && theirs is .Object { keys: names, values: after } {
+        let out = empty_object()
+        let near = 0u64
+        let near_theirs = 0u64
+        for i in 0u64..keys.len() {
+            let in_base = place_near(old.view_of(), keys[i], near)
+            let in_theirs = place_near(names.view_of(), keys[i], near_theirs)
+            if in_base is .Some(at) { near = at + 1u64 }
+            if in_theirs is .Some(at) { near_theirs = at + 1u64 }
+            let place = child_path(path, keys[i])
+            if merge_slot(copy_at(before.view_of(), in_base), .Some(values[i].clone()), copy_at(after.view_of(), in_theirs), place, mut conflicts) is .Some(v) {
+                add_member(mut out, keys[i], move v)
+            }
+        }
+        near = 0u64
+        for i in 0u64..names.len() {
+            if place_near(keys.view_of(), names[i], near) is .Some(at) { near = at + 1u64; continue }
+            let in_base = place_near(old.view_of(), names[i], 0u64)
+            let place = child_path(path, names[i])
+            if merge_slot(copy_at(before.view_of(), in_base), .None, .Some(after[i].clone()), place, mut conflicts) is .Some(v) {
+                add_member(mut out, names[i], move v)
+            }
+        }
+        return move out
     }
-    let sv = match v.get_view("scene") {
-        .Some(s) => s
-        .None => return .Err(EngineFault.new("merge_conflict", "merged project missing scene"))
+    // What was removed from a copy of a prefab has no order
+    if path.contains("/instances/") && path.ends_with("/removed") {
+        if merge_names(base, ours, theirs) is .Some(names) { return move names }
     }
-    let schema = (j_opt_u64(sv, "schema", ENGINE_API.to_u64())?).to_u32()
-    let scene_name = match j_opt_str(sv, "scene") { .Some(s) => s, .None => "main" }
-    let order = j_opt_str_list(sv, "entityOrder")
-    let ent_map = match sv.get_view("entities") {
-        .Some(em) => em
-        .None => return .Err(EngineFault.new("merge_conflict", "merged scene missing entities map"))
+    note_conflict(mut conflicts, path, .Some(value_text(base)), .Some(value_text(ours)), .Some(value_text(theirs)))
+    ours.clone()
+}
+
+priv fn names_in(v: std.json.Value) -> Option<Vec<str>> {
+    let .List { items } = v else { return .None }
+    let out = Vec.with_capacity<str>(items.len())
+    for i in 0u64..items.len() {
+        let .Str { value } = items[i] else { return .None }
+        out.push(value.clone())
     }
-    let entities = Vec.with_capacity<EntityDoc>(order.len())
+    .Some(move out)
+}
+
+priv fn merge_names(base: std.json.Value, ours: std.json.Value, theirs: std.json.Value) -> Option<std.json.Value> {
+    let .Some(old) = names_in(base) else { return .None }
+    let .Some(own) = names_in(ours) else { return .None }
+    let .Some(other) = names_in(theirs) else { return .None }
+    let out = Vec.new<str>()
+    for i in 0u64..own.len() { if other.contains(own[i]) || !old.contains(own[i]) { out.push(own[i].clone()) } }
+    for i in 0u64..other.len() { if !old.contains(other[i]) && !own.contains(other[i]) { out.push(other[i].clone()) } }
+    .Some(texts_value(out.view_of()))
+}
+
+/// The same for a scene. Its entities go by their IDs, so both sides may add and remove some.
+priv fn merge_scene(
+    base: std.json.Value,
+    ours: std.json.Value,
+    theirs: std.json.Value,
+    path: str,
+    mut conflicts: Vec<MergeConflict>,
+) -> std.json.Value {
+    let .Some(.List { items: before }) = base.get_view("entities") else { return merge_json(base, ours, theirs, path, mut conflicts) }
+    let .Some(.List { items: own }) = ours.get_view("entities") else { return merge_json(base, ours, theirs, path, mut conflicts) }
+    let .Some(.List { items: other }) = theirs.get_view("entities") else { return merge_json(base, ours, theirs, path, mut conflicts) }
+    let .Some(b_ids) = entity_ids(before.view_of()) else { return merge_json(base, ours, theirs, path, mut conflicts) }
+    let .Some(l_ids) = entity_ids(own.view_of()) else { return merge_json(base, ours, theirs, path, mut conflicts) }
+    let .Some(r_ids) = entity_ids(other.view_of()) else { return merge_json(base, ours, theirs, path, mut conflicts) }
+    let b_at = places_of(b_ids)
+    let l_at = places_of(l_ids)
+    let r_at = places_of(r_ids)
+
+    // The order of the side that has changed it counts for what both still have
+    let was = shared_ids(b_ids, l_at, r_at)
+    let l_order = shared_ids(l_ids, b_at, r_at)
+    let r_order = shared_ids(r_ids, b_at, l_at)
+    let ours_first = r_order == was || r_order == l_order
+    if !ours_first && l_order != was {
+        let old = value_text(texts_value(b_ids.view_of()))
+        let one = value_text(texts_value(l_ids.view_of()))
+        let two = value_text(texts_value(r_ids.view_of()))
+        note_conflict(mut conflicts, "${path}/entityOrder", .Some(old), .Some(one), .Some(two))
+    }
+    let order = Vec.with_capacity<str>(l_ids.len() + r_ids.len())
+    if ours_first {
+        for i in 0u64..l_ids.len() { order.push(l_ids[i].clone()) }
+        for i in 0u64..r_ids.len() { if !l_at.contains(r_ids[i]) { order.push(r_ids[i].clone()) } }
+    } else {
+        for i in 0u64..r_ids.len() { order.push(r_ids[i].clone()) }
+        for i in 0u64..l_ids.len() { if !r_at.contains(l_ids[i]) { order.push(l_ids[i].clone()) } }
+    }
+
+    let entities = Vec.with_capacity<std.json.Value>(order.len())
     for i in 0u64..order.len() {
-        let eid = order[i]
-        match ent_map.get_view(eid) {
-            .Some(ev) => entities.push(parse_entity_doc(ev)?)
-            .None => return .Err(EngineFault.new("merge_conflict", "missing entity '${eid}' in merged tree"))
-        }
-    }
-    let prefabs = parse_raw_json_map(sv, "prefabs")
-    let recipes = parse_raw_json_map(sv, "recipes")
-    let instances = pe_codec.SortedMap.new<PrefabInstanceDoc>()
-    if sv.get_view("instances") is .Some(.Object { keys, values }) {
-        for i in 0u64..keys.len() {
-            let iv = values[i]
-            let prefab = j_req_str(iv, "prefab")?
-            let overrides = parse_raw_json_map(iv, "overrides")
-            let removed = Vec.new<str>()
-            if iv.get_view("removed") is .Some(.Object { keys: rk, values: rv }) {
-                for j in 0u64..rk.len() {
-                    if rv[j] is .Bool { value: true } { removed.push(rk[j].clone()) }
-                }
-            }
-            pe_codec.sort_strings(mut removed)
-            let _ = instances.insert(keys[i].clone(), PrefabInstanceDoc { prefab, overrides: move overrides, removed: move removed })
-        }
+        let b = copy_at(before.view_of(), b_at.lookup(order[i]))
+        let l = copy_at(own.view_of(), l_at.lookup(order[i]))
+        let r = copy_at(other.view_of(), r_at.lookup(order[i]))
+        let place = child_path("${path}/entities", order[i])
+        if merge_slot(b, l, r, place, mut conflicts) is .Some(v) { entities.push(move v) }
     }
 
-    let ui_json = match j_field_json(v, "ui") { .Some(s) => s, .None => "null" }
-    let scripts = parse_text_map(v, "scripts")
-    let routes = parse_raw_json_map(v, "routes")
-    let kits = parse_raw_json_map(v, "kits")
-    let documents = parse_raw_json_map(v, "documents")
-    let materials = parse_raw_json_map(v, "materials")
-    let material_instances = parse_raw_json_map(v, "materialInstances")
-    let material_functions = parse_raw_json_map(v, "materialFunctions")
-    let assets = pe_codec.SortedMap.new<AssetRecord>()
-    if v.get_view("assets") is .Some(.Object { keys, values }) {
+    let rest = merge_json(without_entities(base), without_entities(ours), without_entities(theirs), path, mut conflicts)
+    // The entities stand where ours has them
+    let out = empty_object()
+    if ours is .Object { keys, .. } {
         for i in 0u64..keys.len() {
-            let rec = parse_asset_record(keys[i], values[i])?
-            let _ = assets.insert(keys[i].clone(), move rec)
+            if keys[i] == "entities" {
+                add_member(mut out, "entities", list_value(std.mem.replace(mut entities, Vec.new<std.json.Value>())))
+            } else if take_member(mut rest, keys[i]) is .Some(v) {
+                add_member(mut out, keys[i], move v)
+                let _ = drop_member(mut rest, keys[i])
+            }
         }
     }
-    .Ok(Project {
-        game: move game
-        scene: SceneDoc { schema, scene: scene_name, entities: move entities, prefabs: move prefabs, instances: move instances, recipes: move recipes }
-        ui_json
-        scripts: move scripts
-        routes: move routes
-        kits: move kits
-        documents: move documents
-        assets: move assets
-        materials: move materials
-        material_instances: move material_instances
-        material_functions: move material_functions
-    })
+    if rest is .Object { keys, values } {
+        for i in 0u64..keys.len() { add_member(mut out, keys[i], values[i].clone()) }
+    }
+    move out
 }
 
-/// Three-way semantic project merge returning either the merged `Project` or a structured
-/// `merge_conflict` `EngineFault` listing up to 64 conflicting JSON pointer paths.
+/// Ours with everything that theirs has changed since `base`, or the fault `merge_conflict` with the
+/// places that both have changed. A file that only one side has changed is taken as it is, to the byte.
 pub fn merge_projects(base: Project, ours: Project, theirs: Project) -> Result<Project, EngineFault> {
-    let nb = normalize_project_json(base)?
-    let nl = normalize_project_json(ours)?
-    let nr = normalize_project_json(theirs)?
-    let sb = pe_codec.canonicalize_json(std.json.encode<std.json.Value>(nb)) catch { std.json.Bad { .. } => "{}" }
-    let sl = pe_codec.canonicalize_json(std.json.encode<std.json.Value>(nl)) catch { std.json.Bad { .. } => "{}" }
-    let sr = pe_codec.canonicalize_json(std.json.encode<std.json.Value>(nr)) catch { std.json.Bad { .. } => "{}" }
-
+    let files = ours.files.clone()
     let conflicts = Vec.new<MergeConflict>()
-    let merged_opt = three_way_json(.Some(sb), .Some(sl), .Some(sr), "", mut conflicts)
+    let start = if base.game.scene == ours.game.scene && base.game.scene == theirs.game.scene { base.game.scene.clone() } else { "" }
+    let paths = all_paths(base, ours, theirs)
+    for i in 0u64..paths.len() {
+        let path = paths[i]
+        let b = text_in(base, path)
+        let l = text_in(ours, path)
+        let r = text_in(theirs, path)
+        if l == r || b == r { continue }
+        if b == l {
+            let done = match r {
+                .Some(text) => files.set_text(path, text.clone())
+                .None => files.remove(path)
+            }
+            if done is .Err(f) { return .Err(file_fault(f)) }
+            continue
+        }
+        let place = place_of_file(path, start)
+        let old = file_as_value(path, b)?
+        let own = file_as_value(path, l)?
+        let other = file_as_value(path, r)?
+        let merged: Option<std.json.Value> = .None
+        if path.starts_with("scenes/") && old is .Some(x) && own is .Some(y) && other is .Some(z) {
+            merged = .Some(merge_scene(x, y, z, place, mut conflicts))
+        } else {
+            merged = merge_slot(old, own, other, place, mut conflicts)
+        }
+        if !conflicts.is_empty() { continue }
+        let done: Result<(), pe_project.Fault> = .Ok(())
+        if merged is .Some(v) {
+            // A text that both have changed is a conflict, so only JSON comes here with a new value
+            if path.ends_with(".json") { done = files.set_json(path, v) }
+        } else if files.files.contains(path) {
+            done = files.remove(path)
+        }
+        if done is .Err(f) { return .Err(file_fault(f)) }
+    }
     if !conflicts.is_empty() {
         let count = conflicts.len()
         let show_n = if count < 64u64 { count } else { 64u64 }
@@ -573,8 +514,5 @@ pub fn merge_projects(base: Project, ours: Project, theirs: Project) -> Result<P
             jb.into_str(),
         ))
     }
-    let .Some(merged_str) = merged_opt else {
-        return .Err(EngineFault.new("merge_conflict", "merge removed entire project"))
-    }
-    denormalize_project(parse_json_obj(merged_str)?)
+    Project.of_files(move files)
 }

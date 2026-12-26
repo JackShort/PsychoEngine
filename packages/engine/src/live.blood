@@ -439,6 +439,7 @@ pub fn HandEditorState.apply_transform_batch(
     }
     let no_edges: [f32; 0] = []
     let touched: u64 = 0u64
+    let e = Edit.open(proj.files.clone())?
     for i in 0u64..proj.scene.entities.len() {
         let eid = proj.scene.entities[i].id.clone()
         let in_sel = false
@@ -473,58 +474,56 @@ pub fn HandEditorState.apply_transform_batch(
             tr.scale[1u64] * scale_factor[1u64],
             tr.scale[2u64] * scale_factor[2u64],
         ]
-        proj.scene.entities[i].transform = tr
+        e.put_place(eid, tr)?
         touched += 1u64
     }
+    proj.take_edit(move e)?
     .Ok(touched)
 }
 
-/// Duplicates selected entities with deterministic `<id>_copy` IDs (`72b1efa90`).
-pub fn HandEditorState.duplicate_selected(h: HandEditorState, mut proj: Project, offset: [f32; 3]) -> Vec<str> {
-    let created = Vec.new<str>()
-    let copies = Vec.new<EntityDoc>()
-    for i in 0u64..proj.scene.entities.len() {
-        let e = proj.scene.entities[i]
-        let in_sel = false
-        for j in 0u64..h.selected.len() {
-            if h.selected[j] == e.id { in_sel = true; break }
-        }
-        if !in_sel { continue }
-        let dup = e.clone_doc()
-        dup.id = "${e.id}_copy_${proj.scene.entities.len() + copies.len() + 1u64}"
-        dup.name = "${e.name} Copy"
-        dup.transform.translation = [
-            dup.transform.translation[0u64] + offset[0u64],
-            dup.transform.translation[1u64] + offset[1u64],
-            dup.transform.translation[2u64] + offset[2u64],
-        ]
-        created.push(dup.id.clone())
-        copies.push(move dup)
-    }
-    for i in 0u64..copies.len() {
-        proj.scene.entities.push(copies[i].clone_doc())
-    }
-    created
+/// Puts the changes of an edit into the project.
+priv fn Project.take_edit(mut p: Project, move e: Edit) -> Result<(), EngineFault> {
+    p.files = e.close()?
+    p.look_at(scene_path(p.game.scene))
+    .Ok(())
 }
 
-/// Deletes all currently selected entities (`72b1efa90`).
-pub fn HandEditorState.delete_selected(h: HandEditorState, mut proj: Project) -> u64 {
-    let kept = Vec.with_capacity<EntityDoc>(proj.scene.entities.len())
-    let removed: u64 = 0u64
-    for i in 0u64..proj.scene.entities.len() {
-        let e = proj.scene.entities[i]
-        let in_sel = false
-        for j in 0u64..h.selected.len() {
-            if h.selected[j] == e.id { in_sel = true; break }
-        }
-        if in_sel {
-            removed += 1u64
-        } else {
-            kept.push(e.clone_doc())
-        }
+/// Copies the selected entities, each with everything that its file says about it. Gives the new IDs,
+/// `<id>_copy_<n>` (`72b1efa90`).
+pub fn HandEditorState.duplicate_selected(h: HandEditorState, mut proj: Project, offset: [f32; 3]) -> Result<Vec<str>, EngineFault> {
+    let created = Vec.new<str>()
+    let e = Edit.open(proj.files.clone())?
+    let count = proj.scene.entities.len()
+    for i in 0u64..count {
+        let from = proj.scene.entities[i]
+        if !h.selected.contains(from.id) { continue }
+        let n = count + created.len() + 1u64
+        while e.has("${from.id}_copy_${n}") { n += 1u64 }
+        let id = "${from.id}_copy_${n}"
+        let copy = e.entities[e.place(from.id)?].clone()
+        set_member(mut copy, "id", text_value(id))
+        set_member(mut copy, "name", text_value("${from.name} Copy"))
+        e.add(move copy)?
+        let at = from.transform
+        at.translation = [at.translation[0u64] + offset[0u64], at.translation[1u64] + offset[1u64], at.translation[2u64] + offset[2u64]]
+        e.put_place(id, at)?
+        created.push(move id)
     }
-    proj.scene.entities = move kept
-    removed
+    proj.take_edit(move e)?
+    .Ok(move created)
+}
+
+/// Deletes the selected entities and says how many there were (`72b1efa90`).
+pub fn HandEditorState.delete_selected(h: HandEditorState, mut proj: Project) -> Result<u64, EngineFault> {
+    let gone = std.Set.new<str>()
+    for i in 0u64..proj.scene.entities.len() {
+        let id = proj.scene.entities[i].id.clone()
+        if h.selected.contains(id) { let _ = gone.insert(move id) }
+    }
+    let e = Edit.open(proj.files.clone())?
+    e.drop_entities(gone)?
+    proj.take_edit(move e)?
+    .Ok(gone.len())
 }
 
 /// Places a model or prefab entity at `pos` with snap config applied (`1681a03e0`).
@@ -538,10 +537,17 @@ pub fn HandEditorState.place_entity(
 ) -> Result<str, EngineFault> {
     let _ = check_id(id)?
     let no_edges: [f32; 0] = []
-    let doc = EntityDoc.new(id, name)
-    doc.transform.translation = snap_position(raw_pos, h.snap, no_edges, no_edges)
-    let _ = doc.components.insert("Visual", "{\"asset\":\"${model_asset}\"}")
-    proj.scene.entities.push(move doc)
+    let visual = empty_object()
+    set_member(mut visual, "asset", text_value(model_asset))
+    let components = empty_object()
+    set_member(mut components, "Visual", move visual)
+    let told = empty_object()
+    set_member(mut told, "id", text_value(id))
+    set_member(mut told, "name", text_value(name))
+    set_member(mut told, "at", numbers_value(snap_position(raw_pos, h.snap, no_edges, no_edges)))
+    let e = Edit.open(proj.files.clone())?
+    e.add(entity_from(told, move components)?)?
+    proj.take_edit(move e)?
     .Ok(id.clone())
 }
 
@@ -562,7 +568,7 @@ pub fn merge_hand_transform_onto_latest(
     latest: Project,
     hand_entity_id: str,
     hand_transform: world.Transform,
-) -> (Project, HandMergeOutcome) {
+) -> Result<(Project, HandMergeOutcome), EngineFault> {
     let merged = latest.clone_project()
     let seen_tr: Option<world.Transform> = .None
     for i in 0u64..seen_base.scene.entities.len() {
@@ -583,12 +589,12 @@ pub fn merge_hand_transform_onto_latest(
     let skipped = Vec.new<str>()
     let .Some(idx) = found_idx else {
         skipped.push(hand_entity_id.clone())
-        return (move merged, HandMergeOutcome {
+        return .Ok((move merged, HandMergeOutcome {
             applied: false
             agent_edits_preserved: 0u64
             hand_overrode_transform: false
             skipped_deleted: move skipped
-        })
+        }))
     }
 
     // Count agent component edits preserved on this entity
@@ -620,13 +626,15 @@ pub fn merge_hand_transform_onto_latest(
         }
         .None => false
     }
-    merged.scene.entities[idx].transform = hand_transform
-    (move merged, HandMergeOutcome {
+    let e = Edit.open(merged.files.clone())?
+    e.put_place(hand_entity_id, hand_transform)?
+    merged.take_edit(move e)?
+    .Ok((move merged, HandMergeOutcome {
         applied: true
         agent_edits_preserved: preserved
         hand_overrode_transform: agent_also_moved
         skipped_deleted: move skipped
-    })
+    }))
 }
 
 /// Records a verified live build (`origin/main` commit `868a899df` `development_checks`) so
