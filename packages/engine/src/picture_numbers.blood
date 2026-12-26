@@ -1,0 +1,530 @@
+/// Numbers for one picture and between two, as `crates/engine/src/image/measure.rs` has them.
+/// `view.compare` and `material.measure` tell them (`picture_commands.blood`).
+///
+/// Pictures hold sRGB codes from 0 to 255. What is said about light is worked out in linear light, and
+/// what is said about how alike two pictures look on luma, as the papers do.
+namespace engine
+
+/// A place in a picture: `[x, y, width, height]`
+fn whole_picture(p: art.RgbaImage) -> [u32; 4] { [0u32, 0u32, p.width, p.height] }
+
+priv fn light_of_code(code: u64) -> f64 {
+    let x = code.to_f64() / 255.0
+    if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+priv fn weighed(r: f64, g: f64, b: f64) -> f64 { r * 0.2126 + g * 0.7152 + b * 0.0722 }
+
+/// The luma of a pixel, from 0 to 255. `at` is the place of its first byte.
+priv fn luma_at(rgba: [u8], at: u64) -> f64 { weighed(rgba[at].to_f64(), rgba[at + 1u64].to_f64(), rgba[at + 2u64].to_f64()) }
+
+priv fn byte_of(p: art.RgbaImage, x: u64, y: u64) -> u64 { (y * p.width.to_u64() + x) * 4u64 }
+
+/// How bright, how strong and of what colour a picture is
+struct PictureTone {
+    /// Mean luma from 0 to 1, and how far it strays from the mean
+    luma: f64
+    contrast: f64
+    /// Mean codes
+    rgb: [f64; 3]
+    /// Mean luminance in linear light, from 0 to 1
+    light: f64
+    /// The luma that 1, 50 and 99 of 100 pixels stay below
+    steps: [f64; 3]
+    /// The shares of pixels with a channel at its end, and of black ones
+    clipped: f64
+    black: f64
+    /// The mean colour as a* and b* of CIELAB: red over green, yellow over blue. It is worked out at one
+    /// brightness, so exposure does not change it.
+    cast: [f64; 2]
+}
+
+fn tone_of(p: art.RgbaImage, part: [u32; 4]) -> PictureTone {
+    let n = part[2u64].to_f64() * part[3u64].to_f64()
+    let curve = Vec.with_capacity<f64>(256u64)
+    for code in 0u64..256u64 { curve.push(light_of_code(code)) }
+    let codes = [0u64; 3]
+    let light = [0.0f64; 3]
+    let count = [0u64; 256]
+    let (sum, square) = (0.0f64, 0.0f64)
+    let (clipped, black) = (0u64, 0u64)
+    let rgba = p.rgba.view_of()
+    for y in 0u64..part[3u64].to_u64() {
+        let at = byte_of(p, part[0u64].to_u64(), part[1u64].to_u64() + y)
+        for _ in 0u32..part[2u64] {
+            let l = luma_at(rgba, at) / 255.0
+            sum += l
+            square += l * l
+            count[std.f64.round(l * 255.0).to_u64()] += 1u64
+            let most = 0u8
+            for c in 0u64..3u64 {
+                let code = rgba[at + c]
+                codes[c] += code.to_u64()
+                light[c] += curve[code.to_u64()]
+                if code > most { most = code }
+            }
+            if most >= 254u8 { clipped += 1u64 }
+            if most < 2u8 { black += 1u64 }
+            at += 4u64
+        }
+    }
+    let luma = sum / n
+    let steps = [0.0f64; 3]
+    let shares = [0.01f64, 0.5f64, 0.99f64]
+    for k in 0u64..3u64 {
+        let left = shares[k] * n
+        let at = 0u64
+        while at < 255u64 {
+            left -= count[at].to_f64()
+            if left <= 0.0 { break }
+            at += 1u64
+        }
+        steps[k] = at.to_f64() / 255.0
+    }
+    let mean = [light[0u64] / n, light[1u64] / n, light[2u64] / n]
+    PictureTone {
+        luma
+        contrast: std.f64.sqrt(std.f64.max(square / n - luma * luma, 0.0))
+        rgb: [codes[0u64].to_f64() / n, codes[1u64].to_f64() / n, codes[2u64].to_f64() / n]
+        light: weighed(mean[0u64], mean[1u64], mean[2u64])
+        steps
+        clipped: clipped.to_f64() / n
+        black: black.to_f64() / n
+        cast: cast_of(mean)
+    }
+}
+
+/// a* and b* of a linear colour, scaled to the luminance of a middle grey
+priv fn cast_of(rgb: [f64; 3]) -> [f64; 2] {
+    let y = weighed(rgb[0u64], rgb[1u64], rgb[2u64])
+    if y < 0.00001 { return [0.0f64, 0.0f64] }
+    let r = rgb[0u64] / y * 0.18
+    let g = rgb[1u64] / y * 0.18
+    let b = rgb[2u64] / y * 0.18
+    // From sRGB to XYZ, over the white of D65
+    let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.9505
+    let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.089
+    [500.0 * (lab_step(x) - lab_step(0.18)), 200.0 * (lab_step(0.18) - lab_step(z))]
+}
+
+priv fn lab_step(t: f64) -> f64 {
+    if t > 0.008856 { std.f64.pow(t, 1.0 / 3.0) } else { t * 7.787 + 16.0 / 116.0 }
+}
+
+priv fn push_pair(mut jb: JsonOut, name: str, a: f64, b: f64) {
+    jb.push_str(name)
+    jb.push_raw(":{\"a\":"); jb.push_f64(a)
+    jb.push_raw(",\"b\":"); jb.push_f64(b)
+    jb.push_byte(125u8)
+}
+
+priv fn push_three(mut jb: JsonOut, v: [f64; 3]) {
+    jb.push_byte(91u8)
+    for i in 0u64..3u64 {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_f64(v[i])
+    }
+    jb.push_byte(93u8)
+}
+
+/// Its numbers as members of a JSON object, without the braces
+fn PictureTone.members(t: PictureTone) -> str {
+    let jb = JsonOut.with_capacity(384u64)
+    jb.push_raw("\"luma\":"); jb.push_f64(t.luma)
+    jb.push_raw(",\"rmsContrast\":"); jb.push_f64(t.contrast)
+    jb.push_raw(",\"rgb\":"); push_three(mut jb, t.rgb)
+    jb.push_raw(",\"light\":"); jb.push_f64(t.light)
+    jb.push_raw(",\"lumaSteps\":"); push_three(mut jb, t.steps)
+    jb.push_raw(",\"clippedFraction\":"); jb.push_f64(t.clipped)
+    jb.push_raw(",\"blackFraction\":"); jb.push_f64(t.black)
+    jb.push_byte(44u8); push_pair(mut jb, "colorCast", t.cast[0u64], t.cast[1u64])
+    jb.into_str()
+}
+
+/// How far the red, green and blue codes of two pictures are apart
+struct CodeGaps {
+    mean: f64
+    /// 99 of 100 codes are no further apart.
+    p99: u64
+    most: u64
+    /// The mean of the squares
+    square: f64
+}
+
+fn code_gaps(a: art.RgbaImage, b: art.RgbaImage, part: [u32; 4]) -> CodeGaps {
+    let count = [0u64; 256]
+    let (pa, pb) = (a.rgba.view_of(), b.rgba.view_of())
+    for y in 0u64..part[3u64].to_u64() {
+        let at = byte_of(a, part[0u64].to_u64(), part[1u64].to_u64() + y)
+        for _ in 0u32..part[2u64] {
+            for c in 0u64..3u64 { count[code_gap(pa[at + c], pb[at + c])] += 1u64 }
+            at += 4u64
+        }
+    }
+    let samples = part[2u64].to_u64() * part[3u64].to_u64() * 3u64
+    let (sum, square) = (0u64, 0u64)
+    let (seen, p99, most) = (0u64, 0u64, 0u64)
+    for d in 0u64..256u64 {
+        sum += count[d] * d
+        square += count[d] * d * d
+        if seen * 100u64 < samples * 99u64 { p99 = d }
+        seen += count[d]
+        if count[d] > 0u64 { most = d }
+    }
+    CodeGaps { mean: sum.to_f64() / samples.to_f64(), p99, most, square: square.to_f64() / samples.to_f64() }
+}
+
+fn code_gap(a: u8, b: u8) -> u64 { if a > b { (a - b).to_u64() } else { (b - a).to_u64() } }
+
+/// Peak signal to noise ratio in decibels. From 40 on a difference is hard to see. None for equal
+/// pictures, where it has no end.
+fn CodeGaps.psnr(g: CodeGaps) -> Option<f64> {
+    if g.square > 0.0 { .Some(10.0 * std.f64.log10(65025.0 / g.square)) } else { .None }
+}
+
+priv const SSIM_SIDE: u64 = 11u64
+
+/// Structural similarity: 1 for equal pictures, near 0 for those that have nothing in common. By Wang,
+/// Bovik, Sheikh and Simoncelli, "Image Quality Assessment: From Error Visibility to Structural
+/// Similarity" (2004), with their window of 11 pixels. None where no window fits.
+fn likeness(a: art.RgbaImage, b: art.RgbaImage, part: [u32; 4]) -> Option<f64> {
+    let (w, h) = (part[2u64].to_u64(), part[3u64].to_u64())
+    if w < SSIM_SIDE || h < SSIM_SIDE { return .None }
+    let window = [0.0f64; 11]
+    let whole = 0.0f64
+    for i in 0u64..SSIM_SIDE {
+        let d = i.to_f64() - 5.0
+        window[i] = std.f64.exp(0.0 - d * d / 4.5)
+        whole += window[i]
+    }
+    for i in 0u64..SSIM_SIDE { window[i] = window[i] / whole }
+
+    // The means of both, of their squares and of their product, first along a row. The last 11 rows
+    // stay, each in the place of the one that nobody needs any more.
+    let wide = w - SSIM_SIDE + 1u64
+    let step = wide * 5u64
+    let rows = Vec.filled<f64>(step * SSIM_SIDE, 0.0f64)
+    let line = Vec.filled<f64>(w * 5u64, 0.0f64)
+    let (pa, pb) = (a.rgba.view_of(), b.rgba.view_of())
+    let c1 = 6.5025
+    let c2 = 58.5225
+    let total = 0.0f64
+    for y in 0u64..h {
+        let at = byte_of(a, part[0u64].to_u64(), part[1u64].to_u64() + y)
+        for x in 0u64..w {
+            let p = luma_at(pa, at + x * 4u64)
+            let q = luma_at(pb, at + x * 4u64)
+            line[x * 5u64] = p
+            line[x * 5u64 + 1u64] = q
+            line[x * 5u64 + 2u64] = p * p
+            line[x * 5u64 + 3u64] = q * q
+            line[x * 5u64 + 4u64] = p * q
+        }
+        let own = (y % SSIM_SIDE) * step
+        for x in 0u64..wide {
+            for k in 0u64..5u64 {
+                let sum = 0.0f64
+                for i in 0u64..SSIM_SIDE { sum += line[(x + i) * 5u64 + k] * window[i] }
+                rows[own + x * 5u64 + k] = sum
+            }
+        }
+        if y + 1u64 < SSIM_SIDE { continue }
+        for x in 0u64..wide {
+            let m = [0.0f64; 5]
+            for i in 0u64..SSIM_SIDE {
+                // The oldest row first
+                let from = ((y + 1u64 + i) % SSIM_SIDE) * step + x * 5u64
+                for k in 0u64..5u64 { m[k] += rows[from + k] * window[i] }
+            }
+            let (ma, mb) = (m[0u64], m[1u64])
+            let va = m[2u64] - ma * ma
+            let vb = m[3u64] - mb * mb
+            let both = m[4u64] - ma * mb
+            total += (2.0 * ma * mb + c1) * (2.0 * both + c2) / ((ma * ma + mb * mb + c1) * (va + vb + c2))
+        }
+    }
+    .Some(total / (wide * (h - SSIM_SIDE + 1u64)).to_f64())
+}
+
+// ---------------------------------------------------------------------------
+// How far a picture moved
+// ---------------------------------------------------------------------------
+
+struct PictureShift {
+    /// So many pixels the content of the first picture lies right of and below that of the second.
+    x: f64
+    y: f64
+    /// How clear it is, from 0 to 1
+    sure: f64
+}
+
+/// Both pictures are looked at in so many cells across and down. A power of two.
+priv const SHIFT_SIDE: u64 = 256u64
+/// A peak below this is what two pictures give that have nothing in common.
+priv const LEAST_PEAK: f64 = 0.03
+
+/// A square of complex numbers
+priv struct Waves {
+    re: Vec<f64>
+    im: Vec<f64>
+}
+
+/// Phase correlation by Kuglin and Hines, "The Phase Correlation Image Alignment Method" (1975).
+/// Exposure and contrast do not disturb it. None for pictures without anything to hold on to, or that
+/// have nothing in common.
+fn shift_of(a: art.RgbaImage, b: art.RgbaImage, part: [u32; 4]) -> Option<PictureShift> {
+    if part[2u64] < 16u32 || part[3u64] < 16u32 { return .None }
+    let .Some(p) = cells_of(a, part) else { return .None }
+    let .Some(q) = cells_of(b, part) else { return .None }
+    p.transform(false)
+    q.transform(false)
+    let places = SHIFT_SIDE * SHIFT_SIDE
+    let most = 0.0f64
+    for i in 0u64..places {
+        let size = (p.re[i] * p.re[i] + p.im[i] * p.im[i]) * (q.re[i] * q.re[i] + q.im[i] * q.im[i])
+        most = std.f64.max(most, size)
+    }
+    // Waves that neither picture has say nothing
+    let least = std.f64.sqrt(most) * 0.000000001
+    for i in 0u64..places {
+        let re = p.re[i] * q.re[i] + p.im[i] * q.im[i]
+        let im = p.im[i] * q.re[i] - p.re[i] * q.im[i]
+        let size = std.f64.max(std.f64.sqrt(re * re + im * im), least)
+        p.re[i] = re / size
+        p.im[i] = im / size
+    }
+    p.transform(true)
+    let best = 0u64
+    for i in 0u64..places { if p.re[i] > p.re[best] { best = i } }
+    if p.re[best] <= LEAST_PEAK { return .None }
+
+    // Where the peak falls between two cells, it lies on both
+    let (bx, by) = (best % SHIFT_SIDE, best / SHIFT_SIDE)
+    let across = [0.0f64; 3]
+    let down = [0.0f64; 3]
+    for j in 0u64..3u64 {
+        for i in 0u64..3u64 {
+            let x = (bx + SHIFT_SIDE + i - 1u64) % SHIFT_SIDE
+            let y = (by + SHIFT_SIDE + j - 1u64) % SHIFT_SIDE
+            let v = std.f64.max(p.re[y * SHIFT_SIDE + x], 0.0)
+            across[i] += v
+            down[j] += v
+        }
+    }
+    .Some(PictureShift {
+        x: (signed_cell(bx) + share_of(across)) * part[2u64].to_f64() / SHIFT_SIDE.to_f64()
+        y: (signed_cell(by) + share_of(down)) * part[3u64].to_f64() / SHIFT_SIDE.to_f64()
+        sure: std.f64.min(across[0u64] + across[1u64] + across[2u64], 1.0)
+    })
+}
+
+priv fn signed_cell(i: u64) -> f64 { if i > SHIFT_SIDE / 2u64 { i.to_f64() - SHIFT_SIDE.to_f64() } else { i.to_f64() } }
+
+priv fn share_of(line: [f64; 3]) -> f64 {
+    let sum = line[0u64] + line[1u64] + line[2u64]
+    if sum > 0.0 { (line[2u64] - line[0u64]) / sum } else { 0.0 }
+}
+
+/// The mean luma of each cell without the mean of all, fading out to the edges. The frame itself would
+/// tie both pictures to one place. None for a picture of one colour.
+priv fn cells_of(p: art.RgbaImage, part: [u32; 4]) -> Option<Waves> {
+    let (w, h) = (part[2u64].to_u64(), part[3u64].to_u64())
+    let rgba = p.rgba.view_of()
+    let re = Vec.with_capacity<f64>(SHIFT_SIDE * SHIFT_SIDE)
+    let mean = 0.0f64
+    for j in 0u64..SHIFT_SIDE {
+        let top = j * h / SHIFT_SIDE
+        // A cell that is smaller than a pixel has the nearest one
+        let low = std.num.max((j + 1u64) * h / SHIFT_SIDE, top + 1u64)
+        for i in 0u64..SHIFT_SIDE {
+            let left = i * w / SHIFT_SIDE
+            let right = std.num.max((i + 1u64) * w / SHIFT_SIDE, left + 1u64)
+            let sum = 0.0f64
+            for y in top..low {
+                let at = byte_of(p, part[0u64].to_u64(), part[1u64].to_u64() + y)
+                for x in left..right { sum += luma_at(rgba, at + x * 4u64) }
+            }
+            let one = sum / ((right - left) * (low - top)).to_f64()
+            mean += one
+            re.push(one)
+        }
+    }
+    let n = re.len().to_f64()
+    mean = mean / n
+    let spread = 0.0f64
+    let fade = Vec.with_capacity<f64>(SHIFT_SIDE)
+    for i in 0u64..SHIFT_SIDE {
+        let s = std.f64.sin(std.f64.PI * (i.to_f64() + 0.5) / SHIFT_SIDE.to_f64())
+        fade.push(s * s)
+    }
+    for i in 0u64..re.len() {
+        let d = re[i] - mean
+        spread += d * d
+        re[i] = d * fade[i % SHIFT_SIDE] * fade[i / SHIFT_SIDE]
+    }
+    if spread / n <= 0.25 { return .None }
+    let im = Vec.filled<f64>(re.len(), 0.0f64)
+    .Some(Waves { re: move re, im: move im })
+}
+
+/// Fourier transform of the square, rows and then columns (Cooley and Tukey, 1965). `back` turns it
+/// round again.
+priv fn Waves.transform(mut w: Waves, back: bool) {
+    let half = SHIFT_SIDE / 2u64
+    let turns = Vec.with_capacity<(f64, f64)>(half)
+    for k in 0u64..half {
+        let angle = std.f64.PI * k.to_f64() / half.to_f64()
+        turns.push((std.f64.cos(angle), if back { std.f64.sin(angle) } else { 0.0 - std.f64.sin(angle) }))
+    }
+    for y in 0u64..SHIFT_SIDE { w.transform_line(turns, y * SHIFT_SIDE, 1u64) }
+    for x in 0u64..SHIFT_SIDE { w.transform_line(turns, x, SHIFT_SIDE) }
+    if back {
+        let n = (SHIFT_SIDE * SHIFT_SIDE).to_f64()
+        for i in 0u64..w.re.len() {
+            w.re[i] = w.re[i] / n
+            w.im[i] = w.im[i] / n
+        }
+    }
+}
+
+/// One line of it, which starts at `first` and goes on every `step`
+priv fn Waves.transform_line(mut w: Waves, turns: Vec<(f64, f64)>, first: u64, step: u64) {
+    // Each number goes to the place with its bits in the other order
+    for i in 0u64..SHIFT_SIDE {
+        let (rest, j, bit) = (i, 0u64, SHIFT_SIDE / 2u64)
+        while bit > 0u64 {
+            if (rest & 1u64) == 1u64 { j += bit }
+            rest = rest >> 1u64
+            bit = bit >> 1u64
+        }
+        if i < j {
+            let (p, q) = (first + i * step, first + j * step)
+            let (re, im) = (w.re[p], w.im[p])
+            w.re[p] = w.re[q]
+            w.im[p] = w.im[q]
+            w.re[q] = re
+            w.im[q] = im
+        }
+    }
+    let half = 1u64
+    while half < SHIFT_SIDE {
+        let skip = SHIFT_SIDE / 2u64 / half
+        for k in 0u64..half {
+            let (c, s) = (turns[k * skip].0, turns[k * skip].1)
+            let i = k
+            while i < SHIFT_SIDE {
+                let (p, q) = (first + i * step, first + (i + half) * step)
+                let re = w.re[q] * c - w.im[q] * s
+                let im = w.re[q] * s + w.im[q] * c
+                w.re[q] = w.re[p] - re
+                w.im[q] = w.im[p] - im
+                w.re[p] = w.re[p] + re
+                w.im[p] = w.im[p] + im
+                i += half * 2u64
+            }
+        }
+        half = half * 2u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Two pictures
+// ---------------------------------------------------------------------------
+
+priv fn push_maybe(mut jb: JsonOut, v: Option<f64>) {
+    match v { .Some(x) => jb.push_f64(x), .None => jb.push_raw("null") }
+}
+
+priv fn in_places(x: f64, digits: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, digits) }
+
+/// How the first picture differs from the second, as members of a JSON object without the braces, and
+/// first of all in a sentence. Both have one size.
+fn picture_difference(a: art.RgbaImage, b: art.RgbaImage, part: [u32; 4]) -> str {
+    let (p, q) = (tone_of(a, part), tone_of(b, part))
+    let gaps = code_gaps(a, b, part)
+    let stops: Option<f64> = if p.light > 0.00001 && q.light > 0.00001 { .Some(std.f64.log2(p.light / q.light)) } else { .None }
+    let contrast: Option<f64> = if q.contrast > 0.000001 { .Some(p.contrast / q.contrast) } else { .None }
+    let cast = [p.cast[0u64] - q.cast[0u64], p.cast[1u64] - q.cast[1u64]]
+    let alike = likeness(a, b, part)
+    let moved = shift_of(a, b, part)
+
+    let jb = JsonOut.with_capacity(1536u64)
+    jb.push_raw("\"summary\":"); jb.push_str(difference_in_words(gaps, stops, contrast, cast, moved, alike))
+    jb.push_raw(",\"psnr\":"); push_maybe(mut jb, gaps.psnr())
+    jb.push_raw(",\"ssim\":"); push_maybe(mut jb, alike)
+    jb.push_raw(",\"p99\":"); jb.push_u64(gaps.p99)
+    jb.push_raw(",\"exposureStops\":"); push_maybe(mut jb, stops)
+    jb.push_raw(",\"contrastRatio\":"); push_maybe(mut jb, contrast)
+    jb.push_byte(44u8); push_pair(mut jb, "colorCast", cast[0u64], cast[1u64])
+    jb.push_raw(",\"channelBias\":")
+    push_three(mut jb, [p.rgb[0u64] - q.rgb[0u64], p.rgb[1u64] - q.rgb[1u64], p.rgb[2u64] - q.rgb[2u64]])
+    jb.push_raw(",\"shift\":")
+    match moved {
+        .Some(m) => {
+            jb.push_raw("{\"x\":"); jb.push_f64(m.x)
+            jb.push_raw(",\"y\":"); jb.push_f64(m.y)
+            jb.push_raw(",\"sure\":"); jb.push_f64(m.sure)
+            jb.push_byte(125u8)
+        }
+        .None => jb.push_raw("null")
+    }
+    jb.push_raw(",\"left\":{"); jb.push_raw(p.members())
+    jb.push_raw("},\"right\":{"); jb.push_raw(q.members())
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn difference_in_words(
+    gaps: CodeGaps,
+    stops: Option<f64>,
+    contrast: Option<f64>,
+    cast: [f64; 2],
+    moved: Option<PictureShift>,
+    alike: Option<f64>,
+) -> str {
+    if gaps.most == 0u64 { return "The pictures are equal." }
+    let said = Vec.new<str>()
+    if stops is .Some(s) && std.f64.abs(s) >= 0.05 {
+        let way = if s > 0.0 { "brighter" } else { "darker" }
+        let far = in_places(std.f64.abs(s), 2u64)
+        said.push("${way} by ${far} stops")
+    }
+    if contrast is .Some(c) && std.f64.abs(c - 1.0) >= 0.05 {
+        let way = if c > 1.0 { "more" } else { "less" }
+        let far = in_places(std.f64.abs(c - 1.0) * 100.0, 0u64)
+        said.push("${far}% ${way} contrast")
+    }
+    // About what an eye tells apart side by side
+    let ways: [(str, str); 2] = [("redder", "greener"), ("yellower", "bluer")]
+    for i in 0u64..2u64 {
+        if std.f64.abs(cast[i]) < 2.0 { continue }
+        let way = if cast[i] > 0.0 { ways[i].0.clone() } else { ways[i].1.clone() }
+        let far = in_places(std.f64.abs(cast[i]), 0u64)
+        said.push("${way} by ${far}")
+    }
+    if moved is .Some(m) && std.f64.max(std.f64.abs(m.x), std.f64.abs(m.y)) >= 0.75 {
+        let parts = Vec.new<str>()
+        if std.f64.abs(m.x) >= 0.5 {
+            let far = in_places(std.f64.abs(m.x), 0u64)
+            parts.push(if m.x > 0.0 { "${far} px right" } else { "${far} px left" })
+        }
+        if std.f64.abs(m.y) >= 0.5 {
+            let far = in_places(std.f64.abs(m.y), 0u64)
+            parts.push(if m.y > 0.0 { "${far} px down" } else { "${far} px up" })
+        }
+        let both = std.text.join(parts, " and ")
+        said.push("moved ${both}")
+    }
+    if said.is_empty() { said.push("light, colour and place agree") }
+    let text = std.text.join(said, ", ")
+    let first = std.text.ascii_upper_str(text[0u64..1u64].clone())
+    let rest = text[1u64..text.len()].clone()
+    let tail = match alike {
+        .Some(s) => {
+            let much = in_places(s, 3u64)
+            ". SSIM ${much}"
+        }
+        .None => ""
+    }
+    "${first}${rest}${tail}."
+}

@@ -1,0 +1,185 @@
+/// `view.compare` and `material.measure`: what there is to say about one picture, or about two. A
+/// picture is a capture that the service has kept, or a PNG file of the project.
+namespace engine
+
+priv struct SeenPicture {
+    image: art.RgbaImage
+    /// What is known of it, such as the camera of a capture
+    about: std.json.Value
+    is_file: bool
+}
+
+fn is_picture_read(op: str) -> bool { op == "view.compare" || op == "material.measure" }
+
+fn EngineService.look_at_pictures(svc: EngineService, op: str, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let args = parse_json_obj(args_json)?
+    let _ = svc.session_with(args, .Read)?
+    if op == "material.measure" {
+        let seen = svc.picture_named(j_req_str(args, "artifact")?)?
+        return measure_picture(seen.image, args)
+    }
+    let right = j_opt_str(args, "right")
+    let reference = j_opt_str(args, "reference")
+    if (right is .Some(_)) == (reference is .Some(_)) {
+        return .Err(bad_request("give either right, a capture or a PNG of the project, or reference, a PNG of the project"))
+    }
+    let left = svc.picture_named(j_req_str(args, "left")?)?
+    let other = match reference {
+        .Some(path) => svc.picture_file(path)?
+        .None => svc.picture_named(right ?? "")?
+    }
+    compare_pictures(left, other, args)
+}
+
+priv fn EngineService.picture_named(svc: EngineService, name: str) -> Result<SeenPicture, EngineFault> needs { Errands } {
+    if !name.starts_with("ev_") { return svc.picture_file(name) }
+    let .Some(kept) = svc.evidence.descriptors.get_view(name) else {
+        return .Err(EngineFault.new("not_found", "there is no capture '${name}'"))
+    }
+    if kept.kind != "image/png" { return .Err(bad_request("'${name}' is no PNG capture, but ${kept.kind}")) }
+    let .Some(bytes) = svc.evidence.blobs.get_view(kept.digest) else {
+        return .Err(EngineFault.new("corrupt_evidence", "the picture of '${name}' is gone"))
+    }
+    let image = picture_in(bytes.view_of())?
+    .Ok(SeenPicture { image: move image, about: object_value(kept.metadata_json), is_file: false })
+}
+
+priv fn EngineService.picture_file(svc: EngineService, name: str) -> Result<SeenPicture, EngineFault> needs { Errands } {
+    let wrong = |f: EngineFault| -> EngineFault {
+        EngineFault.new(f.code, "'${name}' is neither the ID of a capture nor the path of a PNG in the project: ${f.message}")
+    }
+    let path = match path_in_project(svc.store.root_label, name) { .Ok(p) => p, .Err(f) => return .Err(wrong(f)) }
+    let bytes = match move Errands.bring(svc.store.root_label, path, MAX_ASSET_FILE_BYTES) { .Ok(b) => move b, .Err(f) => return .Err(wrong(f)) }
+    let image = match move picture_in(bytes.view_of()) { .Ok(p) => move p, .Err(f) => return .Err(wrong(f)) }
+    let about = empty_object()
+    set_member(mut about, "operation", text_value("external.reference"))
+    set_member(mut about, "path", text_value(path))
+    set_member(mut about, "sha256", text_value(pe_codec.sha256(bytes.view_of())))
+    .Ok(SeenPicture { image: move image, about: move about, is_file: true })
+}
+
+/// The part of a picture that a request asks for: `[x, y, width, height]`, or all of it
+priv fn region_in(args: std.json.Value, p: art.RgbaImage) -> Result<[u32; 4], EngineFault> {
+    let out = whole_picture(p)
+    let .Some(asked) = args.get_view("region") else { return .Ok(out) }
+    if asked is .Null { return .Ok(out) }
+    let wrong = || bad_request("region needs [x, y, width, height] within the ${p.width}x${p.height} pixels of the picture")
+    let .List { items } = asked else { return .Err(wrong()) }
+    if items.len() != 4u64 { return .Err(wrong()) }
+    for i in 0u64..4u64 {
+        let .Some(n) = items[i].as_u64() else { return .Err(wrong()) }
+        if n > 16384u64 { return .Err(wrong()) }
+        out[i] = n.to_u32()
+    }
+    if out[2u64] == 0u32 || out[3u64] == 0u32 || out[0u64] + out[2u64] > p.width || out[1u64] + out[3u64] > p.height { return .Err(wrong()) }
+    .Ok(out)
+}
+
+priv fn region_text(r: [u32; 4]) -> str { "[${r[0u64]},${r[1u64]},${r[2u64]},${r[3u64]}]" }
+
+fn measure_picture(p: art.RgbaImage, args: std.json.Value) -> Result<str, EngineFault> {
+    let part = region_in(args, p)?
+    let numbers = tone_of(p, part).members()
+    let where = region_text(part)
+    let pixels = part[2u64].to_u64() * part[3u64].to_u64()
+    .Ok("{${numbers},\"region\":${where},\"pixels\":${pixels},\"space\":\"display sRGB 0-255\"}")
+}
+
+/// How far the edges of two pictures run alike: 1 if they do everywhere, 0 if nowhere
+fn edge_alignment(a: art.RgbaImage, b: art.RgbaImage, part: [u32; 4]) -> f64 {
+    let (pa, pb) = (a.rgba.view_of(), b.rgba.view_of())
+    let (dot, own, other) = (0.0f64, 0.0f64, 0.0f64)
+    let below = a.width.to_u64() * 4u64
+    for y in 1u64..part[3u64].to_u64() {
+        let at = ((part[1u64].to_u64() + y - 1u64) * a.width.to_u64() + part[0u64].to_u64()) * 4u64
+        for _ in 1u32..part[2u64] {
+            let (la, lb) = (luma_at(pa, at), luma_at(pb, at))
+            let ax = (luma_at(pa, at + 4u64) - la) / 255.0
+            let ay = (luma_at(pa, at + below) - la) / 255.0
+            let bx = (luma_at(pb, at + 4u64) - lb) / 255.0
+            let by = (luma_at(pb, at + below) - lb) / 255.0
+            dot += ax * bx + ay * by
+            own += ax * ax + ay * ay
+            other += bx * bx + by * by
+            at += 4u64
+        }
+    }
+    let least = 0.000000001
+    if own > least && other > least { return dot / std.f64.sqrt(own * other) }
+    if own <= least && other <= least { 1.0 } else { 0.0 }
+}
+
+fn compare_pictures(left: SeenPicture, right: SeenPicture, args: std.json.Value) -> Result<str, EngineFault> {
+    let (a, b) = (left.image, right.image)
+    if a.width != b.width || a.height != b.height {
+        return .Err(bad_request("The pictures are ${a.width}x${a.height} and ${b.width}x${b.height}. Both need one size: capture again with the same resolution"))
+    }
+    let part = region_in(args, a)?
+    let threshold = 2.0f64
+    if args.get_view("threshold") is .Some(told) && !(told is .Null) {
+        let .Some(x) = told.as_f64() else { return .Err(bad_request("threshold needs a number from 0 to 255")) }
+        if !(x >= 0.0 && x <= 255.0) { return .Err(bad_request("threshold needs a number from 0 to 255")) }
+        threshold = x
+    }
+    let is_file = left.is_file || right.is_file
+    // The passes that explain a picture say something with alpha, too
+    let with_alpha = !is_file && (is_diagnosis(left.about) || is_diagnosis(right.about))
+
+    let (sum, alpha_sum) = (0u64, 0u64)
+    let (peak, changed, alpha_changed) = (0u64, 0u64, 0u64)
+    let (pa, pb) = (a.rgba.view_of(), b.rgba.view_of())
+    for y in 0u64..part[3u64].to_u64() {
+        let at = ((part[1u64].to_u64() + y) * a.width.to_u64() + part[0u64].to_u64()) * 4u64
+        for _ in 0u32..part[2u64] {
+            let high = 0u64
+            for c in 0u64..3u64 {
+                let d = code_gap(pa[at + c], pb[at + c])
+                sum += d
+                high = std.num.max(high, d)
+            }
+            let alpha = code_gap(pa[at + 3u64], pb[at + 3u64])
+            alpha_sum += alpha
+            if alpha.to_f64() > threshold { alpha_changed += 1u64 }
+            if with_alpha { high = std.num.max(high, alpha) }
+            peak = std.num.max(peak, high)
+            if high.to_f64() > threshold { changed += 1u64 }
+            at += 4u64
+        }
+    }
+    let n = part[2u64].to_f64() * part[3u64].to_f64()
+
+    let mismatches = Vec.new<str>()
+    if is_file {
+        mismatches.push("externalReference")
+    } else {
+        for key in ["profile", "camera", "tick", "debug", "label"] {
+            if member_text(left.about, key) != member_text(right.about, key) { mismatches.push(key.clone()) }
+        }
+    }
+    let jb = JsonOut.with_capacity(2560u64)
+    jb.push_raw("{\"verdict\":"); jb.push_str(if changed == 0u64 { "pass" } else { "fail" })
+    jb.push_raw(",\"region\":"); jb.push_raw(region_text(part))
+    jb.push_raw(",\"conditionsMatch\":"); jb.push_bool(mismatches.is_empty())
+    jb.push_raw(",\"mismatches\":"); jb.push_str_list(mismatches.view_of())
+    jb.push_raw(",\"analysis\":{"); jb.push_raw(picture_difference(a, b, part))
+    jb.push_raw(",\"edgeAlignment\":"); jb.push_f64(edge_alignment(a, b, part))
+    jb.push_raw("},\"difference\":{\"meanAbsolute\":"); jb.push_f64(sum.to_f64() / (n * 3.0))
+    jb.push_raw(",\"alphaMeanAbsolute\":"); jb.push_f64(alpha_sum.to_f64() / n)
+    jb.push_raw(",\"alphaChanged\":"); jb.push_u64(alpha_changed)
+    jb.push_raw(",\"includeAlpha\":"); jb.push_bool(with_alpha)
+    jb.push_raw(",\"peak\":"); jb.push_u64(peak)
+    jb.push_raw(",\"threshold\":"); jb.push_f64(threshold)
+    jb.push_raw(",\"changed\":"); jb.push_u64(changed)
+    jb.push_raw(",\"fraction\":"); jb.push_f64(changed.to_f64() / n)
+    jb.push_byte(125u8)
+    if is_file {
+        jb.push_raw(",\"externalReference\":true,\"reference\":")
+        jb.push_raw(std.json.encode<std.json.Value>(right.about))
+    }
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+priv fn is_diagnosis(about: std.json.Value) -> bool { (j_opt_str(about, "operation") ?? "") == "view.diagnose" }
+
+priv fn member_text(about: std.json.Value, key: str) -> str { j_field_json(about, key) ?? "null" }
