@@ -1739,7 +1739,7 @@ impl Contents{
       let Source{manifest,base,coarse}=source;
       let compact=budgets.tier.compact();
       let mut materials=super::materials::Materials::new(device,&manifest.materials,compact,budgets)?;
-      let world=Resources::new(device,queue,project,manifest,&base,budgets,None)?;
+      let world=Resources::new(device,queue,project,manifest,base,budgets,None)?;
       let mut transport=Transport::new_for_tier(device,&world.manifest,budgets.tier,project.game.terrain(),&project.game.environment,Some(world::plugin::services::static_water_field(project,None)),world.trace(crate::lighting::TRACE_BASE)).with_reach_tables(device,project);
       if let Some(coarse)=coarse{
          materials.stream(device,queue,&coarse)?;

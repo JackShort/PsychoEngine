@@ -260,15 +260,15 @@ impl Stream {
     }
     pub fn read_for(bytes: &[u8], native: bool) -> Result<Self, String> {
         let mut stream = Self::packed_for(bytes, native)?;
-        if !stream.groups.is_empty() {
-            // In one piece. Growing it group by group costs many threads at once dearly.
-            stream.vertices.reserve_exact(pack::heads(&stream.groups).map(|h| h.count).sum());
-            stream.unpack();
-        }
-        if !bytes.is_empty() {
-            stream.validate_for(native)?;
-        }
+        stream.finish(native)?;
         Ok(stream)
+    }
+    /// Unpack the vertices of [`Self::packed_for`], and look at what the lists say.
+    pub(crate) fn finish(&mut self, native: bool) -> Result<(), String> {
+        if !self.groups.is_empty() {
+            self.vertices = pack::unpacked(&self.groups);
+        }
+        if self.vertices.is_empty() && self.indices.is_empty() { Ok(()) } else { self.validate_for(native) }
     }
     /// Without the vertices, if they are packed, and without a look at what the lists say.
     pub(crate) fn packed_for(mut bytes: &[u8], native: bool) -> Result<Self, String> {

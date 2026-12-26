@@ -7,6 +7,7 @@
 //! Positions lie on a grid whose step is a power of two, so a vertex that two
 //! groups share decodes to the same number in both and no gap can open.
 use super::ModelVertex;
+use bytemuck::Zeroable;
 use glam::Vec3;
 
 /// Words in a block. Groups start at one.
@@ -245,6 +246,35 @@ pub fn heads(words: &[u32]) -> impl Iterator<Item = Head<'_>> {
         at += h.blocks * BLOCK;
         Some(h)
     })
+}
+/// The vertices of all groups. Many are shared among the processors, where there are any.
+pub fn unpacked(words: &[u32]) -> Vec<ModelVertex> {
+    const AT_ONCE: usize = 8;
+    let count = heads(words).map(|h| h.count).sum();
+    if crate::work::threads(count / (AT_ONCE * GROUP)) < 2 {
+        // In one piece. Growing it group by group costs many threads at once dearly.
+        let mut out = Vec::with_capacity(count);
+        heads(words).for_each(|h| h.unpack(&mut out));
+        return out;
+    }
+    let mut out = vec![ModelVertex::zeroed(); count];
+    let (mut words, mut places, mut items) = (words, &mut out[..], vec![]);
+    while !words.is_empty() {
+        let (length, count) = heads(words).take(AT_ONCE).fold((0, 0), |sum, h| (sum.0 + h.blocks * BLOCK, sum.1 + h.count));
+        if count == 0 {
+            break;
+        }
+        let (some, after) = words.split_at(length);
+        let (place, left) = std::mem::take(&mut places).split_at_mut(count);
+        (words, places) = (after, left);
+        items.push((some, place));
+    }
+    crate::work::each(items.into_iter(), |(words, place)| {
+        let mut own = Vec::with_capacity(place.len());
+        heads(words).for_each(|h| h.unpack(&mut own));
+        place.copy_from_slice(&own);
+    });
+    out
 }
 /// The block at which each group starts.
 pub fn starts(words: &[u32]) -> Vec<u32> {

@@ -296,7 +296,10 @@ impl Geometry{
     Self::decode_for(page,bytes,false)
  }
  /// `bytes` is the file of the page. For the foundation the files of its parts come after it.
- pub fn decode_for(page:&Page,bytes:&[u8],native:bool)->Result<Self,String>{
+ /// Given away, they are let go before the vertices take their room.
+ pub fn decode_for<'a>(page:&Page,bytes:impl Into<std::borrow::Cow<'a,[u8]>>,native:bool)->Result<Self,String>{
+    let all=bytes.into();
+    let bytes=&*all;
     fn list<T:Pod>(input:&mut &[u8],count:u32)->Result<Vec<T>,String>{
         let bytes=(count as usize).checked_mul(std::mem::size_of::<T>()).ok_or("range")?;
         let (data,rest)=input.split_at_checked(bytes).ok_or("truncated")?;
@@ -313,7 +316,9 @@ impl Geometry{
     let verts=list::<Vertex>(&mut cursor,header[2])?;
     let indices=list::<u32>(&mut cursor,header[3])?;
     let clusters=list::<Cluster>(&mut cursor,header[4])?;
-    let visuals=if page.parts.is_empty(){crate::visual::Stream::read_for(cursor,native)?}else{foundation::whole(page,cursor,parts,native)?};
+    let mut visuals=if page.parts.is_empty(){crate::visual::Stream::packed_for(cursor,native)?}else{foundation::whole(page,cursor,parts,native)?};
+    drop(all);
+    visuals.finish(native)?;
     if visuals.blocks()!=page.visual_blocks as usize||visuals.vertices.len()!=page.visual_vertices as usize||visuals.indices.len()!=page.visual_indices as usize||indices.iter().any(|i|*i>=header[2])||clusters.iter().any(|c|
         !c.valid_range(page.id,header[3])||c.sphere.iter().any(|v|!v.is_finite()))||
         // A page with optional suffixes is packed in draw order. Check

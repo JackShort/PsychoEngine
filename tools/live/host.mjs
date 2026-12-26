@@ -938,7 +938,9 @@ for(const name of ['main.mjs','runtime.mjs']){
 await page.goto(server.url)
 try{
   // Chrome on Windows can take a minute to compile the shaders in a new profile.
-  await page.waitForFunction(()=>globalThis.__surfaceSession?.status().observed>=2,null,{timeout:150000})
+  // A game that says it can't go on won't draw any more.
+  const state=await page.waitForFunction(()=>globalThis.__surfaceSession?.status().observed>=2?'drawn':document.body?.dataset.phase==='failure'&&'failed',null,{timeout:150000})
+  if(await state.jsonValue()==='failed')throw Error('The game could not start.')
 }catch(e){
   const screen=await page.locator('body').innerText().catch(()=>'')
   throw Error([e.message,screen.slice(0,400),...errors].join(' '))

@@ -33,7 +33,7 @@ impl Renderer {
         project: &world::Project,
         stream: Option<&Arc<world::levels::stream::World>>,
         manifest: Manifest,
-        base: &[u8],
+        base: std::borrow::Cow<'_, [u8]>,
         coarse: &[u8],
         sky: &[u8],
         catalog: bool,
@@ -256,7 +256,7 @@ impl Renderer {
             &game.project,
             game.run.stream_world().as_ref(),
             manifest,
-            base,
+            base.into(),
             coarse,
             sky,
             false,
@@ -318,7 +318,7 @@ impl Renderer {
         let manifest = world::parse_json(&manifest_text).map_err(err)?;
         let memory = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
-        let staged = self.stage_level(project, game.run.stream_world().as_ref(), manifest, &base, &coarse, &sky, true);
+        let staged = self.stage_level(project, game.run.stream_world().as_ref(), manifest, base.into(), &coarse, &sky, true);
         let validation_error = validation.pop().await;
         let memory_error = memory.pop().await;
         if let Some(error) = validation_error.or(memory_error) {

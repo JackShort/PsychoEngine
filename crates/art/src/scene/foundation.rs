@@ -10,8 +10,7 @@
 //! wherever it lies among the others, apart from the number of their first vertex.
 use super::{Geometry, Page};
 use crate::trace::Coarse;
-use crate::visual::{Key, ModelVertex, MorphDelta, Stream, pack};
-use bytemuck::Zeroable;
+use crate::visual::{Key, MorphDelta, Stream, pack};
 use pack::{BLOCK, GROUP};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -238,36 +237,9 @@ impl Join {
     }
     fn end(mut self) -> Option<Stream> {
         self.rest_to(self.all)?;
-        drop(self.rest);
-        unpack(&mut self.out, self.have[0]);
         Some(self.out)
     }
 }
-/// The vertices of all groups, on all processors where there are threads.
-fn unpack(stream: &mut Stream, count: usize) {
-    if crate::work::threads(count) < 2 {
-        stream.vertices.reserve_exact(count);
-        pack::heads(&stream.groups).for_each(|h| h.unpack(&mut stream.vertices));
-        return;
-    }
-    const AT_ONCE: usize = 64;
-    let mut vertices = vec![ModelVertex::zeroed(); count];
-    let (mut words, mut places, mut items) = (&stream.groups[..], &mut vertices[..], vec![]);
-    while !words.is_empty() {
-        let (length, count) = pack::heads(words).take(AT_ONCE).fold((0, 0), |sum, h| (sum.0 + h.blocks * BLOCK, sum.1 + h.count));
-        let (some, after) = words.split_at(length);
-        let (place, left) = std::mem::take(&mut places).split_at_mut(count);
-        (words, places) = (after, left);
-        items.push((some, place));
-    }
-    crate::work::each(items.into_iter(), |(words, place)| {
-        let mut own = Vec::with_capacity(place.len());
-        pack::heads(words).for_each(|h| h.unpack(&mut own));
-        place.copy_from_slice(&own);
-    });
-    stream.vertices = vertices;
-}
-
 impl Geometry {
     /// Like `encode` for the foundation, with a file for each large model.
     pub fn encode_foundation(mut self, shares: &[Share], source: impl Fn(u32) -> String) -> (Page, Vec<u8>, Vec<Vec<u8>>) {
@@ -310,6 +282,7 @@ impl Geometry {
     }
 }
 /// Put the parts of a page back between the rest. `files` has them one after the other.
+/// The vertices are still packed.
 pub(super) fn whole(page: &Page, rest: &[u8], files: &[u8], native: bool) -> Result<Stream, String> {
     let rest = Stream::packed_for(rest, native)?;
     if rest.groups.is_empty() != rest.indices.is_empty() {
@@ -344,9 +317,7 @@ pub(super) fn whole(page: &Page, rest: &[u8], files: &[u8], native: bool) -> Res
             join.part(*at, &stream?).ok_or_else(|| fault(part))?;
         }
     }
-    let out = join.end().ok_or("the files of the foundation do not fit together")?;
-    out.validate_for(native)?;
-    Ok(out)
+    Ok(join.end().ok_or("the files of the foundation do not fit together")?)
 }
 fn fault(part: &Part) -> String {
     format!("invalid geometry of {} in {}.mesh", part.models.join(", "), part.name)
