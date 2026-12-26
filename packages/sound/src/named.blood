@@ -1,0 +1,238 @@
+/// Sounds that a game starts under a name, so that it can stop them, move on in them, or change how fast
+/// they go (`soundCursors` on `main`, `crates/desktop/src/audio/mixer.rs::sync_cursors`). The world counts
+/// where in its recording each one is. The player only follows: it plays what the last picture names, so a
+/// load, a jump or a pause needs no order of its own.
+///
+/// A name whose cue is a sound graph is not heard yet.
+namespace sound
+
+/// A named sound as the game has it after a tick
+pub struct NamedSound {
+    pub name: str
+    pub cue: str
+    pub state: NamedState
+}
+
+@derive(Copy)
+pub struct NamedState {
+    /// False while it rests or once it is over
+    pub playing: bool
+    /// Counts the starts of the game's named sounds, and the changes of this one.
+    pub generation: u32
+    pub revision: u32
+    pub tick: u32
+    /// Where it is in its recording at `tick`: frames, and a part of one
+    pub sample: u64
+    pub fraction: f64
+    /// Frames of the recording in a second, and in all
+    pub source_rate: u32
+    pub frames: u64
+    /// How fast it goes, 1 for as it was recorded
+    pub speed: f64
+    pub looping: bool
+    pub gain: f64
+    pub at: Option<[f64; 3]>
+    pub bus: Option<Bus>
+}
+
+priv fn NamedState.seconds(n: NamedState) -> f64 { (n.sample.to_f64() + n.fraction) / n.source_rate.to_f64() }
+
+/// Whether the game has not touched it since `old`. Where it is now does not count.
+priv fn NamedState.is_same(n: NamedState, old: NamedState) -> bool {
+    n.generation == old.generation && n.revision == old.revision && n.speed == old.speed && n.looping == old.looping
+        && n.gain == old.gain && n.bus == old.bus && n.at == old.at
+}
+
+/// A named sound that has a voice
+struct Follower {
+    name: str
+    cue: str
+    voice: u64
+    /// As it was when the voice began, when that was, and where in the recording, all in seconds
+    began: NamedState
+    start: f64
+    offset: f64
+    /// Music steps back for it.
+    ducks: bool
+}
+
+/// A named sound without a voice, because more important ones have them all
+struct Waiting {
+    name: str
+    generation: u32
+}
+
+/// The named sounds as they are after the tick that comes next with `state`. Without this call there are none.
+pub fn Conductor.set_named(mut c: Conductor, move sounds: Vec<NamedSound>) { c.named = move sounds }
+
+/// The place of a name. Both lists have nearly the same order, so the search goes on from the last place.
+priv fn named_place(rows: [NamedSound], name: str, from: u64) -> Option<u64> {
+    for k in 0u64..rows.len() {
+        let i = (from + k) % rows.len()
+        if rows[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn was_waiting(list: [Waiting], row: NamedSound) -> bool {
+    for i in 0u64..list.len() {
+        if list[i].name == row.name { return list[i].generation == row.state.generation }
+    }
+    false
+}
+
+priv fn Conductor.named_bus(c: Conductor, row: NamedSound) -> Bus {
+    let own: Option<Bus> = match c.plan.find(row.cue) { .Some(i) => c.plan.cues[i].shape.bus, .None => .None }
+    row.state.bus ?? (own ?? Bus.Effects)
+}
+
+priv fn Conductor.named_priority(c: Conductor, row: NamedSound) -> f64 {
+    let own: Option<f64> = match c.plan.find(row.cue) { .Some(i) => c.plan.cues[i].shape.priority, .None => .None }
+    within(own ?? usual_priority(c.named_bus(row)), 0.0f64, 5.0f64)
+}
+
+/// Gives the most important named sounds a voice each and takes it from those that rest, ended, changed or
+/// lost their place in time. One without a voice goes on in the game, and comes back where it is by then.
+fn Conductor.follow_named(mut c: Conductor) {
+    let rows = std.mem.replace(mut c.named, Vec.new<NamedSound>())
+    if rows.is_empty() && c.followers.is_empty() && c.waiting.is_empty() { return }
+    let now = c.now()
+    let before = std.mem.replace(mut c.waiting, Vec.new<Waiting>())
+    let ranks = Vec.with_capacity<f64>(rows.len())
+    let order = Vec.with_capacity<u64>(rows.len())
+    for i in 0u64..rows.len() {
+        let rank = c.named_priority(rows[i])
+        ranks.push(rank)
+        if !rows[i].state.playing { continue }
+        order.push(i)
+        let k = order.len() - 1u64
+        while k > 0u64 {
+            let other = order[k - 1u64]
+            if ranks[other] > rank || (ranks[other] == rank && rows[other].name < rows[i].name) { break }
+            order.swap(k - 1u64, k)
+            k -= 1u64
+        }
+    }
+    let most = if c.plan.tracked < c.plan.voices { c.plan.tracked } else { c.plan.voices }
+    let admitted = if order.len() < most { order.len() } else { most }
+    let waits = Vec.filled<bool>(rows.len(), false)
+    for k in admitted..order.len() {
+        let i = order[k]
+        waits[i] = true
+        if !was_waiting(before.view_of(), rows[i]) { c.counts.parked += 1u64 }
+        c.waiting.push(Waiting { name: rows[i].name.clone(), generation: rows[i].state.generation })
+    }
+    let f = 0u64
+    let last = 0u64
+    while f < c.followers.len() {
+        let keep = false
+        if named_place(rows.view_of(), c.followers[f].name, last) is .Some(i) {
+            last = i
+            keep = !waits[i] && c.is_in_step(f, rows[i], now)
+        }
+        if keep { f += 1u64 } else { c.drop_follower(f) }
+    }
+    for k in 0u64..admitted {
+        let i = order[k]
+        let there = false
+        for j in 0u64..c.followers.len() { if c.followers[j].name == rows[i].name { there = true } }
+        if there { continue }
+        if c.start_named(rows[i], now) && was_waiting(before.view_of(), rows[i]) { c.counts.returned += 1u64 }
+    }
+}
+
+/// Whether the voice of a named sound can go on as it is: nobody changed the sound, and both clocks agree
+/// where it is, the game's to half a frame and the mix's to a thirtieth of a second.
+priv fn Conductor.is_in_step(mut c: Conductor, f: u64, row: NamedSound, now: f64) -> bool {
+    let a = c.followers[f].began
+    let b = row.state
+    if !b.playing || c.followers[f].cue != row.cue || !b.is_same(a) || a.tick > b.tick { return false }
+    let voice = c.followers[f].voice
+    for i in 0u64..c.voices.len() { if c.voices[i].id == voice && c.voices[i].ending { return false } }
+    let length = b.frames.to_f64() / b.source_rate.to_f64()
+    let offset = c.followers[f].offset
+    let target = b.seconds()
+    let heard = offset + std.f64.max(now - c.followers[f].start, 0.0f64) * a.speed - target
+    let moved = offset + (b.tick - a.tick).to_f64() / 60.0f64 * a.speed - target
+    if b.looping {
+        heard -= length * std.f64.round(heard / length)
+        moved -= length * std.f64.round(moved / length)
+    }
+    if std.f64.abs(moved) * b.source_rate.to_f64() < 0.5f64 && std.f64.abs(heard / a.speed) < 1.0f64 / 30.0f64 { return true }
+    c.counts.realigned += 1u64
+    false
+}
+
+/// Ends the voice of a named sound at once: a sound that jumps must not ring out where it was.
+priv fn Conductor.drop_follower(mut c: Conductor, f: u64) {
+    if c.followers[f].ducks {
+        let at = c.frame
+        c.orders.cancel(.Duck, at)
+        c.orders.approach(.Duck, 1.0f64, at, 0.09f32)
+    }
+    let voice = c.followers[f].voice
+    c.orders.push(Order.Remove { voice })
+    let kept = 0u64
+    for i in 0u64..c.voices.len() {
+        let v = c.voices[i]
+        if v.id == voice { continue }
+        c.voices[kept] = v
+        kept += 1u64
+    }
+    c.voices.truncate(kept)
+    let end = c.followers.len() - 1u64
+    for i in f..end { c.followers.swap(i, i + 1u64) }
+    c.followers.truncate(end)
+}
+
+fn Conductor.drop_named(mut c: Conductor) {
+    while !c.followers.is_empty() { c.drop_follower(c.followers.len() - 1u64) }
+    c.waiting.clear()
+}
+
+/// Forgets the named sounds whose voice has come to its end.
+fn Conductor.forget_silent(mut c: Conductor) {
+    let kept = 0u64
+    for f in 0u64..c.followers.len() {
+        let alive = false
+        for i in 0u64..c.voices.len() { if c.voices[i].id == c.followers[f].voice { alive = true } }
+        if !alive { continue }
+        if kept != f { c.followers.swap(kept, f) }
+        kept += 1u64
+    }
+    c.followers.truncate(kept)
+}
+
+/// Lets a named sound be heard from where the game has it now.
+priv fn Conductor.start_named(mut c: Conductor, row: NamedSound, t: f64) -> bool {
+    if !c.usable() || c.plan.is_graph(row.cue) { return false }
+    let .Some(i) = c.plan.find(row.cue) else { return false }
+    let own = c.plan.cues[i].shape
+    let .Some(r) = c.recording(own.file) else { return false }
+    let s = row.state
+    let offset = s.seconds()
+    if !(offset >= 0.0f64 && offset < r.seconds() && s.speed > 0.0f64) { return false }
+    let bus = c.named_bus(row)
+    let gain = within(s.gain * own.gain, 0.0f64, 3.0f64)
+    let wanted = Playing.new(bus, gain)
+    wanted.at = s.at
+    wanted.range = within(own.range, 0.1f64, 1000000.0f64)
+    wanted.priority = c.named_priority(row)
+    if !c.open(wanted) { return false }
+    let voice = c.next_id - 1u64
+    let at = frame_at(t, c.rate)
+    // It goes on in the middle, so it does not swell first.
+    if s.at is .None { c.orders.set_gain(voice, gain, at) }
+    let source = Source.new(Origin.Recorded { clip: r.clip }, at)
+    source.position = offset * r.rate
+    source.pitch = s.speed
+    source.looping = s.looping
+    source.follows = true
+    c.orders.add(move source)
+    let ducks = bus == .Dialogue || own.ducks
+    if ducks { c.duck(t, if s.looping { .None } else { .Some(t + (r.seconds() - offset) / s.speed) }) }
+    c.counts.scheduled += 1u64
+    c.note(Played { cue: row.cue.clone(), bus, time: t, tick: s.tick.to_i64(), gain, pitch: s.speed, priority: wanted.priority, recorded: true })
+    c.followers.push(Follower { name: row.name.clone(), cue: row.cue.clone(), voice, began: s, start: t, offset, ducks })
+    true
+}
