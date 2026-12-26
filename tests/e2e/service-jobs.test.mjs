@@ -3,6 +3,7 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {execFile,spawn} from 'node:child_process'
+import {createHash} from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -90,6 +91,33 @@ test('a build is made by a process of its own and is the one of pe pack',{timeou
       assert.equal(job.result.build,first.result.build)
       const draft=await service.ask('runtime.draft',{session,fromBuild:first.result.build,revision:first.revision})
       assert.ok(!draft.error,JSON.stringify(draft))
+    })
+    await t.test('a draft of a change is on the disk for a running game, also one that follows another',async()=>{
+      const sha=bytes=>createHash('sha256').update(bytes).digest('hex')
+      const base=first.result.build
+      const move=(from,requestKey,to)=>service.ask('scene.patch',{session,base:from,requestKey,
+        ops:[{op:'set',entity:'crate',component:'Transform',field:'translation',value:to}]})
+      const read=async build=>{
+        const place=path.join(project,'.engine','drafts',build)
+        const manifest=JSON.parse(await fs.readFile(path.join(place,'manifest.json'),'utf8')),item=manifest.files['world.json']
+        assert.equal(manifest.build,build)
+        assert.equal(manifest.base,base)
+        assert.equal(sha(await fs.readFile(path.join(place,item.path))),item.sha256)
+      }
+      const moved=await move(first.revision,'move one',[0,5,0])
+      assert.ok(moved.revision,JSON.stringify(moved))
+      const draft=await service.ask('runtime.draft',{session,fromBuild:base,revision:moved.revision})
+      assert.equal(draft.draft,true,JSON.stringify(draft))
+      await read(draft.build)
+      await service.end()
+      service=await serve(project)
+      const again=await move(moved.revision,'move two',[1,5,0])
+      assert.ok(again.revision,JSON.stringify(again))
+      const next=await service.ask('runtime.draft',{session,fromBuild:draft.build,revision:again.revision})
+      assert.equal(next.draft,true,JSON.stringify(next))
+      assert.equal(next.base,base)
+      await read(next.build)
+      assert.deepEqual(await folders(builds),[base])
     })
     await service.end()
   }finally{
