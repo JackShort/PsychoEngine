@@ -164,7 +164,7 @@ The fixed comparison filter gave every shadow edge the same width, about one map
 | Blocker taps | 0 | 8 | 16 |
 | Comparison taps | 1 | 12 | 24 |
 
-Each tap follows the plane of the receiving surface, so a wide disk on a slope does not shadow the slope itself. The tap pattern rotates per pixel. Live frames also turn it with the temporal jitter so that the temporal resolve averages more taps. With `jitter: false` it is fixed. A search that finds no blocker, or only blockers, skips the comparison taps. The search reaches 0.5 m, or 24 texels where that is less, so a cascade with coarse texels cannot produce a penumbra wider than its search.
+Each tap follows the plane of the receiving surface, so a wide disk on a slope does not shadow the slope itself. The tap pattern rotates per pixel. Live frames also turn it with the temporal jitter so that the temporal resolve averages more taps. With `jitter: false` it is fixed. A search that finds no blocker, or only blockers, skips the comparison taps. The search reaches 0.5 m, or 24 texels of a map of 2048 where that is less, so a cascade with coarse texels cannot produce a penumbra wider than its search.
 
 Soft filtering has no pass of its own. It runs inside the forward pass for every sunlit opaque or transparent pixel. On an integrated Radeon 890M at 1280 × 720 it raised the courtyard forward pass from 3.06 ms to 3.83 ms.
 

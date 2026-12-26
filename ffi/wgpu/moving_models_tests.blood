@@ -135,3 +135,32 @@ test "one sees through smoke and glass, in the order in which they stand" {
         assert both[1u64] > d[1u64] + 15i32
     }
 }
+
+/// Unseen pictures first, `seen` of them that show after that. Tells also how many it took.
+fn settled_light(ctx: u64, unseen: bool, seen: u32) -> (Vec<u32>, u32) needs { WgpuRaw, std.test.Asserts } fails { art.ArtError } {
+    let p = boxes_at([pe_math.Vec3.new(-2.0f32, 1.0f32, 0.0f32), pe_math.Vec3.new(1.0f32, 1.0f32, -1.0f32)])?
+    p.bounce = 0u32
+    let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
+    let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions { smooth: .Off }) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return ([], 0u32) } }
+    let n = 0u32
+    while unseen && n < 200u32 {
+        let sent = match painter.next(mut k, p, pe_render.Onset { cut: n == 0u32, unseen: true }) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("picture", why, ""); break } }
+        send(ctx, mut k.dev)
+        assert k.dev.complete_fence(sent)
+        n += 1u32
+        if !painter.light_settling() { break }
+    }
+    let all = drawn(ctx, mut k, mut painter, p, seen, false)
+    WgpuRaw.clear_resources(ctx)
+    (all, n)
+}
+
+test "light that settles in unseen pictures looks as it does after many seen ones" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let ((first, _), (last, _), (ready, took)) = (settled_light(ctx, false, 1u32)?, settled_light(ctx, false, 400u32)?, settled_light(ctx, true, 1u32)?)
+        assert took > 1u32 && took <= 120u32
+        assert unlike(first, last, 6u32) > 4u64 * unlike(ready, last, 6u32) + 1000u64
+    }
+}

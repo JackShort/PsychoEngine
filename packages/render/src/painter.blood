@@ -28,6 +28,8 @@ pub struct Onset {
     pub jitter: bool = true
     /// Asks for the pixels, as `PICTURE_READBACK`
     pub read: bool = false
+    /// Draws no picture. Bounced light alone goes on, with as many rays as the card can take at once.
+    pub unseen: bool = false
 }
 
 /// The programs that light surfaces. They leave out the code of what the scene lacks.
@@ -337,6 +339,7 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
         // Everything stands still and is drawn into every map, so the plan need not know what it is.
         look_from_lamps(mut k, mut t.light.lamps, mut f, p, [], [])?
     }
+    t.light.bounced.grids.hurry = how.unseen
     let relit = t.lit == 0u32 || p.bounce != t.last.read_word(OFF_FRAME_SETTINGS + 12u64) || light_jumped(f, t.last)
     look_around(mut k, mut t.light, mut f, p, relit)?
     // Lamps of a kind that was not there before need their code, and so do banks of fog.
@@ -372,6 +375,11 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
         t.scene[0u64].write_surfaces(mut e, t.canvas.depth)
     }
     t.light.bounced.record(mut k.dev, mut e, t.bounce)?
+    if how.unseen {
+        t.last = move f
+        t.lit = t.lit.saturating_add(1u32)
+        return k.submit(e)?
+    }
     if moves { t.scene[0u64].light_surfaces(mut e, t.canvas.depth) }
     t.air.record_air(mut e, f, turn)
     t.forward(mut e)
@@ -415,6 +423,9 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
     t.lit = t.lit.saturating_add(1u32)
     k.submit(e)?
 }
+
+/// Whether bounced light would still change with another unseen picture after the last one.
+pub fn Painter.light_settling(t: Painter) -> bool { t.light.bounced.grids.settling() }
 
 priv fn draw_shadows(mut light: Light, casters: ShadowCast, scenery: Scenery, crowd: Crowd, scene: [SceneModels], mut e: pe_gpu_abi.CommandEncoder) {
     light.sun.record(mut e, { mut e: pe_gpu_abi.CommandEncoder, c: u64, which: SunDraw =>
