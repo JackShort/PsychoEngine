@@ -1,0 +1,278 @@
+/// Commands that read one revision and need nothing else: prefabs, routes, kits, assets and materials.
+namespace engine
+
+priv const PART_READS: [str; 8] = ["prefab.list", "route.list", "kit.list", "kit.describe", "kit.bundle", "asset.list", "asset.inspect", "material.inspect"]
+
+fn is_part_read(op: str) -> bool {
+    for i in 0u64..PART_READS.len() { if PART_READS[i] == op { return true } }
+    false
+}
+
+/// The answer to one of `PART_READS`.
+fn read_part(p: Project, revision: str, op: str, args: std.json.Value) -> Result<str, EngineFault> {
+    if op == "asset.list" { return list_assets(p, revision, args) }
+    let out = empty_object()
+    set_member(mut out, "revision", text_value(revision))
+    if op == "prefab.list" {
+        list_prefabs(p, mut out)?
+    } else if op == "route.list" {
+        let routes = Vec.new<std.json.Value>()
+        for i in 0u64..p.routes.len() { if p.routes.val_at_view(i) is .Some(text) { routes.push(parse_json_obj(text)?) } }
+        set_member(mut out, "routes", list_value(move routes))
+    } else if op == "kit.list" {
+        list_kits(p, mut out)?
+    } else if op == "kit.describe" {
+        out = kit_with_digest(p, j_req_str(args, "id")?, "kit")?
+    } else if op == "kit.bundle" {
+        out = bundle_kit(p, j_req_str(args, "id")?)?
+    } else if op == "asset.inspect" {
+        inspect_asset(p, j_req_str(args, "id")?, mut out)?
+    } else {
+        inspect_materials(p, args, mut out)?
+    }
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+// ---------------------------------------------------------------------------
+// Prefabs
+// ---------------------------------------------------------------------------
+
+/// The prefabs as they stand in the scene, and of each copy only what its place in the scene does not say.
+priv fn list_prefabs(p: Project, mut out: std.json.Value) -> Result<(), EngineFault> {
+    let scene = file_value(p.files, scene_path(p.game.scene))?
+    set_member(mut out, "prefabs", take_object(mut scene, "prefabs") ?? empty_object())
+    let rows = Vec.new<std.json.Value>()
+    if scene.get_view("instances") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let row = empty_object()
+            set_member(mut row, "entity", text_value(keys[i]))
+            set_member(mut row, "prefab", text_value(j_opt_str(values[i], "prefab") ?? ""))
+            for part in ["nodes", "overrides", "removed"] {
+                if values[i].get_view(part) is .Some(found) && found.len() > 0u64 { set_member(mut row, part, found.to_owned()) }
+            }
+            rows.push(move row)
+        }
+    }
+    set_member(mut out, "instances", list_value(move rows))
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Kits
+// ---------------------------------------------------------------------------
+
+fn json_digest(v: std.json.Value) -> str { request_hash(std.json.encode<std.json.Value>(v)) }
+
+priv fn kit_of(p: Project, id: str) -> Result<std.json.Value, EngineFault> {
+    match p.kits.get_view(id) {
+        .Some(text) => parse_json_obj(text)
+        .None => .Err(EngineFault.new("not_found", "there is no kit '${id}'"))
+    }
+}
+
+priv fn kit_with_digest(p: Project, id: str, name: str) -> Result<std.json.Value, EngineFault> {
+    let kit = kit_of(p, id)?
+    let digest = json_digest(kit)
+    let out = empty_object()
+    set_member(mut out, name, move kit)
+    set_member(mut out, "digest", text_value(digest))
+    .Ok(move out)
+}
+
+priv fn list_kits(p: Project, mut out: std.json.Value) -> Result<(), EngineFault> {
+    let rows = Vec.new<std.json.Value>()
+    for i in 0u64..p.kits.len() {
+        let .Some(id) = p.kits.key_at(i) else { continue }
+        let kit = kit_of(p, id.to_owned())?
+        let row = empty_object()
+        set_member(mut row, "id", text_value(id.to_owned()))
+        for part in ["version", "targets", "components", "permissions", "requires", "requiresPlugins"] {
+            set_member(mut row, part, match kit.get_view(part) { .Some(found) => found.to_owned(), .None => std.json.Value.Null })
+        }
+        set_member(mut row, "generators", names_or_null(kit, "generators"))
+        let sdk = take_object(mut kit.clone(), "sdk") ?? empty_object()
+        set_member(mut row, "libraries", names_or_null(sdk, "libraries"))
+        set_member(mut row, "behaviors", names_or_null(sdk, "behaviors"))
+        set_member(mut row, "digest", text_value(json_digest(kit)))
+        rows.push(move row)
+    }
+    set_member(mut out, "kits", list_value(move rows))
+    .Ok(())
+}
+
+priv fn names_or_null(v: std.json.Value, part: str) -> std.json.Value {
+    match v.get_view(part) {
+        .Some(found) if found.is_object() => texts_value(member_names(found).view_of())
+        _ => std.json.Value.Null
+    }
+}
+
+/// A kit with every other kit that it needs, each after those that it needs itself. So another project
+/// can take them in this order.
+priv fn bundle_kit(p: Project, id: str) -> Result<std.json.Value, EngineFault> {
+    let done = Vec.new<str>()
+    let above = Vec.new<str>()
+    needed_kits(p, id, mut above, mut done)?
+    let out = kit_with_digest(p, id, "manifest")?
+    let others = Vec.new<std.json.Value>()
+    for i in 0u64..done.len() { if done[i] != id { others.push(kit_with_digest(p, done[i], "manifest")?) } }
+    set_member(mut out, "dependencies", list_value(move others))
+    if std.json.encode<std.json.Value>(out).len() > 16777216u64 {
+        return .Err(EngineFault.new("invalid_request", "The bundle is larger than 16 MiB. Take its kits one by one"))
+    }
+    .Ok(move out)
+}
+
+priv fn needed_kits(p: Project, id: str, mut above: Vec<str>, mut done: Vec<str>) -> Result<(), EngineFault> {
+    if done.contains(id) { return .Ok(()) }
+    if above.contains(id) || above.len() >= 256u64 { return .Err(EngineFault.new("invalid_request", "the kits need each other in a circle at '${id}'")) }
+    above.push(id.clone())
+    let kit = kit_of(p, id)?
+    let needs_kits = texts_of(kit, "requires")?
+    for i in 0u64..needs_kits.len() {
+        let .Some((name, pin)) = rsplit_once_byte(needs_kits[i], 64u8) else {
+            return .Err(EngineFault.new("invalid_request", "'${needs_kits[i]}' names no kit as id@version"))
+        }
+        let version = j_opt_str(kit_of(p, name)?, "version") ?? ""
+        if version != pin && !version.starts_with("${pin}.") {
+            return .Err(EngineFault.new("invalid_request", "'${id}' needs '${needs_kits[i]}', and the project has version ${version}"))
+        }
+        needed_kits(p, name, mut above, mut done)?
+    }
+    above.truncate(above.len() - 1u64)
+    done.push(id.clone())
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Assets
+// ---------------------------------------------------------------------------
+
+/// `search` finds a part of the ID or the author, or a format.
+priv fn list_assets(p: Project, revision: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let search = j_opt_str(args, "search") ?? ""
+    let rows = Vec.new<str>()
+    for i in 0u64..p.assets.len() {
+        let .Some(key) = p.assets.key_at(i) else { continue }
+        let .Some(a) = p.assets.val_at_view(i) else { continue }
+        let id = key.to_owned()
+        if !search.is_empty() && !id.contains(search) && !a.author.contains(search) && a.format != search { continue }
+        let jb = JsonOut.with_capacity(256u64)
+        jb.push_raw("{\"id\":"); jb.push_str(id)
+        jb.push_raw(",\"digest\":"); jb.push_str(a.digest)
+        jb.push_raw(",\"format\":"); jb.push_str(a.format)
+        jb.push_raw(",\"bytes\":"); jb.push_u64(a.bytes)
+        jb.push_raw(",\"distribute\":"); jb.push_bool(a.distribute)
+        jb.push_raw(",\"license\":"); jb.push_str(a.license)
+        jb.push_raw(",\"users\":"); jb.push_str_list(asset_users(p, id).view_of())
+        jb.push_byte(125u8)
+        rows.push(jb.into_str())
+    }
+    .Ok(paginate_rows(rows.view_of(), revision, j_opt_str(args, "cursor"), j_opt_u64(args, "limit", 25u64)?)?.to_json())
+}
+
+priv fn inspect_asset(p: Project, id: str, mut out: std.json.Value) -> Result<(), EngineFault> {
+    let .Some(text) = p.record("assets/${id}.asset.json") else { return .Err(EngineFault.new("not_found", "there is no asset '${id}'")) }
+    set_member(mut out, "id", text_value(id))
+    set_member(mut out, "asset", parse_json_obj(text)?)
+    set_member(mut out, "users", texts_value(asset_users(p, id).view_of()))
+    .Ok(())
+}
+
+/// `asset.inspect`. With `verify` the stored file is read, too.
+fn EngineService.inspect_asset_file(mut svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let told = svc.call("asset.inspect", args_json)?
+    let args = parse_json_obj(args_json)?
+    if j_opt_bool(args, "variants", false) { return .Err(EngineFault.new("not_ported", "this version cannot tell the variants of an asset yet")) }
+    if !j_opt_bool(args, "verify", false) { return .Ok(told) }
+    let out = parse_json_obj(told)?
+    let asset = take_object(mut out.clone(), "asset") ?? empty_object()
+    let digest = j_req_str(asset, "digest")?
+    match Errands.run(svc.store.root_label, pe_plugin.Ask.Stored { digest, format: j_req_str(asset, "format")? }) {
+        .Bytes { bytes } => { set_member(mut out, "sha256", text_value(pe_codec.sha256(bytes.view_of()))) }
+        .Refused { code, message, details: _ } => return .Err(EngineFault.new(code, message))
+        _ => return .Err(EngineFault.new("missing_file", "the file of this asset is not stored with the project"))
+    }
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+// ---------------------------------------------------------------------------
+// Materials
+// ---------------------------------------------------------------------------
+
+/// The files that a material can be used in, read once.
+priv struct Users {
+    game: std.json.Value
+    scene: std.json.Value
+    entities: Vec<std.json.Value>
+}
+
+priv fn Users.read(p: Project) -> Result<Users, EngineFault> {
+    let scene = file_value(p.files, scene_path(p.game.scene))?
+    let entities = Vec.new<std.json.Value>()
+    if take_member(mut scene, "entities") is .Some(.List { items }) { for i in 0u64..items.len() { entities.push(items[i].clone()) } }
+    .Ok(Users { game: file_value(p.files, "game.json")?, scene: move scene, entities: move entities })
+}
+
+/// One material with everything about it, or a short list of all. What needs the shader, such as the
+/// costs and the fingerprint, is not there yet.
+priv fn inspect_materials(p: Project, args: std.json.Value, mut out: std.json.Value) -> Result<(), EngineFault> {
+    let wanted = j_opt_str(args, "kind") ?? ""
+    let kinds: [(str, str); 3] = [("material", "materials"), ("instance", "materialInstances"), ("function", "materialFunctions")]
+    if !wanted.is_empty() && wanted != "material" && wanted != "instance" && wanted != "function" {
+        return .Err(EngineFault.new("invalid_request", "kind is 'material', 'instance' or 'function'"))
+    }
+    let users = Users.read(p)?
+    if j_opt_str(args, "id") is .Some(id) {
+        for i in 0u64..3u64 {
+            let (kind, _) = kinds[i]
+            if !wanted.is_empty() && kind != wanted { continue }
+            let .Some(text) = materials_of(p, kind).get_cloned(id) else { continue }
+            let own = parse_json_obj(text)?
+            set_member(mut out, "kind", text_value(kind))
+            set_member(mut out, "id", text_value(id))
+            describe_material(p, users, id, kind, own, mut out)?
+            set_member(mut out, kind, move own)
+            return .Ok(())
+        }
+        return .Err(EngineFault.new("not_found", "there is no material '${id}'"))
+    }
+    for i in 0u64..3u64 {
+        let (kind, name) = kinds[i]
+        let rows = empty_object()
+        let all = materials_of(p, kind)
+        for k in 0u64..all.len() {
+            if !wanted.is_empty() && kind != wanted { break }
+            let .Some(key) = all.key_at(k) else { continue }
+            let .Some(text) = all.val_at_view(k) else { continue }
+            let own = parse_json_obj(text)?
+            let row = empty_object()
+            let count = match own.get_view("params") { .Some(params) => params.len(), .None => 0u64 }
+            set_member(mut row, if kind == "instance" { "overrides" } else { "params" }, std.json.Value.from_u64(count))
+            describe_material(p, users, key.to_owned(), kind, own, mut row)?
+            set_member(mut rows, key.to_owned(), move row)
+        }
+        set_member(mut out, name, move rows)
+    }
+    .Ok(())
+}
+
+priv fn materials_of(p: Project, kind: str) -> pe_codec.SortedMap<str> {
+    if kind == "material" { p.materials.clone_map() } else if kind == "instance" { p.material_instances.clone_map() } else { p.material_functions.clone_map() }
+}
+
+priv fn describe_material(p: Project, all: Users, id: str, kind: str, own: std.json.Value, mut out: std.json.Value) -> Result<(), EngineFault> {
+    let users = users_of_material(p.files, all.game, all.scene, all.entities.view_of(), id, kind)?
+    set_member(mut out, "users", texts_value(users.view_of()))
+    if kind == "function" { return .Ok(()) }
+    let source = own.clone()
+    if kind == "instance" {
+        let parent = j_opt_str(own, "parent") ?? ""
+        set_member(mut out, "parent", text_value(parent))
+        source = object_value(p.materials.get_cloned(parent) ?? "{}")
+    }
+    let bent = j_opt_str(source, "vertex") is .Some(_)
+    set_member(mut out, "hasVertex", std.json.Value.Bool { value: bent })
+    set_member(mut out, "programmable", std.json.Value.Bool { value: bent || j_opt_str(source, "surface") is .Some(_) || j_opt_str(source, "mask") is .Some(_) })
+    .Ok(())
+}
