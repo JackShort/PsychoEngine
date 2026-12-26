@@ -1,0 +1,72 @@
+/// Tests of the report about the passes of a frame. The digest and the places come from
+/// `Renderer::describe_frame` in `crates/render/src/frame_graph.rs` at eddc118e, for a frame that was
+/// given the same passes, facts and images.
+namespace pe_render
+
+test "a journal keeps every pass, however many there are" {
+    let j = FrameJournal {}
+    for i in 0u32..16u32 { j.add(.Rtt(i)) }
+    for i in 0u32..64u32 { j.add(.Program(i)) }
+    for _ in 0u32..32u32 { j.add(.Shadow(0u32)) }
+    j.add(.Refraction)
+    j.add(.VisRaster)
+    j.add(.Plugin(3u32, .Overlay))
+    assert j.order.len() == 115u64
+    assert j.draws_transparent()
+    assert j.has(.VisRaster)
+    assert !j.has(.CustomGbuf)
+    let stages = j.plugin_stages(3u32)
+    assert stages.len() == 1u64
+    assert stages[0u64] == "overlay"
+    assert j.plugin_stages(2u32).is_empty()
+}
+
+priv fn plain_pass(move id: str, stage: world.GraphStage, move inputs: Vec<str>, move output: str) -> world.GraphPass {
+    world.GraphPass { id: move id, stage, inputs: move inputs, output: move output, params: [0.0f32; 4], source: "return p.color;" }
+}
+
+test "a frame with every kind of pass reads and writes what the Rust build says" {
+    let j = FrameJournal {}
+    let builtin: [FramePass; 40] = [
+        .Visibility, .Casters, .Shadow(0u32), .Shadow(1u32), .DistantShadows, .LocalShadows, .CloudShadow, .HazeShadow, .Bounce, .Rtt(0u32), .Rtt(3u32), .Depth, .Refine, .VisRaster
+        .CustomGbuf, .Forward, .Glossy, .Subsurface, .Refraction, .Transparent, .Volume, .Pyramid, .Particles, .ParticleLayer, .ParticleOverlay, .Glow, .Occlusion, .Clouds, .Compose, .Deformation
+        .Program(0u32), .Program(1u32), .Program(2u32), .Temporal, .Spatial, .Bloom, .Present, .PresentAloft, .Overlay, .Debug
+    ]
+    for p in builtin { j.add(p) }
+    let turn = 0u32
+    for stage in pe_plugin.RenderStage.all() {
+        j.add(.Plugin(turn, stage))
+        j.add(.Plugin(1u32 - turn, stage))
+        turn = 1u32 - turn
+    }
+    let facts = FrameFacts {
+        signals: Signals { ids: true, material_ids: true, scatter: true, indirect: true }
+        distant_shadows: true, clouds: true, haze_shadow: true, local_radiance: true, new_radiance: true, pictures: true, moving_cloth: true, particle_layer: true
+        graph: .Some(world.ScreenGraph {
+            version: 1u32, budget: world.GraphBudget { width: 512u32, height: 512u32, bytes: 16777216u64, operations_per_pixel: 1024u32 }, materials: []
+            passes: [plain_pass("soft", .Compute, ["scene"], "blurred"), plain_pass("mix", .Post, ["scene", "blurred"], "mixed"), plain_pass("grade", .Compute, ["mixed"], "graded")]
+        })
+        plugins: ["ocean", "two words"]
+    }
+    let r = FrameReport {}
+    for (id, physical) in [("scene", "water and particles"), ("previous", "history A"), ("contact shadow", "nobody"), ("output/blurred", "scratch 0"), ("output/mixed", "scratch 1"), ("output/graded", "scratch 0")] {
+        r.images.push(FrameImage { id: id.clone(), physical: physical.clone(), extent: [96u32, 64u32], layers: 1u32, format: "Rgba16Float", bytes: .Some(49152u64), persistent: id == "previous" })
+    }
+    r.display([96u32, 64u32], "Bgra8Unorm")
+    r.passes(j, facts)
+    let text = r.finish(7u32, 9u32, "null", "[]")?
+    let (open, close) = (place(text, "\"stages\":") ?? 0u64, place(text, ",\"textures\":") ?? 0u64)
+    assert text[0u64..open] == "{\"frame\":7,\"tick\":9,"
+    assert pe_codec.digest_str(text[open..close].clone()) == "6dcb01d6b4153839f76c50fda35d74ae6a4f50b8c9e58b20815c2b295f37d5c0"
+    for used in [
+        "\"id\":\"scene\",\"physical\":\"water and particles\",\"extent\":[96,64],\"samples\":1,\"layers\":1,\"format\":\"Rgba16Float\",\"bytes\":49152,\"persistent\":false,\"firstUse\":23,\"lastUse\":56}"
+        "\"bytes\":49152,\"persistent\":true,\"firstUse\":24,\"lastUse\":58}"
+        "\"physical\":\"nobody\",\"extent\":[96,64],\"samples\":1,\"layers\":1,\"format\":\"Rgba16Float\",\"bytes\":49152,\"persistent\":false,\"firstUse\":null,\"lastUse\":null}"
+        "\"persistent\":false,\"firstUse\":31,\"lastUse\":32}", "\"persistent\":false,\"firstUse\":32,\"lastUse\":33}", "\"persistent\":false,\"firstUse\":33,\"lastUse\":35}"
+        "{\"id\":\"display\",\"physical\":\"surface\",\"extent\":[96,64],\"samples\":1,\"format\":\"Bgra8Unorm\",\"bytes\":null,\"external\":true,\"firstUse\":37,\"lastUse\":40}"
+        // Two of the outputs take turns in one image.
+        "\"logicalBytes\":294912,\"physicalBytes\":245760,\"savedBytes\":49152,"
+    ] {
+        assert text.contains(used)
+    }
+}

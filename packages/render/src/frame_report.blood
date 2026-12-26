@@ -1,0 +1,406 @@
+/// What a frame was made of, for whoever asks: its passes in order, what each reads and writes, and
+/// the images with the first and last pass that touch them.
+///
+/// Port of `crates/render/src/frame_graph.rs`. The painter keeps a `FrameJournal` while it records a
+/// frame, and lists its images when it is asked. The marks for timing are left out, because this
+/// renderer measures no passes.
+namespace pe_render
+
+@derive(Copy, Eq, Show)
+pub enum FramePass {
+    Visibility
+    /// The cut of the sun's clustered casters
+    Casters
+    /// A map of the sun: 0 near, 1 far
+    Shadow(u32)
+    DistantShadows
+    LocalShadows
+    CloudShadow
+    HazeShadow
+    Bounce
+    /// The view of a camera in the scene
+    Rtt(u32)
+    Depth
+    Refine
+    VisRaster
+    CustomGbuf
+    Forward
+    Glossy
+    Subsurface
+    Refraction
+    Transparent
+    Volume
+    Pyramid
+    Particles
+    ParticleLayer
+    ParticleOverlay
+    Glow
+    Occlusion
+    Clouds
+    Compose
+    Deformation
+    /// A plugin by its number, and where it draws
+    Plugin(u32, pe_plugin.RenderStage)
+    /// A pass of the project's graph
+    Program(u32)
+    Temporal
+    Spatial
+    Bloom
+    Present
+    PresentAloft
+    Overlay
+    Debug
+}
+
+/// The passes of one frame in the order in which they were recorded.
+pub struct FrameJournal { pub order: Vec<FramePass> = [] }
+
+pub fn FrameJournal.add(mut j: FrameJournal, p: FramePass) { j.order.push(p) }
+
+pub fn FrameJournal.has(j: FrameJournal, p: FramePass) -> bool {
+    for own in j.order { if own == p { return true } }
+    false
+}
+
+pub fn FrameJournal.draws_transparent(j: FrameJournal) -> bool { j.has(.Transparent) || j.has(.Refraction) }
+
+/// Where a plugin drew in this frame.
+pub fn FrameJournal.plugin_stages(j: FrameJournal, plugin: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in j.order { if p is .Plugin(i, stage) { if i == plugin { out.push(stage.name()) } } }
+    out
+}
+
+/// What of a frame decides which images its passes touch.
+pub struct FrameFacts {
+    pub signals: Signals = Signals {}
+    /// Clustered geometry is cut on the card.
+    pub cuts: bool = false
+    /// The sun has maps beyond the far one.
+    pub distant_shadows: bool = false
+    pub local_shadows: bool = false
+    pub clouds: bool = false
+    pub cloud_shadow: bool = false
+    pub haze_shadow: bool = false
+    /// Surfaces read reflections of their surroundings, and some of these are made in this frame.
+    pub local_radiance: bool = false
+    pub new_radiance: bool = false
+    /// Surfaces show pictures of other cameras.
+    pub pictures: bool = false
+    /// The frame shows the IDs of objects instead of light.
+    pub ids: bool = false
+    /// The card moves cloth or hair.
+    pub moving_cloth: bool = false
+    /// Particles have a layer of their own.
+    pub particle_layer: bool = false
+    pub graph: Option<world.ScreenGraph> = .None
+    /// The IDs of the plugins
+    pub plugins: Vec<str> = []
+}
+
+priv struct FrameImage {
+    id: str
+    physical: str
+    extent: [u32; 2]
+    layers: u32
+    format: str
+    /// None for the screen, which nobody here owns
+    bytes: Option<u64>
+    persistent: bool
+}
+
+priv struct FrameStage {
+    name: str
+    kind: str
+    reads: Vec<str>
+    writes: Vec<str>
+    buffers: Vec<str>
+}
+
+pub struct FrameReport {
+    images: Vec<FrameImage> = []
+    stages: Vec<FrameStage> = []
+}
+
+/// The format of an image by the name that the reports use.
+priv fn format_name(format: u32) -> str {
+    match format {
+        pe_gpu_abi.FMT_R8UNORM => "R8Unorm"
+        pe_gpu_abi.FMT_RGBA8UNORM => "Rgba8Unorm"
+        pe_gpu_abi.FMT_BGRA8UNORM => "Bgra8Unorm"
+        pe_gpu_abi.FMT_RGBA16FLOAT => "Rgba16Float"
+        pe_gpu_abi.FMT_RGBA32FLOAT => "Rgba32Float"
+        pe_gpu_abi.FMT_DEPTH32FLOAT => "Depth32Float"
+        pe_gpu_abi.FMT_R32UINT => "R32Uint"
+        pe_gpu_abi.FMT_R32FLOAT => "R32Float"
+        pe_gpu_abi.FMT_R32SINT => "R32Sint"
+        pe_gpu_abi.FMT_RG32UINT => "Rg32Uint"
+        pe_gpu_abi.FMT_RGBA32UINT => "Rgba32Uint"
+        pe_gpu_abi.FMT_RGBA16UINT => "Rgba16Uint"
+        pe_gpu_abi.FMT_RG8UNORM => "Rg8Unorm"
+        pe_gpu_abi.FMT_RG16FLOAT => "Rg16Float"
+        pe_gpu_abi.FMT_R16FLOAT => "R16Float"
+        pe_gpu_abi.FMT_RGB9E5FLOAT => "Rgb9e5Ufloat"
+        pe_gpu_abi.FMT_R8UINT => "R8Uint"
+        pe_gpu_abi.FMT_R16UINT => "R16Uint"
+        pe_gpu_abi.FMT_RG11B10FLOAT => "Rg11b10Ufloat"
+        pe_gpu_abi.FMT_DEPTH16UNORM => "Depth16Unorm"
+        _ => "${format}"
+    }
+}
+
+/// An image under the name that the passes know it by. `persistent` ones outlive the frame.
+pub fn FrameReport.image(mut r: FrameReport, id: str, physical: str, desc: pe_gpu_abi.ImageDesc, persistent: bool) {
+    r.images.push(FrameImage {
+        id: id.clone(), physical: physical.clone(), extent: [desc.width, desc.height], layers: desc.layers, format: format_name(desc.format), bytes: .Some(image_bytes(desc) ?? 0u64), persistent
+    })
+}
+
+/// The screen, with the format of its surface in words.
+pub fn FrameReport.display(mut r: FrameReport, size: [u32; 2], format: str) {
+    r.images.push(FrameImage { id: "display", physical: "surface", extent: size, layers: 1u32, format: format.clone(), bytes: .None, persistent: true })
+}
+
+pub fn FrameReport.stage(mut r: FrameReport, name: str, kind: str, reads: [str], writes: [str], buffers: [str]) {
+    let own = |names: [str]| -> Vec<str> {
+        let out: Vec<str> = []
+        for i in 0u64..names.len() { out.push(names[i].clone()) }
+        out
+    }
+    r.stages.push(FrameStage { name: name.clone(), kind: kind.clone(), reads: own(reads), writes: own(writes), buffers: own(buffers) })
+}
+
+/// The name of a target that the lit pass writes beside colour and motion.
+priv fn Signals.tag_names(s: Signals) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.ids { out.push("scene.ids") }
+    if s.material_ids { out.push("scene.materialIds") }
+    if s.feedback { out.push("virtual.feedback") }
+    out
+}
+
+priv fn graph_image(name: str) -> str { if name == "scene" { "scene" } else { "output/${name}" } }
+
+/// The stages of the passes that a frame recorded.
+pub fn FrameReport.passes(mut r: FrameReport, j: FrameJournal, f: FrameFacts) {
+    let s = f.signals
+    let notes_apart = s.notes_apart()
+    let light: Vec<str> = ["shadowNear", "shadowFar"]
+    if f.distant_shadows { light.push("shadowDistant") }
+    if f.local_shadows { light.push("localShadows") }
+    if f.cloud_shadow { light.push("cloudShadow") }
+    if f.haze_shadow { light.push("softShadow") }
+    let drawn = ["draw lists", "materials", "lights", "probes current"]
+    let last_scene = "scene"
+    let shown = "current"
+    let prepass = false
+    for p in j.order {
+        match p {
+            .Visibility => r.stage("visibility", "compute", if f.cuts { ["pyramid", "wide"][0u64..2u64] } else { ["pyramid"][0u64..1u64] }, [], ["draw lists", "cluster feedback"])
+            .Casters => r.stage("casters", "compute", [], [], ["draw lists", "cluster feedback"])
+            .Shadow(layer) => {
+                let map = if layer == 0u32 { "shadowNear" } else { "shadowFar" }
+                r.stage(map, "render", [], [map.clone()], ["instances", "poses"])
+            }
+            .DistantShadows => r.stage("shadowDistant", "render", [], ["shadowDistant"], ["instances", "poses"])
+            .LocalShadows => r.stage("localShadows", "render", [], ["localShadows"], ["poses", "draw lists", "materials"])
+            .CloudShadow => {
+                let writes: Vec<str> = if f.cloud_shadow { ["cloudShadow"] } else { [] }
+                r.stage("cloudShadow", "compute", [], writes.view_of(), ["cloud LUTs"])
+            }
+            .HazeShadow => r.stage("softShadow", "render", [], ["softShadow"], ["draw lists", "materials"])
+            .Bounce => {
+                let writes: Vec<str> = if f.new_radiance { ["localRadiance"] } else { [] }
+                r.stage("indirect", "compute", light.view_of(), writes.view_of(), ["probes previous", "probes current", "lights", "scene BVH"])
+            }
+            .Rtt(slot) => r.stage("rtt.${slot}", "render", light.view_of(), ["rttTargets"], drawn)
+            .Depth => {
+                prepass = true
+                let writes: Vec<str> = ["opaque", "motion", "depth"]
+                for name in s.tag_names() { writes.push(name.clone()) }
+                r.stage("clusterDepth", "render", [], writes.view_of(), ["draw lists", "poses"])
+            }
+            .Refine => r.stage("currentDepth", "compute", ["depth"], ["pyramid", "wide"], ["draw lists", "cluster feedback"])
+            .VisRaster => r.stage("visBufferRaster", "compute", [], ["visGbuf0", "visGbuf1"], ["sw cluster queue", "vis depth", "vis payload", "model geometry"])
+            .CustomGbuf => r.stage("customGbuf", "render", ["depth"], ["customGbuf0", "customGbuf1"], ["draw lists", "materials", "custom material params", "poses"])
+            .Forward => {
+                let reads: Vec<str> = []
+                let writes: Vec<str> = ["opaque", "motion", "depth"]
+                if !f.ids {
+                    reads = light.clone()
+                    if f.local_radiance { reads.push("localRadiance") }
+                    if f.pictures { reads.push("rttTargets") }
+                    if j.has(.CustomGbuf) { reads.push("customGbuf0"); reads.push("customGbuf1") }
+                    if j.has(.VisRaster) { reads.push("visGbuf0"); reads.push("visGbuf1") }
+                    if s.normals { writes.push("scene.normals") }
+                    if s.scatter { writes.push("skin.scatter") }
+                    if notes_apart { writes.push("glossy.notes") }
+                    if s.indirect { writes.push("indirect.gbuf") }
+                    if !prepass { for name in s.tag_names() { writes.push(name.clone()) } }
+                }
+                if prepass { reads.push("depth") }
+                r.stage(if f.ids { "objectIds" } else { "forward" }, "render", reads.view_of(), writes.view_of(), drawn)
+            }
+            .Glossy => {
+                let first = if notes_apart { "glossy.notes" } else { "skin.scatter" }
+                let second = if notes_apart && !s.indirect { "skin.scatter" } else { "indirect.gbuf" }
+                r.stage("glossyReflections", "compute", [first, second, "depth", "opaque"], ["opaque"], ["lights", "probes current"])
+            }
+            .Subsurface => r.stage("skinDiffusion", "render", ["skin.scatter", "depth", "opaque"], ["opaque"], [])
+            // The copy of the solid scene is part of it.
+            .Refraction => r.stage("refraction", "render", ["opaque", "depth", "refractionScene"], ["refractionScene", "opaque", "motion", "veil"], drawn)
+            .Transparent => r.stage("transparent", "render", ["opaque", "depth"], ["opaque", "motion", "veil"], drawn)
+            .Volume => {
+                let reads: Vec<str> = []
+                if f.local_shadows { reads.push("localShadows") }
+                if f.cloud_shadow { reads.push("cloudShadow") }
+                if f.haze_shadow { reads.push("softShadow") }
+                r.stage("volumeLighting", "compute", reads.view_of(), [], ["lights", "scattering volume"])
+            }
+            .Pyramid => r.stage("depthHistory", "compute", ["depth"], ["pyramid"], [])
+            .Particles => r.stage("particles", "compute", [], [], ["particle states", "collision proxies"])
+            .Occlusion => {
+                r.stage("contactTrace", "compute", ["depth", "shadowNear"], ["contactTrace"], [])
+                r.stage("contactFilter", "compute", ["contactTrace"], ["contact"], [])
+            }
+            .Clouds => {
+                let writes: Vec<str> = if f.clouds { ["cloudHistory", "cloudMeta"] } else { [] }
+                r.stage("volumetricClouds", "compute", ["depth"], writes.view_of(), ["cloud LUTs"])
+            }
+            .Compose => {
+                let reads: Vec<str> = ["opaque", "motion", "depth", "contact"]
+                if s.indirect { reads.push("indirect.gbuf") }
+                if j.draws_transparent() { reads.push("veil") }
+                if f.local_shadows { reads.push("localShadows") }
+                if f.cloud_shadow { reads.push("cloudShadow") }
+                if f.haze_shadow { reads.push("softShadow") }
+                if f.clouds { reads.push("cloudHistory"); reads.push("cloudMeta") }
+                r.stage("atmosphere", "render", reads.view_of(), ["scene"], ["lights", "particles"])
+            }
+            .Deformation => { if f.moving_cloth { r.stage("presentationSim", "compute", [], [], ["vertex history"]) } }
+            .Plugin(i, stage) => { if i.to_u64() < f.plugins.len() { r.plugin_stage(f.plugins[i.to_u64()], stage, light.view_of(), shown) } }
+            .Program(n) => {
+                let .Some(g) = f.graph else { continue }
+                let reads: Vec<str> = []
+                for name in g.passes[n.to_u64()].inputs { reads.push(graph_image(name)) }
+                last_scene = graph_image(g.passes[n.to_u64()].output)
+                r.stage("custom.${g.passes[n.to_u64()].id}", if g.passes[n.to_u64()].stage == .Compute { "compute" } else { "render" }, reads.view_of(), [last_scene.clone()], [])
+            }
+            .Temporal => r.stage("temporal", "render", [last_scene.clone(), "motion", "previous"], ["current"], [])
+            .Spatial => r.stage("spatialResolve", "render", [last_scene.clone()], ["current"], [])
+            .ParticleLayer => r.stage("particleLayer", "render", ["scene", "depth"], ["particleLayer", "particleHidden"], ["particles"])
+            .ParticleOverlay => {
+                r.stage("particleOverlay", "render", ["current", "motion", "particleLayer", "particleHidden", "particleOutlinesPrevious"], ["previous", "particleOutlines"], [])
+                shown = "previous"
+            }
+            .Bloom => r.stage("bloom", "render", [shown.clone()], ["bloom"], [])
+            .Glow => {
+                let reads: Vec<str> = ["previous", "motion"]
+                if f.particle_layer { reads.push("particleLayer") }
+                r.stage("glow", "render", reads.view_of(), ["bloom"], [])
+            }
+            .PresentAloft => r.stage("transfer", "render", [shown.clone(), "bloom", "motion", "particleLayer", "particleHidden", "particleOutlinesPrevious"], ["display", "particleOutlines"], [])
+            .Present => r.stage("transfer", "render", [shown.clone(), "bloom"], ["display"], [])
+            .Debug => r.stage("diagnostic", "render", ["opaque"], ["display"], [])
+            .Overlay => r.stage("interface", "render", ["depth", "display"], ["display"], ["interface"])
+        }
+    }
+}
+
+priv fn FrameReport.plugin_stage(mut r: FrameReport, id: str, stage: pe_plugin.RenderStage, light: [str], shown: str) {
+    let name = "plugin.${id}.${stage.name()}"
+    match stage {
+        .PreCompute => r.stage(name, stage.kind(), [], [], ["frameUniform", "lights", "lightClusters", "scene BVH"])
+        .VertexDeform => r.stage(name, stage.kind(), [], [], ["frameUniform", "vertexDeltas"])
+        .PreShadow => r.stage(name, stage.kind(), [], [], ["frameUniform", "lights", "scene BVH"])
+        .Opaque => r.stage(name, stage.kind(), light, ["opaque", "motion", "depth"], ["frameUniform", "lights", "lightClusters", "scene BVH"])
+        .SkyAndAtmosphere => r.stage(name, stage.kind(), ["scene", "depth"], ["scene"], ["frameUniform", "lights", "lightClusters"])
+        .Water => r.stage(name, stage.kind(), ["scene", "depth"], ["scene", "motion", "depth"], ["frameUniform", "lights", "lightClusters", "scene BVH"])
+        .Translucent => r.stage(name, stage.kind(), ["scene", "depth"], ["scene", "motion"], ["frameUniform", "lights", "lightClusters", "scene BVH"])
+        .PostLinear => r.stage(name, stage.kind(), ["scene", "depth", "motion"], ["scene"], ["frameUniform"])
+        .Overlay => r.stage(name, stage.kind(), [shown.clone(), "depth"], [shown.clone()], ["frameUniform"])
+    }
+}
+
+priv fn FrameStage.touches(s: FrameStage, id: str) -> bool {
+    for name in s.reads { if name == id { return true } }
+    for name in s.writes { if name == id { return true } }
+    false
+}
+
+priv const FRAME_SCOPE: str = "Frame targets, shadow maps and active local radiance. Persistent scene data, atlas, storage buffers, swapchain and driver-private memory are excluded from these byte totals. Intervals are inclusive."
+
+/// The report as JSON. `atmosphere` and `plugins` are JSON that others wrote: an object or `null`,
+/// and a list.
+pub fn FrameReport.finish(move r: FrameReport, frame: u32, tick: u32, atmosphere: str, plugins: str) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("frame", frame.to_u64())
+    w.field_u64("tick", tick.to_u64())
+    w.key("stages")
+    w.begin_array()
+    for i in 0u64..r.stages.len() {
+        w.begin_object()
+        w.field_u64("index", i)
+        w.field_str("name", r.stages[i].name)
+        w.field_str("kind", r.stages[i].kind)
+        text_list(mut w, "reads", r.stages[i].reads.view_of())
+        text_list(mut w, "writes", r.stages[i].writes.view_of())
+        text_list(mut w, "bufferGroups", r.stages[i].buffers.view_of())
+        w.end_object()
+    }
+    w.end_array()
+    w.key("textures")
+    w.begin_array()
+    let logical = 0u64
+    // Images that take turns in the same memory count once.
+    let used = pe_codec.SortedMap.new<u64>()
+    for image in r.images {
+        let (first, last): (Option<u64>, Option<u64>) = (.None, .None)
+        for i in 0u64..r.stages.len() {
+            if !r.stages[i].touches(image.id) { continue }
+            if first is .None { first = .Some(i) }
+            last = .Some(i)
+        }
+        let bytes = image.bytes ?? 0u64
+        logical += bytes
+        let _ = used.insert(image.physical.clone(), bytes)
+        w.begin_object()
+        w.field_str("id", image.id)
+        w.field_str("physical", image.physical)
+        w.key("extent")
+        w.begin_array()
+        w.u64(image.extent[0u64].to_u64())
+        w.u64(image.extent[1u64].to_u64())
+        w.end_array()
+        w.field_u64("samples", 1u64)
+        if image.bytes is .Some(own) {
+            w.field_u64("layers", image.layers.to_u64())
+            w.field_str("format", image.format)
+            w.field_u64("bytes", own)
+            w.field_bool("persistent", image.persistent)
+        } else {
+            w.field_str("format", image.format)
+            w.field_null("bytes")
+            w.field_bool("external", true)
+        }
+        for (name, use_at) in [("firstUse", first), ("lastUse", last)] {
+            if use_at is .Some(at) { w.field_u64(name, at) } else { w.field_null(name) }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    let physical = 0u64
+    for i in 0u64..used.len() { physical += used.val_at_view(i) ?? 0u64 }
+    w.field_raw("atmosphere", atmosphere)?
+    w.field_raw("nativePlugins", plugins)?
+    w.field_u64("logicalBytes", logical)
+    w.field_u64("physicalBytes", physical)
+    w.field_u64("savedBytes", logical - physical)
+    w.field_str("scope", FRAME_SCOPE)
+    w.end_object()
+    w.finish()
+}
+
+/// The report before the first frame.
+pub fn no_frame_report() -> str { "{\"unavailable\":\"No frame has been submitted at this extent yet.\"}" }
