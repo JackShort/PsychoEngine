@@ -700,6 +700,7 @@ mod tests{
   };
   of(&[
    json!(null),json!(true),json!(7),json!(0.25),json!("text"),json!(""),json!([]),json!({}),
+   json!([-1,0.25,9007199254740991_i64]),json!([0.125,-9007199254740991_i64,-0.75]),
    json!([1,"a",[2,3],{"n":1}]),json!([1,"b",[2],{"n":2,"m":3},5]),json!((0..200).collect::<Vec<_>>()),json!([{"n":[1]},[],"x"]),
    json!({"a":1,"b":[1,2],"c":{"d":"e"}}),json!({"a":2,"b":[3,2,1],"c":{"d":"f"}}),json!({"b":[1],"a":1,"c":{"d":4}}),
    json!({"a":1,"c":{"d":"e","f":{}}}),json!({"a":1,"b":[1,2],"c":{"d":"e"},"z":0}),json!({"z":{"a":1},"a":"long enough to need more room"}),
@@ -857,7 +858,10 @@ impl<'a,'b> Detach<'a,'b>{
         if let Some(x)=v.as_f64(){
             if !x.is_finite()||x.abs()>9.007199254740991e15{return Err(at_path("invalid gameplay number",path))}
             let y=canonical_number(x,self.preserve_f32);
-            *out=if y.fract()==0.{Value::from(y as i64)}else{Value::from(y)};
+            let number=if y.fract()==0.{serde_json::Number::from(y as i64)}
+                else{serde_json::Number::from_f64(y).expect("finite gameplay number")};
+            // Most lists of numbers replace other numbers. Avoid dropping the enclosing value.
+            match out{Value::Number(old)=>*old=number,_=>*out=Value::Number(number)}
             return Ok(())
         }
         if let Some(b)=v.as_bool(){*out=Value::Bool(b);return Ok(())}
@@ -915,9 +919,14 @@ impl<'a,'b> Detach<'a,'b>{
         }else{
             let mut made=serde_json::Map::with_capacity(end-base);
             let first=self.scratch[base..end].iter().take_while(|(name,_)|name.is_none()).count();
-            let mut before=old.into_iter();
-            let mut kept=before.by_ref().take(first).collect::<Vec<_>>().into_iter();
-            let mut rest=before.collect::<serde_json::Map<_,_>>();
+            // When even the first name changed, the old map is already the lookup we need.
+            let (mut kept,mut rest)=if first==0{
+                (Vec::new().into_iter(),old)
+            }else{
+                let mut before=old.into_iter();
+                let kept=before.by_ref().take(first).collect::<Vec<_>>().into_iter();
+                (kept,before.collect::<serde_json::Map<_,_>>())
+            };
             (base..end).try_for_each(|i|{
                 let (key,mut out)=match self.scratch[i].0.take(){
                     Some(key)=>{let out=rest.remove(&key).unwrap_or(Value::Null);(key,out)}
