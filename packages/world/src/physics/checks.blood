@@ -1,0 +1,143 @@
+/// Which settings and joints `main` accepts, and its sentence for those that it refuses
+/// (`crates/world/src/physics.rs`). The first fault counts.
+namespace world
+
+/// Half a turn in radians, as `main` has it in single precision.
+priv const HALF_TURN: f32 = 3.1415927f32
+
+/// Whether `x` lies in `lo..=hi`. What is no number lies nowhere.
+@deterministic
+@inline
+fn physics_within(x: f32, lo: f32, hi: f32) -> bool {
+    x >= lo && x <= hi
+}
+
+/// `rest` is as far as the spring may rest from the middle.
+pub fn Spring.validate(s: Spring, rest: f32) -> Result<(), str> {
+    if !physics_within(s.stiffness, 0.0f32, MAX_FORCE)
+        || !physics_within(s.damping, 0.0f32, MAX_FORCE)
+        || !(s.stiffness + s.damping > 0.0f32)
+        || !physics_within(s.max_force, 0.0f32, MAX_FORCE)
+        || !(std.f32.abs(s.rest) <= rest)
+    {
+        return .Err("Expected spring stiffness and damping 0–100000000 with one of them positive, maxForce 0–100000000 and rest inside the joint's range")
+    }
+    .Ok(())
+}
+
+priv fn check_spring(s: Option<Spring>, rest: f32) -> Result<(), str> {
+    match s {
+        .Some(spring) => spring.validate(rest)
+        .None => .Ok(())
+    }
+}
+
+@deterministic
+priv fn joint_axis(v: [f32; 3]) -> bool {
+    bounded3(v, 1.0f32) && std.f64.abs(vec3_d(v).length_squared() - 1.0) < 0.001
+}
+
+@deterministic
+priv fn joint_range(limits: Option<[f32; 2]>, most: f32) -> bool {
+    match limits {
+        .Some(r) => r[0u64] <= r[1u64] && r[0u64] >= -most && r[1u64] <= most
+        .None => true
+    }
+}
+
+/// A range of angles may lie anywhere within two turns, so limits can be written relative to any
+/// rest. It spans at most one turn.
+@deterministic
+priv fn joint_arc(limits: Option<[f32; 2]>) -> bool {
+    let span = match limits { .Some(r) => r[1u64] - r[0u64], .None => 0.0f32 }
+    joint_range(limits, 2.0f32 * HALF_TURN) && span <= 2.0f32 * HALF_TURN
+}
+
+priv fn break_limit(most: Option<f32>) -> bool {
+    match most {
+        .Some(v) => v > 0.0f32 && v <= MAX_FORCE
+        .None => true
+    }
+}
+
+pub fn Joint.validate(j: Joint) -> Result<(), str> {
+    let named = match j.id { .Some(id) => valid_id(id), .None => true }
+    if j.a == j.b || !named || !valid_id(j.a) || !valid_id(j.b)
+        || !bounded3(j.anchor_a, 1000.0f32) || !bounded3(j.anchor_b, 1000.0f32)
+    {
+        return .Err("Joint requires different body IDs, a valid optional id and local anchors within ±1000 m")
+    }
+    if !break_limit(j.break_force) || !break_limit(j.break_torque) {
+        return .Err("Joint breakForce and breakTorque must be positive finite values up to 100000000")
+    }
+    let fits = match j.kind {
+        .Ball => true
+        .Distance { distance, spring } => {
+            check_spring(spring, 0.0f32)?
+            physics_within(distance, 0.0f32, 10000.0f32)
+        }
+        .Rope { length } => physics_within(length, 0.0f32, 10000.0f32)
+        .Hinge { axis_a, axis_b, motor_speed, max_torque, limits, spring } => {
+            check_spring(spring, HALF_TURN)?
+            joint_axis(axis_a) && joint_axis(axis_b)
+                && std.f32.abs(motor_speed) <= MAX_SPIN
+                && physics_within(max_torque, 0.0f32, MAX_FORCE)
+                && joint_arc(limits)
+        }
+        .Fixed { rotation } => valid_rotation(rotation)
+        .Slider { axis_b, rotation, limits, motor_speed, max_force, spring } => {
+            check_spring(spring, 10000.0f32)?
+            joint_axis(axis_b) && valid_rotation(rotation)
+                && joint_range(limits, 10000.0f32)
+                && std.f32.abs(motor_speed) <= MAX_SPEED
+                && physics_within(max_force, 0.0f32, MAX_FORCE)
+        }
+        .ConeTwist { axis_a, axis_b, swing, twist, spring, target } => {
+            check_spring(spring, 0.0f32)?
+            let aimed = match target { .Some(q) => valid_rotation(q), .None => true }
+            joint_axis(axis_a) && joint_axis(axis_b)
+                && physics_within(swing, 0.01f32, HALF_TURN)
+                && joint_arc(twist) && aimed
+        }
+    }
+    if fits { return .Ok(()) }
+    .Err("Invalid joint length, axis, limits, motor or rest rotation. Angle limits use radians within ±2π with lower ≤ upper spanning at most one turn, and a cone needs swing 0.01–π")
+}
+
+/// All of the settings but the joints.
+fn PhysicsConfig.check_ranges(c: PhysicsConfig) -> Result<(), str> {
+    if !bounded3(c.gravity, 1000.0f32)
+        || c.substeps < 1u8 || c.substeps > 8u8
+        || c.iterations < 1u8 || c.iterations > 32u8
+        || c.terrain_layer == 0u32
+        || !physics_within(c.terrain_friction, 0.0f32, 8.0f32)
+        || !physics_within(c.terrain_restitution, 0.0f32, 1.0f32)
+        || c.joints.len() > MAX_JOINTS
+    {
+        return .Err("Expected gravity ±1000, 1–8 substeps, 1–32 iterations, nonzero terrainLayer, terrainFriction 0–8, terrainRestitution 0–1 and at most ${MAX_JOINTS} joints")
+    }
+    if !physics_within(c.contact_hertz, 1.0f32, 240.0f32)
+        || !physics_within(c.contact_damping_ratio, 0.1f32, 100.0f32)
+        || !physics_within(c.contact_speed, 0.01f32, 100.0f32)
+        || !physics_within(c.speculative_distance, 0.0f32, 1.0f32)
+    {
+        return .Err("Expected contactHertz 1–240, contactDampingRatio 0.1–100, contactSpeed 0.01–100 and speculativeDistance 0–1")
+    }
+    if c.terrain_surface is .Some(s) {
+        if !valid_surface(s) { return .Err("Invalid terrainSurface identifier \"${s}\"") }
+    }
+    .Ok(())
+}
+
+pub fn PhysicsConfig.validate(c: PhysicsConfig) -> Result<(), str> {
+    c.check_ranges()?
+    let names = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..c.joints.len() {
+        c.joints[i].validate()?
+        if c.joints[i].id is .Some(id) {
+            if names.contains(id) { return .Err("Duplicate joint id ${id}") }
+            let _ = names.insert(id.clone(), true)
+        }
+    }
+    .Ok(())
+}

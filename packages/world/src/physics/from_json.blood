@@ -1,0 +1,127 @@
+/// The physics of a project from its JSON, with the names and start values of `main`. What this
+/// version cannot do yet is an issue, never left out.
+namespace world
+
+/// The settings of `game.play.physics`. None if anything is wrong with them.
+pub fn PhysicsConfig.from_json(move v: std.json.Value, path: str, mut issues: Vec<Issue>) -> Option<PhysicsConfig> {
+    let before = issues.len()
+    let .Some(f) = Fields.of(move v, path, mut issues) else { return .None }
+    let c = PhysicsConfig.default()
+    c.gravity = f.triple("gravity", c.gravity)
+    c.substeps = f.whole("substeps", c.substeps.to_i64(), 0i64, 255i64).to_u8()
+    c.iterations = f.whole("iterations", c.iterations.to_i64(), 0i64, 255i64).to_u8()
+    c.terrain_layer = f.count("terrainLayer", c.terrain_layer)
+    c.terrain_friction = f.number("terrainFriction", c.terrain_friction)
+    c.terrain_restitution = f.number("terrainRestitution", c.terrain_restitution)
+    c.terrain_surface = f.maybe_text("terrainSurface")
+    c.contact_hertz = f.number("contactHertz", c.contact_hertz)
+    c.contact_damping_ratio = f.number("contactDampingRatio", c.contact_damping_ratio)
+    c.contact_speed = f.number("contactSpeed", c.contact_speed)
+    c.speculative_distance = f.number("speculativeDistance", c.speculative_distance)
+    for part in move f.objects("joints") { c.joints.push(read_joint(move part, mut f.found)) }
+    f.end(["plane", "ragdolls", "hitRegions"], mut issues)
+    // What could not be read has no value to check
+    if issues.len() > before { return .None }
+
+    if c.check_ranges() is .Err(why) { issues.push(Issue { path: path.clone(), message: why }) }
+    let names = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..c.joints.len() {
+        let at = "${path}.joints[${i}]"
+        if c.joints[i].validate() is .Err(why) { issues.push(Issue { path: at.clone(), message: why }) }
+        if c.joints[i].id is .Some(id) {
+            if names.contains(id) {
+                issues.push(Issue { path: "${at}.id", message: "Duplicate joint id ${id}" })
+            } else {
+                let _ = names.insert(id.clone(), true)
+            }
+        }
+    }
+    if issues.len() > before { .None } else { .Some(move c) }
+}
+
+priv fn read_joint(move f: Fields, mut issues: Vec<Issue>) -> Joint {
+    f.needs(["a", "b"])
+    let j = Joint.default(f.text("a", ""), f.text("b", ""))
+    j.id = f.maybe_text("id")
+    j.anchor_a = f.triple("anchorA", j.anchor_a)
+    j.anchor_b = f.triple("anchorB", j.anchor_b)
+    if f.take("kind") is .Some(v) {
+        if Fields.of(move v, "${f.path}.kind", mut f.found) is .Some(k) { j.kind = read_joint_kind(move k, mut f.found) }
+    }
+    j.contacts = f.flag("contacts", j.contacts)
+    j.enabled = f.flag("enabled", j.enabled)
+    j.break_force = f.maybe_number("breakForce")
+    j.break_torque = f.maybe_number("breakTorque")
+    f.end([], mut issues)
+    j
+}
+
+priv fn read_joint_kind(move f: Fields, mut issues: Vec<Issue>) -> JointKind {
+    let before = f.found.len()
+    f.needs(["type"])
+    let which = f.choice("type", ["ball", "distance", "rope", "hinge", "fixed", "slider", "coneTwist"], 0u64)
+    if f.found.len() > before {
+        f.leave(mut issues)
+        return .Ball
+    }
+    let none: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let kind: JointKind = match which {
+        1u64 => {
+            f.needs(["distance"])
+            .Distance { distance: f.number("distance", 0.0f32), spring: read_spring(mut f) }
+        }
+        2u64 => {
+            f.needs(["length"])
+            .Rope { length: f.number("length", 0.0f32) }
+        }
+        3u64 => {
+            f.needs(["axisA", "axisB"])
+            .Hinge {
+                axis_a: f.triple("axisA", none)
+                axis_b: f.triple("axisB", none)
+                motor_speed: f.number("motorSpeed", 0.0f32)
+                max_torque: f.number("maxTorque", 0.0f32)
+                limits: f.maybe_pair("limits")
+                spring: read_spring(mut f)
+            }
+        }
+        4u64 => .Fixed { rotation: f.quad("rotation", IDENTITY_QUAT) }
+        5u64 => {
+            f.needs(["axisB"])
+            .Slider {
+                axis_b: f.triple("axisB", none)
+                rotation: f.quad("rotation", IDENTITY_QUAT)
+                limits: f.maybe_pair("limits")
+                motor_speed: f.number("motorSpeed", 0.0f32)
+                max_force: f.number("maxForce", 0.0f32)
+                spring: read_spring(mut f)
+            }
+        }
+        6u64 => {
+            f.needs(["axisA", "axisB", "swing"])
+            .ConeTwist {
+                axis_a: f.triple("axisA", none)
+                axis_b: f.triple("axisB", none)
+                swing: f.number("swing", 0.0f32)
+                twist: f.maybe_pair("twist")
+                spring: read_spring(mut f)
+                target: f.maybe_quad("target")
+            }
+        }
+        _ => .Ball
+    }
+    f.end([], mut issues)
+    kind
+}
+
+priv fn read_spring(mut f: Fields) -> Option<Spring> {
+    let .Some(s) = f.object("spring") else { return .None }
+    let v = Spring {
+        stiffness: s.number("stiffness", 0.0f32)
+        damping: s.number("damping", 0.0f32)
+        rest: s.number("rest", 0.0f32)
+        max_force: s.number("maxForce", 0.0f32)
+    }
+    s.end([], mut f.found)
+    .Some(v)
+}
