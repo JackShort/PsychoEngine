@@ -1,5 +1,5 @@
-/// The queue of background jobs by itself: what is counted, what an ended job keeps, and that no two
-/// queues give the same ID.
+/// The queue of background jobs by itself: what is counted, which state follows which, what a job
+/// keeps when it has ended, and that no two queues give the same ID.
 namespace engine
 
 priv fn queued(mut q: JobQueue, session: str) -> Option<str> {
@@ -17,9 +17,9 @@ test "a job keeps its place until it ends, however long that takes" {
     let q = JobQueue.new("a")
     let .Some(first) = queued(mut q, "s_1") else { assert false; return }
     let .Some(second) = queued(mut q, "s_1") else { assert false; return }
-    let lease = match q.acquire_lease(first) { .Ok(l) => l, .Err(_) => { assert false; return } }
+    assert q.begin_job(first) is .Ok(_)
     for i in 0u64..20u64 {
-        assert q.report_progress(first, lease, i.to_u32()) is .Ok(_)
+        assert q.report_progress(first, "{\"done\":${i},\"total\":20}") is .Ok(_)
     }
     match q.enqueue("ada", "s_1", "r_0", "build.create", "{}") {
         .Ok(_) => assert false
@@ -28,7 +28,7 @@ test "a job keeps its place until it ends, however long that takes" {
     // Somebody else has places of their own
     assert q.enqueue("ben", "s_2", "r_0", "build.create", "{}") is .Ok(_)
 
-    assert q.complete_job(first, lease, "{}") is .Ok(_)
+    assert q.complete_job(first, "{}") is .Ok(_)
     assert queued(mut q, "s_1") is .Some(_)
     assert q.cancel_job("s_1", second) is .Ok(_)
     assert queued(mut q, "s_1") is .Some(_)
@@ -37,8 +37,8 @@ test "a job keeps its place until it ends, however long that takes" {
 test "cancelling a job that has ended changes nothing" {
     let q = JobQueue.new("a")
     let .Some(id) = queued(mut q, "s_1") else { assert false; return }
-    let lease = match q.acquire_lease(id) { .Ok(l) => l, .Err(_) => { assert false; return } }
-    assert q.complete_job(id, lease, "{\"build\":\"b1\"}") is .Ok(_)
+    assert q.begin_job(id) is .Ok(_)
+    assert q.complete_job(id, "{\"build\":\"b1\"}") is .Ok(_)
     match q.cancel_job("s_1", id) {
         .Ok(j) => {
             assert j.state is .Succeeded
@@ -69,4 +69,96 @@ test "job ids fit a work folder and differ between two starts" {
     let .Some(b1) = queued(mut b, "s_1") else { assert false; return }
     assert a1 != a2 && a1 != b1
     assert is_forgotten_work_folder_name(a1) && is_forgotten_work_folder_name(b1)
+}
+
+/// Queues a job and brings it into `state`.
+priv fn job_as(mut q: JobQueue, state: JobState) -> str {
+    let id = match queued(mut q, "s_1") { .Some(i) => i, .None => return "none" }
+    if !(state is .Queued) && !(state is .Cancelled) { let _ = q.begin_job(id) }
+    match state {
+        .Queued | .Running => {}
+        .Succeeded => { let _ = q.complete_job(id, "{}") }
+        .Failed => { let _ = q.fail_job(id, EngineFault.new("broken", "It broke"), "Repair it") }
+        .Cancelled => { let _ = q.cancel_job("s_1", id) }
+    }
+    id
+}
+
+priv fn json_of(q: JobQueue, id: str) -> str {
+    match q.jobs.get_view(id) { .Some(j) => j.to_json(), .None => "missing" }
+}
+
+test "only the steps that make sense change a job" {
+    let states: [JobState; 5] = [.Queued, .Running, .Succeeded, .Failed, .Cancelled]
+    for i in 0u64..5u64 {
+        let q = JobQueue.new("a")
+        let id = job_as(mut q, states[i])
+        let name = states[i].as_str()
+        assert state_of(q, id) == name
+        let before = json_of(q, id)
+        // Everything that would be refused comes first, and leaves the job as it is.
+        if name != "queued" { assert q.begin_job(id) is .Err(EngineFault { code: "invalid_job_state", .. }) }
+        if name != "running" {
+            assert q.report_progress(id, "{}") is .Err(EngineFault { code: "invalid_job_state", .. })
+            assert q.complete_job(id, "{}") is .Err(EngineFault { code: "invalid_job_state", .. })
+            assert q.fail_job(id, EngineFault.new("late", "late"), "") is .Err(EngineFault { code: "invalid_job_state", .. })
+            assert q.requeue_job(id, true) is .Err(EngineFault { code: "invalid_job_state", .. })
+        }
+        assert json_of(q, id) == before
+        if name == "queued" { assert q.begin_job(id) is .Ok(_) }
+        if name == "running" { assert q.requeue_job(id, true) is .Ok(_) }
+    }
+    let q = JobQueue.new("a")
+    assert q.begin_job("job_unknown") is .Err(EngineFault { code: "unknown_job", .. })
+}
+
+test "a job tells its progress, then its result or its error" {
+    let q = JobQueue.new("a")
+    q.now = 1_000u64
+    let .Some(id) = queued(mut q, "s_1") else { assert false; return }
+    assert json_of(q, id) == "{\"id\":\"${id}\",\"session\":\"s_1\",\"revision\":\"r_0\",\"operation\":\"build.create\",\"state\":\"queued\",\"created\":1000,\"updated\":1000,\"attempts\":0}"
+    q.now = 1_002u64
+    assert q.begin_job(id) is .Ok(_)
+    assert q.report_progress(id, "{\"phase\":\"models\",\"done\":3,\"total\":12}") is .Ok(_)
+    let running = json_of(q, id)
+    assert running.contains("\"created\":1000,\"updated\":1002,\"attempts\":1,\"progress\":{\"phase\":\"models\",\"done\":3,\"total\":12}}")
+    assert q.complete_job(id, "{\"build\":\"b1\",\"files\":4}") is .Ok(_)
+    assert json_of(q, id).contains("\"attempts\":1,\"build\":\"b1\",\"result\":{\"build\":\"b1\",\"files\":4}}")
+
+    let failed = job_as(mut q, .Failed)
+    let told = json_of(q, failed)
+    assert told.contains("\"error\":{\"operation\":\"build.create\",\"code\":\"broken\",\"message\":\"It broke\",\"detail\":{},\"recovery\":\"Repair it\"}}")
+    assert !told.contains("\"result\"")
+}
+
+test "a job goes back to its old place, and only a broken attempt counts" {
+    let q = JobQueue.new("a")
+    let .Some(first) = queued(mut q, "s_1") else { assert false; return }
+    let .Some(second) = queued(mut q, "s_1") else { assert false; return }
+    assert q.next_queued() == .Some(first.clone())
+    assert q.begin_job(first) is .Ok(_)
+    assert q.next_queued() == .Some(second.clone())
+    match q.requeue_job(first, false) {
+        .Ok(j) => assert j.attempts == 0u32 && j.progress_json is .None
+        .Err(_) => assert false
+    }
+    assert q.next_queued() == .Some(first.clone())
+    assert q.begin_job(first) is .Ok(_)
+    match q.requeue_job(first, true) {
+        .Ok(j) => assert j.attempts == 1u32
+        .Err(_) => assert false
+    }
+    match q.begin_job(first) {
+        .Ok(j) => assert j.attempts == 2u32
+        .Err(_) => assert false
+    }
+}
+
+test "closing a session cancels its jobs and no others" {
+    let q = JobQueue.new("a")
+    let done = job_as(mut q, .Succeeded)
+    let .Some(mine) = queued(mut q, "s_1") else { assert false; return }
+    let .Some(other) = queued(mut q, "s_2") else { assert false; return }
+    q.cancel_session_jobs("s_1")
+    assert state_of(q, done) == "succeeded" && state_of(q, mine) == "cancelled" && state_of(q, other) == "queued"
 }
