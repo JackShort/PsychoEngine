@@ -1,0 +1,155 @@
+/// What the process that works on a job writes, line by line:
+///
+/// ```
+/// {"progress":{"phase":"models","done":3,"total":12}}     any number of times
+/// {"result":{...}}                                        once, as the last line, or
+/// {"error":{"code":"...","message":"...","recovery":"...","detail":{...}}}
+/// ```
+///
+/// `recovery` and `detail` may be missing. Anything else is a fault of that process and is named:
+/// `broken` holds the first one, and nothing after it is read.
+namespace engine
+
+/// The longest line. A process that never ends its line must not fill the memory of the service.
+pub const JOB_LINE_LIMIT: u64 = 1048576u64
+
+/// How much of a wrong line is quoted.
+priv const QUOTE_BYTES: u64 = 200u64
+
+/// What a process says about its job as the last thing. `recovery` is empty if it gave none.
+pub enum LastWord {
+    Result { json: str }
+    Error { fault: EngineFault, recovery: str }
+}
+
+pub struct JobLines {
+    /// The beginning of a line whose end has not arrived.
+    priv rest: std.bytes.Bytes
+    /// The newest progress, as a JSON object.
+    pub progress_json: Option<str>
+    pub last: Option<LastWord>
+    /// The first thing that was no line of a job.
+    pub broken: Option<str>
+    /// The process ended in the middle of a line. Then `broken` is that line: not a wrong word but
+    /// half of one.
+    pub cut: bool
+}
+
+pub fn JobLines.new() -> JobLines {
+    JobLines { rest: std.bytes.Bytes.new(), progress_json: .None, last: .None, broken: .None, cut: false }
+}
+
+/// Reads the next piece. It may end anywhere, also inside a letter. The time it takes grows with
+/// the length of the piece, however many lines are in it.
+pub fn JobLines.feed(mut l: JobLines, bytes: [u8]) {
+    let at: u64 = 0u64
+    while at < bytes.len() && l.broken is .None {
+        if l.last is .Some(_) {
+            l.refuse("wrote after its last word", quoted(bytes[at..bytes.len()]))
+            return
+        }
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), 10u8)
+        if l.rest.len() + (end - at) > JOB_LINE_LIMIT {
+            let start = if l.rest.is_empty() { quoted(bytes[at..end]) } else { quoted(l.rest.view_of()) }
+            l.refuse("wrote a line of more than 1 MiB", start)
+            return
+        }
+        if end == bytes.len() {
+            l.rest.push_bytes(bytes[at..end])
+            return
+        }
+        if l.rest.is_empty() {
+            let line = text_or_none(bytes[at..end])
+            l.read_line(line, quoted(bytes[at..end]))
+        } else {
+            l.rest.push_bytes(bytes[at..end])
+            l.read_rest()
+        }
+        at = end + 1u64
+    }
+}
+
+/// The process has ended. Its last line counts also without a line end.
+pub fn JobLines.finish(mut l: JobLines) {
+    if l.broken is .None && !l.rest.is_empty() {
+        l.read_rest()
+        l.cut = l.broken is .Some(_)
+    }
+}
+
+priv fn JobLines.read_rest(mut l: JobLines) {
+    let line = text_or_none(l.rest.view_of())
+    let start = quoted(l.rest.view_of())
+    l.rest.clear()
+    l.read_line(line, start)
+}
+
+priv fn JobLines.refuse(mut l: JobLines, what: str, quote: str) {
+    l.broken = .Some("${what}: ${quote}")
+    l.rest = std.bytes.Bytes.new()
+}
+
+priv fn text_or_none(line: [u8]) -> Option<str> {
+    let text = std.bytes.to_str(line) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+/// The start of a wrong line, cut between two letters.
+priv fn quoted(line: [u8]) -> str {
+    let end = line.len()
+    if end > QUOTE_BYTES {
+        end = QUOTE_BYTES
+        while end > 0u64 && line[end] >= 128u8 && line[end] < 192u8 { end -= 1u64 }
+    }
+    std.text.from_utf8_lossy(line[0u64..end])
+}
+
+priv fn JobLines.read_line(mut l: JobLines, line: Option<str>, start: str) {
+    let .Some(text) = line else { l.refuse("wrote a line that is not UTF-8", start); return }
+    match parse_json_obj(text) {
+        .Ok(.Object { keys, values }) => {
+            if keys.len() == 1u64 && values[0u64].is_object() {
+                if keys[0u64] == "progress" {
+                    l.progress_json = .Some(std.json.encode<std.json.Value>(values[0u64]))
+                    return
+                }
+                if keys[0u64] == "result" {
+                    l.last = .Some(.Result { json: std.json.encode<std.json.Value>(values[0u64]) })
+                    return
+                }
+                if keys[0u64] == "error" {
+                    if error_word(values[0u64]) is .Some(word) {
+                        l.last = .Some(move word)
+                        return
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    l.refuse("wrote a line that says neither progress, result nor error", start)
+}
+
+priv fn error_word(v: std.json.Value) -> Option<LastWord> {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                let known = keys[i] == "code" || keys[i] == "message" || keys[i] == "recovery" || keys[i] == "detail"
+                if !known { return .None }
+            }
+        }
+        _ => return .None
+    }
+    let .Ok(code) = j_req_str(v, "code") else { return .None }
+    let .Ok(message) = j_req_str(v, "message") else { return .None }
+    let recovery = ""
+    if v.get_view("recovery") is .Some(r) {
+        match r { .Str { value } => { recovery = value.clone() }, _ => return .None }
+    }
+    let detail = "{}"
+    if v.get_view("detail") is .Some(d) {
+        if !d.is_object() { return .None }
+        detail = std.json.encode<std.json.Value>(d)
+    }
+    .Some(.Error { fault: EngineFault.with_detail(code, message, detail), recovery })
+}
