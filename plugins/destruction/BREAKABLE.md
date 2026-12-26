@@ -24,7 +24,7 @@ It makes the asset `office.broken` beside `office` and attaches it to every enti
 | `autoMaterials` | `true` | Automatically infer per-part physics presets from glTF material names when `materials` does not override them. |
 | `pattern` | `voronoi` | Fracture pattern: `voronoi`, `masonry` (running-bond bricks), `directional` (wood/beam splinters), `clustered` (dense focal zones), `radial` (concentric spiderweb rings), or `planar` (exact custom slicing planes). |
 | `levels` | `0` | Multi-level clustering depth (`0` to `4`). Higher levels group touching pieces into nested parent clusters that break apart along coarse seams first and shatter into finer children on secondary impacts. |
-| `clusterScale` | `2.5` | Spatial growth factor per cluster hierarchy level. |
+| `clusterScale` | `2.2` | Spatial growth factor per cluster hierarchy level. |
 | `ops` | `[]` | Procedural modifier stack (`anchor`, `unbreakable`, `material`, `joinStrength`, `weakPlane`, `cluster`) evaluated after cutting. |
 | `paint`, `uv` | | Vertex color and texture place of the faces inside a break. |
 | `rubble` | `0.5` | Share of the crushed material that stays as heaps. `0` leaves none. |

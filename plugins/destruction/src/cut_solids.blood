@@ -1,0 +1,220 @@
+/// The closed bodies that a model is made of: blocks, slabs, frames and panes.
+namespace pe_destruction
+
+/// Points this close, in metres, are one.
+priv const CUT_NEAR: f32 = 0.0005f32
+
+/// Gives points within half a millimetre of each other one number.
+priv struct CutWeld {
+    /// The first point in each cube of two millimetres
+    first: std.Map<CutGrid, u32>
+    /// The next point in the same cube
+    next: Vec<u32>
+    points: Vec<pe_math.Vec3>
+}
+
+@deterministic
+priv fn CutWeld.add(mut w: CutWeld, p: pe_math.Vec3) -> u32 {
+    let low = CutGrid.of(cut_over(cut_shift(p, -CUT_NEAR), 0.002f32))
+    let high = CutGrid.of(cut_over(cut_shift(p, CUT_NEAR), 0.002f32))
+    for z in low.z..=high.z {
+        for y in low.y..=high.y {
+            for x in low.x..=high.x {
+                let i = w.first.get_cloned(CutGrid { x, y, z }) ?? CUT_NONE
+                while i != CUT_NONE {
+                    if w.points[i.to_u64()].distance_squared(p) <= CUT_NEAR * CUT_NEAR { return i }
+                    i = w.next[i.to_u64()]
+                }
+            }
+        }
+    }
+    let own = w.points.len().to_u32()
+    w.points.push(p)
+    w.next.push(CUT_NONE)
+    let home = CutGrid.of(cut_over(p, 0.002f32))
+    let last = w.first.get_cloned(home) ?? CUT_NONE
+    if last == CUT_NONE {
+        w.first.insert(home, own)
+        return own
+    }
+    while w.next[last.to_u64()] != CUT_NONE { last = w.next[last.to_u64()] }
+    w.next[last.to_u64()] = own
+    own
+}
+
+@derive(Copy)
+struct CutSolid {
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    closed: bool
+    paint: [f32; 4]
+    /// Taken from its largest triangle, like the material. An average would point nowhere.
+    uv: [f32; 2]
+    piece: u32
+}
+
+/// A triangle at an edge, from the lower to the higher point. `back` is 1 if it runs the other way.
+@derive(Copy, Eq, Ord)
+priv struct CutEdgeUse { a: u32, b: u32, t: u32, ahead: u32 }
+
+/// A triangle seen along an edge that several solids share.
+@derive(Copy, Eq, Ord)
+priv struct CutAround { angle: u32, opens: u32, t: u32 }
+
+/// Which way a triangle lies from the edge through `a`: its corner furthest from the edge tells.
+@deterministic
+priv fn cut_level(t: [CutCorner; 3], a: pe_math.Vec3, along: pe_math.Vec3) -> pe_math.Vec3 {
+    let best = pe_math.Vec3.zero()
+    let most = 0u32
+    for k in 0u64..3u64 {
+        let d = t[k].p.sub(a)
+        let far = d.sub(along.scale(d.dot(along)))
+        let key = f32_total_order_key(far.length_squared())
+        if k == 0u64 || key >= most {
+            best = far
+            most = key
+        }
+    }
+    best
+}
+
+/// Joins the triangles that go on into each other across the edge from `a` to `b`. Where several solids
+/// share an edge, each is followed around its own inside, so blocks that touch stay apart. Answers whether
+/// every triangle found its neighbour.
+@deterministic
+priv fn cut_across(a: pe_math.Vec3, b: pe_math.Vec3, edges: Vec<CutEdgeUse>, from: u64, to: u64, triangles: Vec<[CutCorner; 3]>, mut parent: Vec<u32>) -> bool {
+    if to - from == 2u64 {
+        cut_join(mut parent, edges[from].t, edges[from + 1u64].t)
+        return edges[from].ahead != edges[from + 1u64].ahead
+    }
+    let along = cut_normal_or(b.sub(a), pe_math.Vec3.unit_y())
+    let u = cut_normal_or(cut_level(triangles[edges[from].t.to_u64()], a, along), cut_aside(along))
+    let v = along.cross(u)
+    let around: Vec<CutAround> = []
+    for i in from..to {
+        let d = cut_level(triangles[edges[i].t.to_u64()], a, along)
+        let angle = pe_math.libm_atan2(d.dot(v).to_f64(), d.dot(u).to_f64()).to_f32()
+        if angle < 0.0f32 { angle += pe_math.TAU_F32 }
+        if angle > pe_math.TAU_F32 - 1.0e-3f32 { angle -= pe_math.TAU_F32 }
+        // Seen along the edge, the inside of a triangle that runs with it lies before it.
+        around.push(CutAround { angle: f32_total_order_key(std.f32.round(angle * 1.0e3f32)), opens: 1u32 - edges[i].ahead, t: edges[i].t })
+    }
+    // An inside ends before the next one begins at the same angle.
+    around.sort_unstable()
+    let n = around.len()
+    let met = 0u64
+    for i in 0u64..n {
+        if around[i].opens == 0u32 { continue }
+        let depth = 1i32
+        for k in 1u64..n {
+            let other = around[(i + k) % n]
+            depth += if other.opens == 1u32 { 1i32 } else { -1i32 }
+            if depth == 0i32 {
+                cut_join(mut parent, around[i].t, other.t)
+                met += 2u64
+                break
+            }
+        }
+    }
+    met == n
+}
+
+struct CutSolids {
+    /// The solid of each triangle
+    owner: Vec<u32>
+    solids: Vec<CutSolid>
+}
+
+/// The solids of a model. Those that were built inside out are turned, and corners that nearly meet are
+/// moved together, so that later steps can compare them exactly.
+@deterministic
+fn CutSolids.find(mut triangles: Vec<[CutCorner; 3]>, pieces: Vec<u32>) -> CutSolids {
+    let weld = CutWeld { first: std.Map.with_capacity<CutGrid, u32>(triangles.len()), next: [], points: [] }
+    let ids: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(triangles.len())
+    for i in 0u64..triangles.len() {
+        let t = triangles[i]
+        let own = [0u32; 3]
+        for k in 0u64..3u64 {
+            own[k] = weld.add(t[k].p)
+            t[k].p = weld.points[own[k].to_u64()]
+        }
+        triangles[i] = t
+        ids.push(own)
+    }
+    let edges: Vec<CutEdgeUse> = Vec.with_capacity<CutEdgeUse>(ids.len() * 3u64)
+    for i in 0u64..ids.len() {
+        for k in 0u64..3u64 {
+            let (a, b) = (ids[i][k], ids[i][(k + 1u64) % 3u64])
+            if a != b { edges.push(CutEdgeUse { a: std.num.min(a, b), b: std.num.max(a, b), t: i.to_u32(), ahead: if a < b { 1u32 } else { 0u32 } }) }
+        }
+    }
+    edges.sort_unstable()
+    let parent: Vec<u32> = [i.to_u32() for i in 0u64..ids.len()]
+    let open: Vec<u32> = []
+    let from = 0u64
+    while from < edges.len() {
+        let to = from + 1u64
+        while to < edges.len() && edges[to].a == edges[from].a && edges[to].b == edges[from].b { to += 1u64 }
+        let (a, b) = (weld.points[edges[from].a.to_u64()], weld.points[edges[from].b.to_u64()])
+        if !cut_across(a, b, edges, from, to, triangles, mut parent) {
+            for i in from..to { open.push(edges[i].t) }
+        }
+        from = to
+    }
+
+    let number = Vec.filled<u32>(ids.len(), CUT_NONE)
+    let solids: Vec<CutSolid> = []
+    let total: Vec<f32> = []
+    let widest: Vec<f32> = []
+    let owner = Vec.with_capacity<u32>(ids.len())
+    for t in 0u64..triangles.len() {
+        let root = cut_root(mut parent, t.to_u32()).to_u64()
+        if number[root] == CUT_NONE {
+            number[root] = solids.len().to_u32()
+            solids.push(CutSolid {
+                lo: pe_math.Vec3.splat(std.f32.MAX), hi: pe_math.Vec3.splat(-std.f32.MAX), closed: true
+                paint: [0.0f32; 4], uv: [0.0f32; 2], piece: 0u32
+            })
+            total.push(0.0f32)
+            widest.push(-1.0f32)
+        }
+        let i = number[root].to_u64()
+        let c = triangles[t]
+        let s = solids[i]
+        let area = cut_span(c[0u64].p, c[1u64].p, c[2u64].p).length() + 1.0e-9f32
+        for k in 0u64..3u64 {
+            s.lo = s.lo.min(c[k].p)
+            s.hi = s.hi.max(c[k].p)
+            for j in 0u64..4u64 { s.paint[j] += c[k].paint[j] * area / 3.0f32 }
+        }
+        total[i] += area
+        if area > widest[i] {
+            widest[i] = area
+            s.uv = c[0u64].uv
+            s.piece = pieces[t]
+        }
+        solids[i] = s
+        owner.push(i.to_u32())
+    }
+    for i in 0u64..solids.len() {
+        for j in 0u64..4u64 { solids[i].paint[j] = solids[i].paint[j] / total[i] }
+    }
+    for i in 0u64..open.len() { solids[owner[open[i].to_u64()].to_u64()].closed = false }
+
+    let volume = Vec.filled<f64>(solids.len(), 0.0)
+    for t in 0u64..triangles.len() {
+        let i = owner[t].to_u64()
+        let lo = solids[i].lo
+        let c = triangles[t]
+        let (p, q, r) = (c[0u64].p.sub(lo).as_dvec3(), c[1u64].p.sub(lo).as_dvec3(), c[2u64].p.sub(lo).as_dvec3())
+        volume[i] += p.dot(q.cross(r))
+    }
+    for t in 0u64..triangles.len() {
+        let i = owner[t].to_u64()
+        if volume[i] < 0.0 && solids[i].closed {
+            let c = triangles[t]
+            triangles[t] = [c[0u64], c[2u64], c[1u64]]
+        }
+    }
+    CutSolids { owner: move owner, solids: move solids }
+}

@@ -1,0 +1,223 @@
+/// Divides triangles between cells and remembers the edges of every cut.
+namespace pe_destruction
+
+/// A piece of the outline of a break. At either end a third cell may take over.
+@derive(Copy)
+struct CutLine {
+    from: pe_math.Vec3
+    to: pe_math.Vec3
+    third: [u32; 2]
+}
+
+/// A solid and the two cells that a break in it lies between, the lower one first.
+@derive(Copy, Eq, Ord, Hash)
+struct CutBreak { solid: u32, a: u32, b: u32 }
+
+struct CutRow {
+    key: CutBreak
+    /// As the first cell sees them
+    lines: Vec<CutLine>
+    /// Whether the whole border lies in the solid and never meets its surface along a side
+    deep: bool
+}
+
+/// The lines along which each solid is cut between two cells.
+struct Cuts {
+    places: std.Map<CutBreak, u32>
+    rows: Vec<CutRow>
+}
+
+fn Cuts.none() -> Cuts { Cuts { places: std.Map.new(), rows: [] } }
+
+/// The row of a break, which is made if there is none.
+@deterministic
+fn Cuts.row(mut c: Cuts, key: CutBreak) -> u64 {
+    if c.places.get_cloned(key) is .Some(at) { return at.to_u64() }
+    let at = c.rows.len()
+    c.places.insert(key, at.to_u32())
+    c.rows.push(CutRow { key, lines: [], deep: false })
+    at
+}
+
+/// The numbers of the rows, in the order of their keys.
+@deterministic
+fn Cuts.in_order(c: Cuts) -> Vec<u64> {
+    let keys: Vec<CutBreak> = [r.key for r in c.rows]
+    keys.sort_unstable()
+    [(c.places.get_cloned(k) ?? 0u32).to_u64() for k in keys]
+}
+
+/// The triangles that take the place of one whose sides were halved, as places in the list of its three
+/// corners and the middles of its three sides.
+@derive(Copy)
+struct CutHalves { count: u64, at: [[u64; 3]; 4] }
+
+/// How to divide a triangle of which some sides are halved. `p` holds the corners and then the middles.
+/// Whether a side is halved depends on that side alone, so neighbours agree and no gap opens.
+@deterministic
+fn CutHalves.of(p: [pe_math.Vec3; 6], halved: [bool; 3]) -> CutHalves {
+    let out = CutHalves { count: 0u64, at: [[0u64; 3]; 4] }
+    let (n, some, none) = (0u64, 0u64, 0u64)
+    for i in 0u64..3u64 {
+        let k = 2u64 - i
+        if halved[k] {
+            n += 1u64
+            some = k
+        } else {
+            none = k
+        }
+    }
+    if n == 3u64 {
+        out.count = 4u64
+        out.at = [[0u64, 3u64, 5u64], [3u64, 1u64, 4u64], [5u64, 4u64, 2u64], [3u64, 4u64, 5u64]]
+    } else if n == 1u64 {
+        let (b, c) = ((some + 1u64) % 3u64, (some + 2u64) % 3u64)
+        out.count = 2u64
+        out.at[0u64] = [some, 3u64 + some, c]
+        out.at[1u64] = [3u64 + some, b, c]
+    } else if n == 2u64 {
+        // The corner between the two halved sides, then the quad beyond it.
+        let a = (none + 2u64) % 3u64
+        let (b, c) = ((a + 1u64) % 3u64, (a + 2u64) % 3u64)
+        let (m, o) = (3u64 + a, 3u64 + (a + 2u64) % 3u64)
+        out.count = 3u64
+        out.at[0u64] = [a, m, o]
+        if p[m].distance_squared(p[c]) <= p[b].distance_squared(p[o]) {
+            out.at[1u64] = [m, b, c]
+            out.at[2u64] = [m, c, o]
+        } else {
+            out.at[1u64] = [m, b, o]
+            out.at[2u64] = [b, c, o]
+        }
+    }
+    out
+}
+
+/// Halves the sides that are longer than `step` and near a border, until none is left.
+@deterministic
+priv fn cut_refine(cells: CutCells, t: [CutCorner; 3], step: f32, depth: u64, mut out: Vec<[CutCorner; 3]>) {
+    let all: [CutCorner; 6] = [t[0u64], t[1u64], t[2u64], t[0u64], t[0u64], t[0u64]]
+    let halved = [false; 3]
+    if depth > 0u64 {
+        for k in 0u64..3u64 {
+            let (a, b) = (t[k], t[(k + 1u64) % 3u64])
+            let length = a.p.distance(b.p)
+            if length > step && cells.border(a.p.add(b.p).scale(0.5f32), length) {
+                all[3u64 + k] = a.mix(b, 0.5f32)
+                halved[k] = true
+            }
+        }
+    }
+    let ways = CutHalves.of([all[0u64].p, all[1u64].p, all[2u64].p, all[3u64].p, all[4u64].p, all[5u64].p], halved)
+    if ways.count == 0u64 {
+        out.push(t)
+        return
+    }
+    for i in 0u64..ways.count {
+        let w = ways.at[i]
+        cut_refine(cells, [all[w[0u64]], all[w[1u64]], all[w[2u64]]], step, depth - 1u64, mut out)
+    }
+}
+
+/// Where the edge between two corners in different cells changes hands, the same from either end.
+@deterministic
+priv fn cut_change(cells: CutCells, a: CutCorner, b: CutCorner, i: u32, j: u32) -> CutCorner {
+    let (ka, kb) = (a.p.to_bits(), b.p.to_bits())
+    let turned = CutPoint { x: kb[0u64], y: kb[1u64], z: kb[2u64] } < CutPoint { x: ka[0u64], y: ka[1u64], z: ka[2u64] }
+    let (from, to) = if turned { (b, a) } else { (a, b) }
+    let x = cells.reach(from.p, i) - cells.reach(from.p, j)
+    let y = cells.reach(to.p, i) - cells.reach(to.p, j)
+    let t = if x == y { 0.5f32 } else { pe_math.f32_clamp(x / (x - y), 0.0f32, 1.0f32) }
+    from.mix(to, if t == 0.5f32 { 0.500001f32 } else { t })
+}
+
+/// The point of a triangle that lies between three cells.
+@deterministic
+priv fn cut_heart(cells: CutCells, t: [CutCorner; 3], at: [u32; 3]) -> CutCorner {
+    let r = [[0.0f32; 3]; 3]
+    for i in 0u64..3u64 { for j in 0u64..3u64 { r[i][j] = cells.reach(t[i].p, at[j]) } }
+    // Weights of the corners at which all three distances are equal
+    let first = pe_math.Vec3.new(r[0u64][1u64] - r[0u64][0u64], r[1u64][1u64] - r[1u64][0u64], r[2u64][1u64] - r[2u64][0u64])
+    let second = pe_math.Vec3.new(r[0u64][2u64] - r[0u64][0u64], r[1u64][2u64] - r[1u64][0u64], r[2u64][2u64] - r[2u64][0u64])
+    let c = first.cross(second)
+    let w = cut_over(c, c.x + c.y + c.z)
+    if !(w.is_finite() && w.min_element() > 0.02f32) { w = pe_math.Vec3.splat(1.0f32 / 3.0f32) }
+    t[0u64].mix(t[1u64], w.y / (w.x + w.y)).mix(t[2u64], w.z)
+}
+
+struct CutDivided {
+    triangles: Vec<CutTriangle>
+    cuts: Cuts
+}
+
+/// The solid and piece that a triangle comes from.
+@derive(Copy)
+priv struct CutFrom { solid: u32, piece: u32 }
+
+@deterministic
+priv fn CutDivided.add(mut d: CutDivided, own: CutFrom, a: CutCorner, b: CutCorner, c: CutCorner, cell: u32) {
+    if cut_span(a.p, b.p, c.p).length_squared() > CUT_FLAT {
+        d.triangles.push(CutTriangle { corners: [a, b, c], solid: own.solid, piece: own.piece, cell })
+    }
+}
+
+/// The face of a break runs the other way along the edge that it shares.
+@deterministic
+priv fn CutDivided.cut(mut d: CutDivided, own: CutFrom, a: CutCorner, b: CutCorner, cell: u32, beyond: u32, third: [u32; 2]) {
+    if cell >= beyond || cut_same(a.p, b.p) { return }
+    let at = d.cuts.row(CutBreak { solid: own.solid, a: cell, b: beyond })
+    d.cuts.rows[at].lines.push(CutLine { from: b.p, to: a.p, third: [third[1u64], third[0u64]] })
+}
+
+/// `whole` names the cell of every solid that is not cut.
+@deterministic
+fn cut_divide(cells: CutCells, source: Vec<[CutCorner; 3]>, owner: Vec<u32>, pieces: Vec<u32>, whole: Vec<Option<u32>>, step: f32) -> CutDivided {
+    let out = CutDivided { triangles: Vec.with_capacity<CutTriangle>(source.len() * 2u64), cuts: Cuts.none() }
+    let small: Vec<[CutCorner; 3]> = []
+    for n in 0u64..source.len() {
+        let own = CutFrom { solid: owner[n], piece: pieces[n] }
+        if whole[own.solid.to_u64()] is .Some(cell) {
+            out.triangles.push(CutTriangle { corners: source[n], solid: own.solid, piece: own.piece, cell })
+            continue
+        }
+        small.clear()
+        cut_refine(cells, source[n], step, 14u64, mut small)
+        for i in 0u64..small.len() {
+            let c = small[i]
+            let at = [cells.at(c[0u64].p), cells.at(c[1u64].p), cells.at(c[2u64].p)]
+            if at[0u64] == at[1u64] && at[1u64] == at[2u64] {
+                out.triangles.push(CutTriangle { corners: c, solid: own.solid, piece: own.piece, cell: at[0u64] })
+                continue
+            }
+            if at[0u64] != at[1u64] && at[1u64] != at[2u64] && at[2u64] != at[0u64] {
+                let edge = [
+                    cut_change(cells, c[0u64], c[1u64], at[0u64], at[1u64]),
+                    cut_change(cells, c[1u64], c[2u64], at[1u64], at[2u64]),
+                    cut_change(cells, c[2u64], c[0u64], at[2u64], at[0u64]),
+                ]
+                let heart = cut_heart(cells, c, at)
+                for k in 0u64..3u64 {
+                    let (l, m) = ((k + 1u64) % 3u64, (k + 2u64) % 3u64)
+                    out.add(own, c[k], edge[k], heart, at[k])
+                    out.add(own, c[k], heart, edge[m], at[k])
+                    out.cut(own, edge[k], heart, at[k], at[l], [CUT_NONE, at[m]])
+                    out.cut(own, heart, edge[m], at[k], at[m], [at[l], CUT_NONE])
+                }
+                continue
+            }
+            // One corner is alone in its cell.
+            let k = 0u64
+            while k < 2u64 && !(at[k] != at[(k + 1u64) % 3u64] && at[k] != at[(k + 2u64) % 3u64]) { k += 1u64 }
+            let (a, b, d) = (c[k], c[(k + 1u64) % 3u64], c[(k + 2u64) % 3u64])
+            let (mine, other) = (at[k], at[(k + 1u64) % 3u64])
+            let m = cut_change(cells, a, b, mine, other)
+            let o = cut_change(cells, a, d, mine, other)
+            out.add(own, a, m, o, mine)
+            out.add(own, m, b, d, other)
+            out.add(own, m, d, o, other)
+            out.cut(own, m, o, mine, other, [CUT_NONE; 2])
+            out.cut(own, o, m, other, mine, [CUT_NONE; 2])
+        }
+    }
+    out
+}

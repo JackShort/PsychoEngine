@@ -220,8 +220,8 @@ pub impl pe_plugin.AuthorPlugin for DestructionAuthorPlugin {
             "op enabled:boolean maxDebrisPackets:integer assemblies:integer",
             "Set game.pluginConfigs.destruction transactionally with budgets, coupling rules, material overrides, or assemblies.")?
         reg_cmd(mut reg, "destruction.breakable", .Some(.Stage), .Edit, "base level? asset into? recipe?:object health?:number attach?:boolean",
-            "op asset table:object",
-            "Cut a finished model into breakable pieces with closed breaks, supports, falling shapes and rubble.")?
+            "revision details:object",
+            "Cut a finished model into pieces that a hit can knock off, with closed breaks, supports, falling shapes and rubble, and give it to every entity that shows the model.")?
         reg_cmd(mut reg, "destruction.clear", .Some(.Stage), .Edit, "base level?",
             "op cleared:boolean",
             "Remove game.pluginConfigs.destruction so scenes without destruction entities stay dormant with zero GPU cost.")?
@@ -276,27 +276,8 @@ pub impl pe_plugin.AuthorPlugin for DestructionAuthorPlugin {
         }
         if cmd == "destruction.breakable" {
             ctx.require_grant(.Stage, cmd)?
-            let asset = jget_str(args, "asset") ?? "box"
-            let into = jget_str(args, "into") ?? "$asset.broken"
-            if into == asset {
-                fail pe_plugin.PluginError.InvalidCommand { reason: "into must name another asset" }
-            }
-            let mat = jget_str(args, "material") ?? "stone"
-            let _ = material_resolve(mat, .None) catch {
-                DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
-            }
-            let pat = jget(args, "pattern") ?? (parse_json_str("{\"type\":\"voronoi\",\"count\":6,\"seed\":1}") catch { DestructionError { .. } => jobj_empty() })
-            let table = cook_breakable_box_table([-0.5f64, 0.0f64, -0.5f64], [0.5f64, 2.0f64, 0.5f64], pat, mat, 0.5f32) catch {
-                DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
-            }
-            if !ctx.plugin_configs.contains("destruction") {
-                let _ = ctx.plugin_configs.insert("destruction", jencode_canonical(DestructionConfig.default().to_json()))
-            }
-            let o = JObj.new()
-            o.put("op", jstr("destruction.breakable"))
-            o.put("asset", jstr(into))
-            o.put("table", move table)
-            return jencode_canonical(o.build())
+            // The library that thins out the breaks is not in this version, so all of their triangles stay.
+            return breakable_command(art.IdentityMeshopt {}, mut ctx, args)?
         }
         if cmd == "destruction.status" {
             ctx.require_grant(.Read, cmd)?

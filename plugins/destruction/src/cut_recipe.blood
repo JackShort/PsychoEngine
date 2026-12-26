@@ -1,0 +1,476 @@
+/// How a model is cut, as `destruction.breakable` takes it. BREAKABLE.md explains each field.
+namespace pe_destruction
+
+struct CutPlane {
+    point: pe_math.Vec3
+    normal: pe_math.Vec3
+}
+
+enum CutPattern {
+    Voronoi
+    Masonry { stagger: f32 }
+    Directional { grain: pe_math.Vec3, elongation: f32 }
+    Clustered { centers: Vec<pe_math.Vec3>, spread: f32 }
+    Radial { center: Option<pe_math.Vec3>, axis: pe_math.Vec3, rings: u32, spokes: u32 }
+    Planar { planes: Vec<CutPlane> }
+}
+
+/// Where a change of the recipe applies.
+@derive(Copy)
+enum CutZone {
+    Everywhere
+    Box { center: pe_math.Vec3, half: pe_math.Vec3 }
+    Sphere { center: pe_math.Vec3, radius: f32 }
+}
+
+@deterministic
+fn CutZone.contains(z: CutZone, p: pe_math.Vec3) -> bool {
+    match z {
+        .Everywhere => true
+        .Box { center, half } => {
+            let d = p.sub(center).abs()
+            d.x <= half.x && d.y <= half.y && d.z <= half.z
+        }
+        .Sphere { center, radius } => p.distance(center) <= radius
+    }
+}
+
+enum CutChange {
+    /// Whether they stand on the ground
+    Anchor { anchored: bool }
+    Unbreakable
+    Material { name: str }
+    JoinStrength { multiplier: f32 }
+    WeakPlane { point: pe_math.Vec3, normal: pe_math.Vec3, thickness: f32, multiplier: f32 }
+    Cluster { level: u32, id: u32 }
+}
+
+/// A change of the finished pieces: of those in the zone that are of the material, if one is named.
+struct CutOp {
+    change: CutChange
+    zone: CutZone
+    material: Option<str>
+}
+
+struct CutRecipe {
+    /// Metres of a usual piece. Without it the size follows from `pieces`.
+    size: Option<pe_math.Vec3>
+    pieces: u32
+    jitter: f32
+    rough: f32
+    grain: f32
+    seed: u32
+    material: str
+    /// Presets by the names of the model's materials, in the order of these names
+    materials: Vec<(str, str)>
+    auto_materials: bool
+    pattern: CutPattern
+    ops: Vec<CutOp>
+    paint: Option<[f32; 4]>
+    uv: Option<[f32; 2]>
+    rubble: f32
+    levels: u32
+    cluster_scale: f32
+}
+
+fn CutRecipe.usual() -> CutRecipe {
+    CutRecipe {
+        size: .None, pieces: 120u32, jitter: 0.3f32, rough: 0.45f32, grain: 1.1f32, seed: 1u32, material: "concrete", materials: []
+        auto_materials: true, pattern: .Voronoi, ops: [], paint: .None, uv: .None, rubble: 0.5f32, levels: 0u32, cluster_scale: 2.2f32
+    }
+}
+
+/// The fields of one object of a recipe, and where it is.
+priv struct CutFields { value: std.json.Value, at: str }
+
+priv fn cut_fields(value: std.json.Value, at: str, known: Vec<str>) -> CutFields fails { DestructionError } {
+    let .Object { keys, .. } = value else { fail destr_err("$at must be an object") }
+    for i in 0u64..keys.len() {
+        let found = false
+        for k in known { if k == keys[i] { found = true } }
+        if !found { fail destr_err("$at has an unknown field ${keys[i]}. It takes ${std.text.join(known, ", ")}") }
+    }
+    CutFields { value: jclone(value), at: at.clone() }
+}
+
+/// A field, unless it is not there or null.
+priv fn CutFields.get(f: CutFields, key: str) -> Option<std.json.Value> {
+    let .Some(v) = jget(f.value, key) else { return .None }
+    if v is .Null { .None } else { .Some(move v) }
+}
+
+priv fn CutFields.number(f: CutFields, key: str, usual: Option<f32>, lo: f32, hi: f32) -> f32 fails { DestructionError } {
+    let x: Option<f32> = match f.get(key) { .Some(v) => j_as_f32_finite(v), .None => usual }
+    if x is .Some(n) && n >= lo && n <= hi { return n }
+    fail destr_err("${f.at}.$key must be a number of $lo to $hi")
+}
+
+priv fn CutFields.whole(f: CutFields, key: str, usual: Option<u32>, lo: u32, hi: u32) -> u32 fails { DestructionError } {
+    let x: Option<u32> = match f.get(key) { .Some(v) => j_as_u32_exact(v), .None => usual }
+    if x is .Some(n) && n >= lo && n <= hi { return n }
+    fail destr_err("${f.at}.$key must be a whole number of $lo to $hi")
+}
+
+priv fn CutFields.flag(f: CutFields, key: str, usual: bool) -> bool fails { DestructionError } {
+    let .Some(v) = f.get(key) else { return usual }
+    let .Some(b) = v.as_bool() else { fail destr_err("${f.at}.$key must be true or false") }
+    b
+}
+
+priv fn CutFields.text(f: CutFields, key: str) -> Option<str> fails { DestructionError } {
+    let .Some(v) = f.get(key) else { return .None }
+    let .Some(t) = v.as_str() else { fail destr_err("${f.at}.$key must be a text") }
+    .Some(t.clone())
+}
+
+priv fn CutFields.numbers(f: CutFields, key: str, count: u64) -> Option<Vec<f32>> fails { DestructionError } {
+    let .Some(v) = f.get(key) else { return .None }
+    let .Some(all) = cut_numbers(v, count) else { fail destr_err("${f.at}.$key must be a list of $count numbers") }
+    .Some(all)
+}
+
+priv fn cut_numbers(v: std.json.Value, count: u64) -> Option<Vec<f32>> {
+    let .List { items } = v else { return .None }
+    if items.len() != count { return .None }
+    let out: Vec<f32> = []
+    for i in 0u64..count {
+        let .Some(x) = j_as_f32_finite(items[i]) else { return .None }
+        out.push(x)
+    }
+    .Some(out)
+}
+
+priv fn CutFields.place(f: CutFields, key: str) -> Option<pe_math.Vec3> fails { DestructionError } {
+    let .Some(v) = f.numbers(key, 3u64)? else { return .None }
+    .Some(pe_math.Vec3.new(v[0u64], v[1u64], v[2u64]))
+}
+
+priv fn CutFields.must_place(f: CutFields, key: str) -> pe_math.Vec3 fails { DestructionError } {
+    let .Some(p) = f.place(key)? else { fail destr_err("${f.at} needs $key, a list of 3 numbers") }
+    p
+}
+
+priv fn CutFields.direction(f: CutFields, key: str, usual: Option<pe_math.Vec3>) -> pe_math.Vec3 fails { DestructionError } {
+    let told: Option<pe_math.Vec3> = match f.place(key)? { .Some(p) => .Some(p), .None => usual }
+    let .Some(p) = told else { fail destr_err("${f.at} needs $key, a list of 3 numbers") }
+    if !(p.length_squared() > 1.0e-8f32) { fail destr_err("${f.at}.$key must not be zero") }
+    p
+}
+
+/// The members of a list, or none if it is not there.
+priv fn CutFields.list(f: CutFields, key: str) -> Vec<std.json.Value> fails { DestructionError } {
+    let out: Vec<std.json.Value> = []
+    let .Some(v) = f.get(key) else { return out }
+    let .List { items } = v else { fail destr_err("${f.at}.$key must be a list") }
+    for i in 0u64..items.len() { out.push(jclone(items[i])) }
+    out
+}
+
+/// Fails unless there is a preset of this name.
+priv fn cut_known(name: str) fails { DestructionError } { let _ = material_resolve(name, .None)? }
+
+priv fn CutPattern.read(v: std.json.Value) -> CutPattern fails { DestructionError } {
+    let at = "recipe.pattern"
+    let kind = jget_str(v, "type") ?? ""
+    if kind == "voronoi" {
+        let _ = cut_fields(v, at, ["type"])?
+        return .Voronoi
+    }
+    if kind == "masonry" {
+        let f = cut_fields(v, at, ["type", "stagger"])?
+        return .Masonry { stagger: f.number("stagger", .Some(0.5f32), 0.0f32, 0.75f32)? }
+    }
+    if kind == "directional" {
+        let f = cut_fields(v, at, ["type", "grain", "elongation"])?
+        return .Directional { grain: f.direction("grain", .Some(pe_math.Vec3.unit_y()))?, elongation: f.number("elongation", .Some(3.0f32), 1.0f32, 16.0f32)? }
+    }
+    if kind == "clustered" {
+        let f = cut_fields(v, at, ["type", "centers", "spread"])?
+        let centers: Vec<pe_math.Vec3> = []
+        for c in f.list("centers")? {
+            let .Some(p) = cut_numbers(c, 3u64) else { fail destr_err("each of $at.centers must be a list of 3 numbers") }
+            centers.push(pe_math.Vec3.new(p[0u64], p[1u64], p[2u64]))
+        }
+        if centers.is_empty() || centers.len() > 64u64 { fail destr_err("$at needs 1 to 64 centers") }
+        return .Clustered { centers: move centers, spread: f.number("spread", .Some(2.5f32), 0.05f32, 1000.0f32)? }
+    }
+    if kind == "radial" {
+        let f = cut_fields(v, at, ["type", "center", "axis", "rings", "spokes"])?
+        return .Radial {
+            center: f.place("center")?, axis: f.direction("axis", .Some(pe_math.Vec3.unit_z()))?
+            rings: f.whole("rings", .Some(4u32), 1u32, 32u32)?, spokes: f.whole("spokes", .Some(8u32), 3u32, 64u32)?
+        }
+    }
+    if kind == "planar" {
+        let f = cut_fields(v, at, ["type", "planes"])?
+        let planes: Vec<CutPlane> = []
+        for p in f.list("planes")? {
+            let own = cut_fields(p, "$at.planes[${planes.len()}]", ["point", "normal"])?
+            planes.push(CutPlane { point: own.must_place("point")?, normal: own.direction("normal", .None)? })
+        }
+        if planes.is_empty() || planes.len() > 12u64 { fail destr_err("$at needs 1 to 12 planes") }
+        return .Planar { planes: move planes }
+    }
+    fail destr_err("$at.type must be voronoi, masonry, directional, clustered, radial or planar")
+}
+
+priv fn CutZone.read(f: CutFields) -> CutZone fails { DestructionError } {
+    let .Some(v) = f.get("region") else { return .Everywhere }
+    let at = "${f.at}.region"
+    let shape = jget_str(v, "shape") ?? ""
+    if shape == "box" {
+        let own = cut_fields(v, at, ["shape", "center", "half_extents"])?
+        return .Box { center: own.must_place("center")?, half: own.must_place("half_extents")? }
+    }
+    if shape == "sphere" {
+        let own = cut_fields(v, at, ["shape", "center", "radius"])?
+        return .Sphere { center: own.must_place("center")?, radius: own.number("radius", .None, -1.0e30f32, 1.0e30f32)? }
+    }
+    fail destr_err("$at.shape must be box or sphere")
+}
+
+priv fn CutOp.read(v: std.json.Value, at: str) -> CutOp fails { DestructionError } {
+    let kind = jget_str(v, "op") ?? ""
+    let known: Vec<str> = if kind == "anchor" {
+        ["op", "region", "material", "anchored"]
+    } else if kind == "unbreakable" {
+        ["op", "region", "material"]
+    } else if kind == "material" {
+        ["op", "region", "material"]
+    } else if kind == "joinStrength" {
+        ["op", "region", "material", "multiplier"]
+    } else if kind == "weakPlane" {
+        ["op", "point", "normal", "thickness", "multiplier"]
+    } else if kind == "cluster" {
+        ["op", "region", "material", "level", "id"]
+    } else {
+        fail destr_err("$at.op must be anchor, unbreakable, material, joinStrength, weakPlane or cluster")
+    }
+    let f = cut_fields(v, at, known)?
+    let named = f.text("material")?
+    let zone = CutZone.read(f)?
+    if kind == "material" {
+        let .Some(name) = named else { fail destr_err("$at needs a material") }
+        cut_known(name)?
+        return CutOp { change: .Material { name }, zone, material: .None }
+    }
+    let change: CutChange = if kind == "anchor" {
+        .Anchor { anchored: f.flag("anchored", true)? }
+    } else if kind == "unbreakable" {
+        .Unbreakable
+    } else if kind == "joinStrength" {
+        .JoinStrength { multiplier: f.number("multiplier", .None, 0.05f32, 100.0f32)? }
+    } else if kind == "weakPlane" {
+        .WeakPlane {
+            point: f.must_place("point")?, normal: f.direction("normal", .None)?
+            thickness: f.number("thickness", .Some(0.5f32), 0.01f32, 100.0f32)?, multiplier: f.number("multiplier", .None, 0.05f32, 100.0f32)?
+        }
+    } else {
+        .Cluster { level: f.whole("level", .None, 0u32, 3u32)?, id: f.whole("id", .None, 0u32, 0xffff_ffffu32)? }
+    }
+    CutOp { change: move change, zone, material: named }
+}
+
+/// Reads a recipe. What it does not name is as usual, and what it names wrongly is an error.
+fn CutRecipe.read(v: std.json.Value) -> CutRecipe fails { DestructionError } {
+    let r = CutRecipe.usual()
+    if v is .Null { return r }
+    let f = cut_fields(v, "recipe", [
+        "size", "pieces", "jitter", "rough", "grain", "seed", "material", "materials", "autoMaterials", "pattern", "ops", "paint", "uv", "rubble", "levels", "clusterScale",
+    ])?
+    if f.place("size")? is .Some(s) {
+        if s.min_element() < 0.05f32 || s.max_element() > 1000.0f32 { fail destr_err("recipe.size needs three lengths of 0.05 to 1000 m") }
+        r.size = .Some(s)
+    }
+    r.pieces = f.whole("pieces", .Some(r.pieces), 2u32, MAX_PARTS.to_u32())?
+    r.jitter = f.number("jitter", .Some(r.jitter), 0.0f32, 0.5f32)?
+    r.rough = f.number("rough", .Some(r.rough), 0.0f32, 10.0f32)?
+    r.grain = f.number("grain", .Some(r.grain), 0.0f32, 100.0f32)?
+    r.seed = f.whole("seed", .Some(r.seed), 0u32, 0xffff_ffffu32)?
+    if f.text("material")? is .Some(name) { r.material = name }
+    cut_known(r.material)?
+    if f.get("materials") is .Some(own) {
+        let .Object { keys, values } = own else { fail destr_err("recipe.materials must be an object") }
+        for i in 0u64..keys.len() {
+            if keys[i] == "" { fail destr_err("recipe.materials has an empty name") }
+            let .Some(name) = values[i].as_str() else { fail destr_err("recipe.materials.${keys[i]} must be the name of a preset") }
+            cut_known(name)?
+            r.materials.push((keys[i].clone(), name.clone()))
+        }
+        r.materials.sort_by(|a: (str, str), b: (str, str)| -> Ordering { std.Ord.cmp(a.0, b.0) })
+    }
+    r.auto_materials = f.flag("autoMaterials", true)?
+    if f.get("pattern") is .Some(own) { r.pattern = CutPattern.read(own)? }
+    for op in f.list("ops")? { r.ops.push(CutOp.read(op, "recipe.ops[${r.ops.len()}]")?) }
+    if f.numbers("paint", 4u64)? is .Some(p) {
+        for x in p { if x < 0.0f32 || x > 1.0f32 { fail destr_err("recipe.paint needs four numbers of 0 to 1") } }
+        r.paint = .Some([p[0u64], p[1u64], p[2u64], p[3u64]])
+    }
+    if f.numbers("uv", 2u64)? is .Some(p) { r.uv = .Some([p[0u64], p[1u64]]) }
+    r.rubble = f.number("rubble", .Some(r.rubble), 0.0f32, 1.0f32)?
+    r.levels = f.whole("levels", .Some(r.levels), 0u32, 4u32)?
+    r.cluster_scale = f.number("clusterScale", .Some(r.cluster_scale), 1.2f32, 8.0f32)?
+    r
+}
+
+/// A number as the Rust engine writes it into a record.
+fn cut_json(v: f32) -> std.json.Value { jf64(v.to_f64()) }
+
+priv fn cut_json_place(p: pe_math.Vec3) -> std.json.Value { jlist([cut_json(p.x), cut_json(p.y), cut_json(p.z)]) }
+
+priv fn CutPattern.to_json(p: CutPattern) -> std.json.Value {
+    let o = JObj.new()
+    match p {
+        .Voronoi => o.put("type", jstr("voronoi"))
+        .Masonry { stagger } => {
+            o.put("type", jstr("masonry"))
+            o.put("stagger", cut_json(stagger))
+        }
+        .Directional { grain, elongation } => {
+            o.put("type", jstr("directional"))
+            o.put("grain", cut_json_place(grain))
+            o.put("elongation", cut_json(elongation))
+        }
+        .Clustered { centers, spread } => {
+            o.put("type", jstr("clustered"))
+            o.put("centers", jlist([cut_json_place(c) for c in centers]))
+            o.put("spread", cut_json(spread))
+        }
+        .Radial { center, axis, rings, spokes } => {
+            o.put("type", jstr("radial"))
+            o.put("center", match center { .Some(c) => cut_json_place(c), .None => jnull() })
+            o.put("axis", cut_json_place(axis))
+            o.put("rings", ju32(rings))
+            o.put("spokes", ju32(spokes))
+        }
+        .Planar { planes } => {
+            let all: Vec<std.json.Value> = []
+            for i in 0u64..planes.len() {
+                let own = JObj.new()
+                own.put("point", cut_json_place(planes[i].point))
+                own.put("normal", cut_json_place(planes[i].normal))
+                all.push(own.build())
+            }
+            o.put("type", jstr("planar"))
+            o.put("planes", jlist(move all))
+        }
+    }
+    o.build()
+}
+
+priv fn CutZone.to_json(z: CutZone) -> std.json.Value {
+    let o = JObj.new()
+    match z {
+        .Everywhere => return jnull()
+        .Box { center, half } => {
+            o.put("shape", jstr("box"))
+            o.put("center", cut_json_place(center))
+            o.put("half_extents", cut_json_place(half))
+        }
+        .Sphere { center, radius } => {
+            o.put("shape", jstr("sphere"))
+            o.put("center", cut_json_place(center))
+            o.put("radius", cut_json(radius))
+        }
+    }
+    o.build()
+}
+
+priv fn CutOp.to_json(op: CutOp) -> std.json.Value {
+    let o = JObj.new()
+    if !(op.change is .WeakPlane { .. }) {
+        o.put("region", op.zone.to_json())
+        o.put("material", jopt_str(op.material))
+    }
+    match op.change {
+        .Anchor { anchored } => {
+            o.put("op", jstr("anchor"))
+            o.put("anchored", jbool(anchored))
+        }
+        .Unbreakable => o.put("op", jstr("unbreakable"))
+        .Material { name } => {
+            o.put("op", jstr("material"))
+            o.put("material", jstr(name))
+        }
+        .JoinStrength { multiplier } => {
+            o.put("op", jstr("joinStrength"))
+            o.put("multiplier", cut_json(multiplier))
+        }
+        .WeakPlane { point, normal, thickness, multiplier } => {
+            o.put("op", jstr("weakPlane"))
+            o.put("point", cut_json_place(point))
+            o.put("normal", cut_json_place(normal))
+            o.put("thickness", cut_json(thickness))
+            o.put("multiplier", cut_json(multiplier))
+        }
+        .Cluster { level, id } => {
+            o.put("op", jstr("cluster"))
+            o.put("level", ju32(level))
+            o.put("id", ju32(id))
+        }
+    }
+    o.build()
+}
+
+/// The whole recipe, with what was as usual, so that the pieces can be made again.
+fn CutRecipe.to_json(r: CutRecipe) -> std.json.Value {
+    let o = JObj.new()
+    if r.size is .Some(s) { o.put("size", cut_json_place(s)) }
+    o.put("pieces", ju32(r.pieces))
+    o.put("jitter", cut_json(r.jitter))
+    o.put("rough", cut_json(r.rough))
+    o.put("grain", cut_json(r.grain))
+    o.put("seed", ju32(r.seed))
+    o.put("material", jstr(r.material))
+    if !r.materials.is_empty() {
+        let own = JObj.new()
+        for i in 0u64..r.materials.len() { own.put(r.materials[i].0, jstr(r.materials[i].1)) }
+        o.put("materials", own.build())
+    }
+    o.put("autoMaterials", jbool(r.auto_materials))
+    o.put("pattern", r.pattern.to_json())
+    if !r.ops.is_empty() { o.put("ops", jlist([r.ops[i].to_json() for i in 0u64..r.ops.len()])) }
+    if r.paint is .Some(p) { o.put("paint", jlist([cut_json(x) for x in p])) }
+    if r.uv is .Some(p) { o.put("uv", jlist([cut_json(x) for x in p])) }
+    o.put("rubble", cut_json(r.rubble))
+    o.put("levels", ju32(r.levels))
+    o.put("clusterScale", cut_json(r.cluster_scale))
+    o.build()
+}
+
+/// Metres of a usual piece, if the box around the model were cut into so many.
+@deterministic
+fn CutRecipe.piece(r: CutRecipe, span: pe_math.Vec3, cells: f32) -> pe_math.Vec3 {
+    if r.size is .Some(s) { return s }
+    // Cubes that fill the box as often as asked, a little flatter than wide.
+    let side = pe_math.f32_max(pe_math.libm_cbrt_f32(span.x * span.y * span.z / cells), 0.05f32)
+    pe_math.Vec3.new(side * 1.08f32, side * 0.86f32, side * 1.08f32)
+}
+
+/// Presets by a word in the name of a material. The first one found counts.
+priv const CUT_WORDS: [(str, str); 23] = [
+    ("glass", "glass"), ("window", "glass"), ("pane", "glass"), ("glaz", "glass"),
+    ("wood", "wood"), ("timber", "wood"), ("plank", "wood"), ("lumber", "wood"),
+    ("brick", "brick"),
+    ("metal", "metal"), ("steel", "metal"), ("iron", "metal"), ("alumin", "metal"),
+    ("stone", "stone"), ("marble", "stone"), ("granite", "stone"),
+    ("ceramic", "ceramic"), ("porcelain", "ceramic"), ("tile", "ceramic"),
+    ("ice", "ice"), ("crystal", "crystal"), ("concrete", "concrete"), ("cement", "concrete"),
+]
+
+/// The preset of a piece of the model by the name of its material and its number.
+fn CutRecipe.preset_of(r: CutRecipe, name: str, piece: u64) -> str {
+    let number = "$piece"
+    for wanted in [name.clone(), number] {
+        for i in 0u64..r.materials.len() { if r.materials[i].0 == wanted { return r.materials[i].1.clone() } }
+    }
+    let lower = std.text.lower(name)
+    for i in 0u64..r.materials.len() { if lower.contains(std.text.lower(r.materials[i].0)) { return r.materials[i].1.clone() } }
+    if r.auto_materials {
+        for i in 0u64..CUT_WORDS.len() {
+            let row = CUT_WORDS[i].clone()
+            if lower.contains(row.0) { return row.1.clone() }
+        }
+    }
+    r.material.clone()
+}

@@ -1,0 +1,141 @@
+/// `destruction.breakable`: a finished model in, the same model in pieces out.
+namespace pe_destruction
+
+priv fn cut_wrong(reason: str) -> pe_plugin.PluginError { .ValidationFailed { reason: reason.clone() } }
+
+/// A record of the project as a JSON value, or none.
+priv fn cut_record(mut ctx: pe_plugin.AuthorCtx, path: str) -> Option<std.json.Value> fails { pe_plugin.PluginError } {
+    let .Some(text) = ctx.record(path)? else { return .None }
+    let v = parse_json_str(text) catch { DestructionError { .. } => fail cut_wrong("$path is no JSON") }
+    .Some(move v)
+}
+
+/// The model of an asset, whose pieces are to be made.
+priv fn cut_source_model(mut ctx: pe_plugin.AuthorCtx, asset: str, record: std.json.Value) -> art.ModelFile fails { pe_plugin.PluginError } {
+    let settings = jget(record, "settings") ?? jobj_empty()
+    let format = jget_str(record, "format") ?? ""
+    let known = format == "model" || format == "glb" || format == "gltf"
+    if !known || jhas(settings, "breakable") { fail cut_wrong("asset $asset must be a whole model") }
+    if format != "model" {
+        fail pe_plugin.refused("not_ready", "This version of the engine cannot cut $asset, because its format is $format. It cuts the format model.", "{\"see\":\"docs/port-status.md\"}")
+    }
+    let .Some(bytes) = ctx.stored(jget_str(record, "digest") ?? "", format)? else { fail cut_wrong("the file of asset $asset is missing") }
+    art.ModelFile.read(bytes.view_of()) catch { e => fail cut_wrong("asset $asset is no model that can be read: ${cut_art_says(e)}") }
+}
+
+priv fn cut_art_says(e: art.ArtError) -> str {
+    match e {
+        .Unsupported(m) => m.clone()
+        .InvalidData(m) => m.clone()
+        .InvalidFormat(m) => m.clone()
+        .InvalidDimensions(m) => m.clone()
+        .Truncated(m) => m.clone()
+        .LimitExceeded(m) => m.clone()
+    }
+}
+
+/// Gives every entity that shows `asset` its pieces, and tells which ones these are. An entity that is
+/// already breakable gets the new pieces instead of the old ones.
+priv fn cut_attach(mut scene: std.json.Value, asset: str, into: str, health: Option<std.json.Value>) -> Vec<str> fails { pe_plugin.PluginError } {
+    let names: Vec<str> = []
+    let .Some(all) = jget(scene, "entities") else { return names }
+    let .List { items } = all else { return names }
+    let entities: Vec<std.json.Value> = []
+    for i in 0u64..items.len() {
+        let entity = jclone(items[i])
+        let parts = jget(entity, "components") ?? jobj_empty()
+        let visual = jget(parts, "Visual") ?? jnull()
+        if (jget_str(visual, "asset") ?? "") != asset {
+            entities.push(move entity)
+            continue
+        }
+        let shown: Vec<std.json.Value> = []
+        if jget(visual, "parts") is .Some(.List { items: old }) {
+            for k in 0u64..old.len() { if (jget_str(old[k], "form") ?? "") != "broken" { shown.push(jclone(old[k])) } }
+        }
+        let broken = JObj.new()
+        broken.put("kind", jstr("model"))
+        broken.put("form", jstr("broken"))
+        broken.put("asset", jstr(into))
+        for key in ["size", "material", "materials"] { if jget(visual, key) is .Some(v) { broken.put(key, move v) } }
+        shown.push(broken.build())
+        jset(mut visual, "form", jstr("whole"))
+        jset(mut visual, "parts", jlist(move shown))
+
+        let own = JObj.new()
+        own.put("model", jstr(into))
+        if health is .Some(h) { own.put("health", jclone(h)) }
+        let breakable = own.build()
+        let _ = BreakableComponent.from_json(breakable) catch { DestructionError { message } => fail cut_wrong(message) }
+        let data = jget(parts, "PluginData") ?? jobj_empty()
+        jset(mut data, COMP_BREAKABLE, move breakable)
+        jset(mut parts, "Visual", move visual)
+        jset(mut parts, "PluginData", move data)
+        names.push(jget_str(entity, "id") ?? "")
+        jset(mut entity, "components", move parts)
+        entities.push(move entity)
+    }
+    jset(mut scene, "entities", jlist(move entities))
+    names
+}
+
+/// Makes the pieces of a model as an asset of its own and puts them on the entities that show it.
+fn breakable_command<M: art.MeshoptSeam>(simplifier: M, mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let .Some(asset) = jget_str(args, "asset") else { fail pe_plugin.PluginError.InvalidCommand { reason: "destruction.breakable needs the asset of a model" } }
+    let into = jget_str(args, "into") ?? "$asset.broken"
+    if !pe_plugin.valid_id(into) { fail pe_plugin.PluginError.InvalidCommand { reason: "invalid ID $into" } }
+    if into == asset { fail pe_plugin.PluginError.InvalidCommand { reason: "into must name another asset" } }
+    let recipe = CutRecipe.read(jget(args, "recipe") ?? jnull()) catch { DestructionError { message } => fail cut_wrong(message) }
+
+    // Everything that the host has to answer, before the slow work.
+    let .Some(record) = cut_record(mut ctx, "assets/$asset.asset.json")? else { fail cut_wrong("unknown asset $asset") }
+    let .Some(game) = cut_record(mut ctx, "game.json")? else { fail cut_wrong("the project has no game.json") }
+    let attach = (jget(args, "attach") ?? jbool(true)).as_bool() ?? true
+    let scene_path = "scenes/${jget_str(game, "scene") ?? ""}.scene.json"
+    let scene = if attach { cut_record(mut ctx, scene_path)? } else { Option<std.json.Value>.None }
+    let model = cut_source_model(mut ctx, asset, record)?
+
+    let wreck = cut_model(simplifier, move model, recipe) catch { DestructionError { message } => fail cut_wrong(message) }
+    let packed = wreck.file.write()
+    let _ = art.ModelFile.read(packed.view_of()) catch { e => fail cut_wrong("the pieces make no valid model: ${cut_art_says(e)}") }
+    let size = packed.len()
+    let digest = ctx.keep("model", move packed)
+
+    let old = jget(record, "settings") ?? jobj_empty()
+    let settings = JObj.new()
+    settings.put("breakable", jclone(wreck.table))
+    settings.put("recipe", recipe.to_json())
+    settings.put("of", jstr(asset))
+    settings.put("report", jclone(wreck.report))
+    // It is drawn like its source: with clusters, near support and detail as chosen there.
+    for key in ["clustered", "nearSupportKiB", "vertexColors"] { if jget(old, key) is .Some(v) { settings.put(key, move v) } }
+    if jhas(record, "id") { jset(mut record, "id", jstr(into)) }
+    jset(mut record, "source", jstr("assets/data/$digest.model"))
+    jset(mut record, "digest", jstr(digest))
+    jset(mut record, "format", jstr("model"))
+    jset(mut record, "bytes", ju64(size))
+    jset(mut record, "settings", settings.build())
+    ctx.write("assets/$into.asset.json", jencode_canonical(record))
+
+    let configs = jget(game, "pluginConfigs") ?? jobj_empty()
+    if !jhas(configs, "destruction") {
+        jset(mut configs, "destruction", jobj_empty())
+        jset(mut game, "pluginConfigs", move configs)
+        ctx.write("game.json", jencode_canonical(game))
+    }
+    let names: Vec<str> = []
+    if scene is .Some(shown) {
+        let health = jget(args, "health")
+        if health is .Some(.Null) { health = Option<std.json.Value>.None }
+        let next = jclone(shown)
+        names = cut_attach(mut next, asset, into, health)?
+        if !names.is_empty() { ctx.write(scene_path, jencode_canonical(next)) }
+    }
+    let o = JObj.new()
+    o.put("op", jstr("destruction.breakable"))
+    o.put("asset", jstr(into))
+    o.put("bytes", ju64(size))
+    o.put("entities", jstr_list(names.view_of()))
+    o.put("report", jclone(wreck.report))
+    jencode_canonical(o.build())
+}
