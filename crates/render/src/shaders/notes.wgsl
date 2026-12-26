@@ -84,6 +84,8 @@ fn note_add(v:ptr<function,Varying>,a:Varying,share:f32){
 // What the rasterizer would hand the fragment stage of a pixel, and of its two
 // neighbours in the block of two by two, on the plane of the same triangle.
 // `hx` and `hy` lead there on the screen.
+// The three grow in variables of their own: a pointer to a field of a struct
+// cannot be an argument on Vulkan.
 struct Seen{v:Varying,vx:Varying,vy:Varying}
 fn note_seen(object:u32,k:vec3u,at:vec2f,ndc:vec2f,hx:vec2f,hy:vec2f)->Seen{
     // Where the corners are comes first and alone. What they carry follows one
@@ -98,14 +100,14 @@ fn note_seen(object:u32,k:vec3u,at:vec2f,ndc:vec2f,hx:vec2f,hy:vec2f)->Seen{
     var v:Varying;
     visual_alike(&v,object);
     v.pos=vec4f(at,textureLoad(noted_depth,vec2i(at),0),1./dot(s,vec3f(qa.w,qb.w,qc.w)));
-    var o=Seen(v,v,v);
+    var vx=v;var vy=v;
     for(var i=0u;i<3u;i++){
         let corner=visual(object,k[i]);
-        note_add(&o.v,corner,s[i]);
-        note_add(&o.vx,corner,sx[i]);
-        note_add(&o.vy,corner,sy[i]);
+        note_add(&v,corner,s[i]);
+        note_add(&vx,corner,sx[i]);
+        note_add(&vy,corner,sy[i]);
     }
-    return o;
+    return Seen(v,vx,vy);
 }
 fn note_move(v:ptr<function,Varying>,m:mat4x4f,old:mat4x4f,mirrored:bool){
     let at=vec4f((*v).local_p,1.);
@@ -144,7 +146,7 @@ fn note_seen_plain(object:u32,k:vec3u,at:vec2f,ndc:vec2f,hx:vec2f,hy:vec2f)->See
     var v:Varying;
     visual_alike(&v,object);
     v.pos=vec4f(at,textureLoad(noted_depth,vec2i(at),0),1./dot(s,vec3f(qa.w,qb.w,qc.w)));
-    var o=Seen(v,v,v);
+    var vx=v;var vy=v;
     // How normals turn, whichever way round the model is: `transform_normal`.
     let across=cross(m[1].xyz,m[2].xyz);
     let mirrored=dot(m[0].xyz,across)<0.;
@@ -161,14 +163,14 @@ fn note_seen_plain(object:u32,k:vec3u,at:vec2f,ndc:vec2f,hx:vec2f,hy:vec2f)->See
         w.blend_v=color.r;
         w.albedo=instance.tint*vec4f(rgb(color.rgb),select(color.a,1.,mask));
         w.vertex_mask=select(1.,color.a,mask);
-        note_add(&o.v,w,s[i]);
-        note_add(&o.vx,w,sx[i]);
-        note_add(&o.vy,w,sy[i]);
+        note_add(&v,w,s[i]);
+        note_add(&vx,w,sx[i]);
+        note_add(&vy,w,sy[i]);
     }
-    note_move(&o.v,m,old,mirrored);
-    note_move(&o.vx,m,old,mirrored);
-    note_move(&o.vy,m,old,mirrored);
-    return o;
+    note_move(&v,m,old,mirrored);
+    note_move(&vx,m,old,mirrored);
+    note_move(&vy,m,old,mirrored);
+    return Seen(v,vx,vy);
 }
 
 struct NotedOut{

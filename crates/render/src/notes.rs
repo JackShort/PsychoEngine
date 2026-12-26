@@ -576,4 +576,22 @@ fn unused(x:f32)->f32{return dpdx(x);}
         assert!(out.contains("let a=note_dx1(oe_at+0u,x+note_dy1(oe_at+1u,x))+note_dy1(oe_at+2u,x);"), "{out}");
         assert!(out.contains("let a=note_keep_x1(oe_at+0u,x+note_skip1(oe_at+1u,x))+note_skip1(oe_at+2u,x);}"), "{out}");
     }
+
+    /// wgpu ends the renderer's thread over a program that it accepts but cannot write for Vulkan.
+    #[test]
+    fn the_program_can_be_written_for_vulkan() {
+        use crate::gpu::shader_source::{CUSTOM_GBUF, link_custom_gbuf, live_shader_tests::link_detail_and_virtual};
+        use naga::back::{pipeline_constants::process_overrides, spv};
+        let host = world::graphics::deformation::link(link_detail_and_virtual(CUSTOM_GBUF, true, true, false));
+        let src = source(&link_custom_gbuf(&host, false), false).unwrap();
+        let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+        let mut validator = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all());
+        let info = validator.validate(&module).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+        for entry in &module.entry_points {
+            let stage = Some((entry.stage, entry.name.as_str()));
+            let (module, info) = process_overrides(&module, &info, stage, &Default::default()).unwrap();
+            let pipeline = spv::PipelineOptions { shader_stage: entry.stage, entry_point: entry.name.clone() };
+            spv::write_vec(&module, &info, &Default::default(), Some(&pipeline)).unwrap_or_else(|e| panic!("{}: {e}", entry.name));
+        }
+    }
 }
