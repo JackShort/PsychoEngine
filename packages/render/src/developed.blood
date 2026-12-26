@@ -1,0 +1,320 @@
+/// What becomes of a finished picture before it is shown: what moves leaves a streak, what is out
+/// of focus gets blurred, what is bright bleeds into its surroundings, the eye gets used to how
+/// bright it all is, and the grade develops it.
+///
+/// Port of `PostTargets` in `crates/render/src/render.rs` and of the passes that use it.
+namespace pe_render
+
+priv fn computing(mut d: pe_gpu_abi.GpuDevice, p: pe_gpu_abi.ComputePipeline, entries: [pe_gpu_abi.BindGroupEntry]) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
+    d.create_bind_group(p.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries)?
+}
+
+priv fn seeing(mut d: pe_gpu_abi.GpuDevice, p: pe_gpu_abi.RenderPipeline, entries: [pe_gpu_abi.BindGroupEntry]) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
+    d.create_bind_group(p.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries)?
+}
+
+/// How many parts of `size` pixels an edge has. It has at least one.
+priv fn parts(edge: u32, size: u32) -> u32 { std.num.max((edge + size - 1u32) / size, 1u32) }
+
+/// Two of a kind, one for each of the pictures that take turns.
+priv fn two(a: pe_gpu_abi.BindGroup, b: pe_gpu_abi.BindGroup) -> [pe_gpu_abi.BindGroup; 2] { [a, b] }
+
+/// The glow around what is very bright: five levels from half the size of the picture down to a
+/// thirty-second of it.
+///
+/// A picture in motion takes it from the finished picture before it, moved to where everything is
+/// now. So the card can work on it while it would wait for reflections, and nothing but the display
+/// comes after the picture is put together. After a cut the glow comes from the picture itself.
+///
+/// Port of `crates/render/src/bloom.rs`, which also tells why these are passes over the screen.
+struct Bloom {
+    /// The largest level, and all smaller ones together at a quarter of the size
+    half: pe_gpu_abi.ImageView
+    quarter: pe_gpu_abi.ImageView
+    eighth: pe_gpu_abi.ImageView
+    /// The two smallest side by side
+    small: pe_gpu_abi.ImageView
+    prefilter: pe_gpu_abi.RenderPipeline
+    before: pe_gpu_abi.RenderPipeline
+    /// What makes the eighth, the small ones and the quarter
+    rest: [(pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup); 3]
+    /// For each picture that it can start from
+    picks: Vec<pe_gpu_abi.BindGroup>
+    /// For the picture before each of the two, without particles and with those in a layer
+    bare: [pe_gpu_abi.BindGroup; 2]
+    under: Option<(u32, [pe_gpu_abi.BindGroup; 2])>
+    /// This picture has its glow already
+    ready: bool
+}
+
+fn Bloom.new(mut k: Keeper, screen: pe_gpu_abi.ShaderModule, of: FinishInputs) -> Bloom fails { KeepError, pe_gpu_abi.AbiError } {
+    let sizes: [[u32; 2]; 5] = [[0u32; 2]; 5]
+    let last = of.size
+    for i in 0u64..5u64 {
+        last = [parts(last[0u64], 2u32), parts(last[1u64], 2u32)]
+        sizes[i] = last
+    }
+    let made = Vec.new<pe_gpu_abi.ImageView>()
+    for (label, size) in [("bloom", sizes[0u64]), ("bloom joined", sizes[1u64]), ("bloom, an eighth", sizes[2u64]), ("bloom small levels", [sizes[3u64][0u64] + sizes[4u64][0u64], sizes[3u64][1u64]])] {
+        made.push(k.seen(.Rest, label, pe_gpu_abi.ImageDesc { width: size[0u64], height: size[1u64], format: HDR, usage: DRAWN }, pe_gpu_abi.VIEW_2D)?.1)
+    }
+    let (half, quarter, eighth, small, between) = (made[0u64], made[1u64], made[2u64], made[3u64], sampler(4u32, of.between))
+    let prefilter = covering(mut k.dev, screen, "bloom_prefilter", HDR)?
+    let before = covering(mut k.dev, screen, "bloom_before", HDR)?
+    let shrink = covering(mut k.dev, screen, "bloom_eighth", HDR)?
+    let ends = covering(mut k.dev, screen, "bloom_small", HDR)?
+    let join = covering(mut k.dev, screen, "bloom_join", HDR)?
+    let rest = [
+        (shrink, seeing(mut k.dev, shrink, [between, view(6u32, half)])?), (ends, seeing(mut k.dev, ends, [between, view(6u32, eighth)])?),
+        (join, seeing(mut k.dev, join, [between, view(6u32, half), view(10u32, eighth), view(12u32, small)])?),
+    ]
+    // One texel of particles stands for none.
+    let bare = bound_before(mut k, before, of, of.blank)?
+    let b = Bloom { half, quarter, eighth, small, prefilter, before, rest, picks: Vec.new<pe_gpu_abi.BindGroup>(), bare, under: .None, ready: false }
+    for i in 0u64..2u64 { b.also(mut k, of, of.pictures[i])? }
+    b
+}
+
+/// The picture before each of the two that take turns, how things have moved since, and the
+/// particles that lay over it.
+priv fn bound_before(mut k: Keeper, before: pe_gpu_abi.RenderPipeline, of: FinishInputs, particles: pe_gpu_abi.ImageView) -> [pe_gpu_abi.BindGroup; 2] fails { pe_gpu_abi.AbiError } {
+    let made = Vec.new<pe_gpu_abi.BindGroup>()
+    for i in 0u64..2u64 {
+        made.push(seeing(mut k.dev, before, [whole(0u32, of.frame), view(1u32, of.pictures[1u64 - i]), view(2u32, of.motion), sampler(4u32, of.between), view(54u32, particles)])?)
+    }
+    two(made[0u64], made[1u64])
+}
+
+/// Makes it start from one more picture.
+fn Bloom.also(mut b: Bloom, mut k: Keeper, of: FinishInputs, picture: pe_gpu_abi.ImageView) fails { pe_gpu_abi.AbiError } {
+    b.picks.push(seeing(mut k.dev, b.prefilter, [whole(0u32, of.frame), view(1u32, picture), sampler(4u32, of.between)])?)
+}
+
+/// Takes the glow of picture `turn` from the one before it, which had `particles` over it.
+fn Bloom.ahead(mut b: Bloom, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, of: FinishInputs, turn: u64, particles: Option<pe_gpu_abi.ImageView>) fails { pe_gpu_abi.AbiError } {
+    let groups = b.bare
+    if particles is .Some(layer) {
+        let known = if b.under is .Some(u) { u.0 == layer.id } else { false }
+        if !known { b.under = .Some((layer.id, bound_before(mut k, b.before, of, layer)?)) }
+        if b.under is .Some(u) { groups = u.1 }
+    }
+    b.make(mut e, "bloom of the last picture", b.before, groups[turn])
+    b.ready = true
+}
+
+/// Once picture `from` is finished. It does nothing for one that has its glow.
+fn Bloom.record(mut b: Bloom, mut e: pe_gpu_abi.CommandEncoder, from: u64) {
+    if !b.ready { b.make(mut e, "bloom", b.prefilter, b.picks[from]) }
+    b.ready = false
+}
+
+priv fn Bloom.make(b: Bloom, mut e: pe_gpu_abi.CommandEncoder, name: str, first: pe_gpu_abi.RenderPipeline, source: pe_gpu_abi.BindGroup) {
+    cover(mut e, name, first, [source], b.half)
+    cover(mut e, "bloom, an eighth", b.rest[0u64].0, [b.rest[0u64].1], b.eighth)
+    cover(mut e, "bloom, small levels", b.rest[1u64].0, [b.rest[1u64].1], b.small)
+    cover(mut e, "bloom, joined", b.rest[2u64].0, [b.rest[2u64].1], b.quarter)
+}
+
+/// How bright the pictures are, and what the eye makes of it.
+struct EyeOpening {
+    /// 64 counts and the state of the eye. What is shown reads the state
+    state: pe_gpu_abi.Buffer
+    size: [u32; 2]
+    count: pe_gpu_abi.ComputePipeline
+    adapt: pe_gpu_abi.ComputePipeline
+    counts: Vec<pe_gpu_abi.BindGroup>
+    adapts: pe_gpu_abi.BindGroup
+}
+
+/// `pictures` are those of `width` by `height` that it can look at, `state` holds 272 bytes.
+fn EyeOpening.new(mut k: Keeper, screen: pe_gpu_abi.ShaderModule, frame: pe_gpu_abi.Buffer, state: pe_gpu_abi.Buffer, pictures: [pe_gpu_abi.ImageView], width: u32, height: u32) -> EyeOpening fails { KeepError, pe_gpu_abi.AbiError } {
+    let count = k.dev.create_compute_pipeline(0u32, screen, "histogram_build", false)?
+    let adapt = k.dev.create_compute_pipeline(0u32, screen, "histogram_adapt", false)?
+    let o = EyeOpening { state, size: [width, height], count, adapt, counts: Vec.new<pe_gpu_abi.BindGroup>(), adapts: computing(mut k.dev, adapt, [whole(0u32, frame), whole(14u32, state)])? }
+    for i in 0u64..pictures.len() { o.also(mut k, pictures[i])? }
+    o
+}
+
+/// Makes it look at one more picture.
+fn EyeOpening.also(mut o: EyeOpening, mut k: Keeper, picture: pe_gpu_abi.ImageView) fails { pe_gpu_abi.AbiError } {
+    o.counts.push(computing(mut k.dev, o.count, [view(1u32, picture), whole(14u32, o.state)])?)
+}
+
+/// Once picture `from` is finished.
+fn EyeOpening.record(o: EyeOpening, mut e: pe_gpu_abi.CommandEncoder, from: u64) {
+    run_over(mut e, "luminance histogram", o.count, o.counts[from], (o.size[0u64] + 31u32) / 32u32, (o.size[1u64] + 31u32) / 32u32)
+    run_over(mut e, "exposure adaptation", o.adapt, o.adapts, 1u32, 1u32)
+}
+
+/// Streaks and focus. Most games have neither, so it is made when a picture first needs it.
+struct LensWork {
+    /// The picture with its streaks
+    blurred: pe_gpu_abi.ImageView
+    coarse: pe_gpu_abi.ImageView
+    wide: pe_gpu_abi.ImageView
+    sharpness: pe_gpu_abi.ImageView
+    near_reach: pe_gpu_abi.ImageView
+    /// What is blurred before the focus, and behind it
+    near: pe_gpu_abi.ImageView
+    far: pe_gpu_abi.ImageView
+    tiles: [u32; 2]
+    near_tiles: [u32; 2]
+    /// The fastest motion of every tile, then of the tiles around it, then the streaks
+    fastest: (pe_gpu_abi.ComputePipeline, [pe_gpu_abi.BindGroup; 2])
+    around: (pe_gpu_abi.ComputePipeline, pe_gpu_abi.BindGroup)
+    streaks: (pe_gpu_abi.RenderPipeline, [pe_gpu_abi.BindGroup; 2])
+    /// How far out of focus everything is, then how far what is near reaches, then both blurs
+    measure: (pe_gpu_abi.RenderPipeline, [pe_gpu_abi.BindGroup; 3])
+    dilate: (pe_gpu_abi.ComputePipeline, pe_gpu_abi.BindGroup)
+    spread: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
+}
+
+/// What a finished picture is developed from.
+@derive(Copy)
+struct FinishInputs {
+    frame: pe_gpu_abi.Buffer
+    exposure: pe_gpu_abi.Buffer
+    motion: pe_gpu_abi.ImageView
+    /// The two that take turns
+    pictures: [pe_gpu_abi.ImageView; 2]
+    blank: pe_gpu_abi.ImageView
+    between: pe_gpu_abi.Sampler
+    /// Of the pictures
+    size: [u32; 2]
+}
+
+fn LensWork.new(mut k: Keeper, screen: pe_gpu_abi.ShaderModule, of: FinishInputs) -> LensWork fails { KeepError, pe_gpu_abi.AbiError } {
+    let (width, height) = (of.size[0u64], of.size[1u64])
+    let tiles = [parts(width, 16u32), parts(height, 16u32)]
+    let half = [parts(width, 2u32), parts(height, 2u32)]
+    let near_tiles = [parts(half[0u64], 8u32), parts(half[1u64], 8u32)]
+    let made = Vec.new<pe_gpu_abi.ImageView>()
+    for (label, size, format, usage) in [
+        ("motion blur hdr", of.size, HDR, DRAWN), ("velocity tile max", tiles, HDR, gpu.TEX_SAMPLED | gpu.TEX_STORAGE),
+        ("velocity neighbor max", tiles, HDR, gpu.TEX_SAMPLED | gpu.TEX_STORAGE), ("dof prefilter coc", half, HDR, DRAWN),
+        ("dof near tile", near_tiles, pe_gpu_abi.FMT_R32FLOAT, gpu.TEX_SAMPLED | gpu.TEX_STORAGE), ("dof near bokeh", half, HDR, DRAWN), ("dof far bokeh", half, HDR, DRAWN),
+    ] {
+        made.push(k.seen(.Rest, label, pe_gpu_abi.ImageDesc { width: size[0u64], height: size[1u64], format, usage }, pe_gpu_abi.VIEW_2D)?.1)
+    }
+    let (blurred, coarse, wide, sharpness, near_reach) = (made[0u64], made[1u64], made[2u64], made[3u64], made[4u64])
+    let fastest = k.dev.create_compute_pipeline(0u32, screen, "vel_tile_max", false)?
+    let around = k.dev.create_compute_pipeline(0u32, screen, "vel_neighbor_max", false)?
+    let streaks = covering(mut k.dev, screen, "motion_blur", HDR)?
+    let measure = covering(mut k.dev, screen, "dof_prefilter", HDR)?
+    let dilate = k.dev.create_compute_pipeline(0u32, screen, "dof_near_dilate", false)?
+    let spread = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "dof_bokeh", vertex: screen, vertex_entry: "fullscreen", fragment: .Some(screen), fragment_entry: "dof_bokeh",
+        targets: [pe_gpu_abi.Target { format: HDR }, pe_gpu_abi.Target { format: HDR }],
+    })?
+    let (frame, between) = (whole(0u32, of.frame), sampler(4u32, of.between))
+    let sources: [pe_gpu_abi.ImageView; 3] = [of.pictures[0u64], of.pictures[1u64], blurred]
+    let (tops, trails, measures) = (Vec.new<pe_gpu_abi.BindGroup>(), Vec.new<pe_gpu_abi.BindGroup>(), Vec.new<pe_gpu_abi.BindGroup>())
+    for i in 0u64..3u64 {
+        measures.push(seeing(mut k.dev, measure, [frame, view(1u32, sources[i]), between])?)
+        if i == 2u64 { break }
+        tops.push(computing(mut k.dev, fastest, [frame, view(1u32, sources[i]), view(2u32, of.motion), view(35u32, coarse)])?)
+        trails.push(seeing(mut k.dev, streaks, [frame, view(1u32, sources[i]), view(2u32, of.motion), between, view(18u32, wide)])?)
+    }
+    LensWork {
+        blurred, coarse, wide, sharpness, near_reach, near: made[5u64], far: made[6u64], tiles, near_tiles
+        fastest: (fastest, [tops[0u64], tops[1u64]])
+        around: (around, computing(mut k.dev, around, [view(35u32, wide), view(18u32, coarse)])?)
+        streaks: (streaks, [trails[0u64], trails[1u64]])
+        measure: (measure, [measures[0u64], measures[1u64], measures[2u64]])
+        dilate: (dilate, computing(mut k.dev, dilate, [view(1u32, sharpness), view(21u32, near_reach)])?)
+        spread: (spread, seeing(mut k.dev, spread, [frame, view(1u32, sharpness), between, view(24u32, near_reach)])?)
+    }
+}
+
+/// Puts streaks behind what moves in picture `from`.
+fn LensWork.streak(w: LensWork, mut e: pe_gpu_abi.CommandEncoder, from: u64) {
+    let (x, y) = (w.tiles[0u64], w.tiles[1u64])
+    run_over(mut e, "velocity tile max", w.fastest.0, w.fastest.1[from], x, y)
+    run_over(mut e, "velocity neighbor max", w.around.0, w.around.1, parts(x, 8u32), parts(y, 8u32))
+    cover(mut e, "reconstruction motion blur", w.streaks.0, [w.streaks.1[from]], w.blurred)
+}
+
+/// Blurs what picture `from`, or the one with streaks for 2, shows out of focus.
+fn LensWork.focus(w: LensWork, mut e: pe_gpu_abi.CommandEncoder, from: u64) {
+    let (x, y) = (w.near_tiles[0u64], w.near_tiles[1u64])
+    cover(mut e, "dof prefilter", w.measure.0, [w.measure.1[from]], w.sharpness)
+    run_over(mut e, "dof near dilate", w.dilate.0, w.dilate.1, parts(x, 8u32), parts(y, 8u32))
+    e.begin_wide_pass("two-layer bokeh dof", [pe_gpu_abi.PassColor { view: w.near.id }, pe_gpu_abi.PassColor { view: w.far.id }], .None, pe_gpu_abi.PassExtra {})
+    e.set_render_pipeline(w.spread.0)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, w.spread.1, [])
+    e.draw(3u32, 1u32, 0u32, 0u32)
+    e.end_render_pass()
+}
+
+/// From the finished picture to what is shown.
+struct Finish {
+    of: FinishInputs
+    screen: pe_gpu_abi.ShaderModule
+    lens: Option<LensWork>
+    bloom: Bloom
+    eye: EyeOpening
+    present: pe_gpu_abi.RenderPipeline
+    /// For both pictures, and for the one with streaks once there is one
+    ends: Vec<pe_gpu_abi.BindGroup>
+}
+
+fn Finish.new(mut k: Keeper, screen: pe_gpu_abi.ShaderModule, of: FinishInputs) -> Finish fails { KeepError, pe_gpu_abi.AbiError } {
+    let bloom = Bloom.new(mut k, screen, of)?
+    let eye = EyeOpening.new(mut k, screen, of.frame, of.exposure, of.pictures, of.size[0u64], of.size[1u64])?
+    let present = covering(mut k.dev, screen, "present", pe_gpu_abi.FMT_RGBA8UNORM)?
+    let t = Finish { of, screen, lens: .None, bloom: move bloom, eye: move eye, present, ends: Vec.new<pe_gpu_abi.BindGroup>() }
+    for i in 0u64..2u64 { t.end(mut k, of.pictures[i], of.blank, of.blank)? }
+    t
+}
+
+priv fn Finish.end(mut t: Finish, mut k: Keeper, picture: pe_gpu_abi.ImageView, near: pe_gpu_abi.ImageView, far: pe_gpu_abi.ImageView) fails { pe_gpu_abi.AbiError } {
+    t.ends.push(seeing(mut k.dev, t.present, [
+        whole(0u32, t.of.frame), view(1u32, picture), sampler(4u32, t.of.between), view(6u32, t.bloom.half), view(10u32, t.bloom.quarter),
+        whole(15u32, t.of.exposure), view(19u32, near), view(20u32, far),
+    ])?)
+}
+
+/// Takes the glow from the picture before `turn`, if there is one that this one goes on from. Call it
+/// once the motion of this picture is there, and before anything changes `particles`.
+fn Finish.glow(mut t: Finish, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, f: FrameBlock, turn: u64, particles: Option<pe_gpu_abi.ImageView>) fails { pe_gpu_abi.AbiError } {
+    t.bloom.ready = false
+    let fresh = frame_word_at(f, OFF_FRAME_SETTINGS + 4u64) != 0u32 || frame_word_at(f, OFF_FRAME_SETTINGS + 8u64) != 0u32 || f.row_at(OFF_FRAME_MOTION_CTRL).w > 0.0f32
+    if fresh || !blooms(f) || moves(f) { return }
+    t.bloom.ahead(mut k, mut e, t.of, turn, particles)?
+}
+
+priv fn blooms(f: FrameBlock) -> bool { f.row_at(OFF_FRAME_DISPLAY + 48u64).z > 0.0f32 }
+priv fn adapts(f: FrameBlock) -> bool { f.row_at(OFF_FRAME_DISPLAY + 64u64).z > 0.5f32 }
+priv fn focuses(f: FrameBlock) -> bool { f.row_at(OFF_FRAME_OPTICS).x > 0.0f32 }
+priv fn moves(f: FrameBlock) -> bool { let v = f.row_at(OFF_FRAME_MOTION_CTRL); v.x > 0.001f32 && v.y >= 0.5f32 }
+
+/// Nothing is left to do but to develop the picture. So the particles can go over it in the same pass.
+fn Finish.is_done(t: Finish, f: FrameBlock) -> bool {
+    frame_word_at(f, OFF_FRAME_SETTINGS + 8u64) == 0u32 && !moves(f) && !focuses(f) && f.row_at(OFF_FRAME_AUX).x <= 0.0f32 && !adapts(f) && (!blooms(f) || t.bloom.ready)
+}
+
+/// Everything after picture `turn` is finished, for the frame `f`.
+fn Finish.record(mut t: Finish, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, f: FrameBlock, turn: u64, shown: pe_gpu_abi.ImageView) fails { KeepError, pe_gpu_abi.AbiError } {
+    if (moves(f) || focuses(f)) && t.lens is .None {
+        let made = LensWork.new(mut k, t.screen, t.of)?
+        t.bloom.also(mut k, t.of, made.blurred)?
+        t.eye.also(mut k, made.blurred)?
+        t.ends = Vec.new<pe_gpu_abi.BindGroup>()
+        for picture in [t.of.pictures[0u64], t.of.pictures[1u64], made.blurred] { t.end(mut k, picture, made.near, made.far)? }
+        t.lens = .Some(made)
+    }
+    let from = turn
+    if t.lens is .Some(lens) {
+        if moves(f) { lens.streak(mut e, from); from = 2u64 }
+        if focuses(f) { lens.focus(mut e, from) }
+    }
+    if blooms(f) { t.bloom.record(mut e, from) }
+    if adapts(f) { t.eye.record(mut e, from) }
+    cover(mut e, "present", t.present, [t.ends[from]], shown)
+}
+
+/// A device that cannot afford a lens gets sharp pictures without streaks.
+fn QualityTier.without_lens(_t: QualityTier, mut f: FrameBlock) {
+    f.row(OFF_FRAME_OPTICS, pe_math.Vec4.zero())
+    f.row(OFF_FRAME_MOTION_CTRL, pe_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, f.row_at(OFF_FRAME_MOTION_CTRL).w))
+}

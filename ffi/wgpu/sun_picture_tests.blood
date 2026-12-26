@@ -146,3 +146,99 @@ test "pictures follow each other, and a cut leaves nothing of the last ones" {
         std.test.assert_eq("after a cut", unlike(cut, new, 1u32), 0u64)
     }
 }
+
+/// How many pixels differ from the one to their right by more than `by` in green.
+fn edges(a: Vec<u32>, width: u64, by: u32) -> u64 {
+    let n = 0u64
+    for i in 1u64..a.len() {
+        if i % width == 0u64 { continue }
+        let (x, y) = (a[i] >> 8u32 & 255u32, a[i - 1u64] >> 8u32 & 255u32)
+        if (if x > y { x - y } else { y - x }) > by { n += 1u64 }
+    }
+    n
+}
+
+fn mean_green(a: Vec<u32>) -> f32 {
+    let sum = 0u64
+    for w in a { sum += (w >> 8u32 & 255u32).to_u64() }
+    sum.to_f32() / a.len().to_f32()
+}
+
+test "a lens blurs what is out of focus and what moves, and brightness glows and is got used to" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (dark, white) = (art.surface_mat(0x202020u32, art.MAT_ROCK), art.surface_mat(0xf0f0f0u32, art.MAT_ROCK))
+        let (ground, scenery) = (art.Mesh.new(), art.Geometry.new())
+        ground.cuboid(pe_math.Vec3.new(0.0f32, -0.5f32, 0.0f32), pe_math.Vec3.new(80.0f32, 1.0f32, 80.0f32), dark)
+        scenery.add(ground, 1000u32, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+        for i in 0u32..5u32 {
+            let post = art.Mesh.new()
+            post.cuboid(pe_math.Vec3.new(i.to_f32() * 2.4f32 - 4.8f32, 1.5f32, 0.0f32), pe_math.Vec3.new(0.6f32, 3.0f32, 0.6f32), white)
+            scenery.add(post, 1001u32 + i, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+        }
+        let lens = pe_render.Lens { eye: pe_math.Vec3.new(0.0f32, 3.0f32, 12.0f32), target: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 200.0f32, width: 256u32, height: 144u32 }
+        let gray = pe_math.vec4(0.1f32, 0.1f32, 0.1f32, 0.0f32)
+        let plain = world.Grade { bloom: 0.0f32, grain: 0.0f32, ..world.Grade.default() }
+        let p = pe_render.Picture {
+            lens, sky: plain_sky(pe_math.Vec3.new(0.0f32, 0.6f32, 0.8f32)), scenery: move scenery, models: pe_render.Models.none(), absent: pe_render.FWD_ABSENT_ALL,
+            now: pe_render.Conditions { exposure: 1.0f32, display: plain.compile().params, weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -9.0f32), fog: 0.0f32, land: gray, trail: gray, lake: gray },
+            bounce: 3u32,
+        }
+        let k = pe_render.Keeper.new(lens.width, lens.height, 1u64 << 30u64)
+        let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return } }
+        let sharp = drawn(ctx, mut k, mut painter, p, 24u32, false)
+        let seen = edges(sharp, 256u64, 24u32)
+        assert seen > 300u64
+
+        // The posts are twelve metres away. In focus they stay as they are, and out of it their edges go.
+        let through = |focus: f32| -> pe_math.Vec4 {
+            match (world.CameraOptics { focus_meters: focus, aperture: 0.5f32, sensor_height_mm: 24.0f32, max_radius_px: 12.0f32, blades: 0u32, shutter_angle: 0.0f32 }).compile(49.0f32, 1.0f32) { .Ok(v) => v, .Err(_) => pe_math.Vec4.zero() }
+        }
+        p.now.optics = through(12.0f32)
+        let focused = edges(drawn(ctx, mut k, mut painter, p, 8u32, false), 256u64, 24u32)
+        p.now.optics = through(0.6f32)
+        let blurred = edges(drawn(ctx, mut k, mut painter, p, 8u32, false), 256u64, 24u32)
+        assert focused * 10u64 > seen * 8u64 && blurred * 4u64 < seen
+        p.now.optics = pe_math.Vec4.zero()
+
+        // An open shutter shows nothing of a still view, and streaks of one that moves.
+        p.now.streaks = pe_math.vec4(1.0f32, 24.0f32, 0.0f32, 0.0f32)
+        assert unlike(drawn(ctx, mut k, mut painter, p, 8u32, false), sharp, 6u32) < 40u64
+        let (still, moving) = (0u64, 0u64)
+        for shutter in [0.0f32, 1.0f32] {
+            p.now.streaks = pe_math.vec4(shutter, 24.0f32, 0.0f32, 0.0f32)
+            for step in 1u32..5u32 {
+                let x = step.to_f32() * 0.5f32
+                p.lens = pe_render.Lens { eye: pe_math.Vec3.new(x, 3.0f32, 12.0f32), target: pe_math.Vec3.new(x, 1.0f32, 0.0f32), ..lens }
+                // A streak is six pixels long, so it turns an edge into a slope.
+                let n = edges(drawn(ctx, mut k, mut painter, p, 1u32, false), 256u64, 60u32)
+                if shutter == 0.0f32 { still = n } else { moving = n }
+            }
+            p.lens = lens
+            let _ = drawn(ctx, mut k, mut painter, p, 24u32, true)
+        }
+        assert moving * 2u64 < still
+        p.now.streaks = pe_math.Vec4.zero()
+
+        // White posts light up the dark beside them. After a cut the glow comes from the picture
+        // itself, and later from the one before, which is the same here.
+        p.now.display = world.Grade { bloom: 2.0f32, bloom_threshold: 0.1f32, ..plain }.compile().params
+        let own = drawn(ctx, mut k, mut painter, p, 1u32, true)
+        let taken = drawn(ctx, mut k, mut painter, p, 30u32, false)
+        assert mean_green(own) > mean_green(sharp) + 4.0f32
+        assert std.f32.abs(mean_green(own) - mean_green(taken)) < 1.0f32
+
+        // Held at two, the eye makes everything as bright as one stop does. With room it aims at its key.
+        p.now.display = world.Grade { stops: 1.0f32, ..plain }.compile().params
+        let stop = drawn(ctx, mut k, mut painter, p, 24u32, true)
+        let eye = world.Grade { auto_exposure: .Some(world.AutoExposure { key: 0.18f32, min_exposure: 2.0f32, max_exposure: 2.0f32, speed: 3.0f32 }), ..plain }
+        p.now.display = eye.compile().params
+        p.now.adapts = eye.adapts()
+        std.test.assert_eq("held at two", unlike(drawn(ctx, mut k, mut painter, p, 24u32, true), stop, 2u32), 0u64)
+        p.now.adapts = pe_math.vec4(0.18f32, 0.05f32, 20.0f32, 30.0f32)
+        let low = mean_green(drawn(ctx, mut k, mut painter, p, 24u32, true))
+        p.now.adapts = pe_math.vec4(0.36f32, 0.05f32, 20.0f32, 30.0f32)
+        assert mean_green(drawn(ctx, mut k, mut painter, p, 24u32, true)) > low * 1.2f32
+    }
+}

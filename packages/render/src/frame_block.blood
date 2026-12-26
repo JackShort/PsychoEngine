@@ -79,6 +79,8 @@ pub struct SkyLight {
     pub lunar: pe_math.Vec4
     pub aerial: pe_math.Vec4
     pub ambient_gain: f32
+    /// How much brighter a picture without a grade shows it, for the eye opens in the dark
+    pub exposure_gain: f32 = 1.0f32
     pub ambient: pe_math.Vec3
     pub diffuse: [pe_math.Vec4; 9]
     /// Radiance for every direction, as RGBA half floats
@@ -90,6 +92,13 @@ pub struct SkyLight {
 @derive(Copy, Eq, Show)
 pub struct Conditions {
     pub exposure: f32
+    /// Somebody chose how the picture is developed, so the dark does not make it brighter
+    pub graded: bool = false
+    /// `Grade.adapts`, and `Grade.streaks`
+    pub adapts: pe_math.Vec4 = pe_math.Vec4.new(0.18f32, 1.0f32, 1.0f32, 0.0f32)
+    pub streaks: pe_math.Vec4 = pe_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    /// `CameraOptics.compile` for a picture that is one pixel high
+    pub optics: pe_math.Vec4 = pe_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32)
     pub display: [pe_math.Vec4; 5]
     /// Wind, clouds, rain and the height of the water
     pub weather: pe_math.Vec4
@@ -170,7 +179,7 @@ fn frame_of(lens: Lens, s: Sight, sky: SkyLight, now: Conditions) -> FrameBlock 
     f.row(OFF_FRAME_VIEW, lens.target.extend(lens.seconds))
     f.row(OFF_FRAME_SUN, sky.sun)
     f.row(OFF_FRAME_WEATHER, now.weather)
-    f.row(OFF_FRAME_GRADE, pe_math.Vec4.new(now.fog, now.exposure, 0.0f32, 0.0f32))
+    f.row(OFF_FRAME_GRADE, pe_math.Vec4.new(now.fog, if now.graded { now.exposure } else { now.exposure * sky.exposure_gain }, 0.0f32, 0.0f32))
     f.row(OFF_FRAME_SCREEN, pe_math.Vec4.new(w, h, w, h))
     f.row(OFF_FRAME_LENS, pe_math.Vec4.new(s.pixels, 0.0f32, 0.0f32, 1.0f32))
     // The compact path is off, everything starts afresh, and no light bounces.
@@ -252,7 +261,9 @@ fn next_frame(lens: Lens, sky: SkyLight, now: Conditions, of: Onward, last: Fram
     let (eye, old) = (lens.eye, last.row_at(OFF_FRAME_EYE))
     f.row(OFF_FRAME_SCREEN, pe_math.Vec4.new(lens.width.to_f32(), lens.height.to_f32(), of.shown[0u64].to_f32(), of.shown[1u64].to_f32()))
     f.row(OFF_FRAME_LENS, pe_math.Vec4.new(lens.sight().pixels, of.aside.x, of.aside.y, of.scale))
-    f.row(OFF_FRAME_MOTION_CTRL, pe_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, settling(of.settled, tsr_jitter_phases(of.scale))))
+    f.row(OFF_FRAME_OPTICS, pe_math.Vec4.new(now.optics.x, now.optics.y * of.shown[1u64].to_f32(), now.optics.z, now.optics.w))
+    f.row(OFF_FRAME_EXPOSURE_CTRL, now.adapts)
+    f.row(OFF_FRAME_MOTION_CTRL, now.streaks.truncate().extend(settling(of.settled, tsr_jitter_phases(of.scale))))
     f.word(OFF_FRAME_COUNTS + 12u64, of.lit)
     f.words(OFF_FRAME_SETTINGS, [0u32, if of.fresh { 1u32 } else { 0u32 }, 0u32, of.bounce])
     let (before, aim, planes) = (last.row_at(OFF_FRAME_LENS), last.row_at(OFF_FRAME_VIEW).truncate(), last.row_at(OFF_FRAME_CLIP_PLANES))

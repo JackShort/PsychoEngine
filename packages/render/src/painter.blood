@@ -83,7 +83,7 @@ pub struct Painter {
     /// Puts pictures together, for each half of the history
     together: (pe_gpu_abi.RenderPipeline, [pe_gpu_abi.BindGroup; 2])
     alone: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
-    present: (pe_gpu_abi.RenderPipeline, [pe_gpu_abi.BindGroup; 2])
+    finish: Finish
     pixels: Option<pe_gpu_abi.Buffer>
     screen: pe_gpu_abi.ShaderModule
     /// What the layer of particles reads, and the smoke in front of them, of which there is none yet
@@ -163,7 +163,6 @@ pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painte
     let frame = k.buffer(.Rest, "frame", last.bytes.len(), gpu.BUF_UNIFORM)?
     let noise = grain(mut k)?
     let wear = Wear.new(mut k, p.textures, blank.layers)?
-    // Fixed exposure reads nothing from here.
     let exposure = k.buffer(.Rest, "exposure", 272u64, gpu.BUF_STORAGE)?
 
     let lighting = signals.link(forward_text(ForwardText {})?)?
@@ -250,24 +249,20 @@ pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painte
     let together = temporal(mut k.dev, screen, scale < 0.99f32, false)?
     let alone = covering(mut k.dev, screen, "spatial_resolve", HDR)?
     let alone_group = drawing(mut k.dev, alone, 0u32, [whole(0u32, frame), view(1u32, canvas.composed), sampler(4u32, samplers.smooth)])?
-    let present = covering(mut k.dev, screen, "present", pe_gpu_abi.FMT_RGBA8UNORM)?
-    let (joins, ends) = (Vec.new<pe_gpu_abi.BindGroup>(), Vec.new<pe_gpu_abi.BindGroup>())
+    let finish = Finish.new(mut k, screen, FinishInputs { frame, exposure, motion: canvas.motion, pictures: canvas.history, blank: blank.flat, between: samplers.smooth, size: shown })?
+    let joins = Vec.new<pe_gpu_abi.BindGroup>()
     for i in 0u64..2u64 {
         joins.push(drawing(mut k.dev, together, 0u32, [
             whole(0u32, frame), view(1u32, canvas.composed), view(2u32, canvas.motion), sampler(4u32, samplers.smooth), view(5u32, canvas.history[1u64 - i]), whole(15u32, exposure),
         ])?)
-        ends.push(drawing(mut k.dev, present, 0u32, [
-            whole(0u32, frame), view(1u32, canvas.history[i]), sampler(4u32, samplers.smooth), view(6u32, blank.flat), view(10u32, blank.flat),
-            whole(15u32, exposure), view(19u32, blank.flat), view(20u32, blank.flat),
-        ])?)
     }
-    let under = LayerReads { frame, history: canvas.history, motion: canvas.motion, sampler: samplers.smooth, bloom: [blank.flat, blank.flat], exposure }
+    let under = LayerReads { frame, history: canvas.history, motion: canvas.motion, sampler: samplers.smooth, bloom: [finish.bloom.half, finish.bloom.quarter], exposure }
     Painter {
         drawn: [width, height], shown, smooth: options.smooth, signals, last: move last, settled: 0u32, lit: 0u32, count: 0u32, frame
         light: move light, scenery: move scenery, crowd: move crowd, canvas: move canvas, module, reads: move reads, surfaces, casters: move casters
         coverage: (coverage, coverage_group), solid: (solid, solid_group), pierced, sky: (sky, sky_group), air: move air, outlook, bounce, bounce_reads: move bounce_reads, contact, near, glossy: move glossy, glossy_reads: move glossy_reads
         compose: (compose, compose_groups, compose_more), compose_reads: move compose_reads, samplers, together: (together, [joins[0u64], joins[1u64]]), alone: (alone, alone_group)
-        present: (present, [ends[0u64], ends[1u64]]), pixels: .None, screen, under, veil: blank.flat, particles: [], scene: []
+        finish: move finish, pixels: .None, screen, under, veil: blank.flat, particles: [], scene: []
     }
 }
 
@@ -294,6 +289,7 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
     p.textures.color_ground(mut f, p.now.land)
     let glossy = !(t.glossy is .None) && p.traces
     t.enter_quality(mut f, glossy)
+    if !p.tier.lens_effects() { p.tier.without_lens(mut f) }
     let ask = sun_ask(p, t.count, fresh)
     let views = t.light.sun.look(ask)
     views.bind(mut f, t.light.sun.side)
@@ -333,6 +329,7 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
     t.light.bounced.record(mut k.dev, mut e, t.bounce)?
     t.air.record_air(mut e, f, turn)
     t.forward(mut e)
+    if t.smooth.is_temporal() { t.finish.glow(mut k, mut e, f, turn, if t.particles.is_empty() { .None } else { t.particles[0u64].shown_before() })? }
     if glossy { if t.glossy is .Some(both) { both.1.record(mut e, both.0, turn, t.canvas.color) } }
     t.contact.record(mut e)
     if t.near is .Some(near) && frame_word_at(f, OFF_FRAME_SETTINGS + 12u64) != 3u32 { near.record(mut e, turn) }
@@ -358,11 +355,12 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
         let (alone, group) = t.alone
         cover(mut e, "spatial resolve", alone, [group], t.canvas.history[turn])
     }
-    if laid {
+    if laid && t.finish.is_done(f) {
         t.particles[0u64].present(mut e, t.canvas.shown.id, turn)
     } else {
-        let (present, ends) = t.present
-        cover(mut e, "present", present, [ends[turn]], t.canvas.shown)
+        // Whatever still changes the picture changes the particles in it too.
+        let from = if laid { t.particles[0u64].lay(mut e, turn) } else { turn }
+        t.finish.record(mut k, mut e, f, from, t.canvas.shown)?
     }
     if how.read { t.read(mut k, mut e)? }
     t.last = move f

@@ -58,6 +58,7 @@ pub fn MotionBlurConfig.default() -> MotionBlurConfig {
     MotionBlurConfig { shutter_angle: 180.0f32, max_radius_px: 24.0f32 }
 }
 
+@derive(Copy, Eq, Show)
 pub struct Grade {
     pub curve: GradeCurve
     pub stops: f32
@@ -129,6 +130,26 @@ pub fn grade_film_highlight(raw: f32, headroom: f32) -> f32 {
     let e = pe_math.f32_max(raw - GRADE_FILM_KNEE, 0.0f32)
     let t = e / (e + 0.5f32 * headroom)
     t * t
+}
+
+/// The brightness that the eye aims at, its limits, and how fast it gets there.
+pub fn Grade.adapts(g: Grade) -> pe_math.Vec4 {
+    match g.auto_exposure {
+        .Some(a) => pe_math.Vec4.new(a.key, a.min_exposure, a.max_exposure, a.speed)
+        .None => pe_math.Vec4.new(0.18f32, 1.0f32, 1.0f32, 0.0f32)
+    }
+}
+
+/// The share of a picture's time that the shutter is open, the longest streak in pixels and the
+/// blades of the lens. A grade goes before the lens.
+pub fn Grade.streaks(g: Grade, optics: Option<CameraOptics>) -> pe_math.Vec4 {
+    let (angle, reach, blades) = (0.0f32, 0.0f32, 0u32)
+    if optics is .Some(o) {
+        blades = o.blades
+        if o.shutter_angle > 0.0f32 { angle = o.shutter_angle; reach = 24.0f32 }
+    }
+    if g.motion_blur is .Some(m) { angle = m.shutter_angle; reach = m.max_radius_px }
+    pe_math.Vec4.new(angle / 360.0f32, reach, blades.to_f32(), 0.0f32)
 }
 
 @deterministic
@@ -266,12 +287,15 @@ pub struct CameraOptics {
     pub shutter_angle: f32
 }
 
+/// The focus in metres, the pixels of blur in a picture of `height_px`, their limit and the tangent
+/// of half the angle of view.
 @deterministic
 pub fn CameraOptics.compile(o: CameraOptics, vertical_degrees: f32, height_px: f32) -> Result<pe_math.Vec4, str> {
     if o.focus_meters < 0.05f32 || o.focus_meters > 10000.0f32
         || o.aperture < 0.5f32 || o.aperture > 128.0f32
         || o.sensor_height_mm < 1.0f32 || o.sensor_height_mm > 100.0f32
         || o.max_radius_px < 0.0f32 || o.max_radius_px > 24.0f32
+        || o.shutter_angle < 0.0f32 || o.shutter_angle > 360.0f32
         || vertical_degrees < 5.0f32 || vertical_degrees > 155.0f32
         || (o.blades != 0u32 && (o.blades < 3u32 || o.blades > 16u32))
     {
@@ -283,8 +307,8 @@ pub fn CameraOptics.compile(o: CameraOptics, vertical_degrees: f32, height_px: f
     if o.focus_meters <= focal_len + 0.001f32 {
         return .Err("focusMeters must exceed focal length by at least 1 mm")
     }
-    let coc_scale = (focal_len * focal_len) / (o.aperture * (o.focus_meters - focal_len)) * (height_px / sensor)
-    .Ok(pe_math.Vec4.new(o.focus_meters, coc_scale, o.max_radius_px, o.blades.to_f32()))
+    let coc_scale = height_px * 0.5f32 * focal_len * focal_len / (o.aperture * (o.focus_meters - focal_len) * sensor)
+    .Ok(pe_math.Vec4.new(o.focus_meters, coc_scale, o.max_radius_px, tan_half))
 }
 
 // ---------------------------------------------------------------------------

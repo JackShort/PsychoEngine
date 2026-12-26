@@ -191,8 +191,73 @@ priv fn read_environment(move f: Fields, mut issues: Vec<Issue>) -> Environment 
     e.terrain_seed = f.count("terrainSeed", e.terrain_seed)
     if f.object("sky") is .Some(s) { e.sky = .Some(read_sky(move s, mut f.found)) }
     if f.object("atmosphere") is .Some(a) { e.atmosphere = .Some(read_atmosphere(move a, mut f.found)) }
-    f.end(["grade", "reflectionProbes"], mut issues)
+    if f.object("grade") is .Some(g) { e.grade = .Some(read_grade(move g, mut f.found)) }
+    f.end(["reflectionProbes"], mut issues)
     e
+}
+
+/// Three numbers of a grade, each from `lo` to `hi`.
+priv fn Fields.tones(mut f: Fields, name: str, default: [f32; 3], lo: f32, hi: f32) -> [f32; 3] {
+    let v = f.triple(name, default)
+    for i in 0u64..3u64 {
+        if !(v[i] >= lo && v[i] <= hi) { f.issue(name, "needs numbers from ${lo} to ${hi}"); return default }
+    }
+    v
+}
+
+/// The lens of a camera whose angle of view is `fov` degrees.
+priv fn read_lens(move f: Fields, fov: f32, mut issues: Vec<Issue>) -> CameraOptics {
+    f.needs(["focusMeters", "aperture"])
+    let o = CameraOptics {
+        focus_meters: f.within("focusMeters", 10.0f32, 0.05f32, 10000.0f32)
+        aperture: f.within("aperture", 5.6f32, 0.5f32, 128.0f32)
+        sensor_height_mm: f.within("sensorHeightMm", 24.0f32, 1.0f32, 100.0f32)
+        max_radius_px: f.within("maxRadiusPx", 10.0f32, 0.0f32, 24.0f32)
+        blades: f.whole("blades", 0i64, 0i64, 16i64).to_u32()
+        shutter_angle: f.within("shutterAngle", 0.0f32, 0.0f32, 360.0f32)
+    }
+    if o.blades == 1u32 || o.blades == 2u32 { f.issue("blades", "needs to be 0 for a round opening, or 3 to 16"); o.blades = 0u32 }
+    if o.compile(fov, 1.0f32) is .Err(why) { f.issue("focusMeters", why) }
+    f.end([], mut issues)
+    o
+}
+
+/// How a picture is developed, with the limits that `crates/world/src/grading.rs` sets.
+fn read_grade(move f: Fields, mut issues: Vec<Issue>) -> Grade {
+    let g = Grade.default()
+    let curves: [GradeCurve; 3] = [.Film, .Neutral, .Linear]
+    g.curve = curves[f.choice("curve", ["film", "neutral", "linear"], 0u64)]
+    g.stops = f.within("stops", g.stops, -10.0f32, 10.0f32)
+    g.white_balance = f.tones("whiteBalance", g.white_balance, 0.05f32, 8.0f32)
+    g.contrast = f.within("contrast", g.contrast, 0.0f32, 3.0f32)
+    g.saturation = f.within("saturation", g.saturation, 0.0f32, 3.0f32)
+    g.lift = f.tones("lift", g.lift, -1.0f32, 1.0f32)
+    g.gain = f.tones("gain", g.gain, 0.0f32, 8.0f32)
+    g.gamma = f.within("gamma", g.gamma, 0.2f32, 5.0f32)
+    g.vignette = f.within("vignette", g.vignette, 0.0f32, 4.0f32)
+    g.bloom = f.within("bloom", g.bloom, 0.0f32, 4.0f32)
+    g.bloom_threshold = f.within("bloomThreshold", g.bloom_threshold, 0.0f32, 256.0f32)
+    g.sharpen = f.within("sharpen", g.sharpen, 0.0f32, 1.0f32)
+    g.grain = f.within("grain", g.grain, 0.0f32, 16.0f32)
+    if f.object("autoExposure") is .Some(a) {
+        let eye = AutoExposure.default()
+        eye.key = a.within("key", eye.key, 0.02f32, 1.0f32)
+        eye.min_exposure = a.within("minExposure", eye.min_exposure, 0.01f32, 16.0f32)
+        eye.max_exposure = a.within("maxExposure", eye.max_exposure, 0.01f32, 64.0f32)
+        if eye.min_exposure > eye.max_exposure { a.issue("minExposure", "must not be above maxExposure") }
+        eye.speed = a.within("speed", eye.speed, 0.05f32, 30.0f32)
+        a.end([], mut f.found)
+        g.auto_exposure = .Some(eye)
+    }
+    if f.object("motionBlur") is .Some(m) {
+        let blur = MotionBlurConfig.default()
+        blur.shutter_angle = m.within("shutterAngle", blur.shutter_angle, 0.0f32, 360.0f32)
+        blur.max_radius_px = m.within("maxRadiusPx", blur.max_radius_px, 0.0f32, 64.0f32)
+        m.end([], mut f.found)
+        g.motion_blur = .Some(blur)
+    }
+    f.end([], mut issues)
+    g
 }
 
 /// Whether no number of a direction is further from 0 than `most`.
@@ -541,7 +606,9 @@ priv fn read_camera(move f: Fields, mut issues: Vec<Issue>) -> CameraSpec {
     let near = c.near_meters ?? 0.07f32
     let far = c.far_meters ?? 490.0f32
     if !(far >= near * 1.0001f32 && far <= near * 1000000000.0f32) { f.issue("farMeters", "needs to be past nearMeters") }
-    f.end(["grade", "optics", "viewmodelFov", "viewmodelNearMeters", "viewmodel"], mut issues)
+    if f.object("grade") is .Some(g) { c.grade = .Some(read_grade(move g, mut f.found)) }
+    if f.object("optics") is .Some(o) { c.optics = .Some(read_lens(move o, c.fov, mut f.found)) }
+    f.end(["viewmodelFov", "viewmodelNearMeters", "viewmodel"], mut issues)
     c
 }
 

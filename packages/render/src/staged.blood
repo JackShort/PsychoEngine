@@ -46,6 +46,8 @@ pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32) ->
     let w = env.weather()
     let lens = Lens { eye: pe_math.Vec3.new(0.0f32, 2.0f32, 8.0f32), target: pe_math.Vec3.zero(), near: NEAR_METERS, far: FAR_METERS, width, height }
     let (seen, lamps) = (false, Vec.new<Lamp>())
+    let chosen = env.grade
+    let optics: Option<world.CameraOptics> = .None
     for i in 0u64..p.scene.entities.len() {
         let e = p.scene.entities[i]
         if e.camera is .Some(camera) && !seen {
@@ -55,6 +57,8 @@ pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32) ->
             lens.fov = camera.fov
             if camera.near_meters is .Some(near) { lens.near = near }
             if camera.far_meters is .Some(far) { lens.far = far }
+            if camera.grade is .Some(own) { chosen = .Some(own) }
+            optics = camera.optics
         }
     }
     // How fine a model is depends on where it is seen from.
@@ -73,11 +77,14 @@ pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32) ->
     }
     if !seen { c.lacks("entities", "none has a Camera, so the picture is taken from beside the origin") }
     let Casting { models, issues, .. } = move c
+    let graded = !(chosen is .None)
+    let grade = chosen ?? world.Grade.default()
+    let sharpness = pe_math.Vec4.zero()
+    if optics is .Some(o) && o.compile(pe_math.f32_clamp(lens.fov, 5.0f32, 155.0f32), 1.0f32) is .Ok(v) { sharpness = v }
     Staged {
         lens
         now: Conditions {
-            exposure: env.exposure
-            display: world.Grade.default().compile().params
+            exposure: env.exposure, graded, display: grade.compile().params, adapts: grade.adapts(), streaks: grade.streaks(optics), optics: sharpness
             weather: pe_math.Vec4.new(w.wind, w.clouds, w.rain, env.water_y)
             fog: env.fog
             land: art.linear(t.turf).extend(if t.form == .Valley { 1.0f32 } else { 0.0f32 })

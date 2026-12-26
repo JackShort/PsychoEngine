@@ -1217,6 +1217,27 @@ test "a project's texts become typed data, and defaults fill what they leave out
     assert e[2u64].camera is .Some(c) && c.fov == 49.0f32 && c.near_meters is .None
 }
 
+test "a grade and a lens come with a scene, and the camera's own go first" {
+    let r = read_test_project(
+        "{\"grade\":{\"curve\":\"neutral\",\"stops\":0.5,\"whiteBalance\":[1,0.9,0.8],\"bloom\":1.2,\"autoExposure\":{\"key\":0.25},\"motionBlur\":{\"shutterAngle\":90}}}", "{}", "",
+        "{\"id\":\"eye\",\"name\":\"Eye\",\"components\":{\"Camera\":{\"target\":[0,1,0],\"fov\":49,\"grade\":{\"grain\":0},\"optics\":{\"focusMeters\":2,\"aperture\":0.8,\"blades\":6,\"shutterAngle\":180}}}},{\"id\":\"b\",\"name\":\"B\",\"components\":{\"Camera\":{\"target\":[0,1,0],\"fov\":49,\"optics\":{\"focusMeters\":0.05,\"aperture\":0.8,\"blades\":2,\"maxRadiusPx\":30}}}}",
+    )
+    assert complaints(r) == "scenes/main: entities.b.components.Camera.optics.maxRadiusPx: needs a number from 0.0 to 24.0
+scenes/main: entities.b.components.Camera.optics.blades: needs to be 0 for a round opening, or 3 to 16
+"
+    let .Some(g) = r.project.game.environment.grade else { assert false; return }
+    assert g.curve == .Neutral && g.white_balance == [1.0f32, 0.9f32, 0.8f32] && g.bloom == 1.2f32 && g.contrast == 1.0f32
+    assert g.adapts() == pe_math.Vec4.new(0.25f32, 0.25f32, 4.0f32, 2.2f32) && g.streaks(.None) == pe_math.Vec4.new(0.25f32, 24.0f32, 0.0f32, 0.0f32)
+    let e = r.project.scene.entities
+    let .Some(c) = e[0u64].camera else { assert false; return }
+    let .Some(own) = c.grade else { assert false; return }
+    assert own.grain == 0.0f32 && own.curve == .Film
+    assert c.optics is .Some(o) && o.sensor_height_mm == 24.0f32 && o.max_radius_px == 10.0f32 && o.blades == 6u32
+    // The shutter of a lens counts where the grade says nothing.
+    assert own.streaks(c.optics) == pe_math.Vec4.new(0.5f32, 24.0f32, 6.0f32, 0.0f32)
+    assert g.streaks(c.optics) == pe_math.Vec4.new(0.25f32, 24.0f32, 6.0f32, 0.0f32)
+}
+
 /// One entity that shows what `visual` says.
 priv fn read_visual_of(visual: str) -> Reading {
     read_test_project("{}", "{}", "", "{\"id\":\"m\",\"name\":\"M\",\"components\":{\"Visual\":{${visual}}}}")
@@ -1265,7 +1286,7 @@ test "a scene keeps its emitters in the order of its entities" {
 test "nothing in a project is left out without a word" {
     // A wrong kind, a slip of the pen, a doubled field, a limit, and what main has and we don't
     let r = read_test_project(
-        "{\"fog\":\"thick\",\"wnid\":2,\"rain\":0,\"rain\":1,\"exposure\":900,\"clouds\":{\"coverage\":0.5},\"grade\":{\"bloom\":1}}",
+        "{\"fog\":\"thick\",\"wnid\":2,\"rain\":0,\"rain\":1,\"exposure\":900,\"clouds\":{\"coverage\":0.5},\"grade\":{\"bloom\":5,\"curve\":\"flat\",\"gain\":[1,9,1],\"hue\":1,\"autoExposure\":{\"minExposure\":5,\"maxExposure\":2}},\"reflectionProbes\":[{}]}",
         "{\"form\":\"valley\",\"beach\":\"sand\",\"paths\":[{\"points\":[[0,1],[2]],\"width\":2,\"depth\":1}]}",
         ",\"play\":{\"physics\":{\"substeps\":2}},\"sequences\":[]",
         "",
@@ -1274,8 +1295,13 @@ test "nothing in a project is left out without a word" {
 game.environment.fog: needs a number
 game.environment.exposure: needs a number from 0.1 to 64.0
 game.environment.clouds: this version reads their cover as a number, and cannot read more yet
+game.environment.grade.curve: needs one of film, neutral, linear
+game.environment.grade.gain: needs numbers from 0.0 to 8.0
+game.environment.grade.bloom: needs a number from 0.0 to 4.0
+game.environment.grade.autoExposure.minExposure: must not be above maxExposure
+game.environment.grade.hue: unknown field
 game.environment.wnid: unknown field
-game.environment.grade: this version cannot read it yet
+game.environment.reflectionProbes: this version cannot read it yet
 game.terrain.beach: needs a colour such as #789741
 game.terrain.paths[0].points[1]: needs 2 numbers
 game.terrain.paths[0].depth: unknown field
