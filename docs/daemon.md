@@ -40,6 +40,28 @@ Anything else gets 403, or 415 for the wrong type of body, and nothing is done.
 curl http://127.0.0.1:4178/api/rpc -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"api":1,"id":1,"op":"daemon.status","args":{}}'
 ```
 
+## Running games
+
+`runtime.open` runs a revision of the project in a player of its own, without a window, and answers when it runs. Then `runtime.attach` and `runtime.query` tell its tick, state and digest while it goes on, and `runtime.close` ends it. The service needs the [desktop player](native-player.md) in `target/native`, or its path in `PSYCHOENGINE_PLAYER_BIN`.
+
+- **Nobody else waits.** The service answers other requests while a game starts or thinks. Only in a batch a game cannot be asked.
+- **Four games** run at once at most.
+- **A game never outlives its service.** Each player holds a connection to it and ends when that does. It also ends after 30 minutes in which nobody asked it anything.
+- **Each end has a reason,** and every later question to that game gets it again:
+
+| Code | What happened |
+| --- | --- |
+| `project_not_playable` | The project has parts that cannot be played yet. The message names them |
+| `no_live_player` | There is no player, or no service that could hold a game |
+| `live_start_failed` | The player could not start, or ended before the game ran. With its exit code and last words |
+| `live_start_timeout` | The game did not run after 120 seconds. Its player was stopped |
+| `live_no_answer` | No answer for 30 seconds. The player still runs, so it can be asked again |
+| `live_ended` | The player ended, also in the middle of a question. With its exit code and last words |
+| `live_garbled` | The player sent something that is no answer, and was stopped |
+| `live_idle`, `live_closed`, `live_service_ended` | Nobody asked for 30 minutes, somebody closed it, or the service ended |
+
+A start that failed is not kept, so the same request with the same `requestKey` tries again.
+
 ## A process that stays
 
 A single command such as `pe run.step` ends after its call, and a large world takes seconds to open. So a command on a run that waited half a second or longer for its world starts a process that stays. Later commands on runs go to it by themselves and find the world open. There is nothing to set up, and the answers are the same.
