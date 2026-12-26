@@ -20,7 +20,9 @@ export async function serve(root, {fixture=false,gzip=true,brotli=true,cache=fal
       if(res.destroyed)break
       if(link){
         const now=performance.now()
-        free=Math.max(free,now)+chunk.length*8/(link.mbps*1000)
+        // A timer on Windows wakes up to 16 ms late. The next chunks make up for it,
+        // or one file alone would get 8 Mbit of any line.
+        free=Math.max(free,now-20)+chunk.length*8/(link.mbps*1000)
         if(free-now>1)await delay(free-now)
       }
       transfer.bytes+=chunk.length
