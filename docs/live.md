@@ -95,6 +95,29 @@ return {frame:r.stamp, image:r.artifact, samples:h.samples, display}
 
 The [display prediction](grading.md) takes one scene-linear value at a time. A screen capture can also include glow, focus blur, sharpening, dither and the interface. Compare the samples against regions that avoid these effects or measure with the effects disabled. GPU readback has a cost. The submission copies eight bytes per location, including the depth channel.
 
+## Editing by hand
+
+Open the game with `editable: true` and `controls: true` and press **F1**. Click an object to choose it. Its handles stand at its own point, and the panel on the right shows its numbers.
+
+| Tool | Mouse | Arrow keys |
+|---|---|---|
+| **Move (G)** | Pull an axis, or the yellow middle along the ground | Along the ground as seen on the screen, <kbd>PgUp</kbd> and <kbd>PgDn</kbd> up and down, 0.1 m each |
+| **Rotate (R)** | Pull a ring | Left and right about the upright axis, up and down tip it, <kbd>PgUp</kbd> and <kbd>PgDn</kbd> roll it, 15° each |
+| **Scale (T)** | Pull an axis, or the yellow middle for all three | One axis, <kbd>+</kbd> and <kbd>-</kbd> all three, a tenth each |
+
+- **Steps.** Hold <kbd>Ctrl</kbd> (or <kbd>⌘</kbd>) while you pull to move and scale by tenths and to turn by 15°. With the arrow keys, <kbd>Shift</kbd> makes a step larger and <kbd>Alt</kbd> smaller.
+- **Numbers.** Type into the panel. They are the ones the project stores: without a parent, Y counts from the ground, and with one, everything counts from the parent.
+- **Axes.** Move and rotate use the axes of the world. **Own axes (L)** uses those of the object. Scaling always does.
+- **Without a mouse.** <kbd>N</kbd> chooses the next object and <kbd>Shift</kbd>+<kbd>N</kbd> the one before. Presses in a row become one change, after a short pause or with <kbd>Enter</kbd>. <kbd>Tab</kbd> reaches every button and number. <kbd>Escape</kbd> gives up a pull, arrow steps or a typed number.
+
+While you pull, a yellow outline shows where the object will stand. When you let go, the change goes through `scene.patch` like an agent's. It is a revision with a line that says what was done, such as `Moved Desk 1 (desk-1) by 2 m along X`, so `revision.list` tells an agent what a hand has changed. If the running game can't take the change, the project gives it back.
+
+If physics or a script has moved an object, its handles stand where the picture shows it, and a change stores that place too. A body that physics drives keeps its place in the running game until the game starts again.
+
+`runtime.selection` tells an agent about the hand as well. `hand.objects` are the ones chosen, `hand.handles` says where on the page each handle is, and `hand.busy` stays true until the last change is in the picture.
+
+The arithmetic is in `tools/live/hand.mjs`, the handles and keys are in `tools/live/handles.mjs`. Verified by [the arithmetic](../tests/unit/hand.test.mjs), [the broker](../tests/unit/studio-broker.test.mjs) and [a mouse and a keyboard in a live game](../tests/e2e/hand-editing.test.mjs).
+
 ## Studio Activity Feed, Diff & One-Click Revert
 
 When an instance is opened with `editable: true` and `controls: true` (for example via `runtime.open` or `pe play --edit`), the development-only Shadow DOM studio overlay (`tools/live/studio.mjs`) exposes a collapsible **History / Activity Feed** drawer. Press **F1** to pause into live-edit mode and press **H** (or click **History (H)**, or call `runtime.edit` with `historyOpen: true`) to open it. Neither `tools/live/studio.mjs` nor `tools/live/edit.mjs` is ever bundled into standalone exports.

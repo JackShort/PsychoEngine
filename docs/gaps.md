@@ -223,6 +223,10 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 - **A tight chain with more than some 300 times the weight of a link.** Pushed from the side, 17 links of 1 kg shake themselves apart at 500 kg with 4 substeps, and at 1,000 kg with 8. At 300 kg they hold. The pull swings a link faster than a substep can follow. The way to cure it is to count that pull as stiffness in the exact solve. *Low priority, small.*
 - **A tall stack can stay awake without moving.** Of 30 stacks of eight half-metre boxes on `form:"hills"` with 0.1 m of relief every 4 m, one was still awake after 30 s, although nothing in it moved by a hundredth of a millimetre a second. On relief 2 every 45 m, 14 of 30 took more than 10 s to fall asleep. They cost full ticks for that long and look right. Lower stacks sleep within 10 s. `dynamic_stack_remains_stable` in `crates/world/src/physics/tests.rs` sets such stacks down and can take these grounds. *Small, low priority.*
 
+## Editing in a live game
+
+- **More tools for a hand in the F1 editor.** *Owner: Claude (Windows), in progress. Medium.* Moving, turning and scaling have [handles](live.md#editing-by-hand). Several objects at once, duplicating and deleting, placing a model from a list, and snapping to the ground, to edges and to a grid follow in this order.
+
 ## Startup and long frames
 
 - **A long frame when play starts on the desktop.** Every start of Dreadnaught holds a frame for about 0.11 s on a busy M3 Max, against two frames of about 0.15 s before 24 December. It waits for the state of the starting place, which another thread prepares (`Loader` in `crates/world/src/levels/loader.rs`) but has only two ticks for. There most of the time goes to reading the walk tiles of the first cells (`Catalog::read` in `crates/world/src/levels/stream/cooked.rs`), to the poses of the models (`load_bound_asset` in `physics/animated.rs`) and to the trees of large meshes. The game could ask for the place with a longer `leadTicks`. The first frame of all takes 0.10 to 0.18 s on the graphics card, against 0.03 s later, and the third waits for it. *Low priority.*

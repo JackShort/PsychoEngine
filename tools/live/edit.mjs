@@ -153,6 +153,17 @@ export function installLiveEdit(config = {}) {
     })
   }
 
+  /** What stands where in the revision that is being drawn. `ids` get full rows for a selection. */
+  function requestScene(ids = []) {
+    if (!workerRef) return Promise.resolve(null)
+    const id = ++pickSeq
+    return new Promise(resolve => {
+      const timer = setTimeout(() => { pendingPicks.delete(id); resolve(null) }, 30000)
+      pendingPicks.set(id, result => { clearTimeout(timer); resolve(result) })
+      workerRef.postMessage({ op: 'liveScene', id, ids })
+    })
+  }
+
   function applySelectPick(result, shift) {
     if (!result?.hit || !result.tag) {
       if (!shift) {
@@ -367,7 +378,15 @@ export function installLiveEdit(config = {}) {
       return
     }
     if (!state.paused) return
-    if (isTextInput(e)) return
+    // The panels keep the keys that move between their controls, press them and
+    // write in them. The game must not see those, or it takes Tab for itself.
+    const ownPanel = isStudioEvent(e)
+    if (isTextInput(e)) {
+      if (ownPanel) e.stopImmediatePropagation()
+      if (ownPanel && e.code === 'Escape') globalThis.__studioLeaveField?.(e.composedPath()[0])
+      return
+    }
+    if (e.code === 'Tab' || (ownPanel && ['Enter', 'Space'].includes(e.code))) { e.stopImmediatePropagation(); return }
     if (e.metaKey || e.ctrlKey) {
       if (e.code === 'KeyZ') {
         e.preventDefault()
@@ -383,13 +402,12 @@ export function installLiveEdit(config = {}) {
     }
     e.preventDefault()
     e.stopImmediatePropagation()
+    if (globalThis.__studioHandKey?.(e)) return
     if (e.code === 'BracketRight') { cycleMode(1); return }
     if (e.code === 'BracketLeft') { cycleMode(-1); return }
     if (e.code === 'KeyF') { frameSelection(); return }
     if (e.code === 'KeyI') { state.isolate = !state.isolate; emit(); return }
     if (e.code === 'KeyX') { state.xray = !state.xray; emit(); return }
-    if (e.code === 'KeyG') { state.gizmoMode = 'translate'; emit(); return }
-    if (e.code === 'KeyR') { state.gizmoMode = 'rotate'; emit(); return }
     if (e.code === 'KeyH') { state.historyOpen = !state.historyOpen; emit(); return }
     if (e.code === 'Digit1') { setMode('presented'); return }
     if (e.code === 'Escape') { state.selection = []; emit(); return }
@@ -399,6 +417,7 @@ export function installLiveEdit(config = {}) {
   window.addEventListener('keyup', e => {
     if (!state.paused) return
     held.delete(e.code)
+    if (isStudioEvent(e) && (isTextInput(e) || ['Enter', 'Space'].includes(e.code))) { e.stopImmediatePropagation(); return }
     if (!isTextInput(e)) {
       e.preventDefault()
       e.stopImmediatePropagation()
@@ -518,7 +537,7 @@ export function installLiveEdit(config = {}) {
       workerRef = w
       w.addEventListener('message', e => {
         const d = e.data
-        if (d?.type === 'livePickResult') {
+        if (d?.type === 'livePickResult' || d?.type === 'liveSceneResult') {
           const cb = pendingPicks.get(d.id)
           if (cb) { pendingPicks.delete(d.id); cb(d.result) }
           return
@@ -542,6 +561,18 @@ export function installLiveEdit(config = {}) {
     },
     framePayload,
     state: snapshot,
+    /** Parts of the state for callers that ask on every frame. Not to be written to. */
+    view: () => state,
+    matrix: () => lastMatrix,
+    canvas: getCanvas,
+    selected: () => state.selection.map(s => s.entity).filter(Boolean),
+    requestScene,
+    /** New rows for objects that are chosen already. Those that were asked for and have none are gone. */
+    refreshSelection(items, asked) {
+      const rows = new Map(items.map(i => [i.entity, i])), gone = new Set(asked.filter(id => !rows.has(id)))
+      state.selection = state.selection.filter(s => !gone.has(s.entity)).map(s => s.entity ? { ...s, ...rows.get(s.entity) } : s)
+      emit()
+    },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
     toggle: setPaused,
     setMode,
