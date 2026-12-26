@@ -18,6 +18,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [distribution.md](distribution.md) | Build, package, and verify local PsychoEngine release archives on macOS. |
 | [cross-build.md](cross-build.md) | Cross-build native `pe` binaries per target architecture with `scripts/cross_build.py`. |
 | [platform-checks.md](platform-checks.md) | Current Windows and Linux build status and platform verification checklists. |
+| [port-status.md](port-status.md) | What works in the Venom version, system by system: what is there, what is missing, and the check that closes each row. |
 | [gaps.md](gaps.md) | Open engine work: requests from games, known faults, unfinished follow-ups and unchecked platforms, with how to reproduce and verify each. |
 | [engine-forks.md](engine-forks.md) | Snapshot an isolated project-specific engine checkout with `pe fork`. |
 | [release-licenses.md](release-licenses.md) | Third-party software inventory and license retention rules for binary releases. |
