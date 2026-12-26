@@ -219,13 +219,14 @@ priv fn build_daemon_status_json(
     jb.into_str()
 }
 
-/// The token that every command over HTTP has to bring. A new one for each start.
-priv fn new_web_token() -> Result<str, engine.EngineFault> needs { std.sys.Random } {
+/// 64 random hex digits, new for each start: the token that every command over HTTP has to bring,
+/// and the seed of the job IDs.
+priv fn new_random_hex() -> Result<str, engine.EngineFault> needs { std.sys.Random } {
     let raw = std.sys.Random.bytes(32u64) catch {
-        std.os.Errno { .. } => return .Err(engine.EngineFault.new("no_random", "the system gave no random numbers for the token"))
+        std.os.Errno { .. } => return .Err(engine.EngineFault.new("no_random", "the system gave no random numbers"))
     }
     if raw.len() != 32u64 {
-        return .Err(engine.EngineFault.new("no_random", "the system gave too few random numbers for the token"))
+        return .Err(engine.EngineFault.new("no_random", "the system gave too few random numbers"))
     }
     .Ok(pe_codec.hex_encode(raw.view_of()))
 }
@@ -699,7 +700,8 @@ needs {
     if (opts.socket_path is .None) && (opts.http_port is .None) {
         return .Err(engine.EngineFault.new("invalid_request", "specify --socket <path> and/or --http <port>"))
     }
-    let web_token = if opts.http_port is .None { "" } else { new_web_token()? }
+    let web_token = if opts.http_port is .None { "" } else { new_random_hex()? }
+    svc.jobs.seed = new_random_hex()?
 
     // Optional real SQLite WAL store backing the resident daemon
     let sqlite_db: Option<engine.SqliteProjectStore> = match opts.project_dir {
