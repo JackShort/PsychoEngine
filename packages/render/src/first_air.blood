@@ -1,0 +1,75 @@
+/// The particles in the opening picture of a project, at the tick before play begins.
+///
+/// Rain, snow and emitters without a `simulation` are in full swing then. The others have only just
+/// begun, unless `start` says that they have been at it for a while.
+namespace pe_render
+
+pub struct FirstAir {
+    /// Until `Painter.bring_first` takes it
+    plan: Option<ParticlePlan>
+    book: world.EmitterBook
+    /// The layers of the films, by the names of their surfaces
+    films: pe_codec.SortedMap<u32>
+    /// Of the emitters with a `simulation`, and of what the others hang from
+    poses: Vec<Option<FlightPose>>
+    tops: Vec<Option<world.EmitterPose>>
+}
+
+/// Whether a game can move the entity. What it cannot move shows its particles even when hidden.
+priv fn acts(e: world.Entity) -> bool { e.has_driver || !(e.body is .None) || !e.plugin_data.is_empty() }
+
+/// The pose of an entity that has one, as the game begins.
+priv fn first_pose(p: world.Project, id: str) -> Option<world.EmitterPose> {
+    let .Some(at) = p.find_entity(id) else { return .None }
+    let e = p.scene.entities[at]
+    if !acts(e) { return .None }
+    let place = world.entity_world_matrix(p, e)
+    .Some(world.EmitterPose {
+        translation: [place.w_axis.x, place.w_axis.y, place.w_axis.z], rotation: e.transform.rotation, scale: e.transform.scale
+        visible: match e.visual { .Some(v) => v.visible, .None => true }
+    })
+}
+
+/// Nothing in the air.
+pub fn FirstAir.none() -> FirstAir {
+    FirstAir { plan: .None, book: world.EmitterBook.new([]), films: pe_codec.SortedMap.new<u32>(), poses: [], tops: [] }
+}
+
+/// `binding` is the largest part of a buffer that a shader can see on this card, in bytes.
+pub fn FirstAir.of(p: world.Project, binding: u64, compact: bool) -> FirstAir {
+    let room = p.budgets().particles
+    let limits = FlightLimits { slots: room.slots, per_emitter: room.per_emitter, binding }
+    let emitters = p.emitters()
+    let moves = |id: str| -> bool { match p.find_entity(id) { .Some(at) => acts(p.scene.entities[at]), .None => false } }
+    let plan = ParticlePlan.of(p, limits, compact, moves)
+    let book = world.EmitterBook.new(world.emitter_places(p, emitters, moves))
+    let mounts: Vec<world.EmitterMount> = []
+    for i in 0u64..book.places.len() {
+        let pose: Option<world.EmitterPose> = match book.places[i].actor { .Some(id) => first_pose(p, id), .None => .None }
+        mounts.push(world.EmitterMount { pose, before: pose })
+    }
+    book.record(0u32, mounts)
+    let (films, poses): (pe_codec.SortedMap<u32>, Vec<Option<FlightPose>>) = (pe_codec.SortedMap.new<u32>(), [])
+    for i in 0u64..plan.sources.len() {
+        let s = plan.sources[i]
+        poses.push(s.pose(first_pose(p, s.id), first_pose(p, s.root)))
+        let .Some(c) = s.emitter.simulation else { continue }
+        let .Some(sheet) = c.sheet else { continue }
+        if film_layer(p, sheet.surface) is .Some(layer) { let _ = films.insert(sheet.surface.clone(), layer) }
+    }
+    let tops = [first_pose(p, id) for id in plan.air.roots()]
+    FirstAir { plan: .Some(move plan), book: move book, films: move films, poses: move poses, tops: move tops }
+}
+
+/// Brings the particles in, if there can be any in the picture. Once, before `Painter.fly_first`.
+pub fn Painter.bring_first(mut t: Painter, mut k: Keeper, p: Picture, mut a: FirstAir) -> Result<(), str> {
+    let .Some(plan) = std.mem.replace(mut a.plan, .None) else { return .Ok(()) }
+    if plan.is_empty() && p.now.weather.z <= 0.0f32 { return .Ok(()) }
+    let films: view pe_codec.SortedMap<u32> = a.films
+    t.brought(mut k, move plan, a.book, |name: str| -> Option<u32> { match films.get_view(name) { .Some(n) => .Some(n.to_owned()), .None => .None } })
+}
+
+/// Works out what is in the air, before each picture.
+pub fn Painter.fly_first(mut t: Painter, p: Picture, a: FirstAir) {
+    t.fly(p, a.book, a.poses, a.tops, Airborne { world: 1u32 })
+}
