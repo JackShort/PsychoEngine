@@ -113,7 +113,7 @@ impl Renderer {
         );
 
         // Such as the first lamp of a scene.
-        let forward = self.program.forward.union(ForwardFeatures::new(project, self.switching));
+        let forward = self.program.forward.union(ForwardFeatures::new(project, self.switching).for_profile(self.compact));
 
         let plan = |want_tiles, want_detail| {
             plan_surface_reconcile(

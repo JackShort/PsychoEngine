@@ -13,6 +13,7 @@ Read `forwardFeatures` from the renderer report to inspect the retained branches
 | `skyImage` | A sky declaration, including a constant tint | Ambient and direct intensity, solar direction, horizon and atmospheric lookup updates |
 | `lamps` | Any lamp in the scene or in a prefab, and lights that a cutscene brings along | Everything about those lamps |
 | `lampShapes` | Any of these lamps with a `source`, such as a tube | Its shape and size |
+| `tracedModels` | The standard profile. The compact one never walks the triangles of models | Whether rays are switched on |
 
 Activation follows resource declarations. A dark mapped lamp can turn on later. An image can finish streaming after connection. None of these events requires a new surface pipeline.
 

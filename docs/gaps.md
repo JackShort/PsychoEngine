@@ -22,7 +22,6 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 *What is left of the [pass for glossy surfaces](mesh-tracing.md#a-pass-for-glossy-surfaces), `glossy.rs`.*
 
-- **Smooth metal outdoors on Compact.** It takes [the sky, but not the ground](mesh-tracing.md#where-a-ray-meets-no-model), and it doesn't know about walls. Under a polished ball stands the light of the probes instead of the lawn, 30 to 38 of 255 away from the path tracer, 19 to 21 on Standard. The heights of the ground are in a buffer that Compact binds too. What is missing is whether a floor of models covers them there. *Medium.*
 - **Rough metal outdoors.** From roughness 0.4 on no rays run and the light of the probes stands for the reflection. It shows no horizon: the lower half of such a ball is 23 of 255 away from the path tracer, at roughness 0.6 14. *Medium.*
 - **Glass.** Rays now run only where their reflection counts, and a [thin flat pane](lighting-depth.md#refraction) lights one side for both, which halves it. In the showcase, glass still takes 2.6 ms of the transparent pass at 1440p with ray queries and 3.4 ms with the software walk. *Large.* What is left:
   - **Solids light both faces in full.** Most of the glass time of a solid goes to its far faces. Leaving out their lamps and rays changed the picture by 9.4 percent, and one face for both by 12.4 percent, so neither is an option as it is. A cheaper far face needs its own approximation of what it adds.

@@ -10,7 +10,7 @@ struct MeshHit{t:f32,n:vec3f,albedo:vec3f,emission:f32,front:bool}
 const MESH_PROBES=1u;
 const MESH_REFLECTIONS=2u;
 const MESH_LAMPS=4u;
-fn mesh_enabled(use_bit:u32)->bool{return f.mesh.y>0u&&(f.mesh.z&use_bit)!=0u;}
+fn mesh_enabled(use_bit:u32)->bool{return oe_has(oe_traced)&&f.mesh.y>0u&&(f.mesh.z&use_bit)!=0u;}
 fn mesh_inverse(d:vec3f)->vec3f{return 1./select(vec3f(1e-12),d,abs(d)>vec3f(1e-12));}
 fn mesh_slab(r:OESceneNode,o:vec3f,inv:vec3f)->vec2f{
     let a=(r.lo.xyz-o)*inv;let b=(r.hi.xyz-o)*inv;
