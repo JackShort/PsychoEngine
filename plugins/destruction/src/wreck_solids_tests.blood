@@ -1,0 +1,257 @@
+/// What is left of a building as a body of many solids, one for each piece. The falls compare with digests
+/// of `main` at `568fdadf` (`fall_compare.rs`), with 1 and with 16 threads the same.
+namespace pe_destruction
+
+priv fn fnv_on(h: u64, bytes: [u8]) -> u64 {
+    let out = h
+    for i in 0u64..bytes.len() { out = (out ^ bytes[i].to_u64()).wrapping_mul(0x100_0000_01b3u64) }
+    out
+}
+
+/// FNV-1a over the names, places and speeds of all bodies, as `fall_compare.rs` makes it
+priv fn hash_of_bodies(w: world.Physics) -> str {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    for i in 0u64..w.entries.len() {
+        h = fnv_on(h, std.bytes.of_str(w.entries[i].id))
+        let p = w.entries[i].pose
+        let numbers = Vec.with_capacity<f32>(13u64)
+        for k in 0u64..3u64 { numbers.push(p.translation[k]) }
+        for k in 0u64..4u64 { numbers.push(p.rotation[k]) }
+        for k in 0u64..3u64 { numbers.push(p.velocity[k]) }
+        for k in 0u64..3u64 { numbers.push(p.angular_velocity[k]) }
+        for k in 0u64..numbers.len() {
+            let bits = std.f32.to_bits(numbers[k])
+            h = fnv_on(h, [(bits & 255u32).to_u8(), ((bits >> 8u32) & 255u32).to_u8(), ((bits >> 16u32) & 255u32).to_u8(), (bits >> 24u32).to_u8()])
+        }
+        h = fnv_on(h, [if p.sleeping { 1u8 } else { 0u8 }])
+    }
+    "${u32_hex8((h >> 32u64).to_u32())}${u32_hex8((h & 0xffff_ffffu64).to_u32())}"
+}
+
+
+/// Towers with 24 loose boxes around them, which the pieces hit and which lie on what is left. `struck` says
+/// how many buildings each blow hits. A row has the tick, the number of bodies, and the digests of their
+/// places, of the plugin's state and of the physics.
+priv fn check_town_fall(n: [i32; 3], places: [[f32; 3]], struck: [u32], expected: [(u32, u64, str, str, str)])
+    needs { std.test.Asserts } fails { DestructionError, pe_plugin.PluginError }
+{
+    let houses = Vec.new<world.Entity>()
+    for i in 0u64..places.len() {
+        let e = ruin_entity("house$i", places[i], RUIN_PART)
+        e.body = .Some(town_wall([8.0f32, 13.0f32, 9.0f32]))
+        houses.push(move e)
+    }
+    let project = ruin_project("{}", move houses)
+    let cut = JObj.new()
+    cut.put("breakable", tower_blocks(n))
+    let _ = project.assets.insert("house.broken", ruin_asset(std.json.Value.encode(cut.build())))
+    let r = Ruin.of(project, DRY)?
+    let loose = world.Body.default()
+    loose.shape = .Box { half_extents: [0.6f32, 0.5f32, 0.7f32] }
+    loose.mass = 300.0f32
+    for k in 0u32..24u32 {
+        let angle = k.to_f32() * 0.2618f32
+        let far = 13.0f32 + (k % 3u32).to_f32() * 2.5f32
+        let at = [97.3f32 + pe_math.libm_cos_f32(angle) * far, 0.5f32, 51.9f32 + pe_math.libm_sin_f32(angle) * far]
+        let id = if k < 10u32 { "crate0$k" } else { "crate$k" }
+        assert r.physics.insert(id, loose, at, [0.0f32, 0.0f32, 0.0f32, 1.0f32]) is .Ok(_)
+    }
+    let blows = 0u64
+    let next = 0u64
+    let other_physics = ""
+    for tick in 1u32..=900u32 {
+        if tower_blow(tick) is .Some(args) {
+            assert r.tell(tick, "strike", args)? == "{\"accepted\":true,\"code\":0,\"affected\":${struck[blows]},\"effective\":$tick}"
+            blows += 1u64
+        }
+        r.live(1u32)?
+        if next == expected.len() || expected[next].0 != tick { continue }
+        // The bodies first: if there are more or fewer, nothing else can be equal
+        assert "$tick ${r.physics.entries.len()}" == "$tick ${expected[next].1}"
+        assert "$tick places ${hash_of_bodies(r.physics)}" == "$tick places ${expected[next].2}"
+        assert "$tick state ${ruin_mark(r.state)}" == "$tick state ${expected[next].3}"
+        if r.physics.digest_u64() != world.digest_prefix_u64(expected[next].4) { other_physics.push(" $tick") }
+        next += 1u64
+    }
+    assert next == expected.len()
+    // At the end, so that a difference in the text of the physics alone does not hide the falls.
+    assert other_physics == ""
+}
+
+test "a tower falls between crates as on main" {
+    check_town_fall([4i32, 7i32, 4i32], [[97.3f32, 0.0f32, 51.9f32]], [1u32, 1u32, 1u32], [
+        (10u32, 28u64, "bc775b11696eab42", "7a7efd392a7792db", "a7988330572b5d35"),
+        (20u32, 28u64, "465ae625941d2573", "12e5acfd2580ecb1", "7db7bb66579a95e6"),
+        (30u32, 29u64, "ba4194817f536c5e", "dcd5e4a5a8bb52e3", "ac7bfc07d07b6966"),
+        (40u32, 29u64, "6fcd463d19e95f7d", "f544530835058834", "bb6867f7b363725c"),
+        (50u32, 27u64, "abcfc9d5472cab80", "3ba7f670ea4d8ef8", "6b9227b55db79435"),
+        (60u32, 28u64, "2faac88917401430", "385a1432d83a0656", "a3ad96cb09919d77"),
+        (70u32, 28u64, "d4149eaa303ddaf5", "7bff0ba862f9e64d", "344a05cb4a37650f"),
+        (80u32, 28u64, "38ff380e717b3b1a", "dd2e11fa752473dd", "31518d1b8952e06e"),
+        (90u32, 106u64, "cee70958a96bb16f", "7b7a7cc05021ea2a", "1415fc3fc5265cc5"),
+        (100u32, 103u64, "d2cb7079f6dc29b5", "9cbd366c2902523d", "57217410856a2b62"),
+        (110u32, 103u64, "bf164d3f59a47b0b", "97e1a6a26961ae9a", "35af306cc6211345"),
+        (120u32, 103u64, "8043230f0182d20b", "29d014ae661ba4fa", "feab8daf7a631899"),
+        (130u32, 100u64, "5f6d8139c83bf3f3", "df183a4f038e8f89", "3c7aaf79eb3c650c"),
+        (140u32, 94u64, "c24a7efee7727ada", "7353d063364c80d5", "4b69157278bee3ed"),
+        (150u32, 92u64, "88f2944621d44642", "22ea4f9c5d91bf67", "258e5f45d2502e8d"),
+        (160u32, 80u64, "4fb80f71039a8ab4", "f9c19e2592ea6b97", "9b7e88da200edd29"),
+        (170u32, 75u64, "0b83bede9d7d72a1", "ff26e3e8dabae09b", "de8d3bf577d3fe74"),
+        (180u32, 70u64, "43c2e7df757ea6d4", "f95f5af598f9ab19", "a7f83e132d170a31"),
+        (190u32, 62u64, "52f95aa0b3c10eff", "ee50b1bf0d79d5e9", "21ad195c8fb219a4"),
+        (200u32, 59u64, "d31999e74038f130", "b96b605cbc911aa7", "69c6b428cd8711ba"),
+        (300u32, 29u64, "019850485cadf06f", "801b95d8a95e264a", "a33c5e866a0685a6"),
+        (400u32, 26u64, "e1f8a17824877d11", "70cc7a3ea3c45e0a", "7056a5fe3a8fcd82"),
+        (500u32, 26u64, "003b9ba3d5ef1441", "451eb08f954132be", "be3fb85da80cc077"),
+        (600u32, 26u64, "59bb49a0d0c0f5ca", "e2cde9e179cc40f7", "bcb7c426597bb937"),
+        (700u32, 25u64, "bc10dc59d0792eab", "b08dc6255f531237", "5ef6726e2c303240"),
+        (800u32, 25u64, "bc10dc59d0792eab", "dc7af88fcbe0a613", "5ef6726e2c303240"),
+        (900u32, 25u64, "bc10dc59d0792eab", "8899f929e8932777", "5ef6726e2c303240"),
+    ])?
+}
+
+test "three towers fall between crates as on main" {
+    check_town_fall([4i32, 7i32, 4i32], [[97.3f32, 0.0f32, 51.9f32], [121.7f32, 0.0f32, 50.2f32], [98.9f32, 0.0f32, 76.4f32]], [1u32, 2u32, 2u32], [
+        (10u32, 30u64, "9342e41c1724b192", "7a7efd392a7792db", "111461186b8c2534"),
+        (20u32, 30u64, "0b10a047af2405fc", "12e5acfd2580ecb1", "26a5edd31965bced"),
+        (30u32, 31u64, "bf3a4f1d8d90f9f1", "dcd5e4a5a8bb52e3", "782a5b56ef08bc0d"),
+        (40u32, 31u64, "6de48576d75f0185", "c4e51fe40804bed3", "db95ef0c5e0cfbbf"),
+        (50u32, 29u64, "99f5f19a5593ebb7", "105a0028711d1ce8", "51a968623631b07b"),
+        (60u32, 31u64, "e23d6db823c85d74", "e4ca3500ec5e9410", "dcbed984756e31b0"),
+        (70u32, 31u64, "51bfde49d061f081", "7573d5f2ea20e867", "7f6545e2a1c3ea46"),
+        (80u32, 31u64, "4c4ad320bd31692a", "312508b32ab876a3", "c6b4d678a967e194"),
+        (90u32, 187u64, "2a3789973e946bc9", "ff7e6bd0e8c96ac0", "910c76701534f57c"),
+        (100u32, 185u64, "8c666894c2dac676", "8600e8704c53e340", "f2af6d4f15865cc8"),
+        (110u32, 187u64, "89a0b75477a9cb83", "541b87937556cec9", "90c66519d55c1c97"),
+        (120u32, 185u64, "c9dcd7e10320137b", "ebc8252ccca1ceb2", "0bafbdff200da259"),
+        (130u32, 183u64, "4631f4cdf8eeedb3", "cfdaa6dae1dc7586", "0d19a06b3f3aaf81"),
+        (140u32, 187u64, "a9902e2c4bffd6a9", "65a25f5df5c36c35", "7c31cb9f4368e652"),
+        (150u32, 186u64, "4593c454712af402", "94cede69115bfd7f", "3382c1669649caf2"),
+        (160u32, 185u64, "457cb53da83a6a4c", "c5bfe0b93d43e2d2", "5b90786249e3ca6b"),
+        (170u32, 178u64, "fe1cf7bb07095c96", "6172f2e30fa77101", "e797a0713f127493"),
+        (180u32, 165u64, "83d2c7ffc73f5814", "1ddd837b6484b63c", "0508760907abc581"),
+        (190u32, 144u64, "4b5f1313685c7ce9", "b2d0d1e76a9423c4", "6eff3b40eab0651e"),
+        (200u32, 126u64, "e0f0fc2f4e865cc9", "eb8226ffba6d33af", "482bf31af5bfc944"),
+        (300u32, 33u64, "a2583099a942e625", "2ed521cf29f494e9", "31b5c8129be0a66d"),
+        (400u32, 33u64, "b04c9f874e1d1bac", "b01dfdeba88b981a", "0f6c6f164191aa68"),
+        (500u32, 27u64, "32e0757f95da9a05", "4b068c82a00d0e3c", "c5663a903088f775"),
+        (600u32, 27u64, "32e0757f95da9a05", "071e387e7193e98d", "c5663a903088f775"),
+        (700u32, 27u64, "32e0757f95da9a05", "012a26071d9d0ae1", "c5663a903088f775"),
+        (800u32, 27u64, "32e0757f95da9a05", "1e2e934d0c9bc2f1", "c5663a903088f775"),
+        (900u32, 27u64, "32e0757f95da9a05", "208f0735f539fb7a", "c5663a903088f775"),
+    ])?
+}
+
+test "a large tower falls between crates as on main" {
+    check_town_fall([7i32, 12i32, 6i32], [[97.3f32, 0.0f32, 51.9f32]], [1u32, 1u32, 1u32], [
+        (10u32, 48u64, "69716d36d374202d", "44eec3f5a4764d71", "bd3ac141bb12f7d9"),
+        (20u32, 48u64, "964f3b5fc01dede4", "dd07eea842cd9a6b", "2d291a197a48a15f"),
+        (30u32, 48u64, "8b072288d8182b69", "ca34dbb4dfff70e6", "3d34473222c57336"),
+        (40u32, 63u64, "e324e03e468882e6", "1c5788c9d84aeb2d", "4b79eb24ccab473c"),
+        (50u32, 61u64, "e6490ca9ee83c6c7", "2a3e3fd0eb131a0a", "4d4936993b6a4656"),
+        (60u32, 61u64, "1ec80d8fd114ccc6", "81f458c0bc493782", "3079faa4e22ea01f"),
+        (70u32, 61u64, "7ede4b268c6b158c", "27b6f4d83c7602b1", "35c94e609375c588"),
+        (80u32, 59u64, "4a88ea5b9eb65ee7", "f18b4d74e1b0ec54", "6906b5f38f4f69c6"),
+        (90u32, 184u64, "2d04f2ce65444b3c", "4520f78372110c7c", "a1f9da0b2ce11226"),
+        (100u32, 185u64, "718f68a4af7da61e", "62fe2a6cf8d45f1f", "e5cc69f2f4f80422"),
+        (110u32, 185u64, "ceecbe6615c58e75", "cfdc052a108696b8", "2844f381f00a6339"),
+        (120u32, 185u64, "1d26db9eb1e6f651", "3eb8fc62d37ac972", "2b3de12c81e83fe1"),
+        (130u32, 185u64, "d0d949bbddfae6f8", "c03832df3e3d7298", "a961458e8d562b67"),
+        (140u32, 184u64, "165451cdd1230ecf", "9a2db55db947aa1d", "775a8af313a36cfe"),
+        (150u32, 185u64, "79803d30d28700fb", "2949529bd29c2d88", "5c005e9f6b654746"),
+        (160u32, 184u64, "ecdb6e5f589f2187", "2a699bc45899ee17", "133274f905755f13"),
+        (170u32, 182u64, "bcd087e91b851e19", "e56260d8e8eec3d2", "f1349b7d80a883ed"),
+        (180u32, 181u64, "e4f686132df53e8f", "cbbb41ed35025919", "f0a0ae1d092198c9"),
+        (190u32, 184u64, "dc98d54799bedb86", "c62225f0f5feb240", "9646e742064d129e"),
+        (200u32, 182u64, "89989bb6df698fd4", "1121aaec1a54f25a", "a1c7814f31b91ac0"),
+        (300u32, 27u64, "bce3d6554819cd00", "4d2f27407fa466b0", "f6a677e70f0d2fd5"),
+        (400u32, 25u64, "6ec50edd1db09938", "7830c4d6692d92aa", "568e251693e5fb7d"),
+        (500u32, 25u64, "2ed68862cfa2ea1f", "bef1fab0f916c558", "3937f56b601fbec2"),
+        (600u32, 25u64, "2ed68862cfa2ea1f", "8fa6dc1aee0e01b6", "3937f56b601fbec2"),
+        (700u32, 25u64, "2ed68862cfa2ea1f", "5876a589a5d959df", "3937f56b601fbec2"),
+        (800u32, 25u64, "2ed68862cfa2ea1f", "76dc39024bfe98fe", "3937f56b601fbec2"),
+        (900u32, 25u64, "2ed68862cfa2ea1f", "f2c4eafdb71e962b", "3937f56b601fbec2"),
+    ])?
+}
+
+test "a piece has no solid if it is flat, and one with a thin face loses only that" {
+    let corners: [[f32; 3]; 5] = [
+        [0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32], [0.5f32, 0.000001f32, 0.0f32],
+    ]
+    let thin: [[u16; 3]; 1] = [[0u16, 1u16, 4u16]]
+    assert solid_of_piece(corners, thin) is .None
+    let faces: [[u16; 3]; 4] = [[0u16, 1u16, 4u16], [0u16, 2u16, 1u16], [0u16, 1u16, 3u16], [1u16, 2u16, 3u16]]
+    let .Some(solid) = solid_of_piece(corners, faces) else { assert false; return }
+    // The corner that only the thin face had goes with it, and the rest come in the order of the faces.
+    assert solid.faces.len() == 3u64 && solid.corners.len() == 4u64
+    assert solid.corners[1u64] == corners[2u64] && solid.corners[2u64] == corners[1u64]
+}
+
+/// A band of triangles in a row
+priv fn long_band(corners: u64) -> WreckSolid {
+    let points = Vec.with_capacity<[f32; 3]>(corners)
+    let faces = Vec.with_capacity<[u16; 3]>(corners)
+    for i in 0u64..corners { points.push([i.to_f32() * 0.01f32, (i % 2u64).to_f32(), 0.0f32]) }
+    for i in 0u64..corners - 2u64 { faces.push([i.to_u16(), (i + 1u64).to_u16(), (i + 2u64).to_u16()]) }
+    WreckSolid { corners: move points, faces: move faces }
+}
+
+/// The numbers of the solids of a body, and all its corners
+priv fn solids_of(body: Option<world.Body>) -> (Vec<u16>, u64) {
+    let out = Vec.new<u16>()
+    let .Some(b) = body else { return (move out, 0u64) }
+    for i in 0u64..b.triangle_sections.len() {
+        if out.is_empty() || out[out.len() - 1u64] != b.triangle_sections[i] { out.push(b.triangle_sections[i]) }
+    }
+    let corners = if b.shape is .Mesh { vertices, .. } { vertices.len() } else { 0u64 }
+    (move out, corners)
+}
+
+test "a building ends at the first piece that finds no room, and a heap needs nine corners" {
+    let table = tower_table([4i32, 1i32, 1i32])?
+    let traits = BreakableComponent.from_json(parse_json_str(r#"{"model":"house.broken"}"#)?)?
+    let def = WreckDef { table: move table, traits: move traits, body: .None, seed: 6u32 }
+    let w = Wreck.new(def.table)
+    let (all, corners) = solids_of(wreck_solid_body(w, def))
+    assert all == [0u16, 1u16, 2u16, 3u16] && corners == 32u64
+    w.place[1u64] = .Gone
+    w.heaps[1u64].holds = 0.5f32
+    let (left, _) = solids_of(wreck_solid_body(w, def))
+    assert left == [0u16, 2u16, 3u16, 5u16]
+
+    // The third piece is too much. The fourth would fit, but `main` stops there too.
+    w.place[1u64] = .Stands
+    def.table.parts[1u64].solid = .Some(long_band(40000u64))
+    def.table.parts[2u64].solid = .Some(long_band(30000u64))
+    let (some, used) = solids_of(wreck_solid_body(w, def))
+    assert some == [0u16, 1u16, 5u16] && used == 40017u64
+    // A piece without a solid is passed over.
+    def.table.parts[2u64].solid = .None
+    let (more, _) = solids_of(wreck_solid_body(w, def))
+    assert more == [0u16, 1u16, 3u16, 5u16]
+    // 65,528 corners are taken, and a heap finds no room.
+    def.table.parts[1u64].solid = .Some(long_band(65512u64))
+    let (full, most) = solids_of(wreck_solid_body(w, def))
+    assert full == [0u16, 1u16, 3u16] && most == 65528u64
+
+    for i in 0u64..4u64 { w.place[i] = .Gone }
+    w.heaps[1u64].holds = 0.0f32
+    assert wreck_solid_body(w, def) is .None
+}
+
+test "a blow says which places of a broken building changed" {
+    let r = town_tower("")?
+    let _ = r.blow(.Some("house"), [100.0f32, 14.0f32, 58.0f32], 2.0f32, 25.0f32)
+    r.live(300u32)?
+    let before = r.physics.shape_version("house")
+    assert before > 0u64
+    let _ = r.blow(.Some("house"), [100.0f32, 14.0f32, 42.0f32], 2.0f32, 25.0f32)
+    r.live(1u32)?
+    assert r.physics.shape_version("house") > before
+    let .Some(boxes) = r.physics.reshaped("house", before) else { assert false; return }
+    // A few of the 96 pieces, and some of them at the side that was hit
+    assert boxes.len() < 24u64
+    let near = false
+    for i in 0u64..boxes.len() { if boxes[i][1u64][2u64] < 47.0f32 { near = true } }
+    assert near
+}
