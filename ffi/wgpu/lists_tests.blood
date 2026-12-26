@@ -1,0 +1,251 @@
+/// The commands of `packages/pe-gpu-abi/src/lists.blood` on the real card.
+namespace pe.ffi.wgpu
+
+/// A card with everything a test sends to it. `.None` where the computer has none.
+struct Card {
+    ctx: u64
+    d: pe_gpu_abi.GpuDevice
+}
+
+fn Card.open(features: u32) -> Option<Card> needs { WgpuRaw } {
+    if std.os.target_os() != 1u8 { return .None }
+    let no_path: [u8; 0] = []
+    let ctx = WgpuRaw.context_create(BACKEND_ALL, 0u32, DX12_DXC, no_path, 0u32, 0u64, 0u64, 0u32, features, MEMORY_HINT_PERFORMANCE)
+    if ctx == 0u64 { return .None }
+    .Some(Card { ctx, d: pe_gpu_abi.GpuDevice.new(4u32, 4u32, 7u64) })
+}
+
+/// Send everything off that `d` holds. Nothing in it may be refused.
+fn Card.run(mut c: Card) needs { WgpuRaw, std.test.Asserts } {
+    let report = PeWgpuExecReport.zero()
+    let status = WgpuRaw.execute_stream(c.ctx, c.d.stream.cmds.view_of(), c.d.stream.payload.view_of(), mut report)
+    if status != 0i32 || report.validation_errors != 0u32 {
+        let why = Vec.filled<u8>(2000u64, 0u8)
+        let n = WgpuRaw.context_last_error(c.ctx, mut why.items.slice_mut(0u64, 2000u64))
+        std.test.assert_eq("refused", why.to_str_range(0u64, std.num.min(n, 2000u64)) ?? "?", "")
+    }
+    assert status == 0i32
+    c.d.begin_frame()
+}
+
+/// Ask for the first bytes of `from`, by way of a buffer that the computer can read.
+fn Card.ask(mut c: Card, mut e: pe_gpu_abi.CommandEncoder, request: u32, from: pe_gpu_abi.Buffer, size: u32) fails { pe_gpu_abi.AbiError } {
+    let copy = c.d.create_buffer("answer", gpu.BufferDesc { size: size.to_u64(), usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST) })?
+    e.copy_buffer_to_buffer(from, 0u32, copy, 0u32, size)
+    e.read_later(request, copy, 0u32, size)
+}
+
+/// The words of a buffer that was asked for as `request`.
+fn Card.answer(c: Card, request: u32, words: u64) -> Vec<u32> needs { WgpuRaw, std.test.Asserts } {
+    let bytes = Vec.filled<u8>(words * 4u64, 0u8)
+    for _ in 0..5000 {
+        let n = WgpuRaw.take_readback(c.ctx, request, mut bytes.items.slice_mut(0u64, words * 4u64))
+        if n != -3i64 {
+            assert n == (words * 4u64).to_i64()
+            break
+        }
+        let _ = WgpuRaw.context_poll_timeout(c.ctx, 0u64, 1u32)
+    }
+    [read_u32_le(bytes.view_of(), i * 4u64) for i in 0u64..words]
+}
+
+fn Card.buffer(mut c: Card, words: [u32], usage: u32) -> pe_gpu_abi.Buffer fails { pe_gpu_abi.AbiError } {
+    let bytes = Vec.new<u8>()
+    for w in words { bytes.push_u32_le(w) }
+    let made = c.d.create_buffer("test", gpu.BufferDesc { size: bytes.len(), usage: gpu.BufferUsage.from_bits(usage | gpu.BUF_COPY_DST) })?
+    c.d.queue_write_buffer(made, 0u32, bytes.view_of())?
+    made
+}
+
+fn Card.compute(mut c: Card, code: str, entry: str) -> pe_gpu_abi.ComputePipeline fails { pe_gpu_abi.AbiError } {
+    let module = c.d.create_shader_module("test", code)?
+    c.d.create_compute_pipeline(0u32, module, entry, false)?
+}
+
+fn whole(binding: u32, b: pe_gpu_abi.Buffer) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry { binding, res_kind: pe_gpu_abi.RES_BUFFER, res_id: b.id, offset: 0u32, size: 0u32 }
+}
+
+const STORED: u32 = 0x0084u32 // storage, copy from
+
+test "lists that several threads record run in the order of the submit" {
+    provide { WgpuRaw, std.tasks.PoolTasks } {
+        let .Some(c) = Card.open(0u32) else { return }
+        defer { WgpuRaw.context_destroy(c.ctx) }
+        let start: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
+        let numbers = c.buffer(start, STORED)?
+        // The order shows in the result: x * 3 + k for every list k.
+        let code = "@group(0) @binding(0) var<storage, read_write> x: array<u32>;\n@group(0) @binding(1) var<storage, read> k: array<u32>;\n@compute @workgroup_size(4) fn main(@builtin(global_invocation_id) at: vec3<u32>) { x[at.x] = x[at.x] * 3u + k[0]; }"
+        let pipeline = c.compute(code, "main")?
+        let groups: Vec<pe_gpu_abi.BindGroup> = []
+        for k in 0u32..8u32 {
+            let one: [u32; 1] = [k]
+            let added = c.buffer(one, STORED)?
+            let entries: [pe_gpu_abi.BindGroupEntry; 2] = [whole(0u32, numbers), whole(1u32, added)]
+            groups.push(c.d.create_bind_group(pipeline.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries)?)
+        }
+        c.run()
+
+        let ctx = c.ctx
+        let made = std.tasks.par_map(groups, |group| {
+            let none: [u32; 0] = []
+            let e = pe_gpu_abi.CommandEncoder.new()
+            e.begin_compute_pass("list")
+            e.set_compute_pipeline(pipeline)
+            e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, none)
+            e.dispatch_workgroups(1u32, 1u32, 1u32)
+            e.end_compute_pass()
+            let report = PeWgpuExecReport.zero()
+            let id = WgpuRaw.record_stream(ctx, e.stream.cmds.view_of(), e.stream.payload.view_of(), mut report)
+            if report.validation_errors == 0u32 { id } else { 0u64 }
+        })
+        for id in made { assert id != 0u64 }
+
+        let e = pe_gpu_abi.CommandEncoder.new()
+        // Backwards, so that the order of the threads cannot be the reason.
+        let order: Vec<u64> = made.clone()
+        order.reverse()
+        let _ = c.d.submit_lists(e, order.view_of())?
+        let after = pe_gpu_abi.CommandEncoder.new()
+        c.ask(mut after, 5u32, numbers, 16u32)?
+        let _ = c.d.submit_hidden(after)?
+        c.run()
+        let got = c.answer(5u32, 4u64)
+        for i in 0u64..4u64 {
+            let want = start[i]
+            for k in 0u32..8u32 { want = want * 3u32 + (7u32 - k) }
+            assert got[i] == want
+        }
+    }
+}
+
+test "one command draws every row of a buffer, and queries count what is seen" {
+    provide { WgpuRaw } {
+        let .Some(c) = Card.open(0u32) else { return }
+        defer { WgpuRaw.context_destroy(c.ctx) }
+        // Instance k covers column k of a picture of 4 by 4 with the colour k + 1.
+        let code = "struct Out { @builtin(position) at: vec4<f32>, @location(0) @interpolate(flat) k: u32 }\n@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> Out {\n  let corner = vec2(f32(i & 1u), f32(i >> 1u));\n  return Out(vec4((f32(k) + corner.x) * 0.5 - 1.0, corner.y * 2.0 - 1.0, 0.0, 1.0), k);\n}\n@fragment fn fs(in: Out) -> @location(0) vec4<f32> { return vec4(f32(in.k + 1u) / 255.0); }"
+        let module = c.d.create_shader_module("columns", code)?
+        let pipeline = c.d.create_render_pipeline(0u32, module, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Rgba8Unorm }, false)?
+        let corners: [u32; 6] = [0u32, 1u32, 2u32, 2u32, 1u32, 3u32]
+        let indices = c.buffer(corners, gpu.BUF_INDEX)?
+        // Columns 0, 1 and 3; the row for column 2 draws nothing.
+        let rows: Vec<u32> = []
+        for k in 0u32..4u32 {
+            for w in ([6u32, if k == 2u32 { 0u32 } else { 1u32 }, 0u32, 0u32, k]) { rows.push(w) }
+        }
+        let table = c.buffer(rows.view_of(), gpu.BUF_INDIRECT)?
+        let image = c.d.create_texture(gpu.TextureDesc { width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC) }, 1u32)?
+        let view_of = c.d.create_texture_view(image, 0u32, 1u32, 0u32)?
+        let out = c.d.create_buffer("out", gpu.BufferDesc { size: 1024u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC) })?
+        let seen = c.d.create_query_set(pe_gpu_abi.QUERY_OCCLUSION, 2u32)?
+        let counts = c.d.create_buffer("counts", gpu.BufferDesc { size: 16u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_QUERY_RESOLVE | gpu.BUF_COPY_SRC) })?
+
+        let e = pe_gpu_abi.CommandEncoder.new()
+        // Command 44: one target, cleared, no depth, no times, and the set of the queries.
+        let words: [u32; 21] = [
+            0u32, 0u32, 1u32, view_of.id, 0u32, 1u32, 1u32, 0u32, 0u32, 0u32, 0u32,
+            0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        ]
+        e.stream.push_hdr(44u32, 22u32)
+        for w in words { e.stream.push_word(w) }
+        e.stream.push_word(seen.id)
+        e.set_render_pipeline(pipeline)
+        e.set_index_buffer(indices, .U32, 0u32, 0u32)
+        e.begin_occlusion_query(0u32)
+        e.multi_draw_indexed_indirect(table, 0u32, 4u32)
+        e.end_occlusion_query()
+        e.begin_occlusion_query(1u32)
+        e.multi_draw_indexed_indirect(table, 40u32, 1u32)
+        e.end_occlusion_query()
+        e.end_render_pass()
+        let .Some(layout) = gpu.RowLayout.new(4u32, 4u32, 4u32, gpu.WEBGPU_ROW_ALIGN) else { assert false; return }
+        e.copy_texture_to_buffer(image, 0u32, out, 0u32, layout)?
+        e.resolve_query_set(seen, 0u32, 2u32, counts, 0u32)
+        c.ask(mut e, 1u32, out, 1024u32)?
+        c.ask(mut e, 2u32, counts, 16u32)?
+        let _ = c.d.submit_hidden(e)?
+        c.run()
+        let pixels = c.answer(1u32, 256u64)
+        for y in 0u64..4u64 {
+            assert pixels[y * 64u64] == 0x0101_0101u32
+            assert pixels[y * 64u64 + 1u64] == 0x0202_0202u32
+            assert pixels[y * 64u64 + 2u64] == 0u32
+            assert pixels[y * 64u64 + 3u64] == 0x0404_0404u32
+        }
+        let counted = c.answer(2u32, 4u64)
+        assert counted[0u64] != 0u32
+        assert counted[2u64] == 0u32
+    }
+}
+
+test "rays find models where the tree of the instances has them" {
+    provide { WgpuRaw } {
+        let .Some(c) = Card.open(FEAT_RAY_QUERY) else { return }
+        defer { WgpuRaw.context_destroy(c.ctx) }
+        let info = PeWgpuAdapterInfo {
+            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+            features: 0u32, name_len: 0u32, name: [0u8; 96],
+        }
+        assert WgpuRaw.context_adapter_info(c.ctx, mut info) == 0i32
+        if (info.features & FEAT_RAY_QUERY) == 0u32 { return }
+
+        // A big triangle across the z axis, and rays along it at four places.
+        let corners: [f32; 9] = [-1.0f32, -1.0f32, 0.0f32, 3.0f32, -1.0f32, 0.0f32, -1.0f32, 3.0f32, 0.0f32]
+        let bits = [std.f32.to_bits(v) for v in corners]
+        let vertices = c.buffer(bits.view_of(), gpu.BUF_BLAS_INPUT)?
+        let part = pe_gpu_abi.TreePart { vertex_format: 16u32, vertices: 3u32, indices: 0u32, opaque: true }
+        let parts: [pe_gpu_abi.TreePart; 1] = [part]
+        let model = c.d.create_blas(pe_gpu_abi.TREE_FAST_TRACE, parts)?
+        let tree = c.d.create_tlas(pe_gpu_abi.TREE_FAST_TRACE, 6000u32)?
+        let code = "enable wgpu_ray_query;\n@group(0) @binding(0) var tree: acceleration_structure;\n@group(0) @binding(1) var<storage, read_write> out: array<u32>;\n@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) at: vec3<u32>) {\n  var q: ray_query;\n  rayQueryInitialize(&q, tree, RayDesc(0u, 0xffu, 0.0, 100.0, vec3(f32(at.x) * 10.0, 0.0, 5.0), vec3(0.0, 0.0, -1.0)));\n  while rayQueryProceed(&q) {}\n  let hit = rayQueryGetCommittedIntersection(&q);\n  out[at.x] = select(0u, hit.instance_custom_data + 1u, hit.kind != 0u);\n}"
+        let pipeline = c.compute(code, "main")?
+        let empty: [u32; 4] = [9u32; 4]
+        let out = c.buffer(empty, STORED)?
+        let entries: [pe_gpu_abi.BindGroupEntry; 2] = [
+            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_TLAS, res_id: tree.id, offset: 0u32, size: 0u32 },
+            whole(1u32, out),
+        ]
+        let group = c.d.create_bind_group(pipeline.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries)?
+
+        // 5,000 places are more than one command holds. Those far away hit nothing.
+        let placed: Vec<pe_gpu_abi.TreeInstance> = []
+        for i in 0u32..5000u32 {
+            let x: f32 = match i { 0u32 => 0.0f32, 4998u32 => 10.0f32, 4999u32 => 30.0f32, _ => 5000.0f32 }
+            placed.push(pe_gpu_abi.TreeInstance {
+                blas: model
+                custom: i
+                mask: 0xffu32
+                rows: [1.0f32, 0.0f32, 0.0f32, x, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+            })
+        }
+        let models: Vec<pe_gpu_abi.TreeBuild> = []
+        models.push(pe_gpu_abi.TreeBuild {
+            blas: model
+            parts: [pe_gpu_abi.TreeTriangles { vertices, first_vertex: 0u32, stride: 12u32, indices: .None, first_index: 0u32 }]
+        })
+        for round in 0u32..2u32 {
+            let e = pe_gpu_abi.CommandEncoder.new()
+            if round == 0u32 {
+                e.build_models(models.view_of())
+                e.place_in_tree(tree, 0u32, placed.view_of())
+            }
+            // The second time the last place is free.
+            e.build_instances(tree, 5000u32 - round)
+            let none: [u32; 0] = []
+            e.begin_compute_pass("rays")
+            e.set_compute_pipeline(pipeline)
+            e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, none)
+            e.dispatch_workgroups(4u32, 1u32, 1u32)
+            e.end_compute_pass()
+            c.ask(mut e, round, out, 16u32)?
+            let _ = c.d.submit_hidden(e)?
+            c.run()
+            let got = c.answer(round, 4u64)
+            assert got[0u64] == 1u32
+            assert got[1u64] == 4999u32
+            assert got[2u64] == 0u32
+            assert got[3u64] == (if round == 0u32 { 5000u32 } else { 0u32 })
+        }
+    }
+}

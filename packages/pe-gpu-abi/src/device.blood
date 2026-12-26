@@ -476,7 +476,7 @@ priv fn panic_ring() -> gpu.FrameRing {
     }
 }
 
-priv fn GpuDevice.alloc_slot(mut d: GpuDevice, kind: u32) -> (u32, gpu.ResourceId) fails { AbiError } {
+fn GpuDevice.alloc_slot(mut d: GpuDevice, kind: u32) -> (u32, gpu.ResourceId) fails { AbiError } {
     let id: u32 = if !d.free_ids.is_empty() {
         d.free_ids.pop() catch { NotFound => d.next_id }
     } else {
@@ -783,9 +783,19 @@ pub fn GpuDevice.queue_write_texture(
     d.stream.push_word(pay_len)
 }
 
-/// Appends a recorded `CommandEncoder` onto `d.stream` (relocating payload offsets), tracks all
-/// referenced resource leases in `LeaseTracker`, advances `FrameRing`, and emits `OP_SUBMIT`.
+/// Appends a recorded `CommandEncoder`, advances `FrameRing`, and emits `OP_SUBMIT`.
 pub fn GpuDevice.queue_submit(mut d: GpuDevice, enc: CommandEncoder) -> gpu.Fence fails { AbiError } {
+    let fence = d.splice(enc)?
+    d.submit_serial += 1u32
+    d.stream.push_hdr(OP_SUBMIT, 1u32)
+    d.stream.push_word(d.submit_serial)
+    let _ = d.upload_ring.finish_frame(fence)
+    fence
+}
+
+/// Appends a recorded `CommandEncoder` onto `d.stream` (relocating payload offsets) and
+/// tracks all referenced resource leases in `LeaseTracker`. A submit has to follow.
+fn GpuDevice.splice(mut d: GpuDevice, enc: CommandEncoder) -> gpu.Fence fails { AbiError } {
     if enc.active_pass != 0u32 { fail .InvalidPassState }
     let fence = d.leases.submit(d.device_gen, enc.used_leases.view_of()) catch {
         gpu.LeaseError.StaleResource => fail .StaleResource
@@ -828,11 +838,6 @@ pub fn GpuDevice.queue_submit(mut d: GpuDevice, enc: CommandEncoder) -> gpu.Fenc
     d.stream.compute_dispatches += enc.stream.compute_dispatches
     d.stream.readback_count += enc.stream.readback_count
     d.stream.error_scope_count += enc.stream.error_scope_count
-
-    d.submit_serial += 1u32
-    d.stream.push_hdr(OP_SUBMIT, 1u32)
-    d.stream.push_word(d.submit_serial)
-    let _ = d.upload_ring.finish_frame(fence)
     fence
 }
 

@@ -1,0 +1,272 @@
+/// Many draws from one buffer, occlusion queries, trees for rays, and command lists that
+/// several threads record at the same time. The numbers are those of
+/// `ffi/wgpu/native/src/stream.rs`; a browser has only the queries and the pass state.
+namespace pe_gpu_abi
+
+pub const OP_MULTI_DRAW_INDIRECT: u32   = 49u32
+pub const OP_SET_BLEND_CONSTANT: u32    = 51u32
+pub const OP_SET_STENCIL_REFERENCE: u32 = 52u32
+pub const OP_OCCLUSION_QUERY: u32       = 53u32
+pub const OP_BUILD_TREES: u32           = 54u32
+pub const OP_PLACE_IN_TREE: u32         = 55u32
+pub const OP_SUBMIT_HIDDEN: u32         = 63u32
+pub const OP_SUBMIT_LISTS: u32          = 64u32
+pub const OP_READ_LATER: u32            = 65u32
+pub const OP_CREATE_BLAS: u32           = 66u32
+pub const OP_CREATE_TLAS: u32           = 67u32
+
+/// What a bind group entry and a full layout entry call a tree.
+pub const RES_BLAS: u32         = 12u32
+pub const RES_TLAS: u32         = 13u32
+pub const BINDING_TREE: u32     = 7u32
+
+pub const TREE_ALLOW_UPDATE: u32     = 1u32
+pub const TREE_ALLOW_COMPACTION: u32 = 2u32
+pub const TREE_FAST_TRACE: u32       = 4u32
+pub const TREE_FAST_BUILD: u32       = 8u32
+pub const TREE_LOW_MEMORY: u32       = 16u32
+
+/// A row of 20 bytes for `multi_draw_indexed_indirect`.
+@repr(C, nopad)
+@derive(Copy, Eq, Show, abi.C, abi.Wgsl)
+pub struct IndexedDraw {
+    pub indices: u32
+    pub instances: u32
+    pub first_index: u32
+    pub base_vertex: i32
+    pub first_instance: u32
+}
+
+/// `draws` rows of a buffer, one after another. The card reads all of them with one command.
+pub fn CommandEncoder.multi_draw_indexed_indirect(mut e: CommandEncoder, rows: Buffer, offset: u32, draws: u32) {
+    e.many_draws(1u32, rows, offset, draws)
+}
+
+/// As `multi_draw_indexed_indirect`, without indices: rows of 16 bytes.
+pub fn CommandEncoder.multi_draw_indirect(mut e: CommandEncoder, rows: Buffer, offset: u32, draws: u32) {
+    e.many_draws(0u32, rows, offset, draws)
+}
+
+priv fn CommandEncoder.many_draws(mut e: CommandEncoder, indexed: u32, rows: Buffer, offset: u32, draws: u32) {
+    if draws == 0u32 { return }
+    e.used_leases.push(rows.lease)
+    e.stream.push_hdr(OP_MULTI_DRAW_INDIRECT, 4u32)
+    e.stream.push_word(indexed)
+    e.stream.push_word(rows.id)
+    e.stream.push_word(offset)
+    e.stream.push_word(draws)
+    e.stream.draw_calls += 1u32
+}
+
+pub fn CommandEncoder.set_blend_constant(mut e: CommandEncoder, color: gpu.ClearColor) {
+    e.stream.push_hdr(OP_SET_BLEND_CONSTANT, 4u32)
+    e.stream.push_word(std.f32.to_bits(color.r))
+    e.stream.push_word(std.f32.to_bits(color.g))
+    e.stream.push_word(std.f32.to_bits(color.b))
+    e.stream.push_word(std.f32.to_bits(color.a))
+}
+
+pub fn CommandEncoder.set_stencil_reference(mut e: CommandEncoder, value: u32) {
+    e.stream.push_hdr(OP_SET_STENCIL_REFERENCE, 1u32)
+    e.stream.push_word(value)
+}
+
+/// Count the samples of the draws until `end_occlusion_query`, into place `at` of the
+/// query set that the pass began with.
+pub fn CommandEncoder.begin_occlusion_query(mut e: CommandEncoder, at: u32) {
+    e.stream.push_hdr(OP_OCCLUSION_QUERY, 2u32)
+    e.stream.push_word(1u32)
+    e.stream.push_word(at)
+}
+
+pub fn CommandEncoder.end_occlusion_query(mut e: CommandEncoder) {
+    e.stream.push_hdr(OP_OCCLUSION_QUERY, 2u32)
+    e.stream.push_word(0u32)
+    e.stream.push_word(0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Trees for rays
+// ---------------------------------------------------------------------------
+
+/// The tree over the triangles of one model.
+@derive(Copy, Eq, Show)
+pub struct Blas {
+    pub id: u32
+    pub lease: gpu.ResourceId
+    pub parts: u32
+}
+
+/// The tree over all placed models.
+@derive(Copy, Eq, Show)
+pub struct Tlas {
+    pub id: u32
+    pub lease: gpu.ResourceId
+    pub most: u32
+}
+
+/// How big one part of a model is. `indices` is 0 for a part without an index buffer.
+@derive(Copy, Eq, Show)
+pub struct TreePart {
+    pub vertex_format: u32
+    pub vertices: u32
+    pub indices: u32
+    pub opaque: bool
+}
+
+/// Where the triangles of one part lie. Indices have 32 bits.
+@derive(Copy, Eq, Show)
+pub struct TreeTriangles {
+    pub vertices: Buffer
+    pub first_vertex: u32
+    pub stride: u32
+    pub indices: Option<Buffer>
+    pub first_index: u32
+}
+
+/// One placed model: the three rows of its matrix, a number for the shader (24 bits)
+/// and the mask that a ray is compared to.
+pub struct TreeInstance {
+    pub blas: Blas
+    pub custom: u32
+    pub mask: u32
+    pub rows: [f32; 12]
+}
+
+pub struct TreeBuild {
+    pub blas: Blas
+    pub parts: Vec<TreeTriangles>
+}
+
+pub fn GpuDevice.create_blas(mut d: GpuDevice, flags: u32, parts: [TreePart]) -> Blas fails { AbiError } {
+    let (id, lease) = d.alloc_slot(RES_BLAS)?
+    let n = parts.len().to_u32()
+    d.stream.push_hdr(OP_CREATE_BLAS, 3u32 + 4u32 * n)
+    d.stream.push_word(id)
+    d.stream.push_word(flags)
+    d.stream.push_word(n)
+    for p in parts {
+        d.stream.push_word(p.vertex_format)
+        d.stream.push_word(p.vertices)
+        d.stream.push_word(p.indices)
+        d.stream.push_word(if p.opaque { 1u32 } else { 0u32 })
+    }
+    Blas { id, lease, parts: n }
+}
+
+pub fn GpuDevice.create_tlas(mut d: GpuDevice, flags: u32, most_instances: u32) -> Tlas fails { AbiError } {
+    let (id, lease) = d.alloc_slot(RES_TLAS)?
+    d.stream.push_hdr(OP_CREATE_TLAS, 3u32)
+    d.stream.push_word(id)
+    d.stream.push_word(flags)
+    d.stream.push_word(most_instances)
+    Tlas { id, lease, most: most_instances }
+}
+
+/// Fill the places of `tlas` from `first` on. The next build reads them.
+pub fn CommandEncoder.place_in_tree(mut e: CommandEncoder, tlas: Tlas, first: u32, placed: [TreeInstance]) {
+    e.used_leases.push(tlas.lease)
+    // The length of a command has 16 bits, so many places take several commands.
+    let at: u64 = 0u64
+    while at < placed.len() {
+        let n = std.num.min(placed.len() - at, 4096u64)
+        e.stream.push_hdr(OP_PLACE_IN_TREE, 3u32 + 15u32 * n.to_u32())
+        e.stream.push_word(tlas.id)
+        e.stream.push_word(first + at.to_u32())
+        e.stream.push_word(n.to_u32())
+        for i in at..at + n {
+            e.used_leases.push(placed[i].blas.lease)
+            e.stream.push_word(placed[i].blas.id)
+            e.stream.push_word(placed[i].custom)
+            e.stream.push_word(placed[i].mask)
+            for k in 0u64..12u64 { e.stream.push_word(std.f32.to_bits(placed[i].rows[k])) }
+        }
+        at += n
+    }
+}
+
+/// Build the trees of `models`.
+pub fn CommandEncoder.build_models(mut e: CommandEncoder, models: [TreeBuild]) {
+    let at: u64 = 0u64
+    while at < models.len() {
+        let words: u64 = 3u64
+        let to = at
+        while to < models.len() && (to == at || words + 2u64 + 5u64 * models[to].parts.len() < 60_000u64) {
+            words += 2u64 + 5u64 * models[to].parts.len()
+            to += 1u64
+        }
+        e.stream.push_hdr(OP_BUILD_TREES, words.to_u32())
+        e.stream.push_word((to - at).to_u32())
+        for i in at..to {
+            e.used_leases.push(models[i].blas.lease)
+            e.stream.push_word(models[i].blas.id)
+            e.stream.push_word(models[i].parts.len().to_u32())
+            for p in models[i].parts {
+                e.used_leases.push(p.vertices.lease)
+                e.stream.push_word(p.vertices.id)
+                e.stream.push_word(p.first_vertex)
+                e.stream.push_word(p.stride)
+                match p.indices {
+                    .Some(b) => {
+                        e.used_leases.push(b.lease)
+                        e.stream.push_word(b.id)
+                    }
+                    .None => e.stream.push_word(0u32)
+                }
+                e.stream.push_word(p.first_index)
+            }
+        }
+        e.stream.push_word(0u32)
+        e.stream.push_word(0u32)
+        at = to
+    }
+}
+
+/// Build the tree over the first `used` places of `tlas`. The others become free.
+pub fn CommandEncoder.build_instances(mut e: CommandEncoder, tlas: Tlas, used: u32) {
+    e.used_leases.push(tlas.lease)
+    e.stream.push_hdr(OP_BUILD_TREES, 3u32)
+    e.stream.push_word(0u32)
+    e.stream.push_word(tlas.id)
+    e.stream.push_word(used)
+}
+
+// ---------------------------------------------------------------------------
+// Lists of several threads
+// ---------------------------------------------------------------------------
+
+/// Send lists off that threads recorded, in this order. What `enc` holds goes first.
+/// `enc` must hold the leases of all of them: see `CommandEncoder.keep_leases_of`.
+pub fn GpuDevice.submit_lists(mut d: GpuDevice, enc: CommandEncoder, lists: [u64]) -> gpu.Fence fails { AbiError } {
+    let fence = d.splice(enc)?
+    d.stream.push_hdr(OP_SUBMIT_LISTS, 1u32 + 2u32 * lists.len().to_u32())
+    d.stream.push_word(lists.len().to_u32())
+    for id in lists {
+        d.stream.push_word((id & 0xffff_ffffu64).to_u32())
+        d.stream.push_word((id >> 32u64).to_u32())
+    }
+    fence
+}
+
+/// Send off without showing the image of the window.
+pub fn GpuDevice.submit_hidden(mut d: GpuDevice, enc: CommandEncoder) -> gpu.Fence fails { AbiError } {
+    let fence = d.splice(enc)?
+    d.stream.push_hdr(OP_SUBMIT_HIDDEN, 0u32)
+    fence
+}
+
+/// Keep what a list of another thread uses for as long as `e` is on its way.
+pub fn CommandEncoder.keep_leases_of(mut e: CommandEncoder, list: CommandEncoder) {
+    e.used_leases.append_copy(list.used_leases)
+}
+
+/// Ask for bytes of a buffer after the next submit, without waiting for them.
+pub fn CommandEncoder.read_later(mut e: CommandEncoder, request: u32, from: Buffer, offset: u32, size: u32) {
+    e.used_leases.push(from.lease)
+    e.stream.push_hdr(OP_READ_LATER, 4u32)
+    e.stream.push_word(request)
+    e.stream.push_word(from.id)
+    e.stream.push_word(offset)
+    e.stream.push_word(size)
+    e.stream.readback_count += 1u32
+}

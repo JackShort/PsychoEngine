@@ -952,6 +952,7 @@ impl Run<'_> {
                 self.pass_state(|pass| if begins == 1 { pass.begin_occlusion_query(at) } else { pass.end_occlusion_query() });
             }
             54 => self.trees(r, slots)?,
+            55 => self.place(r, slots)?,
             _ => return Err(Stop::Broken),
         }
         Ok(())
@@ -1041,7 +1042,7 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Build trees of triangles, then place them in one tree of instances.
+    /// Build trees of triangles, then the one tree over the instances.
     fn trees(&mut self, r: &mut Words, slots: &[Slot]) -> Step {
         let n = r.count(2)?;
         let mut parts = Vec::with_capacity(n);
@@ -1073,21 +1074,8 @@ impl Run<'_> {
                 Some(w::BlasBuildEntry { blas, geometry: w::BlasGeometries::TriangleGeometries(geometries?) })
             })
             .collect();
-        // The instances: the tree, how many, and 15 words of each.
-        let tree = r.u()?;
-        let n = r.count(15)?;
-        let mut placed = Vec::with_capacity(n);
-        for _ in 0..n {
-            let [id, custom, mask] = many(r)?;
-            let mut rows = [0.; 12];
-            for v in &mut rows {
-                *v = r.f()?;
-            }
-            placed.push(match slots.get(id as usize) {
-                Some(Slot::Blas(blas, _)) => Some(w::TlasInstance::new(blas, rows, custom, mask as u8, 0, w::AccelerationStructureInstanceFlags::empty())),
-                _ => None,
-            });
-        }
+        // The tree of the instances, and how many of its places are in use.
+        let [tree, used] = many(r)?;
         let Some(built) = built else {
             self.refuse();
             return Ok(());
@@ -1097,16 +1085,42 @@ impl Run<'_> {
             Some(Slot::Tlas(tlas)) => {
                 let mut tlas = tlas.lock().unwrap();
                 let room = tlas.get().len();
-                placed.truncate(room);
-                placed.resize_with(room, || None);
-                if let Some(rows) = tlas.get_mut_slice(0..room) {
-                    for (row, new) in rows.iter_mut().zip(placed) {
-                        *row = new;
+                for row in tlas.get_mut_slice(room.min(used as usize)..room).into_iter().flatten() {
+                    if row.is_some() {
+                        *row = None;
                     }
                 }
                 encoder.build_acceleration_structures(built.iter(), std::iter::once(&*tlas));
             }
             _ => encoder.build_acceleration_structures(built.iter(), std::iter::empty()),
+        }
+        Ok(())
+    }
+
+    /// Fill places of a tree of instances, 15 words each. The next build reads them.
+    fn place(&mut self, r: &mut Words, slots: &[Slot]) -> Step {
+        let [tree, first] = many(r)?;
+        let n = r.count(15)?;
+        let Some(Slot::Tlas(tlas)) = slots.get(tree as usize) else {
+            self.refuse();
+            return Ok(());
+        };
+        let mut tlas = tlas.lock().unwrap();
+        let first = first as usize;
+        let Some(rows) = tlas.get_mut_slice(first..first + n) else {
+            self.refuse();
+            return Ok(());
+        };
+        for row in rows {
+            let [id, custom, mask] = many(r)?;
+            let mut matrix = [0.; 12];
+            for v in &mut matrix {
+                *v = r.f()?;
+            }
+            *row = match slots.get(id as usize) {
+                Some(Slot::Blas(blas, _)) => Some(w::TlasInstance::new(blas, matrix, custom, mask as u8, 0, w::AccelerationStructureInstanceFlags::empty())),
+                _ => None,
+            };
         }
         Ok(())
     }
