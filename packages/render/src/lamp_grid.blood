@@ -1,0 +1,526 @@
+/// Which lamps reach which part of the world, so that a point looks at a few of them and not at
+/// all. Matches `lamp_list` in `sources.wgsl`. Port of `crates/render/src/lighting/clusters.rs`.
+///
+/// Each level is a square grid of cells around what the camera looks at, four times as wide as the
+/// one before. The standard profiles cut a level into up to 64 by 64 cells, as many as keep its
+/// lists short enough to be filled in every picture. That way a view from far above finds few lamps
+/// for each pixel too. They also have four slices of height in each level, of 4, 16 and 64 metres,
+/// so that the storeys of a house do not fill each other's lists. The compact profiles have 16 by
+/// 16 cells and one slice.
+///
+/// A point reads the finest level that holds it. The widest level goes on without end at its edge
+/// cells, so a point beside a lamp beyond every level still finds it. Nothing reads a cell that lies
+/// wholly inside the next finer level, so it stays empty.
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, `@deterministic`).
+namespace pe_render
+
+/// Lamps that shine in one picture. A level may place any number of them.
+pub const CLUSTER_MAX_LAMPS: u64  = 1024u64
+/// Lamps of the fixed grid that takes part when the lists are off.
+pub const CLUSTER_TILE_LAMPS: u64 = 64u64
+pub const CLUSTER_LEVELS: u64     = 3u64
+/// Slices of height in a level.
+pub const CLUSTER_Y_SLICES: u64   = 4u64
+/// Fewest and most cells along one side of a level.
+pub const CLUSTER_SIDE: u64       = 16u64
+pub const CLUSTER_FINEST: u64     = 64u64
+/// Entries that a level with more cells than `CLUSTER_SIDE` may take. One that needs more gets half
+/// as many cells along each side.
+priv const CLUSTER_FINE_ENTRIES: u64 = 40_000u64
+pub const CLUSTER_MAX_CELLS: u64  = CLUSTER_LEVELS * CLUSTER_Y_SLICES * CLUSTER_FINEST * CLUSTER_FINEST
+/// Most lamps in the list of a cell: its length has 8 bits in `sources.wgsl`.
+pub const CLUSTER_CELL_LIMIT: u64 = 255u64
+/// Entries that the lists of all cells share.
+pub const CLUSTER_POOL: u64       = 262_144u64
+/// A word for each cell, and behind them the shared entries.
+pub const CLUSTER_WORDS: u64      = CLUSTER_MAX_CELLS + CLUSTER_POOL
+/// Lamps with traced shadows in one cell that may look at the triangles of the models. Others in
+/// there look at the boxes only.
+pub const CLUSTER_MAX_MESH_LAMPS: u64 = 2u64
+
+@derive(Copy, Eq, Show)
+pub struct ClusterLayout {
+    pub levels: u64
+    /// Lamps that the list of a cell keeps
+    pub limit: u64
+    /// How many lamps from the first on take part
+    pub lamps: u64
+    /// Most cells along one side of a level
+    pub side: u64
+}
+
+/// With the lists off, there is one level of 128 metres with eight lamps in a cell, and the first 64
+/// lamps take part.
+pub fn ClusterLayout.new(compact: bool, enabled: bool) -> ClusterLayout {
+    if !enabled {
+        ClusterLayout { levels: 1u64, limit: 8u64, lamps: CLUSTER_TILE_LAMPS, side: CLUSTER_SIDE }
+    } else if compact {
+        ClusterLayout { levels: 2u64, limit: 16u64, lamps: CLUSTER_MAX_LAMPS, side: CLUSTER_SIDE }
+    } else {
+        ClusterLayout { levels: CLUSTER_LEVELS, limit: CLUSTER_CELL_LIMIT, lamps: CLUSTER_MAX_LAMPS, side: CLUSTER_FINEST }
+    }
+}
+
+/// Half the width of a level: 64, 256 and 1024 metres.
+priv fn cluster_half(level: u64) -> f32 {
+    match level { 0u64 => 64.0f32, 1u64 => 256.0f32, _ => 1024.0f32 }
+}
+
+/// The step in which a level follows the camera: 8, 32 and 128 metres.
+pub fn cluster_step(level: u64) -> f32 { cluster_half(level) / 8.0f32 }
+
+/// The height of a slice: 4, 16 and 64 metres.
+pub fn cluster_y_cell(level: u64) -> f32 { cluster_half(level) / 16.0f32 }
+
+priv fn cluster_y_origin(level: u64, focus_y: f32) -> f32 {
+    let slice = cluster_y_cell(level)
+    std.f32.round(focus_y / slice) * slice
+}
+
+/// The middle of every level in height, zero where there is one slice.
+pub fn ClusterLayout.y_origins(l: ClusterLayout, focus_y: f32, y_slices: u64) -> [f32; 3] {
+    let out = [0.0f32; 3]
+    if y_slices > 1u64 {
+        for i in 0u64..CLUSTER_LEVELS { out[i] = cluster_y_origin(std.num.min(i, l.levels - 1u64), focus_y) }
+    }
+    out
+}
+
+/// The middle in x and z, the width of a cell and half the width of the whole, for every level.
+pub fn ClusterLayout.grids(l: ClusterLayout, focus_x: f32, focus_z: f32) -> [[f32; 4]; 3] {
+    let out = [[0.0f32; 4]; 3]
+    for i in 0u64..CLUSTER_LEVELS {
+        let level = std.num.min(i, l.levels - 1u64)
+        let (half, step) = (cluster_half(level), cluster_step(level))
+        out[i] = [std.f32.round(focus_x / step) * step, std.f32.round(focus_z / step) * step, 2.0f32 * half / l.side.to_f32(), half]
+    }
+    out
+}
+
+/// Metres along the square inside which no cell goes on without end.
+pub fn ClusterLayout.extent(l: ClusterLayout) -> f32 { 2.0f32 * cluster_half(l.levels - 1u64) }
+
+/// Cells along one side of a level.
+@inline priv fn cluster_across(grid: [f32; 4]) -> u64 { std.f32.round(2.0f32 * grid[3u64] / grid[2u64]).to_u64() }
+
+@inline priv fn cluster_column(position: f32, origin: f32, grid: [f32; 4]) -> u64 {
+    let most = std.f32.round(2.0f32 * grid[3u64] / grid[2u64]) - 1.0f32
+    pe_math.f32_clamp(std.f32.floor((position - origin + grid[3u64]) / grid[2u64]), 0.0f32, most).to_u64()
+}
+
+@inline priv fn cluster_slice(y: f32, origin: f32, y_cell: f32, y_half: f32, y_slices: u64) -> u64 {
+    if y_slices <= 1u64 { return 0u64 }
+    pe_math.f32_clamp(std.f32.floor((y - origin + y_half) / y_cell), 0.0f32, (y_slices - 1u64).to_f32()).to_u64()
+}
+
+/// A lamp as the lists see it: where it stands, how far it shines and how bright it is. One that
+/// shines no way keeps its number and enters no list.
+@derive(Copy, Eq, Show)
+pub struct FroxelLight {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub radius: f32
+    pub power: f32
+}
+
+pub fn FroxelLight.of(light: art.RadianceLight) -> FroxelLight {
+    let at = light.pos_radius
+    FroxelLight { x: at[0u64], y: at[1u64], z: at[2u64], radius: at[3u64], power: light_power(light) }
+}
+
+/// How bright a lamp looks, for what a full list keeps.
+pub fn light_power(light: art.RadianceLight) -> f32 {
+    let c = light.color_watts
+    let p = (0.2126f32 * c[0u64] + 0.7152f32 * c[1u64] + 0.0722f32 * c[2u64]) * c[3u64]
+    if std.f32.is_finite(p) { pe_math.f32_max(p, 0.0f32) } else { 0.0f32 }
+}
+
+priv fn light_rank(light: art.RadianceLight) -> f32 { light_power(light) * pe_math.f32_max(light.pos_radius[3u64], 0.0f32) }
+
+/// One axis of a cell against a lamp: the square of the way between them, and whether what the lamp
+/// reaches in there lies inside the next finer level.
+@derive(Copy)
+priv struct Lap {
+    away: f32
+    hidden: bool
+}
+
+priv const LAP_ENDLESS: f32 = 1.0e30f32
+
+/// The cells at both ends go on without end. `finer` is the middle and half the width of the next
+/// finer level along this axis, if there is one.
+@inline priv fn Lap.new(i: u64, last: u64, start: f32, size: f32, at: f32, reach: f32, finer: Option<[f32; 2]>) -> Lap {
+    let lo = if i == 0u64 { -LAP_ENDLESS } else { start + i.to_f32() * size }
+    let hi = if i == last { LAP_ENDLESS } else { start + (i + 1u64).to_f32() * size }
+    let away = pe_math.f32_max(pe_math.f32_max(lo - at, at - hi), 0.0f32)
+    let hidden = match finer {
+        .Some(f) => pe_math.f32_max(lo, at - reach) > f[0u64] - f[1u64] && pe_math.f32_min(hi, at + reach) < f[0u64] + f[1u64]
+        .None => false
+    }
+    Lap { away: away * away, hidden }
+}
+
+/// A lamp that reaches a cell.
+@derive(Copy)
+priv struct CellLamp {
+    cell: u32
+    lamp: u16
+}
+
+/// A lamp that a full cell may keep.
+@derive(Copy)
+priv struct Ranked {
+    score: f32
+    lamp: u16
+}
+
+/// One level while its lists are made.
+@derive(Copy)
+priv struct LevelBuild {
+    grid: [f32; 4]
+    oy: f32
+    y_cell: f32
+    y_half: f32
+    slices: u64
+    /// Whether no wider level comes behind it
+    widest: bool
+    /// Middle x, middle z, half the width, middle in height and half the height of the finer level
+    finer: Option<[f32; 5]>
+}
+
+/// Whether a lamp enters lists of this level.
+priv fn LevelBuild.takes(b: LevelBuild, l: FroxelLight) -> bool {
+    if l.radius <= 0.0f32 { return false }
+    if !b.widest {
+        let half = b.grid[3u64]
+        let outside = std.f32.abs(l.x - b.grid[0u64]) - l.radius >= half || std.f32.abs(l.z - b.grid[1u64]) - l.radius >= half
+        if outside || b.slices > 1u64 && std.f32.abs(l.y - b.oy) - l.radius >= b.y_half { return false }
+    }
+    let .Some(f) = b.finer else { return true }
+    !(std.f32.abs(l.x - f[0u64]) + l.radius < f[2u64] && std.f32.abs(l.z - f[1u64]) + l.radius < f[2u64]
+        && (b.slices <= 1u64 || std.f32.abs(l.y - f[3u64]) + l.radius < f[4u64]))
+}
+
+priv fn LevelBuild.slices_of(b: LevelBuild, l: FroxelLight) -> (u64, u64) {
+    if b.slices <= 1u64 { return (0u64, 0u64) }
+    (cluster_slice(l.y - l.radius, b.oy, b.y_cell, b.y_half, b.slices), cluster_slice(l.y + l.radius, b.oy, b.y_cell, b.y_half, b.slices))
+}
+
+pub struct LightClusters {
+    pub layout: ClusterLayout
+    /// Middle, width of a cell and half the width of every level as it was built
+    pub grids: [[f32; 4]; 3]
+    pub y_slices: u64
+    pub y_origins: [f32; 3]
+    /// A word for each cell (`first entry << 8 | how many`), and behind them the lists
+    pub words: Vec<u32>
+    /// How often a full cell refused a lamp
+    pub overflow: u32
+    /// Lamps that some cells refused, and those that every cell they reach refused
+    pub partial: Vec<u32>
+    pub omitted: Vec<u32>
+    pub assigned: u64
+    /// Lamps in the fullest cell
+    pub largest: u64
+    /// Cells of all levels
+    pub cells: u64
+    /// Which lamp reaches which cell, in the order of the lamps
+    priv pairs: Vec<CellLamp>
+    priv counts: Vec<u32>
+    priv sorted: Vec<u16>
+}
+
+pub fn LightClusters.new() -> LightClusters {
+    let layout = ClusterLayout.new(false, true)
+    let cells = CLUSTER_LEVELS * layout.side * layout.side
+    LightClusters {
+        layout
+        grids: layout.grids(0.0f32, 0.0f32)
+        y_slices: 1u64
+        y_origins: [0.0f32; 3]
+        words: Vec.filled<u32>(cells, 0u32)
+        overflow: 0u32
+        partial: [], omitted: []
+        assigned: 0u64, largest: 0u64
+        cells
+        pairs: [], counts: [], sorted: []
+    }
+}
+
+/// Makes the lists for the lamps around `focus`. When more lamps reach a cell than it may list, it
+/// keeps those with the most light for its middle, and of two alike the first.
+pub fn LightClusters.build(mut c: LightClusters, layout: ClusterLayout, focus: pe_math.Vec3, y_slices: u64, lights: [FroxelLight]) {
+    let slices = std.num.clamp(y_slices, 1u64, CLUSTER_Y_SLICES)
+    let limit = std.num.min(layout.limit, CLUSTER_CELL_LIMIT)
+    c.layout = ClusterLayout { limit, ..layout }
+    c.y_slices = slices
+    c.grids = layout.grids(focus.x, focus.z)
+    c.y_origins = layout.y_origins(focus.y, slices)
+    c.overflow = 0u32
+    c.partial.clear()
+    c.omitted.clear()
+    c.pairs.clear()
+    c.counts.clear()
+    c.largest = 0u64
+    let lamps = lights[0u64..std.num.min(std.num.min(lights.len(), layout.lamps), CLUSTER_MAX_LAMPS)]
+    let first = 0u64
+    let firsts = [0u64; 3]
+    for level in 0u64..layout.levels {
+        firsts[level] = first
+        first = c.build_level(level, first, lamps)
+    }
+    c.cells = first
+    for level in layout.levels..CLUSTER_LEVELS { c.grids[level] = c.grids[layout.levels - 1u64] }
+    c.pack(firsts, limit, focus.y, lamps)
+}
+
+/// Finds the cells of one level that each lamp reaches, and answers with the first cell behind it.
+priv fn LightClusters.build_level(mut c: LightClusters, level: u64, first: u64, lamps: [FroxelLight]) -> u64 {
+    let slices = c.y_slices
+    let y_cell = cluster_y_cell(level)
+    let up_half = slices.to_f32() * 0.5f32
+    let b = LevelBuild {
+        grid: c.grids[level], oy: c.y_origins[level], y_cell, y_half: y_cell * up_half, slices
+        widest: level + 1u64 == c.layout.levels
+        finer: if level == 0u64 { .None } else {
+            let f = c.grids[level - 1u64]
+            .Some([f[0u64], f[1u64], f[3u64], c.y_origins[level - 1u64], cluster_y_cell(level - 1u64) * up_half])
+        }
+    }
+    // As fine as the lists allow.
+    while cluster_across(b.grid) > CLUSTER_SIDE {
+        let entries = 0u64
+        for l in lamps {
+            if !b.takes(l) { continue }
+            let (low, high) = b.slices_of(l)
+            let wide = cluster_column(l.x + l.radius, b.grid[0u64], b.grid) - cluster_column(l.x - l.radius, b.grid[0u64], b.grid) + 1u64
+            let deep = cluster_column(l.z + l.radius, b.grid[1u64], b.grid) - cluster_column(l.z - l.radius, b.grid[1u64], b.grid) + 1u64
+            entries += (high - low + 1u64) * wide * deep
+        }
+        if entries <= CLUSTER_FINE_ENTRIES { break }
+        b.grid[2u64] = b.grid[2u64] * 2.0f32
+    }
+    c.grids[level] = b.grid
+    let (side, cell) = (cluster_across(b.grid), b.grid[2u64])
+    let (ox, oz, half) = (b.grid[0u64], b.grid[1u64], b.grid[3u64])
+    let behind = first + slices * side * side
+    c.counts.reserve(behind - first)
+    for _ in first..behind { c.counts.push(0u32) }
+    let (finer_x, finer_z, finer_y): (Option<[f32; 2]>, Option<[f32; 2]>, Option<[f32; 2]>) = match b.finer {
+        .Some(f) => (.Some([f[0u64], f[2u64]]), .Some([f[1u64], f[2u64]]), .Some([f[3u64], f[4u64]]))
+        .None => (.None, .None, .None)
+    }
+    let across = [Lap { away: 0.0f32, hidden: false }; 64]
+    for i in 0u64..lamps.len() {
+        let l = lamps[i]
+        if !b.takes(l) { continue }
+        // A point on the edge of a cell may be rounded into its neighbour.
+        let near = (l.radius + 0.01f32) * (l.radius + 0.01f32)
+        let (low, high) = b.slices_of(l)
+        let (from, to) = (cluster_column(l.x - l.radius, ox, b.grid), cluster_column(l.x + l.radius, ox, b.grid))
+        for a in from..to + 1u64 { across[a] = Lap.new(a, side - 1u64, ox - half, cell, l.x, l.radius, finer_x) }
+        let (back, front) = (cluster_column(l.z - l.radius, oz, b.grid), cluster_column(l.z + l.radius, oz, b.grid))
+        for sy in low..high + 1u64 {
+            let up = if slices > 1u64 {
+                Lap.new(sy, slices - 1u64, b.oy - b.y_half, y_cell, l.y, l.radius, finer_y)
+            } else {
+                Lap { away: 0.0f32, hidden: b.finer is .Some(_) }
+            }
+            for z in back..front + 1u64 {
+                let along = Lap.new(z, side - 1u64, oz - half, cell, l.z, l.radius, finer_z)
+                let so_far = up.away + along.away
+                // Points that a finer level holds never read a cell inside it.
+                let covered = up.hidden && along.hidden
+                let k = first + (sy * side + z) * side
+                for a in from..to + 1u64 {
+                    if so_far + across[a].away >= near || covered && across[a].hidden { continue }
+                    c.counts[k + a] += 1u32
+                    c.pairs.push(CellLamp { cell: (k + a).to_u32(), lamp: i.to_u16() })
+                }
+            }
+        }
+    }
+    behind
+}
+
+/// Puts the lamps of every cell together, in the order of the lamps, and writes the lists.
+priv fn LightClusters.pack(mut c: LightClusters, firsts: [u64; 3], limit: u64, focus_y: f32, lamps: [FroxelLight]) {
+    // From here on `counts` holds where the lamps of a cell begin, and in the end where they stop.
+    let end = 0u32
+    for k in 0u64..c.cells {
+        let n = c.counts[k]
+        c.counts[k] = end
+        end += n
+    }
+    c.sorted.clear()
+    c.sorted.reserve(c.pairs.len())
+    for _ in 0u64..c.pairs.len() { c.sorted.push(0u16) }
+    for i in 0u64..c.pairs.len() {
+        let pair = c.pairs[i]
+        let k = pair.cell.to_u64()
+        c.sorted[c.counts[k].to_u64()] = pair.lamp
+        c.counts[k] += 1u32
+    }
+    let accepted = Vec.filled<bool>(CLUSTER_MAX_LAMPS, false)
+    let refused = Vec.filled<bool>(CLUSTER_MAX_LAMPS, false)
+    c.words.clear()
+    c.words.reserve(c.cells + c.pairs.len())
+    for _ in 0u64..c.cells { c.words.push(0u32) }
+    let start = 0u64
+    for k in 0u64..c.cells {
+        let stop = c.counts[k].to_u64()
+        let room = std.num.min(limit, CLUSTER_POOL - (c.words.len() - c.cells))
+        if stop - start > room { c.keep_brightest(k, start, stop, room, firsts, focus_y, lamps, mut refused) }
+        let n = std.num.min(stop - start, room)
+        c.largest = std.num.max(c.largest, n)
+        c.words[k] = c.words.len().to_u32() << 8u32 | n.to_u32()
+        for i in start..start + n {
+            let lamp = c.sorted[i]
+            accepted[lamp.to_u64()] = true
+            c.words.push(lamp.to_u32())
+        }
+        start = stop
+    }
+    for i in 0u64..lamps.len() {
+        if refused[i] { if accepted[i] { c.partial.push(i.to_u32()) } else { c.omitted.push(i.to_u32()) } }
+    }
+    c.assigned = c.words.len() - c.cells
+}
+
+/// Puts the lamps that a full cell keeps at the front of its part of `sorted`.
+priv fn LightClusters.keep_brightest(
+    mut c: LightClusters, k: u64, start: u64, stop: u64, keep: u64, firsts: [u64; 3], focus_y: f32, lamps: [FroxelLight], mut refused: Vec<bool>,
+) {
+    let level = c.layout.levels - 1u64
+    while level > 0u64 && firsts[level] > k { level -= 1u64 }
+    let grid = c.grids[level]
+    let (side, cell, half) = (cluster_across(grid), grid[2u64], grid[3u64])
+    let rest = k - firsts[level]
+    let x = grid[0u64] - half + ((rest % side).to_f32() + 0.5f32) * cell
+    let z = grid[1u64] - half + ((rest / side % side).to_f32() + 0.5f32) * cell
+    let y_cell = cluster_y_cell(level)
+    let y = if c.y_slices > 1u64 {
+        c.y_origins[level] - y_cell * (c.y_slices.to_f32() * 0.5f32) + ((rest / (side * side)).to_f32() + 0.5f32) * y_cell
+    } else { focus_y }
+    let ranked = Vec.with_capacity<Ranked>(stop - start)
+    for i in start..stop {
+        let lamp = c.sorted[i]
+        let l = lamps[lamp.to_u64()]
+        let (dx, dy, dz) = (l.x - x, if c.y_slices > 1u64 { l.y - y } else { 0.0f32 }, l.z - z)
+        let power = if std.f32.is_finite(l.power) { pe_math.f32_max(l.power, 0.0f32) } else { 0.0f32 }
+        ranked.push(Ranked { score: power / pe_math.f32_max(dx * dx + dy * dy + dz * dz, 0.25f32), lamp })
+    }
+    // The sort keeps the order of equals, which come by their number.
+    ranked.sort_by { a, b => b.score.cmp(a.score) }
+    for i in keep..ranked.len() { refused[ranked[i].lamp.to_u64()] = true }
+    c.overflow += (ranked.len() - keep).to_u32()
+    let kept = Vec.with_capacity<u16>(keep)
+    for i in 0u64..keep { kept.push(ranked[i].lamp) }
+    kept.sort_by { a, b => a.cmp(b) }
+    for i in 0u64..keep { c.sorted[start + i] = kept[i] }
+}
+
+/// Whether the lists were made for this layout around this place.
+pub fn LightClusters.fits(c: LightClusters, layout: ClusterLayout, focus: pe_math.Vec3, y_slices: u64) -> bool {
+    if c.layout != layout || c.y_slices != y_slices || c.y_origins != layout.y_origins(focus.y, y_slices) { return false }
+    let asked = layout.grids(focus.x, focus.z)
+    for i in 0u64..CLUSTER_LEVELS {
+        if asked[i][0u64] != c.grids[i][0u64] || asked[i][1u64] != c.grids[i][1u64] { return false }
+    }
+    true
+}
+
+/// `cluster` of the frame.
+pub fn LightClusters.header(c: LightClusters) -> [u32; 4] {
+    [c.layout.levels.to_u32(), c.layout.limit.to_u32(), c.layout.lamps.to_u32(), c.assigned.to_u32()]
+}
+
+/// `cluster_y` of the frame.
+pub fn LightClusters.y_header(c: LightClusters) -> [f32; 4] {
+    [c.y_origins[0u64], c.y_origins[1u64], c.y_origins[2u64], c.y_slices.to_f32()]
+}
+
+/// The cell of the finest level that holds a point, as `lamp_list` finds it.
+priv fn LightClusters.cell_at(c: LightClusters, p: pe_math.Vec3) -> u64 {
+    let (first, level) = (0u64, 0u64)
+    let half_height = c.y_slices.to_f32() * 0.5f32
+    while level + 1u64 < c.layout.levels {
+        let g = c.grids[level]
+        let within = std.f32.abs(p.x - g[0u64]) < g[3u64] && std.f32.abs(p.z - g[1u64]) < g[3u64]
+        if within && (c.y_slices <= 1u64 || std.f32.abs(p.y - c.y_origins[level]) < cluster_y_cell(level) * half_height) { break }
+        let side = cluster_across(g)
+        first += side * side * c.y_slices
+        level += 1u64
+    }
+    let g = c.grids[level]
+    let y_cell = cluster_y_cell(level)
+    let sy = cluster_slice(p.y, c.y_origins[level], y_cell, y_cell * half_height, c.y_slices)
+    let side = cluster_across(g)
+    first + (sy * side + cluster_column(p.z, g[1u64], g)) * side + cluster_column(p.x, g[0u64], g)
+}
+
+/// Where the list of a cell begins and stops in `words`.
+@inline priv fn LightClusters.cell_list(c: LightClusters, k: u64) -> (u64, u64) {
+    let word = c.words[k]
+    let start = (word >> 8u32).to_u64()
+    (start, start + (word & 255u32).to_u64())
+}
+
+/// The lamps that a point looks at.
+pub fn LightClusters.lookup(c: LightClusters, p: pe_math.Vec3) -> Vec<u32> {
+    let (start, stop) = c.cell_list(c.cell_at(p))
+    [c.words[i] for i in start..stop]
+}
+
+/// Lets at most `limit` lamps with traced shadows look at the triangles of the models in each cell,
+/// those with the most light. A lamp that comes after them in the cell where it stands, or in every
+/// cell that it reaches, looks at the boxes only: its mode becomes 3.
+pub fn LightClusters.budget_mesh_lamps(c: LightClusters, mut modes: Vec<u8>, lamps: [art.RadianceLight], limit: u64) {
+    if limit == 0u64 { return }
+    let n = std.num.min(std.num.min(c.layout.lamps, lamps.len()), modes.len())
+    let traced = Vec.filled<bool>(n, false)
+    let any = false
+    for i in 0u64..n {
+        traced[i] = modes[i] == 0u8 && lamps[i].color_watts[3u64] > 0.0f32
+        any = any || traced[i]
+    }
+    if !any { return }
+    let home = Vec.filled<u64>(n, c.cells)
+    for i in 0u64..n {
+        let at = lamps[i].pos_radius
+        if traced[i] && at[3u64] > 0.0f32 { home[i] = c.cell_at(pe_math.vec3(at[0u64], at[1u64], at[2u64])) }
+    }
+    // Whether a lamp has a place in some cell, comes too late in one, and does so where it stands.
+    let (placed, late, late_at_home) = (Vec.filled<bool>(n, false), Vec.filled<bool>(n, false), Vec.filled<bool>(n, false))
+    let here: Vec<Ranked> = []
+    for k in 0u64..c.cells {
+        here.clear()
+        let (start, stop) = c.cell_list(k)
+        for at in start..stop {
+            let i = c.words[at].to_u64()
+            if i < n && traced[i] { here.push(Ranked { score: 0.0f32, lamp: i.to_u16() }) }
+        }
+        if here.len() > limit {
+            for i in 0u64..here.len() { here[i].score = light_rank(lamps[here[i].lamp.to_u64()]) }
+            here.sort_by { a, b => b.score.cmp(a.score) }
+        }
+        for r in 0u64..here.len() {
+            let i = here[r].lamp.to_u64()
+            if r < limit { placed[i] = true; continue }
+            late[i] = true
+            if home[i] == k { late_at_home[i] = true }
+        }
+    }
+    for i in 0u64..n {
+        if late_at_home[i] || late[i] && !placed[i] { modes[i] = 3u8 }
+    }
+}
+
+/// A digest of all lists, to compare two builds.
+pub fn LightClusters.digest_blake3(c: LightClusters) -> str {
+    let bytes = Vec.with_capacity<u8>(c.words.len() * 4u64)
+    for w in c.words { push_word(mut bytes, w) }
+    pe_codec.digest(bytes.view_of())
+}

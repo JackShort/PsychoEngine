@@ -28,16 +28,18 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
     let soil=ground_hit(o,d,ground);
     if soil.t<ground{far=soil.t;h.d=min(range,soil.t);h.n=soil.n;h.albedo=soil.albedo;}
     let inv=1./select(vec3f(.00001),d,abs(d)>vec3f(.00001));
+    // Only ever forward, whatever a row says. No limit ends this walk, and one
+    // that goes in circles holds up the graphics card until the computer restarts.
     var i=0u;
     loop{
         if i>=f.counts.y{break;}
         let node=nodes[i];
-        if traced&&node.reflectance.w<0.{i=u32(node.lo.w);continue;}
+        if traced&&node.reflectance.w<0.{i=max(i+1u,u32(node.lo.w));continue;}
         let a=(node.lo.xyz-o)*inv;let b=(node.hi.xyz-o)*inv;
         let c=min(a,b);let e=max(a,b);
         let entry=max(c.x,max(c.y,c.z));let exit=min(e.x,min(e.y,e.z));
         let near=select(min(h.d,range),far,box_ground(node));
-        if entry>near||exit<max(.009,entry){i=u32(node.lo.w);continue;}
+        if entry>near||exit<max(.009,entry){i=max(i+1u,u32(node.lo.w));continue;}
         if node.hi.w>0.{
            // A fixed direction and proxy select the same cutout sample
            // across frames. The usual probe history integrates other rays.
@@ -104,7 +106,7 @@ fn husk_around(p:vec3f,step_size:f32)->Husk{
         loop{
             if i>=f.counts.y{break;}
             let a=nodes[i];
-            if any(a.lo.xyz>hi)||any(a.hi.xyz<lo){i=u32(a.lo.w);continue;}
+            if any(a.lo.xyz>hi)||any(a.hi.xyz<lo){i=max(i+1u,u32(a.lo.w));continue;}
             i++;
             // Leaves, the boxes of rigged models and the ground don't count.
             if a.hi.w<.999||a.reflectance.x<0.||box_ground(a)||husk_holds(h,a){continue;}
@@ -141,7 +143,7 @@ fn husk_exit(h:Husk,o:vec3f,d:vec3f)->f32{
         let a=(node.lo.xyz-o)*inv;let b=(node.hi.xyz-o)*inv;
         let c=min(a,b);let e=max(a,b);
         let entry=max(c.x,max(c.y,c.z));
-        if entry>way||min(e.x,min(e.y,e.z))<max(0.,entry){i=u32(node.lo.w);continue;}
+        if entry>way||min(e.x,min(e.y,e.z))<max(0.,entry){i=max(i+1u,u32(node.lo.w));continue;}
         if node.hi.w>=.999&&entry>0.&&!husk_holds(h,node){way=max(0.,entry-.01);}
         i++;
     }
@@ -164,7 +166,7 @@ fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
        let a=nodes[i];
        let d0=q-a.lo.xyz;let d1=a.hi.xyz-q;
        let deep=min(d0,d1);
-       if any(deep<vec3f(-gap)){i=u32(a.lo.w);continue;}
+       if any(deep<vec3f(-gap)){i=max(i+1u,u32(a.lo.w));continue;}
        if a.hi.w>0.&&husk_holds(husk,a){i++;continue;}
        if any(deep<vec3f(0.)){
           // Something small fills too little of the view to matter.

@@ -4,7 +4,7 @@
 // surface shares of both in the same order, behind all else in the light list:
 // see lighting/relief.rs. The ground of a streamed world has its colour in place
 // of the shares.
-const FLOOR_WORDS:u32=474304u;
+const FLOOR_WORDS:u32=602304u;
 const FLOOR_CELLS:u32=16641u;
 fn floor_square(p:vec2f)->vec4f{
     let near=p-f.domain.zw;
@@ -76,9 +76,9 @@ fn ground_hit(o:vec3f,d:vec3f,range:f32)->GroundHit{
 // What stands in each square metre around the camera, and in 4 by 4 of them, for
 // pictures without rays: see lighting/stands.rs. The first word holds the top
 // and the foot of it, the second the lowest floor and the highest roof.
-const STANDS:u32=540868u;
-const STANDS_WIDE:u32=573636u;
-const STANDS_BASE:u32=575684u;
+const STANDS:u32=668868u;
+const STANDS_WIDE:u32=701636u;
+const STANDS_BASE:u32=703684u;
 fn stands_at(i:u32)->vec2f{
     let w=clusters[i];
     return vec2f(f32(bitcast<i32>(w)>>16u),f32(bitcast<i32>(w<<16u)>>16u))/64.+bitcast<f32>(clusters[STANDS_BASE]);

@@ -109,6 +109,10 @@ struct ModelInstance {
     uv_xform:vec4f,
     custom_mat:vec4u,
 }
+// Whether each triangle that this program draws only moves as a whole:
+// `plain_model` holds for its model. notes.rs makes such a copy of the program
+// that fills the screen, which leaves out what bends a vertex.
+const PLAIN:bool=false;
 struct ModelJoint{current:mat4x4f,old:mat4x4f}
 @group(0) @binding(14) var<storage,read> model_joints:array<ModelJoint>;
 @group(0) @binding(15) var<storage,read> model_instances:array<ModelInstance>;
@@ -180,7 +184,7 @@ const SLAB_FLAG:u32=0x80000000u;
 fn slab_for(refs:u32)->vec4u{
     var row=refs>>8u;
     /*OE_STREAM_MORPH*/
-    if row==0u{return vec4u(0u);}
+    if PLAIN||row==0u{return vec4u(0u);}
     let head=(row-1u)*4u;
     let tag=model_deltas[head+2u];
     if (tag&SLAB_FLAG)==0u{return vec4u(0u);}
@@ -227,8 +231,17 @@ fn transform_normal(m:mat4x4f,n:vec3f)->vec3f{
     return normalize(normal*sign_det+vec3f(1e-20));
 }
 struct Coating { family:u32, weight:f32, rough:f32, reflectance:f32 }
+// Set in custom_mat.z of a skinned piece when one joint alone carries each of
+// its triangles, as with the parts of a building that breaks. Match visual.rs.
+const ONE_JOINT=134217728u;
+// Nothing streams or morphs it, neither joints, wind nor its material bend its
+// triangles, it has no slab and no strands, and its surface is the ordinary one.
+fn plain_model(instance:ModelInstance)->bool{
+    return ((instance.refs.y&JOINT_MASK)==0u||(instance.custom_mat.z&ONE_JOINT)!=0u)&&(instance.custom_mat.z&16u)==0u&&(instance.refs.w>>8u)==0u&&(instance.refs.z&0x1fc0700u)==0u&&instance.glow.w>=0.;
+}
 fn coating(bits:u32)->Coating{
     let ior=1.+1.5*f32(bits>>25u)/127.;
+    if PLAIN{return Coating(0u,f32((bits>>11u)&127u)/127.,0.,sq((ior-1.)/(ior+1.)));}
     return Coating((bits>>8u)&7u,f32((bits>>11u)&127u)/127.,f32((bits>>18u)&127u)/127.,sq((ior-1.)/(ior+1.)));
 }
 fn fibre_flow(norm:vec4f)->vec3f{
@@ -332,6 +345,7 @@ fn bend_up(q:vec4f)->vec3f{
     return vec3f(2.*(q.x*q.y-q.w*q.z),1.-2.*(q.x*q.x+q.z*q.z),2.*(q.y*q.z+q.w*q.x));
 }
 fn model_foliage(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,old:bool)->vec3f{
+    if PLAIN{return rest_p;}
     var p=rest_p+model_wind(rest_p,root,norm_w,refs_z,select(f.eye.w,f.view.w,old));
     let count=select(f.bend.x,f.bend.y,old);
     if count==0u||norm_w<=0.{return p;}
@@ -355,6 +369,19 @@ fn metal_and_glow(y:f32)->u32{
     return u32(round(sat(y-select(0.,2.,live))*255.))|select(0u,256u,live);
 }
 
+// What every vertex of a model has alike.
+fn visual_alike(o:ptr<function,Varying>,inst:u32){
+    let instance=model_instances[inst];
+    (*o).slab=slab_for(instance.refs.w);
+    (*o).custom_mat=instance.custom_mat;
+    (*o).dye=instance.glow;
+    let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
+    let primary_slot=instance_primary_slot(instance);
+    let glow_slot=instance_glow_slot(instance);
+    (*o).props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
+    let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
+    (*o).data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
+}
 @vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{
     let v=model_vertex(corner);
     let index=model_vertex_number(corner);
@@ -384,21 +411,13 @@ fn metal_and_glow(y:f32)->u32{
     o.uv=v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw;
     /*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/
     let mask=instance.glow.w>0.&&instance.response.w<.5;
-    o.slab=slab;
     o.blend_v=v.color.r;
-    o.custom_mat=instance.custom_mat;
+    visual_alike(&o,inst);
     o.local_p=shape.point;
     o.local_n=shape.normal;
     let vertex_blend_r=((slab.z&SLAB_FLAG)!=0u)&&((slab.z&7u)==4u);
     let v_rgb=select(rgb(v.color.rgb),vec3f(1.),vertex_blend_r);
     o.albedo=instance.tint*vec4f(v_rgb,select(v.color.a,1.,mask));
-    o.dye=instance.glow;
-    let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
-    let primary_slot=instance_primary_slot(instance);
-    let glow_slot=instance_glow_slot(instance);
-    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
-    let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
-    o.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
     o.vertex_mask=select(1.,v.color.a,mask);
     if instance.glow.w<0.{
         let strand=strand_face(o.p,o.n,o.flow,v.uv.x*length(m[0].xyz));
@@ -462,6 +481,23 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
 }
 @vertex fn visual_near(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_near);}
 @vertex fn visual_far(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_far);}
+
+// Into the map of soft shadows, which has no depth to test against.
+@vertex fn visual_haze(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{
+    var v=model_shadow(corner,model_instances[inst],f.sun_far);
+    let at=vec4f(v.p,1.);
+    v.pos=vec4f(dot(f.haze_u,at)*2.-1.,1.-dot(f.haze_v,at)*2.,.5,1.);
+    return v;
+}
+@fragment fn custom_haze_model(v:ModelShadow)->@location(0) vec4f{
+    let coverage=model_alpha(v.kind,v.uv,dpdx(v.uv),dpdy(v.uv))*v.opacity.w;
+    var alpha=abs(v.opacity.x)*select(1.,coverage,v.opacity.z>.5);
+    /*OE_CUSTOM_HAZE*/
+    let taken=-log(1.-clamp(alpha,0.,.98));
+    if taken<.001{discard;}
+    let depth=dot(f.haze_z,vec4f(v.p,1.));
+    return vec4f(taken,taken*depth,taken*depth*depth,1.);
+}
 
 fn model_alpha(kind:u32,uv:vec2f,dx:vec2f,dy:vec2f)->f32{
     if kind<64u||kind>=MODEL_LAYER_END{return 1.;}
@@ -627,11 +663,22 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     return out;
 }
 
-// Thin 256-bit G-buffer fragment entry point for opaque/masked programmable
-// custom Master Materials. Resolved in `main.wgsl::custom_resolve`.
-@fragment fn custom_gbuf_model(v:Varying)->CustomGbufOut{
-    let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
-    let ldx=dpdx(v.local_p);let ldy=dpdy(v.local_p);
+// What a programmable material says of its surface, before any light.
+struct Told{
+    n:vec3f,gn:vec3f,base:vec3f,ao:f32,rough:f32,metal:f32,wetness:f32,veil:f32,
+    glow:vec3f,painted_glow:vec3f,emission:vec3f,
+    layer:Coating,canopy:bool,organic:bool,cloth:bool,allow_light:bool,unlit:bool,
+    alpha:f32,coat:vec2f,sheen:vec2f,
+}
+// How the place, the texture coordinate and the place on the model change from
+// a pixel to the next.
+struct Slopes{dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,ldx:vec3f,ldy:vec3f}
+fn slopes(v:Varying)->Slopes{
+    return Slopes(dpdx(v.p),dpdy(v.p),dpdx(v.uv),dpdy(v.uv),dpdx(v.local_p),dpdy(v.local_p));
+}
+fn told_surface(v:Varying,by:Slopes)->Told{
+    let dx=by.dx;let dy=by.dy;let ds=by.ds;let dt=by.dt;
+    let ldx=by.ldx;let ldy=by.ldy;
     let dir=v.p-f.eye.xyz;let dist=length(dir);let V=-dir/max(.001,dist);
     let kind=v.props.z;
     vertex_frame=vec4f(0.);
@@ -689,6 +736,7 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     var custom_unlit=false;
     // authored surface evaluation
     /*OE_CUSTOM_MATERIAL_SURFACE*/
+    /*OE_MATERIAL_HAS_SPOKEN*/
     if !custom_unlit&&f.storm.w>.0001{
         let grain=anchored_noise(v.p.xz*4.2+v.p.y*.92,f.origin.xz*4.2+f.origin.y*.92);
         let cling=smoothstep(.039,.78,n.y+(grain-.5)*.43);
@@ -728,8 +776,29 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
         base*=1.-.19*wetness;
         rough=mix(rough,max(.118,rough*.384),wetness);
     }
-    let dndu=dpdx(n);
-    let dndv=dpdy(n);
+    let glow_slot=varying_glow_slot(v.props);
+    let lightmapped=glow_slot<MATERIAL_COUNT&&surfaces.layer[glow_slot].x>0.
+        &&(u32(surfaces.layer[glow_slot].z)&128u)!=0u;
+    var glow=vec3f(0.);
+    if !lightmapped&&glow_slot<RTT_FIRST{
+        glow=v.dye.xyz;
+        if glow_slot<MATERIAL_COUNT&&surfaces.layer[glow_slot].x>0.{
+            glow*=baked(glow_slot,v.uv,max(length(ds),length(dt))).base;
+        }
+    }
+    return Told(n,gn,base,ao,rough,metal,wetness,veil,glow,painted_glow,custom_emission+glow+painted_glow,
+        layer,canopy,organic,cloth,allow_light,custom_unlit,custom_alpha,custom_coat,custom_sheen);
+}
+
+// Thin 256-bit G-buffer fragment entry point for opaque/masked programmable
+// custom Master Materials. Resolved in `main.wgsl::custom_resolve`.
+@fragment fn custom_gbuf_model(v:Varying)->CustomGbufOut{
+    let t=told_surface(v,slopes(v));
+    return gbuf_words(v,t,dpdx(t.n),dpdy(t.n));
+}
+fn gbuf_words(v:Varying,t:Told,dndu:vec3f,dndv:vec3f)->CustomGbufOut{
+    let n=t.n;let layer=t.layer;
+    let custom_coat=t.coat;let custom_sheen=t.sheen;
     let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
     let vel=v.pos.xy/f.screen.xy-uv_for(v.old);
 
@@ -760,22 +829,10 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
         coat_r=sat(custom_coat.y);
     }
 
-    let glow_slot=varying_glow_slot(v.props);
-    let lightmapped=glow_slot<MATERIAL_COUNT&&surfaces.layer[glow_slot].x>0.
-        &&(u32(surfaces.layer[glow_slot].z)&128u)!=0u;
-    var glow=vec3f(0.);
-    if !lightmapped&&glow_slot<RTT_FIRST{
-        glow=v.dye.xyz;
-        if glow_slot<MATERIAL_COUNT&&surfaces.layer[glow_slot].x>0.{
-            glow*=baked(glow_slot,v.uv,max(length(ds),length(dt))).base;
-        }
-    }
-    let emission=custom_emission+glow+painted_glow;
-
     let is_viewmodel=(f.shading.y&SHADE_VIEWMODEL)!=0u;
-    let live_glow=((v.props.y&256u)!=0u&&luma(glow+painted_glow)>.25)||luma(painted_glow)>.25;
+    let live_glow=((v.props.y&256u)!=0u&&luma(t.glow+t.painted_glow)>.25)||luma(t.painted_glow)>.25;
     let reactive=sat(max(
-        select(.0,.64,organic||cloth||live_glow),
+        select(.0,.64,t.organic||t.cloth||live_glow),
         select(bend_stir(v.p),0.,is_viewmodel),
     ));
 
@@ -783,18 +840,18 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     let pack_sheen_w=select(select(0.,layer.weight,is_fabric),sheen_w,has_sheen);
     let pack_sheen_r=select(select(0.,layer.rough,is_fabric),sheen_r,has_sheen);
     var flags=0u;
-    if custom_unlit{flags|=CGBUF_UNLIT;}
-    if canopy{flags|=CGBUF_CANOPY;}
-    if organic{flags|=CGBUF_ORGANIC;}
-    if allow_light{flags|=CGBUF_ALLOW_LIGHT;}
+    if t.unlit{flags|=CGBUF_UNLIT;}
+    if t.canopy{flags|=CGBUF_CANOPY;}
+    if t.organic{flags|=CGBUF_ORGANIC;}
+    if t.allow_light{flags|=CGBUF_ALLOW_LIGHT;}
     if has_coat{flags|=CGBUF_HAS_COAT;}
     if has_sheen{flags|=CGBUF_HAS_SHEEN;}
     if is_fabric{flags|=CGBUF_FABRIC;}
     if layer.family==0u&&layer.weight>0.{flags|=CGBUF_CONDUCTOR;}
 
     let z_bits=max(1u,bitcast<u32>(v.pos.z))|select(0u,0x80000000u,v.data.y<0.);
-    let base_enc=vec4f(sqrt(clamp(base,vec3f(0.),vec3f(1.))),sat(ao));
-    let rmvw=vec4f(sat(rough),sat(metal),sat(spec_var*(1./.09)),sat(wetness));
+    let base_enc=vec4f(sqrt(clamp(t.base,vec3f(0.),vec3f(1.))),sat(t.ao));
+    let rmvw=vec4f(sat(t.rough),sat(t.metal),sat(spec_var*(1./.09)),sat(t.wetness));
     let cs=vec4f(select(0.,coat_w,has_coat),sat(coat_r),sat(pack_sheen_w),sat(pack_sheen_r));
     let g0=vec4u(
         z_bits,
@@ -804,9 +861,30 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     );
     let g1=vec4u(
         pack2x16float(vel),
-        pack_rgb9e5(emission),
+        pack_rgb9e5(t.emission),
         pack_u4x8(cs),
-        pack_oct2x8(gn)|((u32(round(reactive*255.))&255u)<<16u)|((flags&255u)<<24u),
+        pack_oct2x8(t.gn)|((u32(round(reactive*255.))&255u)<<16u)|((flags&255u)<<24u),
     );
     return CustomGbufOut(g0,g1);
+}
+
+// A translucent layer that lies on opaque surfaces: snow, dust, paint. It draws
+// over the depth of the scene before anything is lit, and `custom_resolve`
+// lays what gathers here over the surface below, which is then lit once. The
+// blending gathers colour times opacity, and what still shows through in alpha.
+struct LayerOut{
+    @location(0) base:vec4f,
+    @location(1) normal:vec4f,
+    @location(2) surface:vec4f,
+    @location(3) glow:vec4f,
+}
+@fragment fn custom_layer_model(v:Varying)->LayerOut{
+    let ux=dpdx(v.uv);let uy=dpdy(v.uv);
+    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*v.vertex_mask;
+    let t=told_surface(v,slopes(v));
+    var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
+    if t.alpha>=0.{alpha=sat(t.alpha);}
+    if coverage<v.dye.w||alpha<.002{discard;}
+    return LayerOut(vec4f(clamp(t.base,vec3f(0.),vec3f(1.)),alpha),vec4f(.5+.5*t.n,alpha),
+        vec4f(sat(t.rough),sat(t.metal),sat(t.wetness),alpha),vec4f(t.emission,alpha));
 }

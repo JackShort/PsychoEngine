@@ -159,8 +159,27 @@ fn integrate_air(base:vec3f,ray:vec3f,limit:f32,px:vec2f)->vec3f{
 @group(0) @binding(30) var medium_grid:texture_storage_3d<rgba16float,write>;
 @group(0) @binding(31) var integrated_medium:texture_3d<f32>;
 @group(0) @binding(32) var medium_prev:texture_3d<f32>;
+// Written by the depth pyramid: the farthest depth of each 64 by 64 pixels, or
+// one texel of zero where this frame has none.
+@group(1) @binding(0) var air_behind:texture_2d<f32>;
+// The alpha of a cell that nobody could see. Any share of it in a lookup of the
+// history gives a number below zero.
+const AIR_UNSEEN:f32=-1000.;
 fn air_extent()->f32{
     return f32(max(f.air_counts.z,4u));
+}
+// How far along the grid a distance lies, from 0 where it begins to 1.
+fn air_depth(d:f32,near:f32,far:f32)->f32{
+    return sat(log2((1.+max(0.,d))/(1.+near))/log2((1.+far)/(1.+near)));
+}
+// The farthest depth that the picture shows in a cell or the ones around it.
+fn air_farthest(cell:vec2u,cells:vec2u)->f32{
+    let last=vec2i(textureDimensions(air_behind))-1;
+    let scale=f.screen.xy/(64.*vec2f(cells));
+    let a=min(vec2i(max(vec2f(0.),(vec2f(cell)-1.)*scale)),last);
+    let b=min(vec2i((vec2f(cell)+2.)*scale),last);
+    return min(min(textureLoad(air_behind,a,0).x,textureLoad(air_behind,vec2i(b.x,a.y),0).x),
+               min(textureLoad(air_behind,vec2i(a.x,b.y),0).x,textureLoad(air_behind,b,0).x));
 }
 @compute @workgroup_size(4,4,4)
 fn inject_medium(@builtin(global_invocation_id) id:vec3u){
@@ -172,9 +191,19 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
     }
     let uv=(vec2f(id.xy)+.5)/vec2f(size.xy);
     let ray=normalize(camera_ray(uv));
-    let step=log2(1.+air_extent())/f32(size.z-1u);
-    let lo=exp2(f32(id.z-1u)*step)-1.;
-    let hi=exp2(f32(id.z)*step)-1.;
+    let start=1.+f.air_reach.x;
+    let step=log2((1.+air_extent())/start)/f32(size.z-1u);
+    // Nobody looks up the air behind what the picture shows. Two cells more
+    // stay, for lookups between cells and for the next frame.
+    if id.z>2u{
+        let front=f.clip*vec4f(f.eye.xyz+ray*(start*exp2(f32(id.z-3u)*step)-1.),1.);
+        if front.w>0.&&front.z<air_farthest(id.xy,size.xy)*front.w{
+            textureStore(medium_grid,id,vec4f(0.,0.,0.,AIR_UNSEEN));
+            return;
+        }
+    }
+    let lo=start*exp2(f32(id.z-1u)*step)-1.;
+    let hi=start*exp2(f32(id.z)*step)-1.;
     let jittered=f.settings.y==0u&&any(f.lens.yz!=vec2f(0.));
     let jz=select(.5,fract(hash2(vec2f(id.xy)+f32(id.z)*17.31)+f32(f.counts.w&31u)*.61803399),jittered);
     let dist=mix(lo,hi,jz);
@@ -185,7 +214,8 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
     let vol_phase=mix(medium_phase(mu,.52),medium_phase(mu,-.18),.29);
     let illumination=sunlight()*(vol_phase+.068);
     let ambient=sky_ambient()*(.68+.48*sat(ray.y+.35))+vec3f(.66,.81,1.29)*f.storm.y;
-    let sun_vis=air_sun_shadow(p)*cloud_shadow(p);
+    // The sun's share, once something here takes light.
+    var sun_vis=-1.;
 
     var extinction=0.;
     var scatter=vec3f(0.);
@@ -194,6 +224,7 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
         let volume=f.air[k];
         let sigma=air_density(volume,p);
         if sigma<=.00001{continue;}
+        if sun_vis<0.{sun_vis=air_sun_shadow(p)*cloud_shadow(p);}
         let reach=volume.center.w*.57;
         let shade=exp(-reach*(.54*air_density(volume,p+f.sun.xyz*reach)+sigma*.25));
         let powder=1.-exp(-sigma*reach*2.);
@@ -214,6 +245,7 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
         if sigma_fog>.00002{
             let shaft_phase=mix(medium_phase(mu,.72),medium_phase(mu,-.22),.18);
             let shaft_gain=smoothstep(.08,.68,mu)*.52+.065;
+            if sun_vis<0.{sun_vis=air_sun_shadow(p)*cloud_shadow(p);}
             scatter+=sunlight()*sun_vis*shaft_phase*sigma_fog*shaft_gain;
             if f.counts.z>0u{
                 scatter+=air_lamps(p,ray,sigma_fog)*sigma_fog*2.6;
@@ -227,11 +259,12 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
         let prev_uv=uv_for(prev_clip);
         let prev_d=length(p_center-f.prev_eye.xyz);
         if prev_clip.w>.05&&all(prev_uv>vec2f(.005))&&all(prev_uv<vec2f(.995))&&prev_d<f.prev_eye.w*.99{
-            let prev_slice=sat(log2(1.+prev_d)/log2(1.+f.prev_eye.w));
+            let prev_slice=air_depth(prev_d,f.air_reach.y,f.prev_eye.w);
             let prev_z=(prev_slice*(f32(size.z)-1.)+.5)/f32(size.z);
             let hist=textureSampleLevel(medium_prev,interpolate_color,vec3f(prev_uv,prev_z),0.);
             let blend=select(.82,.87,jittered);
-            cur=mix(cur,hist,blend);
+            // What was behind something then has no history.
+            if hist.a>=0.{cur=mix(cur,hist,blend);}
         }
     }
     textureStore(medium_grid,id,cur);
@@ -240,10 +273,11 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
 fn integrate_medium(@builtin(global_invocation_id) id:vec3u){
     let size=textureDimensions(medium_grid);
     if any(id.xy>=size.xy){return;}
-    let step=log2(1.+air_extent())/f32(size.z-1u);
+    let start=1.+f.air_reach.x;
+    let step=log2((1.+air_extent())/start)/f32(size.z-1u);
     var throughput=1.;
     var radiance=vec3f(0.);
-    var lo=0.;
+    var lo=f.air_reach.x;
     // Integrate only the part of each interval behind the camera's near
     // plane. The cached volume itself stays in uncut world coordinates.
     var first=0.;
@@ -253,7 +287,7 @@ fn integrate_medium(@builtin(global_invocation_id) id:vec3u){
     }
     textureStore(medium_grid,vec3u(id.xy,0u),vec4f(0.,0.,0.,1.));
     for(var z=1u;z<size.z;z++){
-        let hi=exp2(f32(z)*step)-1.;
+        let hi=start*exp2(f32(z)*step)-1.;
         let stride=max(0.,hi-max(lo,first));
         lo=hi;
         let cell=textureLoad(medium_prev,vec3i(vec2i(id.xy),i32(z)),0);
@@ -266,11 +300,13 @@ fn integrate_medium(@builtin(global_invocation_id) id:vec3u){
             radiance+=throughput*cell.rgb*stride;
         }
         textureStore(medium_grid,vec3u(id.xy,z),vec4f(min(radiance,vec3f(64.)),throughput));
+        // Nobody looks up what comes after.
+        if cell.a<0.{break;}
     }
 }
 fn resolve_medium(base:vec3f,uv:vec2f,d:f32)->vec3f{
     let count=f32(textureDimensions(integrated_medium).z);
-    let log_slice=sat(log2(1.+max(0.,d))/log2(1.+air_extent()));
+    let log_slice=air_depth(d,f.air_reach.x,air_extent());
     let z=(log_slice*(count-1.)+.5)/count;
     let air=textureSampleLevel(integrated_medium,interpolate_color,vec3f(uv,z),0.);
     return base*air.a+air.rgb;

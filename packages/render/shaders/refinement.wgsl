@@ -11,7 +11,15 @@ struct Placement {
   control:vec4u, // shared output limit, active bits, max stretch, optional pixel limit
   span:vec4u, // first node, node count, maximum indices in a valid cut, error scale
 }
+// What a node chose. For a block of nodes, whether it stayed in the last walk,
+// the indices that its nodes draw in hardware and those that they draw in
+// software, and where the first lie among those of its placement.
 struct Selection { flags:u32, projected:u32, reason:u32, destination:u32 }
+// The box around all parents of a block's nodes with their largest error, and
+// their pixel limit. That is negative where joints move the parents, and the box
+// of the whole placement counts. A negative error keeps the block whatever the
+// view.
+struct Block { lower:vec4f, upper:vec4f }
 struct DrawIndexed {
   count:atomic<u32>, instances:u32, first:u32, base:i32, first_instance:u32
 }
@@ -19,9 +27,9 @@ struct DrawIndexed {
 // lies in the foundation, and up to eight apex levels, finest first. Each is
 // one contiguous range of the foundation, or all of a page.
 struct Floor {
-  lower:vec4f, // object minimum, reserved
+  lower:vec4f, // object minimum, how far the joints stretch any of it, or 0
   upper:vec4f, // object maximum, base pixel limit
-  range:vec4u, // floor's first source index, index count, apex levels, reserved
+  range:vec4u, // floor's first source index, index count, apex levels, entry of the first of those
   first:array<vec4u,2>, // each apex level's first source index
   count:array<vec4u,2>, // and index count
   error:array<vec4f,2>, // and object-space error
@@ -42,7 +50,9 @@ struct SwQueue {
 }
 @group(0) @binding(1) var<storage,read> nodes:array<PatchNode>;
 @group(0) @binding(2) var<storage,read> placements:array<Placement>;
-@group(0) @binding(3) var<storage,read> pages:array<vec2u>; // first, verified
+// First and verified for each page, then for each level where it stands
+// unpacked in front of the outputs, and whether it does. See cut_kept.rs.
+@group(0) @binding(3) var<storage,read> pages:array<vec2u>;
 @group(0) @binding(4) var<storage,read_write> choices:array<Selection>;
 @group(0) @binding(5) var depth_tiles:texture_2d<f32>;
 @group(0) @binding(6) var<storage,read> source:array<u32>;
@@ -55,10 +65,21 @@ struct SwQueue {
 @group(0) @binding(13) var<storage,read_write> sw_queue:SwQueue;
 // What the camera's own cut last chose, while the sun's casters are cut.
 @group(0) @binding(14) var<storage,read> seen:array<Selection>;
+@group(0) @binding(15) var<storage,read> blocks:array<Block>;
+// The choices once more, word by word.
+@group(0) @binding(16) var<storage,read_write> words:array<atomic<u32>>;
+// Workgroups for the blocks that stay, and how many blocks those are.
+@group(0) @binding(17) var<storage,read_write> sieve:array<atomic<u32>,4>;
+// Workgroups that copy the levels, and how much stands in front of the output.
+@group(0) @binding(18) var<storage,read_write> copies:array<u32,4>;
+// Levels to unpack for good: first source index, where the level goes, which of
+// its indices, and how many. The highest bit tells triangles of a page.
+@group(0) @binding(19) var<storage,read> tasks:array<vec4u>;
 
 // Counters before the request keys. The Rust side reads the same layout.
-// 20 swClusters, 21 swIndices, 22 hwClusters, 23 foliageDenseClusters.
-const FIELDS:u32=24u;
+// 20 swClusters, 21 swIndices, 22 hwClusters, 23 foliageDenseClusters, 24 indices
+// that clumps in sight want, 25 those they drew.
+const FIELDS:u32=26u;
 // Grant modes. The distance bucket sits in bits 8 to 12, the apex level
 // in bits 13 to 15. What the placement should draw once it is there sits in
 // bits 16 to 19: 0 for the cut, else one more than the level.
@@ -68,7 +89,10 @@ const IDLE:u32=4u;   // see PLACE_IDLE
 const STANDIN:u32=8u; // the level stands in for the cut or another level
 const PAGED:u32=16u; // the level's triangles are those of a page
 const FAR:u32=32u;   // a level is all that the placement needs, none of its nodes
-const UNSURE:u32=64u; // so far, for the cut lacks pages and may turn out smaller
+const AHEAD:u32=64u; // so much was clear before the walk, see foresee
+const KEPT:u32=128u; // the level stands unpacked and takes no room
+const CLUMPED:u32=0x100000u; // only the clumps in sight are drawn, see clumps.wgsl
+const UNSURE:u32=0x200000u; // so far, for the cut lacks pages and may turn out smaller
 // A page asked for with this comes only while there is free room for it.
 const SPARE:u32=1u;
 
@@ -82,6 +106,8 @@ const PLACE_CASTER:u32=16u;
 // Such a caster, in reach of shadow maps that keep their depth this frame. It
 // counts to the demand and keeps its pages, and takes no room.
 const PLACE_IDLE:u32=32u;
+// The levels of this one may be drawn by clumps.
+const PLACE_CLUMPS:u32=64u;
 
 const IN_VIEW:u32=1u;
 const WANTS_DETAIL:u32=2u;
@@ -144,6 +170,19 @@ fn intersects(box:Box)->bool{
       && p.z>=-dot(abs(axes[2].xyz),e)
       && p.w-p.z>=-dot(abs(w-axes[2].xyz),e);
 }
+// Whether all of it is in view.
+fn encloses(box:Box)->bool{
+  let axes=transpose(f.clip);
+  let p=f.clip*vec4f(box.mid,1.);
+  let e=box.extent;
+  let w=axes[3].xyz;
+  return p.w+p.x>=dot(abs(w+axes[0].xyz),e)
+      && p.w-p.x>=dot(abs(w-axes[0].xyz),e)
+      && p.w+p.y>=dot(abs(w+axes[1].xyz),e)
+      && p.w-p.y>=dot(abs(w-axes[1].xyz),e)
+      && p.z>=dot(abs(axes[2].xyz),e)
+      && p.w-p.z>=dot(abs(w-axes[2].xyz),e);
+}
 // The profile's pixel limit, widened by the error scale that keeps the cut
 // inside the shared output. An explicit limit is exact and unscaled.
 fn pixel_limit(base:f32,place:Placement)->f32{
@@ -201,21 +240,83 @@ fn sw_bbox_safe(box:Box)->bool{
 fn is_sw_node(flags:u32,reason:u32)->bool{
   return (flags&SW_RASTER)!=0u&&(reason==1u||reason==3u);
 }
-// The node of a lane. Behind the last node the choices hold a list of the
-// blocks of 64 nodes that this cut goes through, see cut_walk.rs. The rest
-// belongs to placements that take no part and chose nothing last time either.
-fn visited(wg:vec3u,lane:u32)->u32{
-  let k=wg.x+wg.y*65535u;
-  let at=arrayLength(&nodes)+k/4u;
-  if at>=arrayLength(&choices){return 0xffffffffu;}
-  let four=choices[at];
-  let block=vec4u(four.flags,four.projected,four.reason,four.destination)[k%4u];
-  return select(block*64u+lane,0xffffffffu,block==0xffffffffu);
+// Behind the choices of the nodes lie a state for each block of 64 of them, the
+// blocks of the placements that take part and those that the walk goes through,
+// see cut_walk.rs. The rest belongs to placements that take no part and chose
+// nothing last time either.
+const NONE:u32=0xffffffffu;
+// Set on a block that no longer stays. The walk clears what it chose.
+const LEAVES:u32=0x80000000u;
+fn listed_at()->u32{return arrayLength(&nodes)+(arrayLength(&nodes)+63u)/64u;}
+fn taken_at()->u32{return listed_at()+((arrayLength(&nodes)+63u)/64u+3u)/4u;}
+// Whether a node of the block can have an open parent. The test is that of
+// `assess` on the box around all parents, which is never farther away nor
+// smaller, with a hundredth to spare for rounding.
+fn reaches(at:u32,draw:u32,place:Placement)->bool{
+  var block=blocks[at];
+  if block.lower.w<0.{return true;}
+  if block.upper.w<0.{
+    let low=floors[draw];
+    block=Block(vec4f(low.lower.xyz,block.lower.w*max(low.lower.w,0.)),vec4f(low.upper.xyz,-block.upper.w));
+    // Nobody has posed it yet.
+    if low.lower.w<=0.{return true;}
+  }
+  let around=world_box(PatchNode(block.lower,block.upper,vec4u(0u),vec4u(0u)),place);
+  let box=Box(around.mid,around.extent*1.001+vec3f(.001));
+  let caster=(place.control.y&PLACE_CASTER)!=0u;
+  let inside=intersects(pressed_box(box,place));
+  if !inside&&!caster{return false;}
+  let depth=(f.clip*vec4f(box.mid,1.)).w;
+  let front=max(camera_near(),depth-dot(abs(transpose(f.clip)[3].xyz),box.extent));
+  let away=distance(box.mid,f.eye.xyz)+length(box.extent);
+  var error=min(1e6,block.lower.w*bitcast<f32>(place.control.z)*f.lens.x*max(1.,away/front)/front);
+  if caster{
+    let apart=beyond(block.lower.w,box,place);
+    error=select(apart,max(error,apart),inside);
+  }
+  return error>=.79*pixel_limit(block.upper.w,place);
 }
+@compute @workgroup_size(64)
+fn sift(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
+  let k=(wg.x+wg.y*65535u)*64u+lane;
+  let all=(arrayLength(&nodes)+63u)/64u;
+  if k>=all{return;}
+  let block=atomicLoad(&words[listed_at()*4u+k]);
+  if block>=all{return;}
+  let node=nodes[block*64u];
+  let place=placements[node.tree.y];
+  // The roots are the first nodes. They tell whether anything is in view.
+  let stays=node.mesh.z!=0u&&(place.control.y&PLACE_ACTIVE)!=0u&&
+    (node.tree.x==NONE||(!foreseen(node.tree.y)&&reaches(block,node.tree.y,place)));
+  let stayed=atomicExchange(&words[(arrayLength(&nodes)+block)*4u],select(0u,1u,stays))!=0u;
+  if !stays&&!stayed{return;}
+  let slot=atomicAdd(&sieve[3],1u);
+  let count=taken_at()*4u;
+  atomicStore(&words[count+4u+slot],block|select(LEAVES,0u,stays));
+  atomicMax(&words[count],slot+1u);
+  atomicMax(&sieve[0],min(slot+1u,65535u));
+  atomicMax(&sieve[1],slot/65535u+1u);
+  atomicMax(&sieve[2],1u);
+}
+// The block of a workgroup, or NONE where the last line runs beyond the list.
+fn walked(wg:vec3u)->u32{
+  let k=wg.x+wg.y*65535u;
+  let at=taken_at();
+  if k>=choices[at].flags{return NONE;}
+  let four=choices[at+1u+k/4u];
+  return vec4u(four.flags,four.projected,four.reason,four.destination)[k%4u];
+}
+// The node of a lane.
+fn visited(wg:vec3u,lane:u32)->u32{
+  let block=walked(wg);
+  return select((block&~LEAVES)*64u+lane,NONE,block==NONE);
+}
+fn state_of(i:u32)->u32{return arrayLength(&nodes)+i/64u;}
 @compute @workgroup_size(64)
 fn assess(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
   let i=visited(wg,lane);
   if i>=arrayLength(&nodes){return;}
+  if (walked(wg)&LEAVES)!=0u{choices[i]=Selection(0u,0u,8u,0u);return;}
   let node=nodes[i];
   if node.mesh.z==0u{return;}
   let placement=placements[node.tree.y];
@@ -238,7 +339,7 @@ fn assess(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:
           flags|=FOLIAGE_DENSE;
         }
       }
-      if node.mesh.w!=0u{
+      if node.mesh.w!=0u&&!foreseen(node.tree.y){
         let px=pixel_limit(node.upper.w,placement);
         let previous=(choices[i].flags&WANTS_DETAIL)!=0u&&f.settings.y==0u;
         if error>=px*select(1.,.8,previous){flags|=WANTS_DETAIL;}
@@ -256,11 +357,14 @@ fn loose(place:Placement)->f32{return f32(place.control.y>>8u)/16.;}
 // The cut that the sun's cascades draw. A surface that the camera sees opens
 // exactly where the camera's own cut of this frame opens it, so it and the
 // shadow on it come from the same triangles. Every other caster in reach
-// stays, only coarser: nothing is culled here.
+// stays, only coarser: nothing is culled here. `seen` holds what the camera
+// chose in this frame, or in the last one where its cut comes later. The rule
+// below makes the same of either.
 @compute @workgroup_size(64)
 fn assess_casters(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
   let i=visited(wg,lane);
   if i>=arrayLength(&nodes){return;}
+  if (walked(wg)&LEAVES)!=0u{choices[i]=Selection(0u,0u,8u,0u);return;}
   let node=nodes[i];
   if node.mesh.z==0u{return;}
   let placement=placements[node.tree.y];
@@ -271,7 +375,7 @@ fn assess_casters(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_inde
     let box=world_box(node,placement);
     let inside=intersects(pressed_box(box,placement));
     if inside{error=projected(node.lower,box,placement);}else{error=beyond(node.lower.w,box,placement);}
-    if node.mesh.w!=0u{
+    if node.mesh.w!=0u&&!foreseen(node.tree.y){
       let before=seen[i];
       var px=pixel_limit(node.upper.w,placement);
       if !inside||before.reason>=5u||(before.flags&ACTIVE)==0u{
@@ -291,13 +395,15 @@ fn assess_casters(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_inde
 // Test against the minimum (farthest) Reverse-Z depth of ALL 8x8 tiles touched
 // by the current frame's prepass, including the candidate itself. Strict
 // comparison and an expanded footprint prevent culling an object by itself.
-fn obscured(box:Box)->bool{
+fn obscured(box:Box)->bool{return hidden(box,f.clip);}
+// The same for the view that the depth was drawn from.
+fn hidden(box:Box,clip:mat4x4f)->bool{
   var low=vec2f(1.);
   var high=vec2f(0.);
   var front=0.;
   for(var corner=0u;corner<8u;corner++){
     let dir=select(vec3f(-1.),vec3f(1.),(vec3u(corner)&vec3u(1u,2u,4u))!=vec3u(0u));
-    let p=f.clip*vec4f(box.mid+dir*box.extent,1.);
+    let p=clip*vec4f(box.mid+dir*box.extent,1.);
     if p.w<=camera_near(){return false;}
     let uv=uv_for(p);
     low=min(low,uv);high=max(high,uv);
@@ -358,13 +464,46 @@ fn classification(i:u32,flags:u32)->u32{
   if (flags&WANTS_DETAIL)!=0u{return select(2u,4u,(flags&AVAILABLE)!=0u);}
   return select(1u,3u,nodes[i].mesh.w==0u);
 }
-// In a pass of its own, since a placement of many nodes has only 64 lanes in
-// the one that adds them up.
+// What each node of a block draws in hardware and in software, then what the
+// ones before it do. The software's has a mark at nodes that wait for their
+// children, and so has the sum of a block with such a node.
+var<workgroup> sizes:array<vec2u,64>;
+const WAITS:u32=0x80000000u;
 @compute @workgroup_size(64)
 fn judge(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
   let i=visited(wg,lane);
-  if i>=arrayLength(&nodes){return;}
-  choices[i].reason=classification(i,choices[i].flags);
+  let there=i<arrayLength(&nodes)&&nodes[min(i,arrayLength(&nodes)-1u)].mesh.z!=0u;
+  var size=vec2u(0u);
+  var waits=0u;
+  if there{
+    let flags=choices[i].flags;
+    let reason=classification(i,flags);
+    choices[i].reason=reason;
+    if reason==2u{waits=WAITS;}
+    if reason<=3u{
+      let count=nodes[i].mesh.z;
+      if is_sw_node(flags,reason){size.y=count;}
+      else{size.x=count+select(0u,nodes[i].tree.w>>8u,reason==2u);}
+    }
+  }
+  sizes[lane]=vec2u(size.x,size.y|waits);
+  workgroupBarrier();
+  if lane==0u{
+    var sum=vec2u(0u);
+    for(var j=0u;j<64u;j++){
+      let next=sizes[j];
+      sizes[j]=sum;
+      sum+=vec2u(next.x,next.y&~WAITS);
+      waits|=next.y&WAITS;
+    }
+    if i<arrayLength(&nodes){
+      let at=state_of(i);
+      choices[at].projected=sum.x;
+      choices[at].reason=sum.y|waits;
+    }
+  }
+  workgroupBarrier();
+  if there{choices[i].destination=select(sizes[lane].x,0u,size.y>0u);}
 }
 // A segmented exclusive scan produces a stable order. Atomic allocation
 // would change triangle order on every frame, affecting derivatives when
@@ -406,6 +545,41 @@ fn off(draw:u32,k:i32,low:Floor,box:Box,place:Placement,inside:bool)->f32{
   let error=floors[draw].error[k/4][k%4];
   return select(beyond(error,box,place),projected(vec4f(low.lower.xyz,error),box,place),inside);
 }
+// The coarsest apex level whose error is under the limit, or -1. A level as
+// coarse as last frame's holds until its error passes the full limit; a coarser
+// one needs 80%.
+fn level_for(draw:u32,low:Floor,box:Box,place:Placement,inside:bool,before:u32)->i32{
+  let held=select(-1,i32((before>>16u)&15u)-1,f.settings.y==0u);
+  var limit=pixel_limit(low.upper.w,place);
+  if !inside{limit*=loose(place);}
+  for(var k=i32(min(low.range.z,8u))-1;k>=0;k--){
+    if off(draw,k,low,box,place,inside)<limit*select(.8,1.,held>=k){return k;}
+  }
+  return -1;
+}
+fn foreseen(draw:u32)->bool{return (grants[draw].mode&AHEAD)!=0u;}
+// A placement far away draws a whole level in place of its nodes. Where that is
+// clear beforehand, the walk goes through its roots alone, and none of them
+// opens. What the edge of the picture cuts off may still draw fewer triangles by
+// its nodes. No edge cuts casters off.
+@compute @workgroup_size(64)
+fn foresee(@builtin(global_invocation_id) id:vec3u){
+  let draw=id.x;
+  if draw>=min(arrayLength(&placements),arrayLength(&grants)){return;}
+  let place=placements[draw];
+  let before=grants[draw].mode;
+  var mode=before&~AHEAD;
+  if (place.control.y&PLACE_ACTIVE)!=0u{
+    let low=floors[draw];
+    let box=world_box(PatchNode(low.lower,low.upper,vec4u(0u),vec4u(0u)),place);
+    let caster=(place.control.y&PLACE_CASTER)!=0u;
+    if caster||encloses(box){
+      let level=level_for(draw,low,box,place,!caster||intersects(pressed_box(box,place)),before);
+      if level>=0&&level_there(draw,level){mode|=AHEAD;}
+    }
+  }
+  grants[draw].mode=mode;
+}
 fn rank(draw:u32,lane:u32,again:bool){
   let place=placements[draw];
   // What a placement that takes no part once chose does not count.
@@ -413,28 +587,27 @@ fn rank(draw:u32,lane:u32,again:bool){
     if lane==0u{grants[draw]=Grant(0u,0u,0u,0u,0u,place.span.x,vec2u(0u));}
     return;
   }
-  let block=(place.span.y+63u)/64u;
-  let a=place.span.x+block*lane;
-  let b=min(a+block,place.span.x+place.span.y);
+  // The states of its blocks, shared out among the lanes.
+  let states=state_of(place.span.x);
+  let all=(place.span.y+63u)/64u;
+  let share=(all+63u)/64u;
+  let a=states+min(share*lane,all);
+  let b=min(a+share,states+all);
+  let end=place.span.x+place.span.y;
   var local=0u;
   var sw_local=0u;
   if lane==0u{atomicStore(&absent,0u);atomicStore(&unfinished,0u);}
   workgroupBarrier();
-  for(var i=a;i<b;i++){
-    let flags=choices[i].flags;
-    let reason=choices[i].reason;
-    // Most nodes lie below a closed one and are no roots.
-    if reason!=7u&&needs_root(i,flags)&&pages[nodes[i].mesh.x].y==0u{atomicStore(&absent,1u);}
-    if reason==2u{atomicStore(&unfinished,1u);}
-    if reason<=3u{
-      if is_sw_node(flags,reason){
-        choices[i].destination=0u;
-        sw_local+=nodes[i].mesh.z;
-      }else{
-        choices[i].destination=local;
-        local+=nodes[i].mesh.z+select(0u,nodes[i].tree.w>>8u,reason==2u);
-      }
-    }else{choices[i].destination=0u;}
+  // The roots are the first nodes.
+  for(var i=place.span.x+lane;i<end&&nodes[i].tree.x==0xffffffffu;i+=64u){
+    if needs_root(i,choices[i].flags)&&pages[nodes[i].mesh.x].y==0u{atomicStore(&absent,1u);}
+  }
+  for(var k=a;k<b;k++){
+    if choices[k].flags!=0u{
+      local+=choices[k].projected;
+      sw_local+=choices[k].reason&~WAITS;
+      if (choices[k].reason&WAITS)!=0u{atomicStore(&unfinished,1u);}
+    }
   }
   offsets[lane]=local;
   sw_offsets[lane]=sw_local;
@@ -468,27 +641,16 @@ fn rank(draw:u32,lane:u32,again:bool){
     // The coarsest apex level whose error is under the limit replaces the
     // whole cut, unless what is left of the cut in view is smaller. A cut
     // that waits for pages is small because its parents are too coarse, so
-    // then a level that is there goes first. A level
-    // as coarse as last frame's holds until its error passes the full
-    // limit; a coarser one needs 80%.
+    // then a level that is there goes first.
     let first=grants[draw];
     let levels=i32(min(low.range.z,8u));
     let kept=again&&total>0u&&(first.mode&(APEX|SHED))!=0u;
     let live=(place.control.y&PLACE_ACTIVE)!=0u;
     asked=0u;
     if !again&&total>0u&&levels>0&&live{
-      let before=first.mode;
-      let held=select(-1,i32((before>>16u)&15u)-1,f.settings.y==0u);
-      var limit=pixel_limit(low.upper.w,place);
-      if !inside{limit*=loose(place);}
-      var want=-1;
-      for(var k=levels-1;k>=0;k--){
-        if off(draw,k,low,box,place,inside)<limit*select(.8,1.,held>=k){
-          let smaller=floors[draw].count[k/4][k%4]<=total;
-          if smaller||(atomicLoad(&unfinished)!=0u&&level_there(draw,k)){want=k;}
-          if want>=0&&!smaller{mode|=UNSURE;}
-          break;
-        }
+      var want=level_for(draw,low,box,place,inside,first.mode);
+      if want>=0&&floors[draw].count[want/4][want%4]>total&&(first.mode&AHEAD)==0u{
+        if atomicLoad(&unfinished)!=0u&&level_there(draw,want){mode|=UNSURE;}else{want=-1;}
       }
       // Until that is there, the next finer thing that is, so that nothing gets
       // coarser on the way, or else the finest of the coarser levels. The
@@ -510,6 +672,13 @@ fn rank(draw:u32,lane:u32,again:bool){
         source=select(pages[page].x,floors[draw].first[show/4][show%4],page==0u);
         mode|=select(0u,PAGED,page!=0u);
         sw_size=0u;
+        let own=low.range.w+u32(show);
+        // One drawn by clumps needs no whole copy.
+        if (place.control.y&PLACE_CLUMPS)==0u{mark(own);}
+        if pages[own].y!=0u{
+          source=pages[own].x;
+          mode=(mode&~PAGED)|KEPT;
+        }
       }else if want>=0{mode|=STANDIN;}
     }
     if (mode&APEX)==0u&&total==0u{least=0u;}
@@ -544,9 +713,7 @@ fn rank(draw:u32,lane:u32,again:bool){
   }
   let priority=workgroupUniformLoad(&asked);
   if priority!=0u{
-    for(var i=a;i<b;i++){
-      // The roots are the first nodes.
-      if nodes[i].tree.x!=0xffffffffu{break;}
+    for(var i=place.span.x+lane;i<end&&nodes[i].tree.x==0xffffffffu;i+=64u){
       let page=nodes[i].mesh.x;
       if page==0u{continue;}
       let due=priority!=SPARE&&needs_root(i,choices[i].flags);
@@ -555,9 +722,10 @@ fn rank(draw:u32,lane:u32,again:bool){
     }
   }
   workgroupBarrier();
-  for(var i=a;i<b;i++){
-    let reason=choices[i].reason;
-    if reason<=3u&&!is_sw_node(choices[i].flags,reason){choices[i].destination+=offsets[lane];}
+  var at=offsets[lane];
+  for(var k=a;k<b;k++){
+    choices[k].destination=at;
+    if choices[k].flags!=0u{at+=choices[k].projected;}
   }
 }
 
@@ -649,28 +817,89 @@ fn share_out(lane:u32,again:bool){
     g.mode=(g.mode&~SHED)|select(0u,SHED,shedding);
     if shedding{
       g.floor=floors[e].range.x;
-      g.mode&=~PAGED;
+      g.mode&=~(PAGED|KEPT);
     }
-    let hw_count=select(g.wanted-g.pad.y,g.least,shedding);
-    g.first=hw_count;
-    total+=hw_count;
+    g.first=room_of(g);
+    total+=g.first;
     grants[e]=g;
   }
   workgroupBarrier();
   lanes[lane]=total;
   scan_lanes(lane);
   var first=lanes[lane];
+  if lane==255u{
+    copies[0]=(first+total+COPIED-1u)/COPIED;
+    copies[1]=1u;
+    copies[2]=1u;
+  }
+  let front=copies[3];
   for(var e=a;e<b;e++){
-    let size=grants[e].first;
+    let g=grants[e];
+    let size=g.first;
     grants[e].first=first;
-    atomicStore(&draws[e].count,size);
+    atomicStore(&draws[e].count,length_of(g));
     draws[e].instances=1u;
-    draws[e].first=first;
+    draws[e].first=select(front+first,g.floor,(g.mode&KEPT)!=0u);
     draws[e].base=0;
     // Bind one actual instance row, even on adapters without
     // indirect-first-instance support.
     draws[e].first_instance=0u;
     first+=size;
+  }
+}
+// A level can have most of the picture's triangles, so all workgroups copy them
+// together, each a stretch of the output. What nodes draw there is for pack_cut.
+const COPIED:u32=2048u;
+fn length_of(g:Grant)->u32{
+  if (g.mode&IDLE)!=0u{return 0u;}
+  return select(g.wanted-g.pad.y,g.least,(g.mode&SHED)!=0u);
+}
+// And what that takes of the output.
+fn room_of(g:Grant)->u32{return select(length_of(g),0u,(g.mode&KEPT)!=0u);}
+// The vertex group of every 256 triangles stands before them, last first.
+fn corner(first:u32,at:u32)->u32{
+  let t=at/3u;
+  return (source[first-1u-(t>>8u)]<<10u)|((source[first+t]>>(at%3u*10u))&1023u);
+}
+const UNPACKED:u32=3072u;
+@compute @workgroup_size(64)
+fn unpack_levels(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+  let task=tasks[id.x];
+  let packed=(task.w&0x80000000u)!=0u;
+  for(var k=lane;k<min(task.w&0x7fffffffu,UNPACKED);k+=64u){
+    let at=task.z+k;
+    if packed{compacted[task.y+at]=corner(task.x,at);}
+    else{compacted[task.y+at]=source[task.x+at];}
+  }
+}
+// The last placement whose range starts no later than an index of the output.
+// Most have none and start where the next one does. One thread that went through
+// them in turn would keep the whole card waiting.
+fn owner(at:u32)->u32{
+  var e=0u;
+  var above=arrayLength(&grants);
+  while(above-e>1u){
+    let mid=(e+above)/2u;
+    if grants[mid].first<=at{e=mid;}else{above=mid;}
+  }
+  return e;
+}
+@compute @workgroup_size(64)
+fn copy_levels(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+  let start=id.x*COPIED;
+  var g=grants[owner(start+lane)];
+  var end=g.first+room_of(g);
+  for(var k=start+lane;k<min(start+COPIED,arrayLength(&compacted));k+=64u){
+    if k>=end{
+      g=grants[owner(k)];
+      end=g.first+room_of(g);
+    }
+    if k>=end{break;}
+    if (g.mode&(APEX|SHED))==0u||k<g.first{continue;}
+    let at=k-g.first;
+    if (g.mode&PAGED)==0u{
+      if g.floor+at<arrayLength(&source){compacted[k]=source[g.floor+at];}
+    }else if g.floor+at/3u<arrayLength(&source){compacted[k]=corner(g.floor,at);}
   }
 }
 // One workgroup packs 64 consecutive node records. Each lane settles one
@@ -700,18 +929,17 @@ fn settle(i:u32,lane:u32){
   let draw=node.tree.y;
   let grant=grants[draw];
   let whole=(grant.mode&(APEX|SHED|IDLE))==0u;
-  let offset=grant.first+choices[i].destination;
-  // A placement drawing its floor copies that range once, from the lane of
-  // its first node, in place of every node it selected.
+  let within=choices[state_of(i)].destination+choices[i].destination;
+  let offset=grant.first+within;
+  // The lane of its first node counts the level that a placement draws in
+  // place of every node it selected.
   let granted=select(grant.wanted-grant.pad.y,grant.least,(grant.mode&SHED)!=0u);
   if (grant.mode&(APEX|SHED))!=0u&&(grant.mode&IDLE)==0u&&i==grant.node&&granted>0u{
     let packed=(grant.mode&PAGED)!=0u;
-    if grant.floor+select(granted,granted/3u,packed)>arrayLength(&source)||grant.first+granted>arrayLength(&compacted){
+    let there=(grant.mode&KEPT)!=0u;
+    if !there&&(grant.floor+select(granted,granted/3u,packed)>arrayLength(&source)||grant.first+granted>arrayLength(&compacted)){
       count(7u,1u);
     }else{
-      let slot=atomicAdd(&filled,1u);
-      spans[slot]=select(vec4u(grant.floor,granted,grant.first,0u),vec4u(0u,granted,grant.first,grant.floor+1u),packed);
-      supports[slot]=vec2u(0u);
       count(10u,granted);
       count(13u,1u);
       count(22u,1u);
@@ -741,7 +969,7 @@ fn settle(i:u32,lane:u32){
     let sw=is_sw_node(flags,reason);
     // A root may still be on its way, while a level stands in for all of them.
     if (page.y==0u&&(whole||!root))||(page.y!=0u&&(end>arrayLength(&source)||node.tree.z+extra>arrayLength(&source)))||
-        (!sw&&whole&&(offset+size>arrayLength(&compacted)||choices[i].destination+size>granted)){
+        (!sw&&whole&&(offset+size>arrayLength(&compacted)||within+size>granted)){
       count(7u,1u);
     }else{
       // Decisions are counted for every placement. Only a placement
@@ -765,7 +993,7 @@ fn settle(i:u32,lane:u32){
           supports[slot]=vec2u(node.tree.z,extra);
           count(10u,size);
           count(22u,1u);
-          if choices[i].destination==0u{count(13u,1u);}
+          if within==0u{count(13u,1u);}
         }
         atomicMax(&tally[8],error);
         atomicMax(&tally[14],level);

@@ -10,10 +10,7 @@
 @group(0) @binding(8) var sun_shadows:texture_depth_2d_array;
 @group(0) @binding(9) var contact_out:texture_storage_2d<r32uint,write>;
 @group(0) @binding(10) var bloom_in_a:texture_2d<f32>;
-@group(0) @binding(11) var bloom_in_b:texture_2d<f32>;
-@group(0) @binding(12) var bloom_out_a:texture_storage_2d<rgba16float,write>;
-@group(0) @binding(16) var bloom_out_b:texture_storage_2d<rgba16float,write>;
-@group(0) @binding(17) var bloom_out_c:texture_storage_2d<rgba16float,write>;
+@group(0) @binding(12) var bloom_in_b:texture_2d<f32>;
 struct ExposureState { bins:array<atomic<u32>,64>, state:vec4f }
 struct ExposureRead { bins:array<u32,64>, state:vec4f }
 @group(0) @binding(14) var<storage,read_write> exposure_buf:ExposureState;
@@ -31,6 +28,10 @@ struct SSRProbe { pos:vec4u, sh0:vec4u, sh1:vec4u, vis:vec4u }
 @group(0) @binding(50) var ssgi_in:texture_2d<f32>;
 @group(0) @binding(51) var ssgi_out:texture_storage_2d<rgba16float,write>;
 @group(0) @binding(52) var ssgi_gbuf:texture_2d<u32>;
+// The airborne particles at render scale: their light, and in alpha the share of the
+// scene that shows through. `particle_hidden` is the opacity that things in front hide.
+@group(0) @binding(54) var particle_layer:texture_2d<f32>;
+@group(0) @binding(55) var particle_hidden:texture_2d<f32>;
 @group(1) @binding(0) var indirect_gbuf:texture_2d<u32>;
 @group(1) @binding(1) var ssgi_map:texture_2d<f32>;
 // What the transparent pass drew over the opaque scene: its mean distance
@@ -39,8 +40,6 @@ struct SSRProbe { pos:vec4u, sh0:vec4u, sh1:vec4u, vis:vec4u }
 var<workgroup> hist_local:array<atomic<u32>,64>;
 var<workgroup> hist_bins:array<u32,64>;
 var<workgroup> tile_vel:array<vec4f,256>;
-var<workgroup> bloom_even:array<hp3,324>;
-var<workgroup> bloom_odd:array<hp3,289>;
 
 fn load_ssgi_gbuf(ipx:vec2i)->vec4u{
    let dim=vec2i(textureDimensions(ssgi_gbuf));
@@ -307,6 +306,8 @@ fn pack_contact(ao:f32,sun:f32,d:f32)->vec4u{
 fn unpack_contact(bits:u32)->vec3f{
    return vec3f(f32(bits&255u)*(1./255.),f32((bits>>8u)&255u)*(1./255.),unpack2x16float(bits>>16u).x);
 }
+// Metres from the eye up to which surfaces keep light and sky from each other.
+const CONTACT_REACH=112.;
 // Half-resolution ambient occlusion + directional contact shadow prepass
 // (4x fewer pixels than the composition pass that consumes them).
 @compute @workgroup_size(8,8)
@@ -324,7 +325,7 @@ fn contact_half(@builtin(global_invocation_id) gid:vec3u){
    let p=point(uv,z);
    let d=max(.001,length(p-f.eye.xyz));
    var terms=vec2f(1.);
-   if d<112.{
+   if d<CONTACT_REACH{
       let gn=depth_normal(uv,p);
       terms=vec2f(ambient_occlusion(uv,p,gn,d,z,vec2f(gid.xy)),sun_contact_shadow(uv,p,gn,d,vec2f(gid.xy)));
    }
@@ -340,6 +341,9 @@ fn contact_filter(@builtin(global_invocation_id) gid:vec3u){
    if gid.x>=cdim.x||gid.y>=cdim.y{return;}
    let cmax=vec2i(cdim)-vec2i(1);
    let at=vec2i(gid.xy);
+   // Well behind the last traced texel there is nothing to filter.
+   let own=textureLoad(contact_map,at,0).x;
+   if unpack_contact(own).z>CONTACT_REACH*1.1{textureStore(contact_out,at,vec4u(own));return;}
    var taps:array<vec3f,25>;
    for(var i=0;i<25;i++){
       taps[i]=unpack_contact(textureLoad(contact_map,clamp(at+vec2i(i%5-2,i/5-2),vec2i(0),cmax),0).x);
@@ -956,12 +960,11 @@ fn spatial_rgb(uv:vec2f)->vec3f{
     return vec4f(select(wide,near,y<lo||y>hi),center.w);
 }
 const SHADE_TSR_RCAS:u32=33554432u;
-fn tsr_lanczos2(x:f32)->f32{
-    let ax=abs(x);
-    if ax<1e-4{return 1.;}
-    if ax>=2.{return 0.;}
-    let px=PI*ax;
-    return (sin(px)*sin(px*.5))/(px*px*.5);
+// A Lanczos lobe of two texels, as a polynomial that is off by less than .02.
+fn tsr_lanczos2(x:vec3f)->vec3f{
+    let q=min(x*x,vec3f(4.));
+    let a=.4*q-1.;let b=.25*q-1.;
+    return (1.5625*a*a-.5625)*b*b;
 }
 fn tsr_rcas_gain()->f32{
     let rcas_on=(f.shading.x&SHADE_TSR_RCAS)!=0u&&f.settings.z==0u&&f.display[0].w<.5&&f.lens.w>.01&&f.lens.w<.99;
@@ -1016,13 +1019,87 @@ fn marks(d:vec4f)->u32{
 }
 // How much of a difference in tone-mapped colour the display shows at this luma.
 fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
+// Whether `temporal` makes a finer picture or one as fine as its input, and whether
+// something is held before the eye. The programs have it as a constant, as each of
+// these jobs leaves out much that another one needs.
+override upscaling:bool=true;
+override holding:bool=true;
+// Where the block of texels around a pixel lies, and what each one weighs in it.
+struct Block{
+    uv:vec2f,px:vec2f,middle:vec2i,last:vec2i,
+    held:bool,         // the texel in the middle shows what is held
+    c_y:vec3f,         // its colour, tone-mapped YCoCg
+    bx:hp3,by:hp3,     // Blackman-Harris along each axis
+    lx:hp3,ly:hp3,     // Lanczos-2
+}
+// What is found there. Colours are tone-mapped and as a rule taken off that of the
+// middle, so that half precision holds small differences between bright ones.
+struct Around{
+    m1:hp3,m2:hp3,lo:hp3,hi:hp3,
+    hit_lo:hp3,hit_hi:hp3,
+    bh:hp4,l2:hp4,tm_min:hp3,tm_max:hp3,
+    cross_x:vec3f,cross_y:vec3f,cross_lo:vec3f,cross_hi:vec3f,
+    min_d:f32,max_d:f32,best_uv:vec2f,far_uv:vec2f,
+    west:f32,east:f32,north:f32,south:f32,
+    luma:f32,count:f32,
+    // Of the layer that the middle shows, and of what is held.
+    has_held:bool,both:bool,near_d:f32,far_d:f32,near_uv:vec2f,held_d:f32,held_uv:vec2f,
+}
+fn look(a:ptr<function,Around>,b:Block,ox:i32,oy:i32){
+    let texel=clamp(b.middle+vec2i(ox,oy),vec2i(0),b.last);
+    let there=textureLoad(image,texel,0);
+    let rgb=max(vec3f(0.),there.rgb);
+    let held=holding&&there.w<0.;
+    let same=held==b.held;
+    let middle_uv=(vec2f(texel)+.5)*b.px;
+    let tap_uv=clamp(b.uv+vec2f(f32(ox),f32(oy))*b.px,b.px*.5,vec2f(1.)-b.px*.5);
+    let from_uv=select(tap_uv,middle_uv,upscaling);
+    if holding{
+        (*a).has_held|=held;
+        (*a).both|=!same;
+        if held&&-there.w<(*a).held_d{(*a).held_d=-there.w;(*a).held_uv=middle_uv;}
+    }
+    let shown=hp3(taa_tonemap(rgb));
+    if same{
+        let d=abs(there.w);
+        if holding{
+            if d<(*a).near_d{(*a).near_d=d;(*a).near_uv=from_uv;}
+            (*a).far_d=max((*a).far_d,d);
+        }
+        if ox==1&&oy==0{(*a).east=d;}
+        else if ox==-1&&oy==0{(*a).west=d;}
+        else if ox==0&&oy==1{(*a).south=d;}
+        else if ox==0&&oy==-1{(*a).north=d;}
+        if upscaling{
+            let y=luma(rgb);
+            (*a).luma+=y;(*a).count+=1.;
+            (*a).tm_min=min((*a).tm_min,shown);(*a).tm_max=max((*a).tm_max,shown);
+            (*a).bh+=hp4(shown,1.)*(b.bx[ox+1]*b.by[oy+1]*hp(1./(1.+y)));
+            (*a).l2+=hp4(shown,1.)*(b.lx[ox+1]*b.ly[oy+1]);
+        }
+    }
+    var y=hp3(rgb_to_ycocg(vec3f(shown))-b.c_y);
+    var d=there.w;
+    if !upscaling{
+        (*a).hit_lo=min((*a).hit_lo,y);(*a).hit_hi=max((*a).hit_hi,y);
+        let s=textureSampleLevel(image,interpolate_color,tap_uv,0.);
+        if oy==0{(*a).cross_x+=s.rgb;}
+        if ox==0{(*a).cross_y+=s.rgb;}
+        if oy==0||ox==0{(*a).cross_lo=min((*a).cross_lo,s.rgb);(*a).cross_hi=max((*a).cross_hi,s.rgb);}
+        y=hp3(rgb_to_ycocg(taa_tonemap(s.rgb))-b.c_y);
+        d=s.w;
+    }
+    (*a).m1+=y;(*a).m2+=y*y;
+    (*a).lo=min((*a).lo,y);(*a).hi=max((*a).hi,y);
+    if d<(*a).min_d{(*a).min_d=d;(*a).best_uv=from_uv;}
+    if d>(*a).max_d{(*a).max_d=d;(*a).far_uv=from_uv;}
+}
 @fragment fn temporal(v:Quad)->@location(0) vec4f{
     taa_gain=shown_gain();
     let px=1./f.screen.xy;
     let half_in=px*.5;
     let uv=v.uv+f.lens.yz*vec2f(.5,-.5);
     let scale=clamp(select(f.screen.x/max(1.,f.screen.z),f.lens.w,f.lens.w>.01),.25,1.);
-    let upscaling=scale<.99;
     let upscale_t=sat((1.-scale)*2.);
     let current=textureSampleLevel(image,interpolate_color,uv,0.);
     // Exact texel depth avoids bilinear sign cancellation across viewmodel (w<0) / world (w>0) boundaries.
@@ -1031,18 +1108,11 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     let cur_px=clamp(vec2i(floor(in_pos)),vec2i(0),img_max);
     let exact_center=textureLoad(image,cur_px,0);
     let exact_w=exact_center.w;
-    let cur_vm=exact_w<0.;
-    var has_vm=cur_vm;
-    var vm_has_both=false;
-    var vm_min_d=abs(exact_w);
-    var vm_max_d=abs(exact_w);
+    let exact_rgb=max(vec3f(0.),exact_center.rgb);
+    let cur_vm=holding&&exact_w<0.;
     // While upscaling, motion is read at whole texels. Between them it would mix
     // two surfaces, and one would carry copies of the other along.
     let center_uv=select(uv,(vec2f(cur_px)+.5)*px,upscaling);
-    var vm_best_uv=center_uv;
-    // The nearest texel of a viewmodel, whichever layer the centre shows.
-    var held_d=select(1e9,abs(exact_w),cur_vm);
-    var held_uv=(vec2f(cur_px)+.5)*px;
     // 3x3 neighborhood stats in tone-mapped YCoCg, sub-pixel Lanczos-2 / Blackman-Harris
     // spatial reconstruction for TSR upscaling, and closest-depth velocity dilation.
     // At native scale the stats are filtered around the output pixel. Whole texels
@@ -1050,94 +1120,42 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     // flicker wherever a thin detail enters or leaves the block. While upscaling,
     // filtering would narrow the clamp until it cuts into swaying grass, which
     // flickers more than those steps do.
-    let exact_rgb=max(vec3f(0.),exact_center.rgb);
-    let c_y=rgb_to_ycocg(taa_tonemap(max(vec3f(0.),select(current.rgb,exact_rgb,upscaling))));
-    var m1=c_y;var m2=c_y*c_y;
-    var lo_y=c_y;var hi_y=c_y;
-    // The same range without filtering: what the samples of this frame really hit.
-    var hit_lo=rgb_to_ycocg(taa_tonemap(exact_rgb));var hit_hi=hit_lo;
+    let c_tm=hp3(taa_tonemap(exact_rgb));
+    let c_y=rgb_to_ycocg(select(taa_tonemap(max(vec3f(0.),current.rgb)),vec3f(c_tm),upscaling));
     let center_d=select(current.w,exact_w,upscaling);
-    var min_d=center_d;var max_d=center_d;
-    var best_uv=center_uv;var far_uv=center_uv;
-    var cross_x=vec3f(0.);var cross_y=vec3f(0.);
-    var cross_lo=current.rgb;var cross_hi=current.rgb;
     let bh_sigma=mix(.85,.62,upscale_t);
-    let inv_bh_sig2=1./(bh_sigma*bh_sigma);
     let l2_tight=mix(1.,1.35,upscale_t);
-    let c_tm=taa_tonemap(exact_rgb);
+    // Beside the border of the picture, the last texel stands for those beyond.
     let c_din=(vec2f(cur_px)+.5)-in_pos;
-    let c_wbh=exp(-2.29*dot(c_din,c_din)*inv_bh_sig2);
-    let c_kw=1./(1.+luma(exact_rgb));
-    var bh_sum=c_tm*(c_wbh*c_kw);
-    var bh_w=c_wbh*c_kw;
-    let c_wl2=tsr_lanczos2(c_din.x*l2_tight)*tsr_lanczos2(c_din.y*l2_tight);
-    var l2_sum=c_tm*c_wl2;
-    var l2_w=c_wl2;
-    var tm_min=c_tm;
-    var tm_max=c_tm;
-    var d_east=abs(exact_w);var d_west=abs(exact_w);
-    var d_south=abs(exact_w);var d_north=abs(exact_w);
-    var nb_luma_sum=0.;var nb_luma_cnt=0.;
-    for(var oy=-1;oy<=1;oy++){
-        for(var ox=-1;ox<=1;ox++){
-            if ox==0&&oy==0{continue;}
-            let tap_px=clamp(cur_px+vec2i(ox,oy),vec2i(0),img_max);
-            let exact_tap=textureLoad(image,tap_px,0);
-            let sw=exact_tap.w;
-            let s_vm=sw<0.;
-            let same_layer=s_vm==cur_vm;
-            if s_vm{has_vm=true;}
-            if !same_layer{vm_has_both=true;}
-            if s_vm&&-sw<held_d{held_d=-sw;held_uv=(vec2f(tap_px)+.5)*px;}
-            let tap_uv=clamp(uv+vec2f(f32(ox),f32(oy))*px,half_in,vec2f(1.)-half_in);
-            let tap_mv=select(tap_uv,(vec2f(tap_px)+.5)*px,upscaling);
-            if same_layer{
-                let ad=abs(sw);
-                if ad<vm_min_d{vm_min_d=ad;vm_best_uv=tap_mv;}
-                vm_max_d=max(vm_max_d,ad);
-                if ox==1&&oy==0{d_east=ad;}
-                else if ox==-1&&oy==0{d_west=ad;}
-                else if ox==0&&oy==1{d_south=ad;}
-                else if ox==0&&oy==-1{d_north=ad;}
-                let tap_rgb=max(vec3f(0.),exact_tap.rgb);
-                let tap_luma=luma(tap_rgb);
-                nb_luma_sum+=tap_luma;
-                nb_luma_cnt+=1.;
-                if upscaling{
-                    let tap_tm=taa_tonemap(tap_rgb);
-                    tm_min=min(tm_min,tap_tm);
-                    tm_max=max(tm_max,tap_tm);
-                    let d_in=(vec2f(tap_px)+.5)-in_pos;
-                    let w_bh=exp(-2.29*dot(d_in,d_in)*inv_bh_sig2);
-                    let kw=1./(1.+tap_luma);
-                    bh_sum+=tap_tm*(w_bh*kw);
-                    bh_w+=w_bh*kw;
-                    let w_l2=tsr_lanczos2(d_in.x*l2_tight)*tsr_lanczos2(d_in.y*l2_tight);
-                    l2_sum+=tap_tm*w_l2;
-                    l2_w+=w_l2;
-                }
-            }
-            var s=vec4f(max(vec3f(0.),exact_tap.rgb),sw);
-            if !upscaling{
-                let hit=rgb_to_ycocg(taa_tonemap(s.rgb));
-                hit_lo=min(hit_lo,hit);hit_hi=max(hit_hi,hit);
-                s=textureSampleLevel(image,interpolate_color,tap_uv,0.);
-                if oy==0||ox==0{
-                    if oy==0{cross_x+=s.rgb;}
-                    if ox==0{cross_y+=s.rgb;}
-                    cross_lo=min(cross_lo,s.rgb);cross_hi=max(cross_hi,s.rgb);
-                }
-            }
-            let sy=rgb_to_ycocg(taa_tonemap(s.rgb));
-            m1+=sy;m2+=sy*sy;
-            lo_y=min(lo_y,sy);hi_y=max(hi_y,sy);
-            if s.w<min_d{min_d=s.w;best_uv=tap_mv;}
-            if s.w>max_d{max_d=s.w;far_uv=tap_mv;}
-        }
-    }
-    if upscaling{hit_lo=lo_y;hit_hi=hi_y;}
+    let low_in=max(c_din-1.,.5-in_pos);
+    let high_in=min(c_din+1.,vec2f(img_max)+.5-in_pos);
+    let along_x=vec3f(low_in.x,c_din.x,high_in.x);let along_y=vec3f(low_in.y,c_din.y,high_in.y);
+    let block=Block(uv,px,cur_px,img_max,cur_vm,c_y,
+        hp3(exp(along_x*along_x*(-2.29/(bh_sigma*bh_sigma)))),hp3(exp(along_y*along_y*(-2.29/(bh_sigma*bh_sigma)))),
+        hp3(tsr_lanczos2(along_x*l2_tight)),hp3(tsr_lanczos2(along_y*l2_tight)));
+    let exact_y=hp3(rgb_to_ycocg(vec3f(c_tm))-c_y);
+    let exact_d=abs(exact_w);
+    var around=Around(hp3(),hp3(),hp3(),hp3(),exact_y,exact_y,
+        hp4(c_tm,1.)*(block.bx.y*block.by.y*hp(1./(1.+luma(exact_rgb)))),hp4(c_tm,1.)*(block.lx.y*block.ly.y),c_tm,c_tm,
+        vec3f(0.),vec3f(0.),current.rgb,current.rgb,
+        center_d,center_d,center_uv,center_uv,exact_d,exact_d,exact_d,exact_d,0.,0.,
+        cur_vm,false,exact_d,exact_d,center_uv,select(1e9,exact_d,cur_vm),(vec2f(cur_px)+.5)*px);
+    look(&around,block,-1,-1);look(&around,block,0,-1);look(&around,block,1,-1);
+    look(&around,block,-1,0);look(&around,block,1,0);
+    look(&around,block,-1,1);look(&around,block,0,1);look(&around,block,1,1);
+    let min_d=around.min_d;let max_d=around.max_d;
+    let lo_y=c_y+vec3f(around.lo);let hi_y=c_y+vec3f(around.hi);
+    // The same range without filtering: what the samples of this frame really hit.
+    let hit_lo=select(c_y+vec3f(around.hit_lo),lo_y,upscaling);
+    let hit_hi=select(c_y+vec3f(around.hit_hi),hi_y,upscaling);
+    let has_vm=holding&&around.has_held;
+    let vm_has_both=holding&&around.both;
+    let vm_min_d=around.near_d;let vm_max_d=around.far_d;
+    let far_uv=around.far_uv;
+    var best_uv=around.best_uv;
     let out_w=select(center_d,exact_w,has_vm);
-    if has_vm{best_uv=select(vm_best_uv,held_uv,vm_has_both);}
+    // The nearest texel of a viewmodel, whichever layer the centre shows.
+    if has_vm{best_uv=select(around.near_uv,around.held_uv,vm_has_both);}
     let movement_center=textureSampleLevel(vectors,interpolate_color,uv,0.);
     var movement_near=movement_center;
     if any(best_uv!=uv){
@@ -1148,9 +1166,10 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     let own=own_motion(best_uv);
     let moves=own>.05;
     var cur_rgb=max(vec3f(0.),current.rgb);
+    let tm_min=vec3f(around.tm_min);let tm_max=vec3f(around.tm_max);
     if upscaling{
-        let bh_tm=select(c_tm,bh_sum/max(1e-4,bh_w),bh_w>1e-4);
-        let l2_tm=select(bh_tm,clamp(l2_sum/max(1e-4,l2_w),tm_min,tm_max),l2_w>1e-4);
+        let bh_tm=select(vec3f(c_tm),vec3f(around.bh.rgb)/max(1e-4,f32(around.bh.w)),f32(around.bh.w)>1e-4);
+        let l2_tm=select(bh_tm,clamp(vec3f(around.l2.rgb)/max(1e-4,f32(around.l2.w)),tm_min,tm_max),f32(around.l2.w)>1e-4);
         let rec_tm=mix(bh_tm,l2_tm,mix(.88,.40,reactive));
         cur_rgb=clamp(taa_untonemap(clamp(rec_tm,vec3f(0.),vec3f(.9999))),vec3f(0.),vec3f(65504.));
     }
@@ -1184,7 +1203,7 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     let screen_motion=length((old-v.uv)*f.screen.xy);
     let hist_px=clamp(vec2i(old*dim),vec2i(0),vec2i(dim)-vec2i(1));
     let exact_hw=textureLoad(history,hist_px,0).w;
-    let hist_vm=exact_hw<0.;
+    let hist_vm=holding&&exact_hw<0.;
     let state=state_of(exact_hw);
     let lasting=state==LASTING;
     let learnt=state==LEARNING||lasting;
@@ -1195,8 +1214,8 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     let cur_d_abs=abs(out_w);
     // One-sided depth-plane slope prevents false disocclusion on oblique planes
     // while immediately flagging hard foreground-to-background reveals.
-    let s_ex=d_east-cur_d_abs;let s_wx=cur_d_abs-d_west;
-    let s_sy=d_south-cur_d_abs;let s_ny=cur_d_abs-d_north;
+    let s_ex=around.east-cur_d_abs;let s_wx=cur_d_abs-around.west;
+    let s_sy=around.south-cur_d_abs;let s_ny=cur_d_abs-around.north;
     let d_slope=vec2f(select(s_wx,s_ex,abs(s_ex)<abs(s_wx)),select(s_ny,s_sy,abs(s_sy)<abs(s_ny)));
     let sub_off_in=in_pos-(vec2f(cur_px)+.5);
     let plane_d=max(.01,cur_d_abs+dot(d_slope,sub_off_in));
@@ -1287,8 +1306,9 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     }
 
     // Variance clipping in tone-mapped YCoCg space (Karis-weighted).
-    let mean=m1*(1./9.);
-    let sigma=sqrt(max(vec3f(0.),m2*(1./9.)-mean*mean));
+    let shift=vec3f(around.m1)*(1./9.);
+    let mean=c_y+shift;
+    let sigma=sqrt(max(vec3f(0.),vec3f(around.m2)*(1./9.)-shift*shift));
     let moving=smoothstep(.05,1.7,screen_motion);
     let confidence=max(still,pan);
     let gamma=mix(mix(1.25,2.35,confidence),.90,max(moving*(1.-pan),reactive*.75));
@@ -1434,7 +1454,7 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
         // High-frequency specular firefly damping without clipping reactive effects.
         if reactive<.5{
             let cur_luma=luma(fresh);
-            let nb_luma=nb_luma_sum/max(1.,nb_luma_cnt);
+            let nb_luma=around.luma/max(1.,around.count);
             let spike=smoothstep(3.,9.,cur_luma/max(nb_luma,.2))*smoothstep(2.,6.,cur_luma);
             if spike>1e-3{
                 let cap_luma=mix(cur_luma,max(nb_luma*3.,2.),spike*.55*(1.-reactive*2.));
@@ -1445,8 +1465,8 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
         // Fractional-phase compensation at native scale.
         let phase=fract(uv*f.screen.xy-.5);
         let gain=phase*(1.-phase);
-        let correction=(2.*current.rgb-cross_x)*gain.x+(2.*current.rgb-cross_y)*gain.y;
-        let reach=min(current.rgb*.24+vec3f(.002),(cross_hi-cross_lo)*.22);
+        let correction=(2.*current.rgb-around.cross_x)*gain.x+(2.*current.rgb-around.cross_y)*gain.y;
+        let reach=min(current.rgb*.24+vec3f(.002),(around.cross_hi-around.cross_lo)*.22);
         let delta=clamp(correction*mix(.42,.45,moving),-reach,reach);
         let corrected=select(current.rgb,max(vec3f(0.),current.rgb+delta),f.settings.y==0u&&jittered);
         fresh=mix(corrected,current.rgb,stable*.94*(1.-k));
@@ -1506,131 +1526,113 @@ fn bloom_threshold_color(c:hp3)->hp3{
     let contrib=max(br-thr,(soft*soft)/(hp(4.)*knee+hp(1e-4)))/max(br,hp(1e-4));
     return min(c*max(hp(0.),contrib),hp3(64.));
 }
-// Fused Jimenez 13-tap Karis prefilter (mip 0) + 2x2 downsample (mip 1) using workgroup
-// shared tiles: ~2.4 full-res HDR fetches/pixel instead of 13 and zero render-pass overhead.
-@compute @workgroup_size(16,16)
-fn bloom_prefilter_down(
-    @builtin(global_invocation_id) gid:vec3u,
-    @builtin(local_invocation_id) lxy:vec3u,
-    @builtin(workgroup_id) wgid:vec3u,
-    @builtin(local_invocation_index) lid:u32
-){
-    let dim0=textureDimensions(bloom_out_a);
-    let dim1=textureDimensions(bloom_out_b);
-    let inv0=1./vec2f(dim0);
-    let base_g=vec2i(wgid.xy*16u);
-    for(var idx=lid;idx<324u;idx+=256u){
-        let ex=i32(idx%18u)-1;
-        let ey=i32(idx/18u)-1;
-        let uv=(vec2f(base_g+vec2i(ex,ey))+.5)*inv0;
-        bloom_even[idx]=hp3(min(max(source(uv),vec3f(0.)),vec3f(1024.)));
-    }
-    for(var idx=lid;idx<289u;idx+=256u){
-        let ox=i32(idx%17u);
-        let oy=i32(idx/17u);
-        let uv=vec2f(base_g+vec2i(ox,oy))*inv0;
-        bloom_odd[idx]=hp3(min(max(source(uv),vec3f(0.)),vec3f(1024.)));
-    }
-    workgroupBarrier();
-    let lx=lxy.x;let ly=lxy.y;
-    let r0=ly*18u+lx;let r1=r0+18u;let r2=r1+18u;
-    let o0=ly*17u+lx;let o1=o0+17u;
-    let a=bloom_even[r0];     let b=bloom_even[r0+1u]; let c=bloom_even[r0+2u];
-    let g=bloom_even[r1];     let h=bloom_even[r1+1u]; let i=bloom_even[r1+2u];
-    let l=bloom_even[r2];     let m=bloom_even[r2+1u]; let n=bloom_even[r2+2u];
-    let d=bloom_odd[o0];      let e=bloom_odd[o0+1u];
-    let j=bloom_odd[o1];      let k=bloom_odd[o1+1u];
-    let q0=bloom_threshold_color((d+e+j+k)*hp(.25));
-    let q1=bloom_threshold_color((a+b+g+h)*hp(.25));
-    let q2=bloom_threshold_color((b+c+h+i)*hp(.25));
-    let q3=bloom_threshold_color((g+h+l+m)*hp(.25));
-    let q4=bloom_threshold_color((h+i+m+n)*hp(.25));
+// The bright parts at half size: 13 taps after Jimenez in five groups, each
+// weighed after Karis so that a single glint does not flicker.
+fn bloom_source(uv:vec2f)->hp3{return hp3(min(max(source(uv),vec3f(0.)),vec3f(1024.)));}
+// Three rows of three taps, whole steps apart, and two rows of two between them.
+struct BloomTaps{wide:array<hp3,9>,near:array<hp3,4>}
+fn bloom_step()->vec2f{return 1./vec2f((textureDimensions(image)+vec2u(1u))/vec2u(2u));}
+fn bloom_wide(at:vec2f,i:u32)->vec2f{return at+vec2f(f32(i%3u)-1.,f32(i/3u)-1.)*bloom_step();}
+fn bloom_near(at:vec2f,i:u32)->vec2f{return at+vec2f(f32(i&1u)-.5,f32(i>>1u)-.5)*bloom_step();}
+fn bloom_bright(t:BloomTaps)->vec4f{
+    let q0=bloom_threshold_color((t.near[0]+t.near[1]+t.near[2]+t.near[3])*hp(.25));
+    let q1=bloom_threshold_color((t.wide[0]+t.wide[1]+t.wide[3]+t.wide[4])*hp(.25));
+    let q2=bloom_threshold_color((t.wide[1]+t.wide[2]+t.wide[4]+t.wide[5])*hp(.25));
+    let q3=bloom_threshold_color((t.wide[3]+t.wide[4]+t.wide[6]+t.wide[7])*hp(.25));
+    let q4=bloom_threshold_color((t.wide[4]+t.wide[5]+t.wide[7]+t.wide[8])*hp(.25));
     let w0=bloom_karis_weight(q0)*hp(.5);
     let w1=bloom_karis_weight(q1)*hp(.125);
     let w2=bloom_karis_weight(q2)*hp(.125);
     let w3=bloom_karis_weight(q3)*hp(.125);
     let w4=bloom_karis_weight(q4)*hp(.125);
-    let res=(q0*w0+q1*w1+q2*w2+q3*w3+q4*w4)/max(hp(1e-4),w0+w1+w2+w3+w4);
-    workgroupBarrier();
-    bloom_even[ly*16u+lx]=res;
-    if gid.x<dim0.x&&gid.y<dim0.y{
-        textureStore(bloom_out_a,vec2i(gid.xy),vec4f(vec3f(res),1.));
-    }
-    workgroupBarrier();
-    if (lx&1u)==0u&&(ly&1u)==0u{
-        let m1=gid.xy>>vec2u(1u);
-        if m1.x<dim1.x&&m1.y<dim1.y{
-            let rx=select(lx+1u,lx,gid.x+1u>=dim0.x);
-            let ry=select(ly+1u,ly,gid.y+1u>=dim0.y);
-            let avg=(bloom_even[ly*16u+lx]+bloom_even[ly*16u+rx]+bloom_even[ry*16u+lx]+bloom_even[ry*16u+rx])*hp(.25);
-            textureStore(bloom_out_b,vec2i(m1),vec4f(vec3f(avg),1.));
-        }
-    }
+    return vec4f(vec3f((q0*w0+q1*w1+q2*w2+q3*w3+q4*w4)/max(hp(1e-4),w0+w1+w2+w3+w4)),1.);
 }
-fn bloom_tap(uv:vec2f)->hp3{return hp3(min(max(textureSampleLevel(bloom,interpolate_color,uv,0.).rgb,vec3f(0.)),vec3f(65000.)));}
-fn tent4(tex:texture_2d<f32>,uv:vec2f,px:vec2f)->hp3{
-    let s0=hp3(min(max(textureSampleLevel(tex,interpolate_color,uv+px,0.).rgb,vec3f(0.)),vec3f(65000.)));
-    let s1=hp3(min(max(textureSampleLevel(tex,interpolate_color,uv-px,0.).rgb,vec3f(0.)),vec3f(65000.)));
-    let s2=hp3(min(max(textureSampleLevel(tex,interpolate_color,uv+vec2f(px.x,-px.y),0.).rgb,vec3f(0.)),vec3f(65000.)));
-    let s3=hp3(min(max(textureSampleLevel(tex,interpolate_color,uv+vec2f(-px.x,px.y),0.).rgb,vec3f(0.)),vec3f(65000.)));
-    return (s0+s1+s2+s3)*hp(.25);
+@fragment fn bloom_prefilter(v:Quad)->@location(0) vec4f{
+    let at=(floor(v.pos.xy)+.5)*bloom_step();
+    var t:BloomTaps;
+    for(var i=0u;i<9u;i++){t.wide[i]=bloom_source(bloom_wide(at,i));}
+    for(var i=0u;i<4u;i++){t.near[i]=bloom_source(bloom_near(at,i));}
+    return bloom_bright(t);
 }
-// Fused mip 1 -> mip 2, mip 3, mip 4 compute downsample chain in a single dispatch.
-@compute @workgroup_size(16,16)
-fn bloom_down_chain(
-    @builtin(global_invocation_id) gid:vec3u,
-    @builtin(local_invocation_id) lxy:vec3u
-){
-    let dim2=textureDimensions(bloom_out_a);
-    let dim3=textureDimensions(bloom_out_b);
-    let dim4=textureDimensions(bloom_out_c);
+// The same of the picture before this one, `image`, moved to where things are now, with
+// the particles that lay over it, unless there were none. See bloom.rs.
+fn bloom_over(uv:vec2f,bare:bool)->hp3{
+    let light=max(source(uv),vec3f(0.));
+    if bare{return hp3(min(light,vec3f(1024.)));}
+    let layer=textureSampleLevel(particle_layer,interpolate_color,uv,0.);
+    return hp3(min(light*layer.w+layer.rgb,vec3f(1024.)));
+}
+@fragment fn bloom_before(v:Quad)->@location(0) vec4f{
+    // Motion runs from this frame's jittered position to the last one's.
+    let here=(floor(v.pos.xy)+.5)*bloom_step()+f.lens.yz*vec2f(.5,-.5);
+    let texel=clamp(vec2i(here*f.screen.xy),vec2i(0),vec2i(f.screen.xy)-1);
+    let at=here-textureLoad(vectors,texel,0).xy-f.aux.zw*vec2f(.5,-.5);
+    let bare=textureDimensions(particle_layer).x==1u;
+    var t:BloomTaps;
+    for(var i=0u;i<9u;i++){t.wide[i]=bloom_over(bloom_wide(at,i),bare);}
+    for(var i=0u;i<4u;i++){t.near[i]=bloom_over(bloom_near(at,i),bare);}
+    return bloom_bright(t);
+}
+// A texel of the level that is an eighth as large as the picture, blurred: 0.5*tap +
+// 0.5*tent of a level that is a quarter as large. That one is never made. Each of its
+// texels is the mean of four in `bloom`, and so is a tap between four texels here.
+@fragment fn bloom_eighth(v:Quad)->@location(0) vec4f{
     let px=1./vec2f(textureDimensions(bloom));
-    let g2=min(gid.xy,dim2-vec2u(1u));
-    let uv=(vec2f(g2)+.5)/vec2f(dim2);
-    let v2=bloom_tap(uv)*hp(.5)+tent4(bloom,uv,px)*hp(.5);
-    let lx=lxy.x;let ly=lxy.y;
-    bloom_even[ly*16u+lx]=v2;
-    if gid.x<dim2.x&&gid.y<dim2.y{
-        textureStore(bloom_out_a,vec2i(gid.xy),vec4f(vec3f(v2),1.));
-    }
-    workgroupBarrier();
-    if (lx&1u)==0u&&(ly&1u)==0u{
-        let rx=select(lx+1u,lx,gid.x+1u>=dim2.x);
-        let ry=select(ly+1u,ly,gid.y+1u>=dim2.y);
-        let v3=(bloom_even[ly*16u+lx]+bloom_even[ly*16u+rx]+bloom_even[ry*16u+lx]+bloom_even[ry*16u+rx])*hp(.25);
-        let m3=gid.xy>>vec2u(1u);
-        bloom_odd[(ly>>1u)*8u+(lx>>1u)]=v3;
-        if m3.x<dim3.x&&m3.y<dim3.y{
-            textureStore(bloom_out_b,vec2i(m3),vec4f(vec3f(v3),1.));
+    var sum=hp3(0.);
+    for(var y=-3;y<=3;y+=2){
+        for(var x=-3;x<=3;x+=2){
+            let weight=select(hp(.03125),hp(.15625),abs(x)==1&&abs(y)==1);
+            sum+=weight*hp3(textureSampleLevel(bloom,interpolate_color,v.uv+vec2f(f32(x),f32(y))*px,0.).rgb);
         }
     }
-    workgroupBarrier();
-    if (lx&3u)==0u&&(ly&3u)==0u{
-        let m4=gid.xy>>vec2u(2u);
-        if m4.x<dim4.x&&m4.y<dim4.y{
-            let sx=lx>>1u;let sy=ly>>1u;
-            let m3x=gid.x>>1u;let m3y=gid.y>>1u;
-            let rx=select(sx+1u,sx,m3x+1u>=dim3.x);
-            let ry=select(sy+1u,sy,m3y+1u>=dim3.y);
-            let v4=(bloom_odd[sy*8u+sx]+bloom_odd[sy*8u+rx]+bloom_odd[ry*8u+sx]+bloom_odd[ry*8u+rx])*hp(.25);
-            textureStore(bloom_out_c,vec2i(m4),vec4f(vec3f(v4),1.));
-        }
-    }
+    return vec4f(vec3f(sum),1.);
 }
-// Fused quarter-res upsample combining mips 1..4 in a single dispatch
-// (0.5*m1 + 0.25*tent(m2) + 0.125*tent(m3) + 0.125*tent(m4)). Combined with m0
-// in present gives exact [0.5, 0.25, 0.125, 0.0625, 0.0625] 5-mip energy weights.
-@compute @workgroup_size(8,8)
-fn bloom_up_fuse(@builtin(global_invocation_id) gid:vec3u){
-    let dim=textureDimensions(bloom_out_a);
-    if gid.x>=dim.x||gid.y>=dim.y{return;}
-    let uv=(vec2f(gid.xy)+.5)/vec2f(dim);
-    let c4=tent4(bloom,uv,.65/vec2f(textureDimensions(bloom)));
-    let c3=tent4(bloom_in_a,uv,.65/vec2f(textureDimensions(bloom_in_a)));
-    let c2=tent4(bloom_in_b,uv,.65/vec2f(textureDimensions(bloom_in_b)));
-    let c1=hp3(min(max(textureLoad(image,vec2i(gid.xy),0).rgb,vec3f(0.)),vec3f(64.)));
-    let out_c=c1*hp(.5)+c2*hp(.25)+c3*hp(.125)+c4*hp(.125);
-    textureStore(bloom_out_a,vec2i(gid.xy),vec4f(vec3f(out_c),1.));
+// The levels that are a sixteenth and a thirty-second as large lie side by side in one
+// image. Each texel is the mean of two by two of the level above, so both can be made
+// from the eighth at once: a tap between four texels of that is their mean.
+fn bloom_sizes(eighth:vec2u)->array<vec2u,2>{
+    let a=(eighth+1u)/2u;
+    return array(a,(a+1u)/2u);
+}
+@fragment fn bloom_small(v:Quad)->@location(0) vec4f{
+    let above=textureDimensions(bloom);
+    let sizes=bloom_sizes(above);
+    var at=vec2u(v.pos.xy);
+    let last=at.x>=sizes[0].x;
+    if last{at.x-=sizes[0].x;}
+    if any(at>=select(sizes[0],sizes[1],last)){return vec4f(0.);}
+    let px=1./vec2f(above);
+    // Beyond an odd edge the last texel stands twice.
+    let most=vec2f(above)-.5;
+    var sum=vec3f(0.);
+    if !last{sum=textureSampleLevel(bloom,interpolate_color,min(vec2f(at)*2.+1.,most)*px,0.).rgb;}
+    else{for(var i=0u;i<4u;i++){
+        sum+=.25*textureSampleLevel(bloom,interpolate_color,min(vec2f(at)*4.+vec2f(1.)+2.*vec2f(vec2u(i&1u,i>>1u)),most)*px,0.).rgb;
+    }}
+    return vec4f(sum,1.);
+}
+fn bloom_tent(level:texture_2d<f32>,uv:vec2f,at:vec2u,size:vec2u)->vec3f{
+    let whole=1./vec2f(textureDimensions(level));
+    var sum=vec3f(0.);
+    for(var i=0u;i<4u;i++){
+        let by=select(vec2f(-.65),vec2f(.65),vec2<bool>((i&1u)!=0u,(i&2u)!=0u));
+        // Stay within the level, as at the border of an image.
+        let texel=clamp(uv*vec2f(size)+by,vec2f(.5),vec2f(size)-.5);
+        sum+=textureSampleLevel(level,interpolate_color,(vec2f(at)+texel)*whole,0.).rgb;
+    }
+    return sum*.25;
+}
+// All but the largest level at a quarter of the size of the picture. `present` takes
+// the mean of this and the largest, so the five weigh [0.5, 0.25, 0.125, 0.0625, 0.0625].
+@fragment fn bloom_join(v:Quad)->@location(0) vec4f{
+    let eighth=textureDimensions(bloom_in_a);
+    let sizes=bloom_sizes(eighth);
+    // The second level is a tap between four texels of the largest.
+    var sum=.5*textureSampleLevel(bloom,interpolate_color,(floor(v.pos.xy)*2.+1.)/vec2f(textureDimensions(bloom)),0.).rgb;
+    sum+=.25*bloom_tent(bloom_in_a,v.uv,vec2u(0u),eighth);
+    sum+=.125*bloom_tent(bloom_in_b,v.uv,vec2u(0u),sizes[0]);
+    sum+=.125*bloom_tent(bloom_in_b,v.uv,vec2u(sizes[0].x,0u),sizes[1]);
+    return vec4f(sum,1.);
 }
 fn display_rgb(input_rgb:vec3f,r2:f32)->vec3f{
     let balance=f.display[0];
@@ -1762,18 +1764,29 @@ fn mb_cyl(dist:f32,speed:f32)->f32{
 }
 // Stage 3: depth-aware per-object + camera reconstruction motion blur.
 struct Overlaid{@location(0) color:vec4f,@location(1) open:vec4f}
-// Lays the airborne particles over the resolved image, which itself stays free of
-// them so the next frame cannot repeat them. `image` is that image, `bloom` the
-// layer (light, and in alpha the share of the scene that shows through), `vel_tiles`
-// the opacity hidden by things in front, and `history` the last frame's `open`.
-@fragment fn particle_overlay(v:Quad)->Overlaid{
-    let scene=textureLoad(image,vec2i(v.pos.xy),0);
-    var layer=textureSampleLevel(bloom,interpolate_color,v.uv,0.);
+// What of the airborne particles lies over a pixel, like `particle_layer`, and how open
+// the view of them is, for the next frame. Theirs is `history`.
+struct Aloft{layer:vec4f,open:f32}
+const NOTHING_ALOFT=Aloft(vec4f(0.,0.,0.,1.),0.);
+fn aloft(uv:vec2f)->Aloft{
     // What hides the particles moved with the jitter; the particles did not.
-    let at=v.uv+f.lens.yz*vec2f(.5,-.5);
+    let at=uv+f.lens.yz*vec2f(.5,-.5);
     let last=vec2i(f.screen.xy)-1;
     let spot=at*f.screen.xy;
     let here=clamp(vec2i(spot),vec2i(0),last);
+    // Most places have nothing in front of their particles, and there nothing needs a mean.
+    let size=f.screen.xy;
+    var covered=0.;var clear=1.;
+    for(var k=0;k<4;k++){
+        let corner=(vec2f(here)+vec2f(f32(k&1),f32(k>>1)))/size;
+        let hidden=textureGather(0,particle_hidden,interpolate_color,corner);
+        let through=textureGather(3,particle_layer,interpolate_color,corner);
+        covered=max(covered,max(max(hidden.x,hidden.y),max(hidden.z,hidden.w)));
+        clear=min(clear,min(min(through.x,through.y),min(through.z,through.w)));
+    }
+    if covered==0.&&1.-clear<.004{return NOTHING_ALOFT;}
+    var layer=textureSampleLevel(particle_layer,interpolate_color,uv,0.);
+    if covered==0.{return Aloft(layer,1.);}
     // Means over three by three texels, whose weights reach zero where those change.
     // The one most open texel instead showed as squares when upscaled.
     var weight=0.;var mean=0.;var square=0.;
@@ -1781,8 +1794,8 @@ struct Overlaid{@location(0) color:vec4f,@location(1) open:vec4f}
     for(var y=-1;y<=1;y++){
         for(var x=-1;x<=1;x++){
             let p=clamp(here+vec2i(x,y),vec2i(0),last);
-            let hidden=textureLoad(vel_tiles,p,0).r;
-            let near=textureLoad(bloom,p,0);
+            let hidden=textureLoad(particle_hidden,p,0).r;
+            let near=textureLoad(particle_layer,p,0);
             let shown=1.-near.w;
             let sum=shown+hidden;
             if sum<.004{continue;}
@@ -1802,7 +1815,7 @@ struct Overlaid{@location(0) color:vec4f,@location(1) open:vec4f}
         }
     }
     // Zero marks a place with no particles, so that an outline starts afresh there.
-    if weight<=0.{return Overlaid(scene,vec4f(0.));}
+    if weight<=0.{return NOTHING_ALOFT;}
     mean/=weight;
     let spread=sqrt(max(0.,square/weight-mean*mean));
     let outline=smoothstep(.05,.25,2.*spread)*smoothstep(0.,.01,share);
@@ -1811,8 +1824,8 @@ struct Overlaid{@location(0) color:vec4f,@location(1) open:vec4f}
         // An outline in front of particles shifts with the jitter. Hold how open it
         // is, never its colour. What is held stays close to what surrounds it now, or
         // it would trail behind something that moves.
-        let hidden=textureSampleLevel(vel_tiles,interpolate_color,at,0.).r;
-        let shown=1.-textureSampleLevel(bloom,interpolate_color,at,0.).w;
+        let hidden=textureSampleLevel(particle_hidden,interpolate_color,at,0.).r;
+        let shown=1.-textureSampleLevel(particle_layer,interpolate_color,at,0.).w;
         open=sat(shown/max(.004,shown+hidden));
         // Follow what hides them, or its old outline stays on the ground it leaves.
         // Motion runs from this frame's jittered position to the last one's.
@@ -1826,7 +1839,14 @@ struct Overlaid{@location(0) color:vec4f,@location(1) open:vec4f}
         let whole=bare*(open/max(share,1e-4));
         layer=mix(layer,vec4f(min(whole.rgb,vec3f(65000.)),1.-sat(whole.a)),outline);
     }
-    return Overlaid(vec4f(scene.rgb*layer.w+layer.rgb,scene.w),vec4f(max(open,.004)));
+    return Aloft(layer,max(open,.004));
+}
+// Lays the airborne particles over the resolved image, which itself stays free of
+// them so the next frame cannot repeat them. `present_aloft` does it on the display.
+@fragment fn particle_overlay(v:Quad)->Overlaid{
+    let scene=textureLoad(image,vec2i(v.pos.xy),0);
+    let on=aloft(v.uv);
+    return Overlaid(vec4f(scene.rgb*on.layer.w+on.layer.rgb,scene.w),vec4f(on.open));
 }
 @fragment fn motion_blur(v:Quad)->@location(0) vec4f{
     let uv=v.uv;
@@ -2031,20 +2051,12 @@ fn grained(c:vec3f,grain:f32)->vec3f{
     return select(e/12.92,pow((e+.055)/1.055,vec3f(2.4)),e>vec3f(.04045))*f.grid_params.w;
 }
 fn soft_bloom(uv:vec2f)->vec3f{
-    // Combine 13-tap prefiltered half-res mip 0 with quarter-res upsampled
-    // mips 1..4 using 2 bilinear taps for exact 5-mip energy weights.
+    // The largest level and the others together: see `bloom_join`.
     let m0=hp3(min(max(textureSampleLevel(bloom,interpolate_color,uv,0.).rgb,vec3f(0.)),vec3f(64.)));
     let up1=hp3(min(max(textureSampleLevel(bloom_in_a,interpolate_color,uv,0.).rgb,vec3f(0.)),vec3f(64.)));
     return vec3f(m0*hp(.5)+up1*hp(.5));
 }
-@fragment fn present(v:Quad)->@location(0) vec4f{
-    let uv=v.uv;
-    if f.settings.z==4u{return vec4f(textureLoad(image,vec2i(uv*vec2f(textureDimensions(image))),0).rgb,1.);}
-    if f.settings.z!=0u{return vec4f(transfer(sat3(source(uv)*f.grade.y)),1.);}
-    let pixel=textureSampleLevel(image,interpolate_color,uv,0.);
-    let img_dim=textureDimensions(image);
-    let raw_w=textureLoad(image,clamp(vec2i(uv*vec2f(img_dim)),vec2i(0),vec2i(img_dim)-vec2i(1)),0).w;
-    let c=pixel.rgb;
+fn sharpened(uv:vec2f,c:vec3f)->vec3f{
     let px=1./f.screen.zw;
     let rcas_gain=tsr_rcas_gain();
     var sharp=c;
@@ -2076,6 +2088,25 @@ fn soft_bloom(uv:vec2f)->vec3f{
             sharp=clamp(taa_untonemap(clamp(rcas_tm,vec3f(0.),vec3f(.9999))),vec3f(0.),vec3f(65504.));
         }
     }
+    return sharp;
+}
+fn graded(c:vec3f,uv:vec2f,pos:vec2f)->vec4f{
+    var hdr=c;
+    if f.display[3].z>0.{hdr+=f.display[3].z*soft_bloom(uv);}
+    let r=dot(uv-.5,uv-.5);
+    let grain=(hash2(pos)-.5)*(f.display[4].x/255.);
+    return vec4f(grained(display_rgb(hdr*auto_gain(),r),grain),1.);
+}
+@fragment fn present(v:Quad)->@location(0) vec4f{
+    let uv=v.uv;
+    if f.settings.z==4u{return vec4f(textureLoad(image,vec2i(uv*vec2f(textureDimensions(image))),0).rgb,1.);}
+    if f.settings.z!=0u{return vec4f(transfer(sat3(source(uv)*f.grade.y)),1.);}
+    let pixel=textureSampleLevel(image,interpolate_color,uv,0.);
+    let img_dim=textureDimensions(image);
+    let raw_w=textureLoad(image,clamp(vec2i(uv*vec2f(img_dim)),vec2i(0),vec2i(img_dim)-vec2i(1)),0).w;
+    let c=pixel.rgb;
+    let sharp=sharpened(uv,c);
+    let px=1./f.screen.zw;
     let distance_to_focus=distance(f.eye.xyz,f.view.xyz);
     let blur=f.aux.x*smoothstep(.36,1.82,abs(pixel.w-distance_to_focus)/max(.1,distance_to_focus));
     var focused=sharp;
@@ -2098,12 +2129,13 @@ fn soft_bloom(uv:vec2f)->vec3f{
            focused=mix(sharp,total*.1,min(.921,blur));
         }
     }
-    var hdr=focused;
-    if f.display[3].z>0.{hdr+=f.display[3].z*soft_bloom(uv);}
-    let r=dot(uv-.5,uv-.5);
-    let grain=(hash2(v.pos.xy)-.5)*(f.display[4].x/255.);
-    let color=grained(display_rgb(hdr*auto_gain(),r),grain);
-    return vec4f(color,1.);
+    return graded(focused,uv,v.pos.xy);
+}
+// `present` for a picture without a lens, with the airborne particles on it.
+@fragment fn present_aloft(v:Quad)->Overlaid{
+    let on=aloft(v.uv);
+    let c=sharpened(v.uv,source(v.uv));
+    return Overlaid(graded(c*on.layer.w+on.layer.rgb,v.uv,v.pos.xy),vec4f(on.open));
 }
 // 64-bin log2 luminance histogram ([-8, +8] EV) sampled at half resolution.
 @compute @workgroup_size(16,16)
