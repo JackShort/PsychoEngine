@@ -1,11 +1,19 @@
 #include "pe_script_dl.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(_WIN32)
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
+#include <signal.h>
+#if defined(__APPLE__)
+#include <sys/ucontext.h>
+#else
+#include <ucontext.h>
+#endif
 #endif
 
 typedef uint32_t (*pe_script_abi_fn_t)(uint64_t* out_ptr, size_t out_len);
@@ -164,4 +172,215 @@ int32_t pe_script_dl_close(uint64_t handle) {
 #else
     return dlclose((void*)(uintptr_t)handle) == 0 ? 0 : -1;
 #endif
+}
+
+/* --- A game's scripts as one library, which keeps their states. See `game_library.blood`. */
+
+/* A function of Venom as a value. */
+typedef struct {
+    int64_t (*code)(uint64_t, uint64_t);
+    uint64_t env;
+} TooDeep;
+
+typedef struct {
+    void* lib;
+    TooDeep stop;
+    uint64_t (*make)(void);
+    int64_t (*enter)(uint64_t live, const void* lent);
+    uint64_t (*copy)(uint64_t from);
+    void (*drop)(uint64_t which);
+    int32_t (*trap_code)(void);
+    const char* (*trap_msg)(void);
+    /* Why the last call stopped, or an empty text. */
+    char why[1024];
+} PeScriptGame;
+
+/* Keep the reason of a trap. The answer is whether the last call had one. */
+static int stopped(PeScriptGame* g) {
+    g->why[0] = 0;
+    if (g->trap_code() == 0) return 0;
+    const char* msg = g->trap_msg();
+    strncpy(g->why, msg && msg[0] ? msg : "trap", sizeof(g->why) - 1);
+    g->why[sizeof(g->why) - 1] = 0;
+    return 1;
+}
+
+/* A script that calls itself without an end reaches the guard page below the stack long before its steps are
+   used up. The thread goes on in the script's own library then, in a function that stops it as any other fault
+   does, on a part of the stack that holds only the calls to give up. All other faults go to whoever handled
+   them before. Windows has no such exit yet: there the program ends. */
+
+#if !defined(_WIN32)
+static struct sigaction before_segv, before_bus;
+static pthread_once_t guard_once = PTHREAD_ONCE_INIT;
+static _Thread_local const TooDeep* volatile inside;
+static _Thread_local uintptr_t stack_low;
+
+static void too_deep(void) {
+    const TooDeep* stop = inside;
+    inside = NULL;
+    stop->code(0, stop->env);
+    abort(); /* it does not come back */
+}
+
+/* Go on in `too_deep` with the stack at `sp`. The answer is whether this machine is known. */
+static int go_on(void* context, uintptr_t sp) {
+    ucontext_t* c = context;
+#if defined(__APPLE__) && defined(__aarch64__)
+    __darwin_arm_thread_state64_set_sp(c->uc_mcontext->__ss, sp);
+    __darwin_arm_thread_state64_set_fp(c->uc_mcontext->__ss, 0);
+    __darwin_arm_thread_state64_set_pc_fptr(c->uc_mcontext->__ss, too_deep);
+#elif defined(__APPLE__) && defined(__x86_64__)
+    c->uc_mcontext->__ss.__rsp = sp - 8;
+    c->uc_mcontext->__ss.__rbp = 0;
+    c->uc_mcontext->__ss.__rip = (uintptr_t)too_deep;
+#elif defined(__linux__) && defined(__aarch64__)
+    c->uc_mcontext.sp = sp;
+    c->uc_mcontext.regs[29] = 0;
+    c->uc_mcontext.pc = (uintptr_t)too_deep;
+#elif defined(__linux__) && defined(__x86_64__)
+    c->uc_mcontext.gregs[REG_RSP] = (greg_t)(sp - 8);
+    c->uc_mcontext.gregs[REG_RBP] = 0;
+    c->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)too_deep;
+#else
+    return 0;
+#endif
+    return 1;
+}
+
+static void on_fault(int sig, siginfo_t* info, void* context) {
+    uintptr_t at = (uintptr_t)info->si_addr;
+    if (inside && at < stack_low + 65536 && at + (1u << 20) > stack_low) {
+        if (go_on(context, (stack_low + 262144) & ~(uintptr_t)15)) return;
+    }
+    struct sigaction* old = sig == SIGSEGV ? &before_segv : &before_bus;
+    if (old->sa_flags & SA_SIGINFO) old->sa_sigaction(sig, info, context);
+    else if (old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN) old->sa_handler(sig);
+    else sigaction(sig, old, NULL); /* the fault comes again and ends the program */
+}
+
+static void install_guard(void) {
+    struct sigaction now = {0};
+    now.sa_sigaction = on_fault;
+    now.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&now.sa_mask);
+    sigaction(SIGSEGV, &now, &before_segv);
+    sigaction(SIGBUS, &now, &before_bus);
+}
+
+/* The handler needs a stack of its own, because the one of the thread is full. */
+static void guard_thread(void) {
+    if (stack_low) return;
+    pthread_once(&guard_once, install_guard);
+#if defined(__APPLE__)
+    stack_low = (uintptr_t)pthread_get_stackaddr_np(pthread_self()) - pthread_get_stacksize_np(pthread_self());
+#else
+    pthread_attr_t attr;
+    void* low = NULL;
+    size_t size = 0;
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+        pthread_attr_getstack(&attr, &low, &size);
+        pthread_attr_destroy(&attr);
+    }
+    stack_low = low ? (uintptr_t)low : 1;
+#endif
+    stack_t has;
+    if (sigaltstack(NULL, &has) == 0 && (has.ss_flags & SS_DISABLE)) {
+        stack_t own = {0};
+        own.ss_size = 65536;
+        own.ss_sp = malloc(own.ss_size);
+        if (own.ss_sp) sigaltstack(&own, NULL);
+    }
+}
+#endif
+
+int32_t pe_script_dl_open_game(
+    uint64_t handle,
+    const uint8_t* rt_prefix_ptr, size_t rt_prefix_len,
+    uint64_t shape,
+    uint64_t* out_game
+) {
+    if (handle == 0 || !out_game) return -1;
+    *out_game = 0;
+    uint64_t (*their_shape)(void) = (uint64_t (*)(void))find_symbol(handle, "pe_game_shape");
+    if (!their_shape) return -2;
+    if (their_shape() != shape) return -3;
+    PeScriptGame* g = calloc(1, sizeof(*g));
+    if (!g) return -4;
+    g->lib = (void*)(uintptr_t)handle;
+    g->make = (uint64_t (*)(void))find_symbol(handle, "pe_game_make");
+    g->enter = (int64_t (*)(uint64_t, const void*))find_symbol(handle, "pe_game_enter");
+    g->copy = (uint64_t (*)(uint64_t))find_symbol(handle, "pe_game_copy");
+    g->drop = (void (*)(uint64_t))find_symbol(handle, "pe_game_drop");
+    g->trap_code = (int32_t (*)(void))find_runtime(handle, rt_prefix_ptr, rt_prefix_len, "_last_trap_code");
+    g->trap_msg = (const char* (*)(void))find_runtime(handle, rt_prefix_ptr, rt_prefix_len, "_last_trap_msg");
+    if (!g->make || !g->enter || !g->copy || !g->drop || !g->trap_code || !g->trap_msg) {
+        free(g);
+        return -2;
+    }
+    void (*tell_stop)(uint64_t) = (void (*)(uint64_t))find_symbol(handle, "pe_game_too_deep");
+    if (tell_stop) tell_stop((uint64_t)(uintptr_t)&g->stop);
+    if (!g->stop.code) {
+        free(g);
+        return -2;
+    }
+    *out_game = (uint64_t)(uintptr_t)g;
+    return 0;
+}
+
+static uint64_t game_make(uint64_t game) {
+    PeScriptGame* g = (PeScriptGame*)(uintptr_t)game;
+    uint64_t live = g->make();
+    return stopped(g) ? 0 : live;
+}
+
+static int64_t game_enter(uint64_t game, uint64_t live, const void* lent) {
+    PeScriptGame* g = (PeScriptGame*)(uintptr_t)game;
+#if !defined(_WIN32)
+    guard_thread();
+    inside = &g->stop;
+#endif
+    int64_t code = g->enter(live, lent);
+#if !defined(_WIN32)
+    inside = NULL;
+#endif
+    return stopped(g) ? -PE_SCRIPT_STATUS_TRAPPED : code;
+}
+
+static uint64_t game_copy(uint64_t game, uint64_t from) {
+    PeScriptGame* g = (PeScriptGame*)(uintptr_t)game;
+    uint64_t copy = g->copy(from);
+    return g->trap_code() != 0 ? 0 : copy;
+}
+
+static uint64_t game_drop(uint64_t game, uint64_t which) {
+    ((PeScriptGame*)(uintptr_t)game)->drop(which);
+    return 0;
+}
+
+/* Eight bytes of the reason, from the `part`-th on. */
+static uint64_t game_why(uint64_t game, uint64_t part) {
+    uint64_t word = 0;
+    PeScriptGame* g = (PeScriptGame*)(uintptr_t)game;
+    if (part < sizeof(g->why) / sizeof(word)) memcpy(&word, g->why + part * sizeof(word), sizeof(word));
+    return word;
+}
+
+static uint64_t game_close(uint64_t game) {
+    PeScriptGame* g = (PeScriptGame*)(uintptr_t)game;
+    pe_script_dl_close((uint64_t)(uintptr_t)g->lib);
+    free(g);
+    return 0;
+}
+
+/* The functions above as six values that Venom can call: for each its address and an empty environment. */
+uint64_t pe_script_dl_game_gates(void) {
+    static uint64_t gates[12];
+    gates[0] = (uint64_t)(uintptr_t)game_make;
+    gates[2] = (uint64_t)(uintptr_t)game_enter;
+    gates[4] = (uint64_t)(uintptr_t)game_copy;
+    gates[6] = (uint64_t)(uintptr_t)game_drop;
+    gates[8] = (uint64_t)(uintptr_t)game_why;
+    gates[10] = (uint64_t)(uintptr_t)game_close;
+    return (uint64_t)(uintptr_t)gates;
 }

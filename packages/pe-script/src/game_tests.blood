@@ -1,0 +1,73 @@
+/// Games of a few files that are compiled, loaded and played on the stage of `world`.
+namespace pe_script
+
+fn options(game: str) -> CompileOptions needs { std.sys.Env } {
+    let cache = std.sys.Env.var("PE_SCRIPT_TEST_CACHE") ?? "/tmp/pe-script-test-games"
+    CompileOptions.default(cache, game, "")
+}
+fn file(name: str, text: str) -> GameFile { GameFile { name: name.clone(), text: text.clone() } }
+fn config(text: str) -> world.ScriptConfig {
+    match world.ScriptConfig.parse(text) {
+        .Ok(c) => move c
+        .Err(_) => world.ScriptConfig.empty()
+    }
+}
+fn limits() -> world.ResolvedSimulationBudgets { world.ResolvedSimulationBudgets { sdk_slots: world.UNLIMITED_COUNT, receiving_actors: world.UNLIMITED_COUNT, actor_changes: world.UNLIMITED_COUNT } }
+fn plan(text: str, actors: Vec<world.ScriptActor>) -> Result<world.ScriptPlan, str> { world.ScriptPlan.new("arena", config(text), actors, limits()) }
+fn stage(game: str, text: str, files: Vec<GameFile>, actors: Vec<world.ScriptActor>) -> Result<world.ScriptStage<GameLibrary>, str> needs { GameDlRaw, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let made = compile_game(options(game), GameScripts.of(config(text), files))?
+    let library = GameLibrary.load(made.path)?
+    world.ScriptStage.start<GameLibrary>(plan(text, actors)?, move library, 7u32)
+}
+/// The value of a result, or an empty stand-in after a failed check that shows the reason.
+fn fine(why: Option<str>) needs { std.r#test.Asserts } { assert (why ?? "") == "" }
+
+const COUNTING: str = r#"@derive(std.Json)
+pub struct State { gold: i64 = 5i64, list: Vec<i64> = [] }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    s.gold += earn(f.tick)
+    if f.tick == 3u32 && f.pressed("break") { s.list[7] = 1i64 }
+    if f.tick == 3u32 && f.pressed("spin") { while true { s.gold += 0i64 } }
+    if f.tick == 3u32 && f.pressed("fall") { s.gold = deep(1000000000i64) }
+    if f.tick == 3u32 && f.pressed("fill") { while true { s.list.push(1i64) } }
+    if f.tick == 3u32 && f.pressed("ask") { f.set_visible("nobody", true) }
+}
+fn earn(tick: u32) -> i64 { tick.to_i64() * 2i64 }
+fn deep(n: i64) -> i64 { if n == 0i64 { 0i64 } else { deep(n - 1i64) + 1i64 } }
+"#
+
+/// Press a control. The tick must fail for the reason and change nothing.
+fn stops(mut s: world.ScriptStage<GameLibrary>, control: str, reason: str) needs { std.r#test.Asserts } {
+    let before = s.digest()
+    let input = world.StageInput.none()
+    input.controls = [world.SeenControl { name: control.clone(), seat: 0u32, value: 1.0f32, subtick: 0.0f32, flags: pe.CONTROL_HELD | pe.CONTROL_PRESSED }]
+    let why = s.step_with(move input) ?? "nothing"
+    if !why.contains(reason) { assert why == reason }
+    assert s.digest() == before
+}
+
+test "a script that fails is stopped with its reason and line, and the game goes on" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, std.Unsafe } {
+        match stage("counting", "{\"version\":1}", [file("game", COUNTING)], [world.ScriptActor.of("a")]) {
+            .Err(e) => assert e == ""
+            .Ok(started) => {
+                let s = move started
+                fine(s.advance(2u32))
+                for _ in 0u32..2u32 {
+                    stops(mut s, "break", "bounds_check in scripts:game.step at game.venom:6: index 7 out of bounds for len 0")
+                    stops(mut s, "spin", "the script did not end after its steps, trap: fuel_exhausted in scripts:game.step at game.venom:4")
+                    stops(mut s, "fall", "the script calls itself without an end")
+                    stops(mut s, "fill", "the script did not end after its steps, trap: fuel_exhausted in scripts:game.step at game.venom:4")
+                    stops(mut s, "ask", "game.venom:10")
+                }
+                fine(s.step())
+                match s.run.state_of(0u32) {
+                    .Ok(t) => assert t.0 == "{\"gold\":17,\"list\":[]}"
+                    .Err(e) => assert e == ""
+                }
+                s.run.close()
+            }
+        }
+    }
+}

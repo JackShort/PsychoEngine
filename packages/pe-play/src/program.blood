@@ -44,6 +44,8 @@ pub trait Program {
     /// Return to what was kept. It stays kept.
     fn back(mut p: Self, kept: u64) -> bool
     fn forget(mut p: Self, kept: u64)
+    /// Let go of the program and all that it kept. It must not be called again.
+    fn close(mut p: Self)
 }
 
 /// A game that is built into the program that plays it.
@@ -72,6 +74,7 @@ impl<G: Game + std.Clone + std.Storable> Program for BuiltIn<G> {
         true
     }
     fn forget(mut p: BuiltIn<G>, kept: u64) { if kept < p.kept.len() { p.kept[kept] = .None } }
+    fn close(mut p: BuiltIn<G>) { p.kept.clear() }
 }
 
 priv fn twin<T: std.Clone + std.Storable>(x: T) -> T { x.clone() }
@@ -132,7 +135,8 @@ priv fn streams_of(l: Lent) -> Vec<Stream> {
 priv fn say_where(l: Lent, sites: Vec<std.Site>) -> i64 {
     let i = l.call.slot.to_u64()
     if i == 0u64 || i > sites.len() { return refuse(l, "") }
-    let place = "${sites[i - 1u64]}"
+    let line = "${sites[i - 1u64]}"
+    let place = plain_places(line)
     refuse(l, place)
 }
 
@@ -176,9 +180,9 @@ pub fn World.enter<S: std.Json + std.Storable>(mut w: World<S>, move l: Lent, h:
     let .Some(state) = move taken else { return refuse(l, "the world script has no state") }
     let streams: Vec<Vec<Stream>> = [std.mem.take(mut w.streams)]
     let f = Frame.open(move l, move streams)
-    let before = std.fuel.consumed()
-    if !run_world_for(mut state, mut f, h, l.call.steps) { f.blame(out_of_steps(l.call.steps)) }
-    f.note_cost(std.fuel.consumed() - before)
+    let cost = 0u64
+    if !run_world_for(mut state, mut f, h, l.call, mut cost) { f.fault = out_of_steps(l.call.steps) }
+    f.note_cost(cost)
     w.state = .Some(move state)
     if f.streams.len() > 0u64 { w.streams = std.mem.take(mut f.streams[0]) }
     w.sites = std.mem.take(mut f.sites)
@@ -188,8 +192,17 @@ pub fn World.enter<S: std.Json + std.Storable>(mut w: World<S>, move l: Lent, h:
 }
 
 /// Run it with a limit. The answer is whether it ended by itself.
-priv fn run_world_for<S: std.Storable>(mut s: S, mut f: Frame, h: WorldHooks<S>, steps: u64) -> bool {
-    let r = std.fuel.run_metered<bool>(steps, || -> bool { run_world(mut s, mut f, h); true })
+priv fn run_world_for<S: std.Storable>(mut s: S, mut f: Frame, h: WorldHooks<S>, call: CallRow, mut cost: u64) -> bool {
+    if (call.flags & CALL_ALONE) != 0u32 {
+        std.fuel.set(call.steps)
+        run_world(mut s, mut f, h)
+        cost += std.fuel.consumed()
+        std.fuel.disable()
+        return true
+    }
+    let before = if std.fuel.is_active() { std.fuel.consumed() } else { 0u64 }
+    let r = std.fuel.run_metered<bool>(call.steps, || -> bool { run_world(mut s, mut f, h); true })
+    cost += std.fuel.consumed() - before
     r is .Ok(_)
 }
 
@@ -385,14 +398,14 @@ priv fn Cast.run<S: std.Storable, P: std.Storable>(mut c: Cast<S, P>, move l: Le
     let f = Frame.open(move l, move streams)
     let size = if l.call.batch == 0u32 { 1u64 } else { l.call.batch.to_u64() }
     let from = 0u64
-    let before = std.fuel.consumed()
+    let cost = 0u64
     while from < n {
         let to = std.num.min(from + size, n)
-        if !run_owners_for(mut own, from, to, mut f, h, l.call.steps) { f.blame(out_of_steps(l.call.steps)) }
+        if !run_owners_for(mut own, from, to, mut f, h, l.call, mut cost) { f.fault = out_of_steps(l.call.steps) }
         if f.fault.len() > 0u64 { break }
         from = to
     }
-    f.note_cost(std.fuel.consumed() - before)
+    f.note_cost(cost)
     for o in move own {
         let Own { owner, state, params } = move o
         let slot = l.owners[owner].slot.to_u64()
@@ -403,8 +416,17 @@ priv fn Cast.run<S: std.Storable, P: std.Storable>(mut c: Cast<S, P>, move l: Le
     hand_over(f)
 }
 
-priv fn run_owners_for<S: std.Storable, P: std.Storable>(mut own: Vec<Own<S, P>>, from: u64, to: u64, mut f: Frame, h: Hooks<S, P>, steps: u64) -> bool {
-    let r = std.fuel.run_metered<bool>(steps, || -> bool { run_owners(mut own, from, to, mut f, h); true })
+priv fn run_owners_for<S: std.Storable, P: std.Storable>(mut own: Vec<Own<S, P>>, from: u64, to: u64, mut f: Frame, h: Hooks<S, P>, call: CallRow, mut cost: u64) -> bool {
+    if (call.flags & CALL_ALONE) != 0u32 {
+        std.fuel.set(call.steps)
+        run_owners(mut own, from, to, mut f, h)
+        cost += std.fuel.consumed()
+        std.fuel.disable()
+        return true
+    }
+    let before = if std.fuel.is_active() { std.fuel.consumed() } else { 0u64 }
+    let r = std.fuel.run_metered<bool>(call.steps, || -> bool { run_owners(mut own, from, to, mut f, h); true })
+    cost += std.fuel.consumed() - before
     r is .Ok(_)
 }
 

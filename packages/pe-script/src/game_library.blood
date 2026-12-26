@@ -1,0 +1,99 @@
+/// The scripts of a game as a loaded library. The states live inside of it from tick to tick. A call lends
+/// it the rows of the world and takes back a list of commands, both without a copy.
+namespace pe_script
+
+extern service GameDlRaw {
+    fn open(path: [u8], mut out_handle: u64, mut err_buf: [u8], mut out_err_len: u64) -> i32 = "pe_script_dl_open"
+    fn open_game(handle: u64, rt_prefix: [u8], shape: u64, mut out_game: u64) -> i32 = "pe_script_dl_open_game"
+    fn gates() -> u64 = "pe_script_dl_game_gates"
+    fn close(handle: u64) -> i32 = "pe_script_dl_close"
+}
+
+/// What the library can do. The first number is always the game.
+@derive(Copy)
+struct Gates {
+    make: fn(u64) -> u64
+    enter: fn(u64, u64, pe.Lent) -> i64
+    copy: fn(u64, u64) -> u64
+    drop: fn(u64, u64) -> u64
+    why: fn(u64, u64) -> u64
+    close: fn(u64) -> u64
+}
+
+pub struct GameLibrary {
+    priv game: u64
+    priv gates: Gates
+    /// The states that the next call works on.
+    priv live: u64
+}
+
+/// Load the scripts of a game from the library that [[compile_game]] made. States come with the first
+/// calls. Functions of a loaded library are only addresses, so the program that loads one provides `std.Unsafe`.
+pub fn GameLibrary.load(path: str) -> Result<GameLibrary, str> needs { GameDlRaw, std.Unsafe } {
+    let handle = 0u64
+    let room = Vec.filled<u8>(512u64, 0u8)
+    let size = 0u64
+    if GameDlRaw.open(path, mut handle, mut room.view_of_mut(), mut size) != 0i32 {
+        return .Err("cannot load ${path}: ${std.text.from_utf8_lossy(room[0u64..std.num.min(size, room.len())])}")
+    }
+    let prefix = artifact_rt_prefix(path)
+    let game = 0u64
+    let code = GameDlRaw.open_game(handle, prefix, pe.shape(), mut game)
+    if code != 0i32 {
+        let _ = GameDlRaw.close(handle)
+        return .Err(if code == -3i32 { "${path} was made by another version of the engine" } else { "${path} holds no scripts of a game" })
+    }
+    // The C side holds the functions in the form of `Gates`, and they stay there.
+    let gates = std.ffi.Ptr.from_raw<Gates>(GameDlRaw.gates()).read()
+    let make = gates.make
+    .Ok(GameLibrary { game, gates, live: make(game) })
+}
+
+impl pe.Program for GameLibrary {
+    fn enter(mut p: GameLibrary, move l: pe.Lent) -> i64 {
+        let go = p.gates.enter
+        go(p.game, p.live, l)
+    }
+    fn stopped(p: GameLibrary) -> str {
+        let go = p.gates.why
+        let out = std.bytes.Bytes.new()
+        for i in 0u64..128u64 {
+            let word = go(p.game, i)
+            for k in 0u32..8u32 {
+                let b = ((word >> (k * 8u32)) & 255u64).to_u8()
+                if b == 0u8 { return own_reason(out) }
+                out.push_byte(b)
+            }
+        }
+        own_reason(out)
+    }
+    fn keep(mut p: GameLibrary) -> u64 {
+        let go = p.gates.copy
+        go(p.game, p.live)
+    }
+    fn back(mut p: GameLibrary, kept: u64) -> bool {
+        let copy = p.gates.copy
+        let again = copy(p.game, kept)
+        if again == 0u64 { return false }
+        p.forget(p.live)
+        p.live = again
+        true
+    }
+    fn forget(mut p: GameLibrary, kept: u64) {
+        let go = p.gates.drop
+        let _ = go(p.game, kept)
+    }
+    fn close(mut p: GameLibrary) {
+        if p.game == 0u64 { return }
+        let go = p.gates.close
+        let _ = go(p.game)
+        p.game = 0u64
+    }
+}
+
+priv fn own_reason(raw: std.bytes.Bytes) -> str {
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let plain = pe.plain_places(text)
+    if plain.contains("pe_game_entry.script_calls_itself") { return "the script calls itself without an end" }
+    if plain.contains("fuel_exhausted") { "the script did not end after its steps, ${plain}" } else { plain }
+}

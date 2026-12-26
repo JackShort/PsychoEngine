@@ -1,0 +1,149 @@
+/// What the scripts of a game may not say. A script gets everything from its frame, so it needs no way to
+/// files, the network, the clock, threads or addresses. The compiler refuses most of that by itself,
+/// since the package of the scripts has no capability. The rest is refused here, and with a text that helps.
+namespace pe_script
+
+/// A piece of code. Text inside of strings is none, but `${…}` in them is.
+priv struct Token {
+    text: str
+    line: u32
+    word: bool
+}
+
+priv struct Reader {
+    line: u32
+    out: Vec<Token>
+}
+
+priv fn is_word(b: u8) -> bool { (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8 }
+
+/// Read code up to the end, or up to the `}` that closes a hole in a string. The answer is where it ended.
+priv fn Reader.code(mut r: Reader, b: [u8], from: u64, hole: bool) -> u64 {
+    let n = b.len()
+    let i = from
+    let depth = 0u32
+    while i < n {
+        let c = b[i]
+        if c == 10u8 {
+            r.line += 1u32
+            i += 1u64
+        } else if c == 32u8 || c == 9u8 || c == 13u8 { i += 1u64 } else if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            while i < n && b[i] != 10u8 { i += 1u64 }
+        } else if c == 34u8 { i = r.string(b, i) } else if c == 39u8 {
+            // A character, such as '"' or '\''.
+            i += if i + 1u64 < n && b[i + 1u64] == 92u8 { 3u64 } else { 2u64 }
+            while i < n && b[i] != 39u8 && b[i] != 10u8 { i += 1u64 }
+            i += 1u64
+        } else if is_word(c) {
+            let start = i
+            while i < n && is_word(b[i]) { i += 1u64 }
+            let word = std.text.from_utf8_lossy(b[start..i])
+            if (word == "r" || word == "br") && i < n && (b[i] == 35u8 || b[i] == 34u8) {
+                let after = r.raw(b, i)
+                if after > i {
+                    i = after
+                    continue
+                }
+                // `r#name` is a name.
+                i += 1u64
+                continue
+            }
+            r.out.push(Token { text: word, line: r.line, word: true })
+        } else {
+            if hole && c == 125u8 {
+                if depth == 0u32 { return i + 1u64 }
+                depth -= 1u32
+            }
+            if c == 123u8 { depth += 1u32 }
+            r.out.push(Token { text: std.text.from_utf8_lossy(b[i..i + 1u64]), line: r.line, word: false })
+            i += 1u64
+        }
+    }
+    n
+}
+
+/// Pass a string, and read the code in its holes.
+priv fn Reader.string(mut r: Reader, b: [u8], from: u64) -> u64 {
+    let n = b.len()
+    let block = from + 2u64 < n && b[from + 1u64] == 34u8 && b[from + 2u64] == 34u8
+    let i = from + (if block { 3u64 } else { 1u64 })
+    while i < n {
+        let c = b[i]
+        if c == 10u8 { r.line += 1u32 }
+        if c == 92u8 { i += 2u64 } else if c == 36u8 && i + 1u64 < n && b[i + 1u64] == 36u8 { i += 2u64 } else if c == 36u8 && i + 1u64 < n && b[i + 1u64] == 123u8 { i = r.code(b, i + 2u64, true) } else if c == 34u8 {
+            if !block { return i + 1u64 }
+            if i + 2u64 < n && b[i + 1u64] == 34u8 && b[i + 2u64] == 34u8 { return i + 3u64 }
+            i += 1u64
+        } else { i += 1u64 }
+    }
+    n
+}
+
+/// Pass a raw string from its first `#` or quote. The answer is `from` if there is none.
+priv fn Reader.raw(mut r: Reader, b: [u8], from: u64) -> u64 {
+    let n = b.len()
+    let i = from
+    while i < n && b[i] == 35u8 { i += 1u64 }
+    let marks = i - from
+    if i >= n || b[i] != 34u8 { return from }
+    i += 1u64
+    while i < n {
+        if b[i] == 10u8 { r.line += 1u32 }
+        if b[i] == 34u8 {
+            let k = 0u64
+            while k < marks && i + 1u64 + k < n && b[i + 1u64 + k] == 35u8 { k += 1u64 }
+            if k == marks { return i + 1u64 + marks }
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn tokens(text: str) -> Vec<Token> {
+    let r = Reader { line: 1u32, out: [] }
+    let b: [u8] = text
+    let _ = r.code(b, 0u64, false)
+    std.mem.take(mut r.out)
+}
+
+priv fn listed(name: str, list: [str]) -> bool { for x in list { if x == name { break true } } else { false } }
+
+/// Why a script is refused.
+@derive(Eq, Show)
+pub struct Refusal { pub line: u32, pub why: str }
+
+priv fn refusal(t: Token, why: str) -> Option<Refusal> { .Some(Refusal { line: t.line, why: why.clone() }) }
+
+/// What is wrong with the text of a script, if anything is.
+pub fn confine(text: str) -> Option<Refusal> { confined(tokens(text)) }
+
+priv fn confined(list: Vec<Token>) -> Option<Refusal> {
+    let words = ["provide", "extern", "allow_ffi", "asm", "black_box", "dbg", "Unsafe", "unsafe", "namespace", "Package", "Workspace", "layer", "bundle", "test"]
+    let marks = ["derive", "inline", "overflow", "caller", "deterministic", "repr", "must_use", "cold"]
+    let modules = ["json", "text", "bytes", "num", "math", "f16", "f32", "f64", "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "bool", "slice"
+        , "iter", "sort", "hash", "pod", "simd", "deterministic", "Vec", "Map", "Set", "IdSet", "SlotMap", "Option", "Result", "Json", "Copy", "Clone", "Eq", "Ord", "Ordering"
+        , "Hash", "Show", "Storable", "Discard", "Default", "Pod", "Box", "NotFound", "Malformed", "Range", "InclusiveRange", "Iter", "Worklist", "Site"]
+    let memory = ["replace", "take", "swap"]
+    for i in 0u64..list.len() {
+        let t = list[i]
+        let dotted = i > 0u64 && list[i - 1u64].text == "."
+        if t.word && !dotted && listed(t.text, words) { return refusal(t, "a script may not use `${t.text}`") }
+        if t.text == "Unsafe" { return refusal(t, "a script may not use `Unsafe`") }
+        if t.text == "@" && i + 1u64 < list.len() {
+            let mark = list[i + 1u64].text
+            if !listed(mark, marks) { return refusal(t, "a script may not use `@${mark}`") }
+        }
+        if t.text != "std" || dotted || i + 2u64 >= list.len() { continue }
+        if list[i + 1u64].text != "." { return refusal(t, "a script may only use `std` with the name of what it needs from there") }
+        let name = list[i + 2u64].text
+        if name == "mem" {
+            let what = if i + 4u64 < list.len() { list[i + 4u64].text.clone() } else { "" }
+            if !listed(what, memory) { return refusal(t, "a script may not use `std.mem.${what}`") }
+            continue
+        }
+        if name == "rand" || name == "uuid" { return refusal(t, "a script may not use `std.${name}`: draw numbers with f.draw(), which gives the same ones on every machine") }
+        if name == "time" || name == "perf" { return refusal(t, "a script may not use `std.${name}`: count f.tick, since a game runs in the same way at any speed") }
+        if !listed(name, modules) { return refusal(t, "a script may not use `std.${name}`: files, the network, threads and the machine belong to the engine") }
+    }
+    .None
+}

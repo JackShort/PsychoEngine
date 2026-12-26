@@ -67,6 +67,17 @@ int32_t pe_script_dl_invoke(
 
 int32_t pe_script_dl_close(uint64_t handle);
 
+/* Take a library that `pe_script_dl_open` opened as the scripts of a game. `shape` tells whether both sides
+   were made from the same rows. -2: it is no game, -3: another shape. */
+int32_t pe_script_dl_open_game(
+    uint64_t handle,
+    const uint8_t* rt_prefix_ptr, size_t rt_prefix_len,
+    uint64_t shape,
+    uint64_t* out_game
+);
+
+uint64_t pe_script_dl_game_gates(void);
+
 #ifdef __cplusplus
 }
 #endif

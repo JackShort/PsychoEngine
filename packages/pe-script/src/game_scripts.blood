@@ -1,0 +1,359 @@
+/// The scripts of a game, compiled into one library. The author writes a state, a step and hooks. The code
+/// that connects them with the engine is written here.
+namespace pe_script
+
+/// A file of a game. The others say its name before what they use of it: `units.count(s)`.
+pub struct GameFile {
+    /// The name of the script in the project, such as `motion`.
+    pub name: str
+    pub text: str
+}
+
+pub struct GameScripts {
+    /// The name of the file with the state and the step of the world.
+    pub main: str
+    pub files: Vec<GameFile>
+    /// The behaviors of the project in the order of their names, each with the name of its file.
+    pub behaviors: Vec<(str, str)>
+}
+
+/// The scripts that a project names, with their files.
+pub fn GameScripts.of(config: world.ScriptConfig, files: Vec<GameFile>) -> GameScripts {
+    GameScripts { main: config.main.clone(), files: files.clone(), behaviors: [(m.name.clone(), m.script.clone()) for m in config.modules] }
+}
+
+priv fn GameScripts.find(g: GameScripts, name: str) -> Option<u64> {
+    for i in 0u64..g.files.len() { if g.files[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub struct CompiledGame {
+    pub path: str
+    pub cache_key: str
+    pub cache_hit: bool
+}
+
+/// Raise it when the code around the scripts changes.
+priv const GAME_WRAPPER_VERSION: u64 = 1u64
+
+/// A hook, what it gets besides the state and the frame, and the form in which an author writes it. `all` means
+/// a list of instances.
+priv struct Form { name: str, event: str, form: str }
+
+priv fn forms() -> Vec<Form> {
+    let list: [(str, str); 16] = [
+        ("on_spawn", ""), ("on_start", ""), ("on_enable", ""), ("on_disable", ""), ("on_destroy", ""), ("on_tick", ""), ("on_batch", "all")
+        ("on_message", "Message"), ("on_timer", "Timer"), ("on_contact", "Contact"), ("on_trigger", "Contact"), ("on_marker", "Note"), ("on_sequence", "Note")
+        ("on_decide", ""), ("on_decide_batch", "all"), ("on_reload", "")
+    ]
+    [Form { name: x.0.clone(), event: x.1.clone(), form: form_of(x.1, "mut me: pe.Own<State, Params>") } for x in list]
+}
+priv fn world_forms() -> Vec<Form> {
+    let list: [(str, str); 4] = [("on_timer", "Timer"), ("on_message", "Message"), ("on_sequence", "Note"), ("on_reload", "")]
+    [Form { name: x.0.clone(), event: x.1.clone(), form: form_of(x.1, "mut s: State") } for x in list]
+}
+priv fn form_of(event: str, own: str) -> str {
+    if event == "all" { "(mut all: Vec<pe.Own<State, Params>>, mut f: pe.Frame)" } else if event.len() > 0u64 { "(${own}, mut f: pe.Frame, e: pe.${event})" } else { "(${own}, mut f: pe.Frame)" }
+}
+
+/// What a file declares for all to see.
+priv struct Declared {
+    funcs: Vec<str>
+    types: Vec<str>
+}
+
+/// A name that Venom takes for a namespace: `door-lock` becomes `door_lock`.
+pub fn script_namespace(name: str) -> str {
+    let b: [u8] = name
+    let out = std.bytes.Bytes.new()
+    if b.len() > 0u64 && b[0] >= 48u8 && b[0] <= 57u8 { out.push_str("s_") }
+    for c in b { if is_word(c) && c < 128u8 { out.push_byte(c) } else { out.push_byte(95u8) } }
+    let text = std.text.from_utf8_lossy(out.view_of())
+    if listed(text, ["std", "pe", "pe_game_entry", "blood", "world"]) { "${text}_script" } else { text }
+}
+
+/// Look over a file: whether it may run, and which functions and types it has.
+priv fn survey(file: GameFile, is_world: bool, is_behavior: bool) -> Result<Declared, str> {
+    let list = tokens(file.text)
+    if confined(list) is .Some(x) { return .Err("${file.name}.venom:${x.line}: ${x.why}") }
+    let d = Declared { funcs: [], types: [] }
+    let depth = 0u32
+    for i in 0u64..list.len() {
+        let t = list[i]
+        if t.text == "{" { depth += 1u32 }
+        if t.text == "}" && depth > 0u32 { depth -= 1u32 }
+        if depth != 0u32 || !t.word || i + 2u64 >= list.len() { continue }
+        let open = i > 0u64 && list[i - 1u64].text == "pub"
+        let name = list[i + 1u64].text
+        if t.text == "struct" || t.text == "enum" {
+            if (name == "State" || name == "Params") && !open { return .Err("${file.name}.venom:${t.line}: write `pub ${t.text} ${name}`, so that the engine can keep it") }
+            if open { d.types.push(name.clone()) }
+        }
+        if t.text != "fn" || list[i + 2u64].text == "." { continue }
+        let entry = name == "start" || name == "step" || name == "migrate" || name.starts_with("on_")
+        if !entry || !(is_world || is_behavior) { continue }
+        if !open { return .Err("${file.name}.venom:${t.line}: write `pub fn ${name}`, so that the engine can call it") }
+        d.funcs.push(name.clone())
+        if !name.starts_with("on_") { continue }
+        let known = (is_behavior && has_form(forms(), name)) || (is_world && has_form(world_forms(), name))
+        if !known {
+            let names: Vec<str> = [x.name.clone() for x in if is_behavior { forms() } else { world_forms() }]
+            return .Err("${file.name}.venom:${t.line}: there is no hook `${name}`. The hooks are ${rowed(names)}")
+        }
+    }
+    if is_world && !listed("step", d.funcs) { return .Err("${file.name}.venom: the script of the world needs `pub fn step(mut s: State, mut f: pe.Frame)`") }
+    .Ok(move d)
+}
+
+priv fn has_form(list: Vec<Form>, name: str) -> bool { for x in list { if x.name == name { break true } } else { false } }
+
+priv fn rowed(names: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..names.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(names[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The code that connects the scripts with the engine, and for each of its lines that calls a hook the form
+/// that the hook must have.
+priv struct Entry {
+    text: std.bytes.Bytes
+    line: u32
+    forms: Vec<(u32, str)>
+}
+
+priv fn Entry.add(mut e: Entry, line: str) {
+    e.text.push_str(line)
+    e.text.push_str("\n")
+    e.line += 1u32
+}
+priv fn Entry.call(mut e: Entry, file: str, form: str, line: str) {
+    e.forms.push((e.line, "${file}.venom: this form is needed: pub fn ${form}"))
+    e.add(line)
+}
+
+priv fn entry_of(g: GameScripts, main: Declared, behaviors: Vec<Declared>) -> Entry {
+    let e = Entry { text: std.bytes.Bytes.new(), line: 1u32, forms: [] }
+    let own = script_namespace(g.main)
+    let state = if listed("State", main.types) { "${own}.State" } else { "pe.Plain" }
+    e.add("// This file is generated.")
+    e.add("namespace pe_game_entry")
+    e.add("fn root_hooks() -> pe.WorldHooks<${state}> {")
+    let start = if listed("start", main.funcs) { "${own}.start()" } else { "${state} {}" }
+    e.call(g.main, "start() -> State", "    let h = pe.WorldHooks.of<${state}>({ => ${start} }, { mut s: ${state}, mut f: pe.Frame => ${own}.step(mut s, mut f) })")
+    for x in world_forms() {
+        if !listed(x.name, main.funcs) { continue }
+        let (params, args) = if x.event.len() > 0u64 { (", move e: pe.${x.event}", ", e") } else { ("", "") }
+        e.call(g.main, "${x.name}${x.form}", "    h.${x.name} = .Some({ mut s: ${state}, mut f: pe.Frame${params} => ${own}.${x.name}(mut s, mut f${args}) })")
+    }
+    if listed("migrate", main.funcs) {
+        e.call(g.main, "migrate(old: std.json.Value, from: u32) -> State", "    h.migrate = .Some({ move old: std.json.Value, from: u32 => ${own}.migrate(old, from) })")
+    }
+    e.add("    h")
+    e.add("}")
+    for i in 0u64..g.behaviors.len() {
+        let file = g.behaviors[i].1
+        let there = script_namespace(file)
+        let s = if listed("State", behaviors[i].types) { "${there}.State" } else { "pe.Plain" }
+        let p = if listed("Params", behaviors[i].types) { "${there}.Params" } else { "pe.Plain" }
+        e.add("fn hooks_${i}() -> pe.Hooks<${s}, ${p}> {")
+        e.add("    let h = pe.Hooks.none<${s}, ${p}>()")
+        for x in forms() {
+            if !listed(x.name, behaviors[i].funcs) { continue }
+            let (first, params, args) = if x.event == "all" { ("Vec<pe.Own<${s}, ${p}>>", "", "") } else if x.event.len() > 0u64 { ("pe.Own<${s}, ${p}>", ", move e: pe.${x.event}", ", e") } else { ("pe.Own<${s}, ${p}>", "", "") }
+            e.call(file, "${x.name}${x.form}", "    h.${x.name} = .Some({ mut o: ${first}, mut f: pe.Frame${params} => ${there}.${x.name}(mut o, mut f${args}) })")
+        }
+        if listed("migrate", behaviors[i].funcs) {
+            e.call(file, "migrate(old: std.json.Value, from: u32) -> State", "    h.migrate = .Some({ move old: std.json.Value, from: u32 => ${there}.migrate(old, from) })")
+        }
+        e.add("    h")
+        e.add("}")
+    }
+    e.add("struct Scripts {")
+    e.add("    root: pe.World<${state}>")
+    for i in 0u64..g.behaviors.len() {
+        let there = script_namespace(g.behaviors[i].1)
+        let s = if listed("State", behaviors[i].types) { "${there}.State" } else { "pe.Plain" }
+        let p = if listed("Params", behaviors[i].types) { "${there}.Params" } else { "pe.Plain" }
+        e.add("    cast_${i}: pe.Cast<${s}, ${p}>")
+    }
+    e.add("}")
+    e.add("fn enter(mut g: Scripts, move l: pe.Lent) -> i64 {")
+    e.add("    let m = l.call.module")
+    e.add("    if l.call.mode == pe.MODE_ABOUT {")
+    e.add("        let list: Vec<str> = []")
+    for i in 0u64..g.behaviors.len() { e.add("        list.push(hooks_${i}().about(${std.json.encode(g.behaviors[i].0)}))") }
+    e.add("        return pe.tell_about(l, list)")
+    e.add("    }")
+    e.add("    if m == 0u32 { return g.root.enter(move l, root_hooks()) }")
+    for i in 0u64..g.behaviors.len() { e.add("    if m == ${i + 1u64}u32 { return g.cast_${i}.enter(move l, hooks_${i}()) }") }
+    e.add("    -1i64")
+    e.add("}")
+    e.add("@export(\"pe_game_shape\")")
+    e.add("pub fn pe_game_shape() -> u64 { pe.shape() }")
+    e.add("@export(\"pe_game_make\")")
+    e.add("pub fn pe_game_make() -> u64 {")
+    e.add("    std.hot.box_new<Scripts>(Scripts {")
+    e.add("        root: pe.World.new<${state}>()")
+    for i in 0u64..g.behaviors.len() {
+        let there = script_namespace(g.behaviors[i].1)
+        let s = if listed("State", behaviors[i].types) { "${there}.State" } else { "pe.Plain" }
+        let p = if listed("Params", behaviors[i].types) { "${there}.Params" } else { "pe.Plain" }
+        e.add("        cast_${i}: pe.Cast.new<${s}, ${p}>()")
+    }
+    e.add("    })")
+    e.add("}")
+    for line in std.text.lines(ENTRY_END) { e.add(line) }
+    e
+}
+
+/// Nobody but the call has the states while it runs. If it stops halfway they are gone, and the engine goes
+/// back to a copy that it kept.
+priv const ENTRY_END: str = r#"fn fetch(mut l: pe.Lent, at: u64) needs { std.Unsafe } { l = std.ffi.Ptr.from_raw<pe.Lent>(at).read() }
+@export("pe_game_enter")
+pub fn pe_game_enter(live: u64, at: u64) -> i64 {
+    provide { std.Unsafe } {
+        let blank = pe.Blank.new()
+        let l = pe.Lent.blank(mut blank)
+        fetch(mut l, at)
+        l.call.flags = l.call.flags | pe.CALL_ALONE
+        // A call that stopped halfway left its count behind.
+        std.fuel.disable()
+        let taken = std.hot.try_box_take<Scripts>(live)
+        let .Some(g) = move taken else { return -1i64 }
+        let code = enter(mut g, move l)
+        let _ = std.hot.try_box_put<Scripts>(live, move g)
+        code
+    }
+}
+@derive(Copy)
+struct TooDeep { stop: fn(u64) -> i64 }
+fn script_calls_itself(at: u64) -> i64 {
+    let none: Vec<i64> = []
+    none[at]
+}
+@export("pe_game_too_deep")
+pub fn pe_game_too_deep(at: u64) { provide { std.Unsafe } { std.ffi.MutPtr.from_raw<TooDeep>(at).write(TooDeep { stop: script_calls_itself }) } }
+@export("pe_game_copy")
+pub fn pe_game_copy(from: u64) -> u64 {
+    let taken = std.hot.try_box_take<Scripts>(from)
+    let .Some(g) = move taken else { return 0u64 }
+    let copy = g.clone()
+    let _ = std.hot.try_box_put<Scripts>(from, move g)
+    std.hot.box_new<Scripts>(move copy)
+}
+@export("pe_game_drop")
+pub fn pe_game_drop(which: u64) {
+    let taken = std.hot.try_box_take<Scripts>(which)
+    if move taken is .Some(g) {
+        let _ = std.hot.try_box_put<Scripts>(which, move g)
+        std.hot.box_drop<Scripts>(which)
+    }
+}
+"#
+
+/// Compile the scripts of a game, unless the same ones were compiled before. The error names the file of the
+/// author and the line. Files of the same `game` replace each other, so that a changed script compiles fast.
+pub fn compile_game(opts: CompileOptions, scripts: GameScripts) -> Result<CompiledGame, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(m) = scripts.find(scripts.main) else { return .Err("missing script ${scripts.main}") }
+    for i in 0u64..scripts.files.len() {
+        for k in 0u64..i {
+            if script_namespace(scripts.files[i].name) == script_namespace(scripts.files[k].name) { return .Err("the scripts ${scripts.files[k].name} and ${scripts.files[i].name} have the same name in code") }
+        }
+        let used = i == m || (for b in scripts.behaviors { if b.1 == scripts.files[i].name { break true } } else { false })
+        if !used { if survey(scripts.files[i], false, false) is .Err(e) { return .Err(e.clone()) } }
+    }
+    let main = match survey(scripts.files[m], true, false) {
+        .Ok(d) => move d
+        .Err(e) => { return .Err(move e) }
+    }
+    let behaviors: Vec<Declared> = []
+    for b in scripts.behaviors {
+        let .Some(i) = scripts.find(b.1) else { return .Err("behavior ${b.0}: missing script ${b.1}") }
+        if i == m { return .Err("behavior ${b.0}: ${b.1} is the script of the world") }
+        match survey(scripts.files[i], false, true) {
+            .Ok(d) => behaviors.push(move d)
+            .Err(e) => { return .Err(move e) }
+        }
+    }
+    let entry = entry_of(scripts, main, behaviors)
+    let entry_text = std.text.from_utf8_lossy(entry.text.view_of())
+    let key = game_key(opts, scripts, entry_text)
+    let path = "${opts.cache_dir}/artifacts/${key}${host_dylib_ext()}"
+    if (std.sys.Fs.exists(path) ?? false) { return .Ok(CompiledGame { path, cache_key: key, cache_hit: true }) }
+    let id = script_namespace(opts.module_id)
+    let root = "${opts.cache_dir}/games/${id}"
+    // Another program may compile the same game at this moment. The compiler gives way to the last one, so try
+    // again unless that one has made the same library.
+    let said = ""
+    for _ in 0u64..4u64 {
+        if (try write_workspace(root, opts.cache_dir, scripts, entry_text)).is_err() { return .Err("cannot write the scripts to ${root}") }
+        let cmd = game_command(opts, artifact_rt_prefix(path), "${opts.cache_dir}/db/${id}", path)
+        std.sys.in_dir(mut cmd, root)
+        let out = std.sys.Process.run_status(cmd) catch { _ => return .Err("cannot start the Venom compiler") }
+        if out.status is .Code { code } && code == 0 { return .Ok(CompiledGame { path, cache_key: key, cache_hit: false }) }
+        said = "${out.stdout}\n${out.stderr}"
+        if !said.contains("superseded by a newer owner") { break }
+        if (std.sys.Fs.exists(path) ?? false) { return .Ok(CompiledGame { path, cache_key: key, cache_hit: true }) }
+    }
+    .Err(own_words(said, entry))
+}
+
+priv fn game_key(opts: CompileOptions, scripts: GameScripts, entry: str) -> str {
+    let all = std.bytes.Bytes.new()
+    all.push_str("${opts.venom_version}\ngame:${GAME_WRAPPER_VERSION}\n${host_target_triple()}\n${opts.module_id}\n")
+    for f in PLAY_FILES { all.push_str("${pe_codec.digest_str(f.1)}\n") }
+    for f in scripts.files { all.push_str("${std.json.encode(f.name)} ${pe_codec.digest_str(f.text)}\n") }
+    all.push_str(entry)
+    pe_codec.digest(all.view_of())
+}
+
+priv fn write_workspace(root: str, cache: str, scripts: GameScripts, entry: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${cache}/artifacts")?
+    for d in ["pe-play/src", "scripts/src", "entry/src"] { std.sys.Fs.make_dir_all("${root}/${d}")? }
+    put_text("${root}/workspace.blood", "Workspace { members: [\"pe-play\", \"scripts\", \"entry\"] }\n")?
+    for f in PLAY_FILES { put_text("${root}/pe-play/${f.0}", f.1)? }
+    let play = "Dep { name: \"pe-play\", caps: [] }"
+    put_text("${root}/scripts/package.blood", "Package { name: \"scripts\", caps: [], deps: [${play}] }\n")?
+    put_text("${root}/entry/package.blood", "Package { name: \"entry\", caps: [], deps: [${play}, Dep { name: \"scripts\", caps: [] }], ffi: Ffi { symbols: [\"pe_game_*\"] } }\n")?
+    // A file that the game has no more must not stay.
+    for old in std.sys.Fs.list("${root}/scripts/src")? {
+        let stays = !old.name.ends_with(".venom.blood") || (for f in scripts.files { if "${f.name}.venom.blood" == old.name { break true } } else { false })
+        if !stays { std.sys.Fs.remove("${root}/scripts/src/${old.name}")? }
+    }
+    // The script starts on the first line, so that the compiler names the lines of its author.
+    for f in scripts.files { put_text("${root}/scripts/src/${f.name}.venom.blood", "namespace ${script_namespace(f.name)}; ${f.text}\n")? }
+    put_text("${root}/entry/src/entry.blood", entry)?
+}
+
+/// Write a file only if it has another text, so that the compiler finds the rest as it was.
+priv fn put_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old = std.sys.Fs.read_text(path) catch { _ => "" }
+    if old != text { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+}
+
+priv fn game_command(opts: CompileOptions, prefix: str, db: str, path: str) -> std.sys.Command needs { std.sys.Env } {
+    let (bin, store) = chosen_toolchain(opts.compiler_bin, opts.std_store)
+    let c = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut c, "BLOOD_STD_STORE=${store}")
+    for a in [bin, "build", "entry", "--emit", "cdylib", "--release", "--fp-strict", "--fuel", "--rt-prefix", prefix.clone(), "--db", db.clone(), "-o", path.clone()] { std.sys.arg(mut c, a) }
+    c
+}
+
+/// What the compiler said, with the names that the author gave the files. A line about the generated code
+/// becomes the form that the hook must have.
+priv fn own_words(text: str, entry: Entry) -> str {
+    let out = std.bytes.Bytes.new()
+    for line in std.text.lines(pe.plain_places(text)) {
+        out.push_str(line)
+        out.push_str("\n")
+    }
+    let said: Vec<str> = []
+    for f in entry.forms {
+        if text.contains("entry/src/entry.blood:${f.0}:") && !listed(f.1, said) { said.push(f.1.clone()) }
+    }
+    for s in said { out.push_str("${s}\n") }
+    std.text.from_utf8_lossy(out.view_of())
+}
