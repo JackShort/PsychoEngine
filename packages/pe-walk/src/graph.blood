@@ -75,9 +75,9 @@ pub fn step_tread(p: Profile, a: [f32; 3], b: [f32; 3]) -> ([f32; 3], [f32; 3], 
 }
 
 @deterministic
-pub fn graph_walk_check(
+pub fn graph_walk_check<G: Ground>(
     index: NavQueryIndex,
-    terrain: NavTerrain,
+    terrain: G,
     p: Profile,
     ignore: Option<u32>,
     ends: [[f32; 3]; 2],
@@ -125,7 +125,7 @@ pub fn add_span_edges(
 }
 
 @deterministic
-pub fn BakeContext.clear_passage(ctx: BakeContext, p: Profile, a: [f32; 3], b: [f32; 3], is_step: bool) -> [bool; 2] {
+pub fn BakeContext.clear_passage<G: Ground>(ctx: BakeContext<G>, p: Profile, a: [f32; 3], b: [f32; 3], is_step: bool) -> [bool; 2] {
     if ctx.empty { return [true, true] }
     let filter = p.filter(.None)
     let (low, _high, front) = step_tread(p, a, b)
@@ -147,13 +147,13 @@ pub fn BakeContext.clear_passage(ctx: BakeContext, p: Profile, a: [f32; 3], b: [
         return [ok, ok]
     }
     [
-        graph_walk_check(ctx.index, ctx.terrain, p, .None, [a, b]),
-        graph_walk_check(ctx.index, ctx.terrain, p, .None, [b, a]),
+        graph_walk_check<G>(ctx.index, ctx.terrain, p, .None, [a, b]),
+        graph_walk_check<G>(ctx.index, ctx.terrain, p, .None, [b, a]),
     ]
 }
 
 @deterministic
-pub fn BakeContext.connect_spans(ctx: BakeContext, p: Profile, a: SpanPlace, b: SpanPlace, links: [NavLink]) -> [bool; 2] {
+pub fn BakeContext.connect_spans<G: Ground>(ctx: BakeContext<G>, p: Profile, a: SpanPlace, b: SpanPlace, links: [NavLink]) -> [bool; 2] {
     let dy = std.f32.abs(a.at[1u64] - b.at[1u64])
     if dy > p.step_height + 0.004f32 {
         let n = p.floor_normal()
@@ -177,7 +177,7 @@ pub fn BakeContext.connect_spans(ctx: BakeContext, p: Profile, a: SpanPlace, b: 
         let u = i.to_f32() / samples.to_f32()
         let pt = point_lerp(a.at, b.at, u)
         if ctx.grade(p, pt) { continue }
-        if ctx.empty || bake_support(ctx.index, ctx.terrain, p, pt, sup_depth, .None) is .None {
+        if ctx.empty || bake_support<G>(ctx.index, ctx.terrain, p, pt, sup_depth, .None) is .None {
             return [false, false]
         }
     }
@@ -185,7 +185,7 @@ pub fn BakeContext.connect_spans(ctx: BakeContext, p: Profile, a: SpanPlace, b: 
 }
 
 @deterministic
-priv fn BakeContext.inspect_link(ctx: BakeContext, p: Profile, link: NavLink, a: [f32; 3], b: [f32; 3]) -> Option<str> {
+priv fn BakeContext.inspect_link<G: Ground>(ctx: BakeContext<G>, p: Profile, link: NavLink, a: [f32; 3], b: [f32; 3]) -> Option<str> {
     if link.ride is .Some(ride) {
         if (!ctx.empty && bake_blocked(ctx.index, p, a, ride.board, .None) is .Some(_))
             || (!ctx.empty && bake_blocked(ctx.index, p, ride.exit, b, .None) is .Some(_))
@@ -205,7 +205,7 @@ priv fn BakeContext.inspect_link(ctx: BakeContext, p: Profile, link: NavLink, a:
             let sup_depth = pe_math.f32_max(p.step_height, 0.08f32) + 0.08f32
             for i in 1u64..n {
                 let at = point_lerp(a, b, i.to_f32() / n.to_f32())
-                if !ctx.grade(p, at) && bake_support(ctx.index, ctx.terrain, p, at, sup_depth, .None) is .None {
+                if !ctx.grade(p, at) && bake_support<G>(ctx.index, ctx.terrain, p, at, sup_depth, .None) is .None {
                     return .Some("unsupportedPassage")
                 }
             }
@@ -408,8 +408,8 @@ pub fn hop_cost_mm(t: Traversal, link: NavLink, c: HopCourse) -> u32 {
 }
 
 @deterministic
-pub fn BakeContext.check_course(ctx: BakeContext, p: Profile, c: HopCourse) -> Option<str> {
-    let ground = ctx.ground && p.terrain && !(ctx.terrain.form is .Void)
+pub fn BakeContext.check_course<G: Ground>(ctx: BakeContext<G>, p: Profile, c: HopCourse) -> Option<str> {
+    let ground = ctx.ground && p.terrain && !G.is_void(ctx.terrain)
     let pts = c.path()
     for i in 1u64..pts.len() {
         let a = pts[i - 1u64]
@@ -418,7 +418,7 @@ pub fn BakeContext.check_course(ctx: BakeContext, p: Profile, c: HopCourse) -> O
             let pieces = pe_math.f32_max(std.f32.ceil(horiz_dist(a, b) / 0.25f32), 1.0f32).to_u32()
             for k in 1u32..pieces {
                 let q = point_lerp(a, b, k.to_f32() / pieces.to_f32())
-                if ctx.terrain.between(pe_math.Vec3.from_array(a), pe_math.Vec3.from_array(q), 0.01f32) {
+                if G.between(ctx.terrain, pe_math.Vec3.from_array(a), pe_math.Vec3.from_array(q), 0.01f32) {
                     return .Some("terrainClearance")
                 }
             }
@@ -431,7 +431,7 @@ pub fn BakeContext.check_course(ctx: BakeContext, p: Profile, c: HopCourse) -> O
 }
 
 @deterministic
-pub fn BakeContext.inspect_hop(ctx: BakeContext, p: Profile, link: NavLink, a: [f32; 3], b: [f32; 3]) -> Result<u32, str> {
+pub fn BakeContext.inspect_hop<G: Ground>(ctx: BakeContext<G>, p: Profile, link: NavLink, a: [f32; 3], b: [f32; 3]) -> Result<u32, str> {
     let fwd = match try HopCourse.new(p.traversal, link.kind, a, b) {
         .Ok(c) => c
         .Err(e) => return .Err(e.message)
@@ -518,7 +518,7 @@ pub fn NavLayer.hop_scan(l: NavLayer, axis: u64) -> (i32, i32) {
 }
 
 @deterministic
-pub fn NavLayer.offer_hops_from(mut layer: NavLayer, ctx: BakeContext, config: WalkConfig, from: u32) -> bool {
+pub fn NavLayer.offer_hops_from<G: Ground>(mut layer: NavLayer, ctx: BakeContext<G>, config: WalkConfig, from: u32) -> bool {
     let t = layer.profile.traversal
     if !t.generates() || layer.spans[from.to_u64()].dead() { return true }
     let step = layer.profile.step_height + 0.004f32
@@ -599,7 +599,7 @@ pub fn NavLayer.offer_hops_from(mut layer: NavLayer, ctx: BakeContext, config: W
 }
 
 @deterministic
-pub fn NavLayer.attach_link(mut layer: NavLayer, ctx: BakeContext, config: WalkConfig, i: u64) -> LinkResolution {
+pub fn NavLayer.attach_link<G: Ground>(mut layer: NavLayer, ctx: BakeContext<G>, config: WalkConfig, i: u64) -> LinkResolution {
     let link = config.links[i]
     let pair_res = layer.links_in_scope(link)
     if pair_res is .Resolved { pair } {
@@ -670,7 +670,7 @@ pub fn NavSpan.sort_edges(mut s: NavSpan) {
 }
 
 @deterministic
-pub fn NavLayer.connect_all(mut layer: NavLayer, ctx: BakeContext, config: WalkConfig) {
+pub fn NavLayer.connect_all<G: Ground>(mut layer: NavLayer, ctx: BakeContext<G>, config: WalkConfig) {
     let dirs: [[i32; 2]; 4] = [[1i32, 0i32], [0i32, 1i32], [1i32, 1i32], [-1i32, 1i32]]
     let nspans = layer.spans.len()
     for di in 0u64..4u64 {

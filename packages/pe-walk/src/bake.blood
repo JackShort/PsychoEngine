@@ -443,8 +443,8 @@ pub fn NavMesh.layer_view(m: NavMesh, name: str) -> view NavLayer fails { NavErr
 // Baking Context, Downward Column Sampling & Volume Lattice Sampling
 // ============================================================================
 
-pub struct BakeContext {
-    pub terrain: view NavTerrain
+pub struct BakeContext<G> {
+    pub terrain: view G
     pub index: NavQueryIndex
     pub simple: Option<NavQueryIndex>
     pub water: NavWaterSource
@@ -512,9 +512,9 @@ pub fn vertical_bounds_from_physics(physics: NavPhysics, fixed: pe_codec.SortedM
 }
 
 @deterministic
-pub fn bake_support(
+pub fn bake_support<G: Ground>(
     index: NavQueryIndex,
-    terrain: NavTerrain,
+    terrain: G,
     p: Profile,
     at: [f32; 3],
     depth: f32,
@@ -578,10 +578,10 @@ pub fn bake_free(
 }
 
 @deterministic
-pub fn BakeContext.flooded(ctx: BakeContext, p: Profile, at: [f32; 3]) -> bool {
+pub fn BakeContext.flooded<G: Ground>(ctx: BakeContext<G>, p: Profile, at: [f32; 3]) -> bool {
     let limit = match p.wade_depth {
         .Some(w) => w
-        .None => ctx.terrain.wade_depth
+        .None => G.wade_depth(ctx.terrain)
     }
     match ctx.water.rest_height(at[0u64], at[2u64]) {
         .Some(h) => h - at[1u64] > limit + 0.0001f32
@@ -590,21 +590,21 @@ pub fn BakeContext.flooded(ctx: BakeContext, p: Profile, at: [f32; 3]) -> bool {
 }
 
 @deterministic
-pub fn BakeContext.grade(ctx: BakeContext, p: Profile, at: [f32; 3]) -> bool {
-    if !ctx.ground || !p.terrain || ctx.terrain.form is .Void { return false }
+pub fn BakeContext.grade<G: Ground>(ctx: BakeContext<G>, p: Profile, at: [f32; 3]) -> bool {
+    if !ctx.ground || !p.terrain || G.is_void(ctx.terrain) { return false }
     let x = at[0u64]
     let y = at[1u64]
     let z = at[2u64]
-    if ctx.terrain.hole(x, z) || !ctx.terrain.walkable(x, z) { return false }
-    let height = ctx.terrain.height(x, z)
+    if G.hole(ctx.terrain, x, z) || !G.walkable(ctx.terrain, x, z) { return false }
+    let height = G.height(ctx.terrain, x, z)
     let depth = pe_math.f32_max(p.step_height, 0.08f32) + 0.08f32
     std.f32.abs(y - height) <= depth
-        && ctx.terrain.normal(x, z).y + 0.0001f32 >= p.floor_normal()
+        && G.normal(ctx.terrain, x, z).y + 0.0001f32 >= p.floor_normal()
         && !ctx.flooded(p, [x, height, z])
 }
 
 @deterministic
-priv fn BakeContext.footprint(ctx: BakeContext, p: Profile, at: [f32; 3], normal: [f32; 3]) -> bool {
+priv fn BakeContext.footprint<G: Ground>(ctx: BakeContext<G>, p: Profile, at: [f32; 3], normal: [f32; 3]) -> bool {
     let r = match p.support_radius {
         .Some(sr) => sr
         .None => p.radius * 0.5f32
@@ -622,7 +622,7 @@ priv fn BakeContext.footprint(ctx: BakeContext, p: Profile, at: [f32; 3], normal
         let y = at[1u64] - (u * normal[0u64] + v * normal[2u64]) / normal[1u64]
         let pt: [f32; 3] = [at[0u64] + u, y, at[2u64] + v]
         if ctx.grade(p, pt) { continue }
-        let .Some(hit) = bake_support(ctx.index, ctx.terrain, p, pt, depth, .None) else {
+        let .Some(hit) = bake_support<G>(ctx.index, ctx.terrain, p, pt, depth, .None) else {
             return false
         }
         if ctx.flooded(p, hit.point) { return false }
@@ -632,18 +632,18 @@ priv fn BakeContext.footprint(ctx: BakeContext, p: Profile, at: [f32; 3], normal
 
 /// Whether a fly/swim medium admits a body with feet at `at` (`volume.rs::Context::open`).
 @deterministic
-pub fn BakeContext.volume_open(ctx: BakeContext, p: Profile, at: [f32; 3]) -> bool {
+pub fn BakeContext.volume_open<G: Ground>(ctx: BakeContext<G>, p: Profile, at: [f32; 3]) -> bool {
     let x = at[0u64]
     let y = at[1u64]
     let z = at[2u64]
-    let ground = ctx.ground && p.terrain && !(ctx.terrain.form is .Void)
+    let ground = ctx.ground && p.terrain && !G.is_void(ctx.terrain)
     let r = p.radius + p.padding
     let probes: [[f32; 2]; 5] = [[x, z], [x - r, z], [x + r, z], [x, z - r], [x, z + r]]
     for i in 0u64..5u64 {
         let u = probes[i][0u64]
         let v = probes[i][1u64]
-        let fl = if ground { ctx.terrain.floor(u, v) } else { -1.0e30f32 }
-        let below = ctx.terrain.has_holes() && fl > y + p.height + p.volume.clearance
+        let fl = if ground { G.floor(ctx.terrain, u, v) } else { -1.0e30f32 }
+        let below = G.has_holes(ctx.terrain) && fl > y + p.height + p.volume.clearance
         if fl + p.volume.clearance > y && !below {
             return false
         }
@@ -663,8 +663,8 @@ pub fn BakeContext.volume_open(ctx: BakeContext, p: Profile, at: [f32; 3]) -> bo
 
 /// Samples open 3D lattice cells for one column (highest first, `volume.rs::Context::stack`).
 @deterministic
-priv fn BakeContext.volume_stack(
-    ctx: BakeContext,
+priv fn BakeContext.volume_stack<G: Ground>(
+    ctx: BakeContext<G>,
     p: Profile,
     grid: NavGrid,
     column: u64,
@@ -699,7 +699,7 @@ priv fn BakeContext.volume_stack(
 
 /// Samples straight 3D volume passage between neighboring lattice cells (`volume.rs::Context::passage`).
 @deterministic
-pub fn BakeContext.volume_passage(ctx: BakeContext, p: Profile, a: [f32; 3], b: [f32; 3]) -> bool {
+pub fn BakeContext.volume_passage<G: Ground>(ctx: BakeContext<G>, p: Profile, a: [f32; 3], b: [f32; 3]) -> bool {
     let dist3 = pe_math.Vec3.from_array(b).sub(pe_math.Vec3.from_array(a)).length()
     let pieces_f = pe_math.f32_max(std.f32.ceil(dist3 / (p.volume.pitch() * 0.5f32)), 2.0f32)
     let pieces = pieces_f.to_u32()
@@ -739,8 +739,8 @@ priv fn face_under_ceiling(faces: [f32], y: f32, raised: f32, low: f32, high: f3
 
 /// Walkable floor sampling for a single grid column, highest first (`bake.rs::Context::column`).
 @deterministic
-pub fn BakeContext.sample_column(
-    ctx: BakeContext,
+pub fn BakeContext.sample_column<G: Ground>(
+    ctx: BakeContext<G>,
     p: Profile,
     grid: NavGrid,
     column: u64,
@@ -762,9 +762,9 @@ pub fn BakeContext.sample_column(
         return
     }
     let candidates = Vec.new<([f32; 3], [f32; 3], str)>()
-    if ctx.ground && p.terrain && !(t.form is .Void) && !t.hole(x, z) && t.walkable(x, z) {
-        let n = t.normal(x, z).to_array()
-        candidates.push(([x, t.height(x, z), z], n, GROUND_ID))
+    if ctx.ground && p.terrain && !G.is_void(t) && !G.hole(t, x, z) && G.walkable(t, x, z) {
+        let n = G.normal(t, x, z).to_array()
+        candidates.push(([x, G.height(t, x, z), z], n, GROUND_ID))
     }
     if !ctx.empty {
         let filter = p.filter(.None)
@@ -788,7 +788,7 @@ pub fn BakeContext.sample_column(
             let span = pe_math.f32_max(top - y_lo, 1.0f32)
             let distance = pe_math.f32_min(span, RAY_CHUNK)
             let last = span <= RAY_CHUNK
-            let hits = ray_idx.ray(t, [x, top, z], [0.0f32, -1.0f32, 0.0f32], distance, filter)
+            let hits = ray_idx.ray<G>(t, [x, top, z], [0.0f32, -1.0f32, 0.0f32], distance, filter)
             total_hits += hits.len()
             if total_hits > MAX_COLUMN_COLLIDERS {
                 fail nav_err("more than ${MAX_COLUMN_COLLIDERS} static colliders overlap a navigation column")
@@ -848,15 +848,15 @@ pub fn BakeContext.sample_column(
         }
         if id == GROUND_ID {
             let bad = false
-            if !t.is_simple_flat_dry() || ctx.water.has_custom {
+            if !G.is_plain(t) || !G.is_dry(t) || ctx.water.has_custom {
                 let offsets: [[f32; 2]; 4] = [[x - r, z], [x + r, z], [x, z - r], [x, z + r]]
                 for oi in 0u64..4u64 {
                     let u = offsets[oi][0u64]
                     let v = offsets[oi][1u64]
-                    if t.normal(u, v).y + 0.0001f32 < floor_y
-                        || ctx.flooded(p, [u, t.height(u, v), v])
-                        || t.hole(u, v)
-                        || !t.walkable(u, v)
+                    if G.normal(t, u, v).y + 0.0001f32 < floor_y
+                        || ctx.flooded(p, [u, G.height(t, u, v), v])
+                        || G.hole(t, u, v)
+                        || !G.walkable(t, u, v)
                     {
                         bad = true
                         break
@@ -869,9 +869,9 @@ pub fn BakeContext.sample_column(
             }
         } else if ctx.ground
             && p.terrain
-            && !(t.form is .Void)
-            && t.floor(x, z) > at[1u64] + 0.005f32
-            && !(t.has_holes() && t.height(x, z) > at[1u64] + p.height)
+            && !G.is_void(t)
+            && G.floor(t, x, z) > at[1u64] + 0.005f32
+            && !(G.has_holes(t) && G.height(t, x, z) > at[1u64] + p.height)
         {
             continue
         }
@@ -934,7 +934,7 @@ pub fn ColSampleBucket.empty() -> ColSampleBucket {
 /// Samples all columns of `layer` (using `SimPool` when multiple columns & threads are configured),
 /// merging column buckets in strict column-index order for bit-exact 1T == NT determinism!
 @deterministic
-pub fn BakeContext.bake_floors(ctx: BakeContext, mut layer: NavLayer, limit: u64) fails { NavError } {
+pub fn BakeContext.bake_floors<G: Ground>(ctx: BakeContext<G>, mut layer: NavLayer, limit: u64) fails { NavError } {
     let p = layer.profile
     let grid = layer.grid
     let ncols = grid.count()
@@ -998,7 +998,7 @@ pub fn BakeContext.bake_floors(ctx: BakeContext, mut layer: NavLayer, limit: u64
 
 /// Joins one 3D volume lattice cell to its neighbors across faces and edges (`volume.rs::Layer::lattice`).
 @deterministic
-pub fn NavLayer.connect_lattice_cell(mut layer: NavLayer, ctx: BakeContext, m: u32, mut touched: Vec<u32>) {
+pub fn NavLayer.connect_lattice_cell<G: Ground>(mut layer: NavLayer, ctx: BakeContext<G>, m: u32, mut touched: Vec<u32>) {
     let p = layer.profile
     let col = layer.spans[m.to_u64()].column
     let at = layer.spans[m.to_u64()].at
@@ -1039,14 +1039,14 @@ pub fn NavLayer.connect_lattice_cell(mut layer: NavLayer, ctx: BakeContext, m: u
 // ============================================================================
 
 @deterministic
-pub fn NavMesh.bake(config: WalkConfig, terrain: NavTerrain, water_y: f32, physics: NavPhysics) -> NavMesh fails { NavError } {
+pub fn NavMesh.bake<G: Ground>(config: WalkConfig, terrain: G, water_y: f32, physics: NavPhysics) -> NavMesh fails { NavError } {
     NavMesh.bake_inner(config, terrain, water_y, physics, NavWaterSource.from_terrain(terrain, water_y), true)?
 }
 
 @deterministic
-pub fn NavMesh.bake_with_water(
+pub fn NavMesh.bake_with_water<G: Ground>(
     config: WalkConfig,
-    terrain: NavTerrain,
+    terrain: G,
     water_y: f32,
     physics: NavPhysics,
     water: NavWaterSource,
@@ -1055,14 +1055,14 @@ pub fn NavMesh.bake_with_water(
 }
 
 @deterministic
-pub fn NavMesh.bake_for_tile(config: WalkConfig, terrain: NavTerrain, water_y: f32, physics: NavPhysics) -> NavMesh fails { NavError } {
+pub fn NavMesh.bake_for_tile<G: Ground>(config: WalkConfig, terrain: G, water_y: f32, physics: NavPhysics) -> NavMesh fails { NavError } {
     NavMesh.bake_inner(config, terrain, water_y, physics, NavWaterSource.from_terrain(terrain, water_y), false)?
 }
 
 @deterministic
-priv fn NavMesh.bake_inner(
+priv fn NavMesh.bake_inner<G: Ground>(
     config: WalkConfig,
-    terrain: NavTerrain,
+    terrain: G,
     water_y: f32,
     physics: NavPhysics,
     water: NavWaterSource,
@@ -1072,7 +1072,7 @@ priv fn NavMesh.bake_inner(
     if physics.is_2d {
         fail nav_err("play.navigation requires a 3D physics world")
     }
-    terrain.validate()?
+    if terrain.fault() is .Some(why) { fail nav_err(why) }
     if !std.f32.is_finite(water_y) {
         fail nav_err("invalid navigation water level")
     }
@@ -1113,7 +1113,7 @@ priv fn NavMesh.bake_inner(
         let h = pe_codec.Blake3Hasher.new()
         h.update_str("walk-3:")
         h.update_str(config.fingerprint())
-        h.update_str(terrain.to_json_str())
+        terrain.mix(mut h)
         h.update_f32_le(canon_f32(water_y))
         h.update_u32_le(physics.terrain_layer)
         h.update_u64_le(fixed.len())
@@ -1138,7 +1138,7 @@ priv fn NavMesh.bake_inner(
         let .Some(profile) = config.profiles.get_view(name) else { continue }
         let grid = NavGrid.of(config, profile)
         let layer = NavLayer.empty(grid, profile)
-        let ctx = BakeContext {
+        let ctx: BakeContext<G> = BakeContext {
             terrain
             index: tree.part(BODY_BAKED)
             simple: if any_soup { .Some(tree.part(BODY_SIMPLE)) } else { .None }

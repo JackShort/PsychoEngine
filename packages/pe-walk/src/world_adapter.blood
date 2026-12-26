@@ -510,11 +510,11 @@ pub struct NavWaterSource {
     pub custom_height: Option<f32>
 }
 
-pub fn NavWaterSource.from_terrain(t: NavTerrain, water_y: f32) -> NavWaterSource {
+pub fn NavWaterSource.from_terrain<G: Ground>(t: G, water_y: f32) -> NavWaterSource {
     NavWaterSource {
         has_custom: false
         water_y
-        terrain_water: t.water
+        terrain_water: if t.is_dry() { .Dry } else { .Sea }
         custom_height: .None
     }
 }
@@ -1654,16 +1654,16 @@ priv fn NavQueryIndex.takes(idx: NavQueryIndex, f: NavQueryFilter, i: u32) -> bo
 }
 
 @deterministic
-pub fn NavQueryIndex.ray(
+pub fn NavQueryIndex.ray<G: Ground>(
     idx: NavQueryIndex,
-    terrain: NavTerrain,
+    terrain: G,
     origin: [f32; 3],
     direction: [f32; 3],
     distance: f32,
     filter: NavQueryFilter,
 ) -> Vec<NavHit> {
     let hits = Vec.new<NavHit>()
-    if filter.terrain && !(terrain.form is .Void) && (idx.tree.terrain_layer & filter.mask) != 0u32 {
+    if filter.terrain && !terrain.is_void() && (idx.tree.terrain_layer & filter.mask) != 0u32 {
         // Vertical downward ray against terrain
         if std.f32.abs(direction[0u64]) < 1.0e-5f32 && std.f32.abs(direction[2u64]) < 1.0e-5f32 && direction[1u64] < -0.5f32 {
             let x = origin[0u64]
@@ -1872,9 +1872,9 @@ pub fn NavQueryIndex.touches_capsule(
 /// resolves horizontal motion, optional step-up over curbs <= `step_height`, floor snap-down,
 /// slide along walls, and kinematic platform support tracking.
 @deterministic
-pub fn NavQueryIndex.move_and_slide(
+pub fn NavQueryIndex.move_and_slide<G: Ground>(
     idx: NavQueryIndex,
-    terrain: NavTerrain,
+    terrain: G,
     start_center: [f32; 3],
     radius: f32,
     half_height: f32,
@@ -1961,7 +1961,7 @@ pub fn NavQueryIndex.move_and_slide(
     let foot_y = cur[1u64] - foot_off
 
     // Check terrain floor
-    if use_terrain && !(terrain.form is .Void) && (idx.tree.terrain_layer & mask) != 0u32 && !terrain.hole(cur[0u64], cur[2u64]) {
+    if use_terrain && !terrain.is_void() && (idx.tree.terrain_layer & mask) != 0u32 && !terrain.hole(cur[0u64], cur[2u64]) {
         let ty = terrain.height(cur[0u64], cur[2u64])
         let tn = terrain.normal(cur[0u64], cur[2u64])
         if foot_y <= ty + 0.005f32 {
@@ -2023,9 +2023,9 @@ pub fn NavQueryIndex.move_and_slide(
 /// Simulates walking a capsule between `ends[0]` and `ends[1]` using the character controller
 /// (`world::physics::QueryIndex::walk` parity, used under low ceilings / steps).
 @deterministic
-pub fn NavQueryIndex.walk_capsule(
+pub fn NavQueryIndex.walk_capsule<G: Ground>(
     idx: NavQueryIndex,
-    terrain: NavTerrain,
+    terrain: G,
     radius: f32,
     half_height: f32,
     layer: u32,
@@ -2069,7 +2069,7 @@ pub fn NavQueryIndex.walk_capsule(
 
 /// Steps all pending kinematic motions, platform carries, and `MoveAndSlide` actions by 1 tick (`1/60 s`).
 @deterministic
-pub fn NavPhysics.step_at(mut p: NavPhysics, terrain: NavTerrain, _water_y: f32, _tick: u32) {
+pub fn NavPhysics.step_at<G: Ground>(mut p: NavPhysics, terrain: G, _water_y: f32, _tick: u32) {
     let dt = SIM_DT
     // 1. Advance non-character kinematic/dynamic velocities & targets, recording per-body deltas for carry
     let deltas = pe_codec.SortedMap.new<[f32; 3]>()

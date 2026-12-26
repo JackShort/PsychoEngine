@@ -1,0 +1,69 @@
+/// The mesh lies on whatever ground it is lent.
+namespace pe_walk
+
+/// A long hill along z. It says only what a ground has to say.
+struct Ridge { high: f32, half: f32 }
+
+impl Ground for Ridge {
+    fn is_void(_g: Ridge) -> bool { false }
+    fn is_plain(_g: Ridge) -> bool { false }
+    fn is_dry(_g: Ridge) -> bool { true }
+    fn height(g: Ridge, x: f32, _z: f32) -> f32 { pe_math.f32_max(g.high * (1.0f32 - std.f32.abs(x) / g.half), 0.0f32) }
+    fn normal(g: Ridge, x: f32, _z: f32) -> pe_math.Vec3 {
+        if std.f32.abs(x) >= g.half { return pe_math.Vec3.unit_y() }
+        pe_math.Vec3.new(if x < 0.0f32 { -g.high } else { g.high }, g.half, 0.0f32).normalize_or_zero()
+    }
+    fn wade_depth(_g: Ridge) -> f32 { 0.35f32 }
+    fn fault(g: Ridge) -> Option<str> { if g.half > 0.0f32 { .None } else { .Some("a hill needs a width") } }
+    fn mix(g: Ridge, mut h: pe_codec.Blake3Hasher) { h.update_str("ridge ${g.high} ${g.half}") }
+}
+
+fn room() -> WalkConfig { WalkConfig.new([-6.0f32, -3.0f32, 6.0f32, 3.0f32], 0.5f32) }
+
+test "a mesh lies on the ground that it is lent, and walkers go over a hill" {
+    let hill = Ridge { high: 0.8f32, half: 4.0f32 }
+    let p = NavPhysics.new()
+    let m = NavMesh.bake(room(), hill, -2.0f32, p)?
+    let lifted = m.layer_view("walk")?
+    for s in lifted.spans {
+        let rise = s.at[1u64] - Ridge.height(hill, s.at[0u64], s.at[2u64])
+        assert rise >= 0.0f32 && rise < 0.02f32
+    }
+    p.insert("walker", NavBody.default_kinematic_capsule(0.3f32, 0.6f32), [-5.0f32, 0.9f32, 0.25f32], UNIT_QUAT)?
+    let agents = NavAgents.new()
+    let goals = pe_codec.SortedMap.new<Goal>()
+    let _ = goals.insert("walker", Goal.to_point([5.0f32, 0.0f32, 0.25f32]))
+    let water = NavWaterSource.from_terrain(hill, -2.0f32)
+    let top = 0.0f32
+    for tick in 1u32..=400u32 {
+        let moves = agents.travel(m, hill, p, tick, goals, LevelFrame.empty(), water)?
+        let .Some(mv) = moves.get_view("walker") else { assert false; return }
+        p.apply("walker", .MoveAndSlide { mv: mv.to_owned() })?
+        p.step_at(hill, -2.0f32, tick)
+        let .Some(e) = p.body_view("walker") else { assert false; return }
+        top = pe_math.f32_max(top, e.pose.translation[1u64] - 0.9f32)
+    }
+    assert agents.followers.get_view("walker") is .Some(a) && a.track.status == "arrived"
+    assert top > 0.7f32 && top < 0.85f32
+    let flat = NavMesh.bake(room(), NavTerrain.flat_dry(), -2.0f32, NavPhysics.new())?
+    assert flat.revision != m.revision
+    let lower = NavMesh.bake(room(), Ridge { high: 0.7f32, half: 4.0f32 }, -2.0f32, NavPhysics.new())?
+    assert lower.revision != m.revision
+}
+
+test "a steep hill parts the floor, and nobody jumps through it" {
+    let steep = Ridge { high: 1.5f32, half: 0.8f32 }
+    let c = room()
+    let _ = c.profiles.insert("jumper", Profile.default())
+    let .Some(p) = c.profiles.remove("jumper") else { assert false; return }
+    p.traversal.jump_distance = 4.0f32
+    p.traversal.jump_height = 0.4f32
+    let _ = c.profiles.insert("jumper", p)
+    let m = NavMesh.bake(c, steep, -2.0f32, NavPhysics.new())?
+    let across = |who: str| -> RouteRequest { RouteRequest.from_point(who, [-3.0f32, 0.0f32, 0.25f32], [3.0f32, 0.0f32, 0.25f32]) }
+    assert m.route(steep, NavPhysics.new(), across("walk"), 20000u64)?.reachable == .Some(false)
+    assert m.route(steep, NavPhysics.new(), across("jumper"), 20000u64)?.reachable == .Some(false)
+    assert m.layer_view("jumper")?.stats.rejected > 0u64
+    let refused = try NavMesh.bake(room(), Ridge { high: 1.0f32, half: 0.0f32 }, -2.0f32, NavPhysics.new())
+    assert refused is .Err(e) && e.message == "a hill needs a width"
+}

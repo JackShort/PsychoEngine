@@ -138,7 +138,7 @@ pub fn MeshKeeper.new(move bake: NavMesh) -> MeshKeeper {
 pub fn MeshKeeper.mesh(k: MeshKeeper) -> view NavMesh { k.mesh }
 
 @deterministic
-pub fn MeshKeeper.step(mut k: MeshKeeper, terrain: NavTerrain, physics: NavPhysics, water: NavWaterSource, tick: u32) fails { NavError } {
+pub fn MeshKeeper.step<G: Ground>(mut k: MeshKeeper, terrain: G, physics: NavPhysics, water: NavWaterSource, tick: u32) fails { NavError } {
     if k.mesh.config.rebake_per_tick == 0u64 || k.mesh.is_tiled { return }
     let moved = k.repair.look(physics)
     if moved.is_empty() && !(k.repair.worked != tick && k.repair.busy()) { return }
@@ -182,10 +182,10 @@ fn MeshRepair.look(mut r: MeshRepair, physics: NavPhysics) -> Vec<MovedBody> {
 
 /// One tick of the repair, for the bodies that `look` has found
 @deterministic
-fn MeshRepair.step(
+fn MeshRepair.step<G: Ground>(
     mut r: MeshRepair,
     mut mesh: NavMesh,
-    terrain: NavTerrain,
+    terrain: G,
     physics: NavPhysics,
     water: NavWaterSource,
     tick: u32,
@@ -325,12 +325,12 @@ fn MeshRepair.set_fixed(r: MeshRepair, mut mesh: NavMesh, moved: [MovedBody]) {
 
 /// Spends the columns of this tick, the lowest first, then the links
 @deterministic
-fn MeshRepair.rebuild(
+fn MeshRepair.rebuild<G: Ground>(
     mut r: MeshRepair,
     mesh: NavMesh,
     mut layers: Vec<NavLayer>,
     mut touched: Vec<Vec<u32>>,
-    terrain: NavTerrain,
+    terrain: G,
     physics: NavPhysics,
     water: NavWaterSource,
 ) fails { NavError } {
@@ -339,41 +339,43 @@ fn MeshRepair.rebuild(
     let tree = physics.tree_at(places)
     let soup = for b in r.bodies { if b.soup && b.now is .Some(_) { break true } } else { false }
     let vertical = r.vertical()
-    let context = |p: Profile| -> BakeContext {
-        BakeContext {
-            terrain
-            index: tree.part(BODY_BAKED)
-            simple: if soup { .Some(tree.part(BODY_SIMPLE)) } else { .None }
-            water
-            empty: mesh.fixed.is_empty()
-            ground: (p.mask & physics.terrain_layer) != 0u32
-            vertical
-        }
+    let ctx: BakeContext<G> = BakeContext {
+        terrain
+        index: tree.part(BODY_BAKED)
+        simple: if soup { .Some(tree.part(BODY_SIMPLE)) } else { .None }
+        water
+        empty: mesh.fixed.is_empty()
+        ground: false
+        vertical
     }
+    let ground = |l: NavLayer| -> bool { (l.profile.mask & physics.terrain_layer) != 0u32 }
     let spans = 0u64
     for l in layers { spans += l.spans.len() }
     let room = MAX_CELLS.saturating_sub(spans)
     for p in 0u64..layers.len() {
+        ctx.ground = ground(layers[p])
         while left > 0u64 {
             let .Some(column) = r.dirty[p].pop() else { break }
             left -= 1u64
             r.columns_rebuilt += 1u64
-            layers[p].rebuild_column(context(layers[p].profile), mesh.config, column, mut room, mut touched[p])?
+            layers[p].rebuild_column(ctx, mesh.config, column, mut room, mut touched[p])?
         }
     }
     if waiting(r.dirty) > 0u64 { return }
     for p in 0u64..layers.len() {
+        ctx.ground = ground(layers[p])
         while left > 0u64 {
             let .Some(column) = r.sources[p].pop() else { break }
             left -= 1u64
-            layers[p].reoffer_column(context(layers[p].profile), mesh.config, column, mut touched[p])
+            layers[p].reoffer_column(ctx, mesh.config, column, mut touched[p])
         }
     }
     if !r.relink || waiting(r.sources) > 0u64 { return }
     r.relink = false
     if mesh.config.links.is_empty() { return }
     for p in 0u64..layers.len() {
-        if layers[p].profile.medium.is_walk() { layers[p].relink(context(layers[p].profile), mesh.config, mut touched[p]) }
+        ctx.ground = ground(layers[p])
+        if layers[p].profile.medium.is_walk() { layers[p].relink(ctx, mesh.config, mut touched[p]) }
     }
 }
 
@@ -556,7 +558,7 @@ fn NavSpan.drop_link(mut s: NavSpan, tag: u16) { s.edges.retain(|e| !(e.link is 
 /// A diagonal passage between two spans of diagonal columns, where both ways round exist. It is tested from the
 /// lower row, as in the bake.
 @deterministic
-fn NavLayer.cross(mut layer: NavLayer, ctx: BakeContext, links: [NavLink], m: u32, n: u32, mut touched: Vec<u32>) {
+fn NavLayer.cross<G: Ground>(mut layer: NavLayer, ctx: BakeContext<G>, links: [NavLink], m: u32, n: u32, mut touched: Vec<u32>) {
     let w = layer.grid.width
     let lower = layer.spans[m.to_u64()].column / w < layer.spans[n.to_u64()].column / w
     let a = if lower { m } else { n }
@@ -578,9 +580,9 @@ fn NavLayer.cross(mut layer: NavLayer, ctx: BakeContext, links: [NavLink], m: u3
 
 /// Gives an emptied column its floors and passages back. `room` is how many spans the mesh may still grow by.
 @deterministic
-fn NavLayer.rebuild_column(
+fn NavLayer.rebuild_column<G: Ground>(
     mut layer: NavLayer,
-    ctx: BakeContext,
+    ctx: BakeContext<G>,
     config: WalkConfig,
     column: u64,
     mut room: u64,
@@ -641,7 +643,7 @@ fn NavLayer.rebuild_column(
 
 /// Withdraws the generated links that start in a column and offers them again
 @deterministic
-fn NavLayer.reoffer_column(mut layer: NavLayer, ctx: BakeContext, config: WalkConfig, column: u64, mut touched: Vec<u32>) {
+fn NavLayer.reoffer_column<G: Ground>(mut layer: NavLayer, ctx: BakeContext<G>, config: WalkConfig, column: u64, mut touched: Vec<u32>) {
     let authored = config.links.len()
     for slot in 0u64..layer.columns[column].len() {
         let from = layer.columns[column][slot]
@@ -656,7 +658,7 @@ fn NavLayer.reoffer_column(mut layer: NavLayer, ctx: BakeContext, config: WalkCo
 
 /// Resolves every authored link again once the floor is whole
 @deterministic
-fn NavLayer.relink(mut layer: NavLayer, ctx: BakeContext, config: WalkConfig, mut touched: Vec<u32>) {
+fn NavLayer.relink<G: Ground>(mut layer: NavLayer, ctx: BakeContext<G>, config: WalkConfig, mut touched: Vec<u32>) {
     for i in 0u64..config.links.len() {
         let old = layer.links[i].clone_res()
         let before = layer.held(old, i.to_u16())
