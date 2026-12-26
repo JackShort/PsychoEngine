@@ -7,6 +7,8 @@
 mod broken_off;
 mod codes;
 mod context;
+#[cfg(windows)]
+mod loss;
 mod stream;
 
 use context::{Context, Wanted};
@@ -327,18 +329,28 @@ pub extern "C" fn pe_wgpu_context_poll_timeout(id: u64, submission: u64, millise
     context(id).map_or(2, |c| c.poll(submission, Duration::from_millis(milliseconds.into())))
 }
 
+/// Why Direct3D 12 lost the device, 0 while it has not. -3 where something else
+/// draws.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pe_wgpu_context_dx12_removed_reason(id: u64, out: *mut u32) -> i32 {
-    if context(id).is_none() || out.is_null() {
-        return -1;
-    }
+    let Some(c) = context(id).filter(|_| !out.is_null()) else { return -1 };
+    #[cfg(windows)]
+    let reason = loss::reason(&c.device);
+    #[cfg(not(windows))]
+    let reason = { drop(c); None };
     // SAFETY: the caller's promise.
-    unsafe { put(out, 0) };
-    -3
+    unsafe { put(out, reason.unwrap_or(0)) };
+    if reason.is_some() { 0 } else { -3 }
 }
+/// Lose the device as if the card had gone, for tests. -3 where that is not possible.
 #[unsafe(no_mangle)]
 pub extern "C" fn pe_wgpu_context_dx12_remove_device(id: u64) -> i32 {
-    if context(id).is_some() { -3 } else { -1 }
+    let Some(c) = context(id) else { return -1 };
+    #[cfg(windows)]
+    let gone = loss::remove(&c.device);
+    #[cfg(not(windows))]
+    let gone = { drop(c); false };
+    if gone { 0 } else { -3 }
 }
 
 #[unsafe(no_mangle)]
