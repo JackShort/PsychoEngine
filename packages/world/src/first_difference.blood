@@ -1,0 +1,75 @@
+/// Where two texts of a state part. A digest only says that they do.
+namespace world
+
+/// The place of the first character that is not the same, by its path in the JSON text, and what
+/// both texts have there. Empty if they are the same.
+pub fn first_difference(wanted: str, found: str) -> str {
+    let a: [u8] = wanted
+    let b: [u8] = found
+    let both = std.num.min(a.len(), b.len())
+    let at = 0u64
+    while at < both && a[at] == b[at] { at += 1u64 }
+    if at == a.len() && at == b.len() { return "" }
+    let (path, from) = json_place(a, at)
+    "${path}: wanted ${excerpt(a, from)}, found ${excerpt(b, from)} (character ${at})"
+}
+
+/// The path that leads to a character, and where the key or value starts that it belongs to.
+priv fn json_place(text: [u8], at: u64) -> (str, u64) {
+    // One entry for every list and object around the character
+    let names = Vec.new<str>()
+    let in_list = Vec.new<bool>()
+    let counts = Vec.new<u64>()
+    let from = 0u64
+    let in_string = false
+    let string_at = 0u64
+    let i = 0u64
+    while i < at {
+        let c = text[i]
+        if in_string {
+            if c == 92u8 {
+                i += 1u64
+            } else if c == 34u8 {
+                in_string = false
+            }
+        } else if c == 34u8 {
+            in_string = true
+            string_at = i + 1u64
+        } else if c == 123u8 || c == 91u8 {
+            names.push("")
+            in_list.push(c == 91u8)
+            counts.push(0u64)
+            from = i + 1u64
+        } else if c == 125u8 || c == 93u8 {
+            let _ = try names.pop()
+            let _ = try in_list.pop()
+            let _ = try counts.pop()
+        } else if c == 58u8 && !names.is_empty() {
+            // The string before the colon was the key
+            names[names.len() - 1u64] = std.text.from_utf8_lossy(text[string_at..i - 1u64])
+            from = i + 1u64
+        } else if c == 44u8 && !names.is_empty() {
+            names[names.len() - 1u64] = ""
+            counts[counts.len() - 1u64] += 1u64
+            from = i + 1u64
+        }
+        i += 1u64
+    }
+    let path = ""
+    for k in 0u64..names.len() {
+        if in_list[k] {
+            path = "${path}[${counts[k]}]"
+        } else if names[k].len() > 0u64 {
+            path = if path.len() == 0u64 { names[k].clone() } else { "${path}.${names[k]}" }
+        }
+    }
+    (if path.len() == 0u64 { "the text" } else { path }, from)
+}
+
+/// Some characters from a place on, for a person to read.
+priv fn excerpt(text: [u8], from: u64) -> str {
+    if from >= text.len() { return "the end" }
+    let to = std.num.min(text.len(), from + 48u64)
+    let more = if to < text.len() { "…" } else { "" }
+    "`${std.text.from_utf8_lossy(text[from..to])}${more}`"
+}
