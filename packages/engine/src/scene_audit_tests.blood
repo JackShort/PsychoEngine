@@ -1,0 +1,149 @@
+/// `scene.audit` and `play.why`, asked as a client asks them. The room is that of the test in `main`
+/// (`crates/pe/tests/audit_plugins.rs`), and so are the numbers for it.
+namespace engine
+
+priv const ROOM: str = r##"{"op":"terrain.configure","value":{"form":"void"}},{"op":"game.set","field":"play","value":{"state":{},"controls":{"move":false},"physics":{"gravity":[0,-9.81,0]},"navigation":{"bounds":[-8,-8,8,8],"cell":0.5}}},
+{"op":"create","id":"floor","at":[0,-0.25,0],"components":{"Visual":{"kind":"box","size":[16,0.5,16]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[8,0.25,8]},"terrain":false}}},
+{"op":"create","id":"floating_crate","at":[-3,1,0],"components":{"Visual":{"kind":"box","size":[1,1,1]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.5,0.5,0.5]},"terrain":false}}},
+{"op":"create","id":"wall_a","at":[4,1,0],"components":{"Visual":{"kind":"box","size":[1,2,2]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.5,1,1]},"terrain":false}}},
+{"op":"create","id":"wall_b","at":[4.6,1,0],"components":{"Visual":{"kind":"box","size":[1,2,2]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.5,1,1]},"terrain":false}}},
+{"op":"create","id":"pillar","at":[0,1.5,-3],"components":{"Visual":{"kind":"box","size":[1,3,1]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.5,1.5,0.5]},"terrain":false}}},
+{"op":"create","id":"walker","at":[-5,0.9,-3],"components":{"Visual":{"kind":"capsule","size":[0.6,1.8,0.6]},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6},"terrain":false}}}"##
+
+priv fn room_service() -> (EngineService, str) needs { std.test.Asserts } {
+    let (svc, sid) = service_playing(Project.blank("room", "Room"))
+    assert changed_with(mut svc, sid, ROOM)
+    (move svc, sid)
+}
+
+/// The number under a path of an answer
+priv fn audited_at(answer: str, path: str) -> f64 {
+    match value_under(object_value(answer), path) { .Some(v) => v.as_f64() ?? std.f64.NAN, .None => std.f64.NAN }
+}
+
+test "an audit finds what floats, overlaps, is too narrow, cannot be seen or reached" {
+    let (svc, sid) = room_service()
+    let questions = r##","checks":["floating","overlaps"],"clearance":[{"name":"corridor","id":"walker","to":[5,0.9,-3]}],"sightlines":[{"name":"across","from":"walker","to":[5,0.9,-3]},{"name":"open","from":[-5,1.5,4],"to":[5,1.5,4]}],"reachability":{"from":"walker","targets":[[0,0,4],[4.3,0,0]]}"##
+    let told = ask_service(mut svc, "scene.audit", sid, questions)
+    assert told_at(told, "/ok") == "false" && part_of(told, "source") == "authored" && part_of(told, "revision") == head_of(svc)
+    assert part_of(told, "level") == "main" && told_at(told, "/summary/bodies") == "6" && told_at(told, "/summary/unread") == "0"
+
+    assert told_at(told, "/summary/floating") == "1" && told_at(told, "/checks/floating/0/id") == "\"floating_crate\""
+    assert std.f64.abs(audited_at(told, "/checks/floating/0/gap") - 0.5) < 0.02 && told_at(told, "/checks/floating/0/support") == "\"floor\""
+    assert told.contains("floating: 'floating_crate' sits 0.500m above 'floor'")
+
+    assert told_at(told, "/summary/overlaps") == "1"
+    assert told_at(told, "/checks/overlaps/0/a") == "\"wall_a\"" && told_at(told, "/checks/overlaps/0/b") == "\"wall_b\""
+    assert std.f64.abs(audited_at(told, "/checks/overlaps/0/penetration") - 0.4) < 0.02
+
+    // The walker stands on the floor, which is no hindrance on the way
+    assert told_at(told, "/summary/clearanceBlocked") == "1" && told_at(told, "/checks/clearance/0/blocker") == "\"pillar\""
+    assert std.f64.abs(audited_at(told, "/checks/clearance/0/hitDistance") - 4.2) < 0.01
+
+    assert told_at(told, "/summary/sightlinesBlocked") == "1"
+    assert told_at(told, "/checks/sightlines/0/visible") == "false" && told_at(told, "/checks/sightlines/0/blocker") == "\"pillar\""
+    assert told_at(told, "/checks/sightlines/1/visible") == "true" && told_at(told, "/checks/sightlines/1/blocker") == "null"
+
+    assert told_at(told, "/checks/reachability/targets/0/reachable") == "true"
+    assert told_at(told, "/checks/reachability/targets/1/reachable") == "false" && told_at(told, "/summary/unreachable") == "1"
+    assert told_at(told, "/summary/issueCount") == "5"
+}
+
+test "a scene that was put right passes, and names that nobody has do not" {
+    let (svc, sid) = room_service()
+    assert ask_service(mut svc, "scene.audit", sid, ",\"ids\":[\"pillar\"]").contains("\"ok\":true")
+    assert told_at(ask_service(mut svc, "scene.audit", sid, ",\"ids\":[\"wall_b\"]"), "/summary/issueCount") == "1"
+    // Else a wrong name would look like a scene without faults
+    assert ask_service(mut svc, "scene.audit", sid, ",\"ids\":[\"pilar\"]").contains("no body 'pilar'")
+    assert ask_service(mut svc, "scene.audit", sid, ",\"checks\":[\"floatng\"]").contains("no check 'floatng'")
+    assert ask_service(mut svc, "scene.audit", sid, ",\"checks\":[\"terrain\"]").starts_with("not_ported")
+    assert ask_service(mut svc, "scene.audit", sid, ",\"overlapTolerance\":2").starts_with("invalid_request")
+    assert ask_service(mut svc, "scene.audit", sid, ",\"clearance\":[{\"id\":\"walker\"}]").contains("either to or displacement")
+    assert ask_service(mut svc, "scene.audit", sid, ",\"sightlines\":[{\"from\":\"walker\",\"to\":\"nobody\"}]").contains("no entity 'nobody'")
+    assert ask_service(mut svc, "scene.audit", sid, ",\"level\":\"cellar\"").starts_with("invalid_request")
+
+    let moved = r##"{"op":"set","entity":"floating_crate","component":"Transform","field":"translation","value":[-3,0.5,0]},{"op":"set","entity":"wall_b","component":"Transform","field":"translation","value":[5.2,1,0]}"##
+    assert changed_with(mut svc, sid, moved)
+    let clean = ask_service(mut svc, "scene.audit", sid, "")
+    assert told_at(clean, "/ok") == "true" && told_at(clean, "/checks/floating") == "[]" && told_at(clean, "/checks/overlaps") == "[]"
+}
+
+test "many tiles under a walker do not hide the wall behind them" {
+    let (svc, sid) = room_service()
+    let tiles = Vec.new<str>()
+    for i in 0u64..12u64 {
+        // Twelve slabs that all touch the walker from below, in the place of one floor
+        tiles.push("{\"op\":\"create\",\"id\":\"tile${i}\",\"at\":[-5,-0.05,-3],\"components\":{\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.5,0.05,0.5]},\"terrain\":false}}}")
+    }
+    assert changed_with(mut svc, sid, std.text.join(tiles, ","))
+    let told = ask_service(mut svc, "scene.audit", sid, ",\"checks\":[],\"clearance\":[{\"id\":\"walker\",\"to\":[5,0.9,-3]}]")
+    assert told_at(told, "/checks/clearance/0/clear") == "false" && told_at(told, "/checks/clearance/0/blocker") == "\"pillar\""
+}
+
+test "a level is audited with its own ground and its own things" {
+    let (svc, sid) = service_playing(Project.blank("house", "House"))
+    let house = r##"{"op":"create","id":"table","at":[0,2,0],"tags":["cellar"],"components":{"Body":{"kind":"static","shape":{"type":"box","halfExtents":[1,0.5,1]}}}},{"op":"create","id":"stone","at":[0,0.5,0],"components":{"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.5,0.5,0.5]}}}},{"op":"level.configure","value":{"version":1,"initial":"yard","shared":["camera"],"scenes":{"yard":{},"cellar":{"tags":["cellar"],"terrain":{"form":"flat"}}}}}"##
+    assert changed_with(mut svc, sid, house)
+    let yard = ask_service(mut svc, "scene.audit", sid, "")
+    assert part_of(yard, "level") == "yard" && told_at(yard, "/summary/bodies") == "1" && told_at(yard, "/ok") == "true"
+    let cellar = ask_service(mut svc, "scene.audit", sid, ",\"level\":\"cellar\"")
+    assert part_of(cellar, "level") == "cellar" && told_at(cellar, "/summary/bodies") == "1"
+    // The stone of the yard is not below the table
+    assert told_at(cellar, "/checks/floating/0/id") == "\"table\"" && told_at(cellar, "/checks/floating/0/support") == "\"@terrain\""
+    assert std.f64.abs(audited_at(cellar, "/checks/floating/0/gap") - 1.5) < 0.01
+}
+
+test "an audit names what it cannot read only if it is about bodies" {
+    for path in ["scenes/main: entities.ball.components.Body.shape", "scenes/main: entities.ball", "game.terrain.water", "game.play.physics.joints[0]"] {
+        assert concerns_bodies(path)
+    }
+    for path in ["scenes/main: entities.ball.components.Visual.asset", "scenes/main: entities.ball.components.Body.ccd", "scripts/game", "game.play.audio.graphs", "assets/rock"] {
+        assert !concerns_bodies(path)
+    }
+}
+
+test "a run is audited at its tick, and play.why tells what carries an actor" {
+    provide { std.sys.SystemFs } {
+        // The box of the first game begins 2.5 metres above the floor
+        let (svc, sid, id) = service_running()
+        let first = ask_run(mut svc, "scene.audit", sid, id, "", "")
+        assert part_of(first, "source") == "live" && part_of(first, "run") == id && told_at(first, "/tick") == "0"
+        assert told_at(first, "/checks/floating/0/id") == "\"crate\"" && std.f64.abs(audited_at(first, "/checks/floating/0/gap") - 2.5) < 0.001
+        let _ = ask_run(mut svc, "run.step", sid, id, "a", ",\"ticks\":10")
+        let falls = ask_run(mut svc, "play.why", sid, id, "", ",\"id\":\"crate\"")
+        assert told_at(falls, "/tick") == "10" && told_at(falls, "/summary/0") == "\"body 'crate' (dynamic) is airborne\""
+        assert told_at(falls, "/contacts") == "[]" && told_at(falls, "/physics/support") == "null" && !falls.contains("targetProbes")
+
+        let _ = ask_run(mut svc, "run.step", sid, id, "b", ",\"ticks\":60")
+        let lands = ask_run(mut svc, "play.why", sid, id, "", ",\"id\":\"floor\"")
+        assert told_at(lands, "/contacts/0/other") == "\"crate\"" && lands.contains("contact(s): 'crate' (")
+        let _ = ask_run(mut svc, "run.step", sid, id, "c", ",\"ticks\":230")
+        let rests = ask_run(mut svc, "play.why", sid, id, "", ",\"id\":\"crate\",\"target\":[0,4,3],\"targets\":[[0,0.2,0]]")
+        assert told_at(rests, "/physics/support") == "\"floor\"" && told_at(rests, "/physics/sleeping") == "true"
+        assert told_at(rests, "/targetProbes/0/visible") == "true"
+        assert told_at(rests, "/targetProbes/1/blocker") == "\"floor\"" && rests.contains("sightline to '[0,0.2,0]' blocked by 'floor'")
+        assert told_at(ask_run(mut svc, "scene.audit", sid, id, "", ""), "/ok") == "true"
+
+        assert ask_run(mut svc, "play.why", sid, id, "", ",\"id\":\"nobody\"").contains("no actor 'nobody'")
+        assert ask_run(mut svc, "scene.audit", sid, id, "", ",\"level\":\"main\"").starts_with("invalid_request")
+        assert ask_run(mut svc, "scene.audit", sid, id, "", ",\"revision\":\"rev_other\"").starts_with("invalid_request")
+        assert ask_run(mut svc, "scene.audit", sid, "run_none", "", "").starts_with("unknown_run")
+    }
+}
+
+test "play.why names the wall that stopped somebody" {
+    let (svc, sid) = room_service()
+    let near = r##"{"op":"set","entity":"walker","component":"Transform","field":"translation","value":[-1,0.9,-3]}"##
+    assert changed_with(mut svc, sid, near)
+    let game = match svc.played_at(head_of(svc)) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+    let run = match game.start(.None) { .Ok(r) => move r, .Err(stops) => { std.test.assert_eq("start", with_reasons("", stops), ""); return } }
+    // 20 cm are free before the pillar
+    let step = world.CharacterMove.default()
+    step.displacement = [0.5f32, 0.0f32, 0.0f32]
+    assert run.state.play.physics.apply("walker", .MoveAndSlide { request: step }) is .Ok(_)
+    assert run.step() is .Ok(_)
+    let why = match explain_actor(run, object_value("{\"id\":\"walker\",\"target\":[5,0.9,-3]}")) { .Ok(told) => told, .Err(f) => f.message.clone() }
+    assert told_at(why, "/physics/movement/blocked") == "true" && told_at(why, "/physics/kind") == "\"kinematic\""
+    assert why.contains("last moveAndSlide was blocked by ") && why.contains("{\"source\":\"movement\",\"id\":\"pillar\"")
+    assert told_at(why, "/targetProbes/0/visible") == "false" && why.contains("{\"source\":\"sightline\",\"target\":\"[5,0.9,-3]\",\"id\":\"pillar\"")
+}

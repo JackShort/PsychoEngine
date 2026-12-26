@@ -30,6 +30,16 @@ fn read_world(p: Project, revision: str, op: str, args: std.json.Value) -> Resul
 
 priv fn metres(x: f32) -> std.json.Value { std.json.Value.Number { value: std.json.Number { text: pe_codec.fmt_f32_shortest(x) } } }
 
+/// How high the water of a level stands, which is that of the game if the level says nothing of its own
+fn water_height(p: Project, level: std.json.Value) -> Result<f32, EngineFault> {
+    let game = file_value(p.files, "game.json")?
+    let around = match level.get_view("environment") {
+        .Some(own) if own.is_object() => own.to_owned()
+        _ => match game.get_view("environment") { .Some(own) => own.to_owned(), .None => empty_object() }
+    }
+    .Ok(j_opt_f64(around, "waterY", world.Environment.default().water_y.to_f64()).to_f32())
+}
+
 /// Height, slope and water at places seen from above. Where somebody can walk needs a map of ways,
 /// which this version does not make yet, so `missing` names what is not told.
 priv fn sample_ground(p: Project, args: std.json.Value, mut out: std.json.Value) -> Result<(), EngineFault> {
@@ -40,12 +50,7 @@ priv fn sample_ground(p: Project, args: std.json.Value, mut out: std.json.Value)
     let level = empty_object()
     if asked_level(p, args)? is .Some((map, name)) { level = map.definition(name)? }
     let ground = ground_of(p, level)?
-    let usual = world.Environment.default().water_y.to_f64()
-    let around = match level.get_view("environment") {
-        .Some(own) if own.is_object() => own.to_owned()
-        _ => match game.get_view("environment") { .Some(own) => own.to_owned(), .None => empty_object() }
-    }
-    let water_y = j_opt_f64(around, "waterY", usual).to_f32()
+    let water_y = water_height(p, level)?
     let radius = j_opt_f64(args, "radius", 0.38)
     let tick = j_opt_u64(args, "tick", 0u64)?
     let .Some(.List { items }) = args.get_view("points") else { return .Err(EngineFault.new("invalid_request", "points needs a list of [x, z]")) }

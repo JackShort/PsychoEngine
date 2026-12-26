@@ -1,0 +1,85 @@
+/// Bodies that stand in each other (`physics/overlaps.blood`), and ways that nobody walks
+/// (`walk_questions.blood`).
+namespace world
+
+/// Pairs as `a b`, with their depth in whole centimetres
+priv fn pairs_told(w: Physics, least: f32, sensors: bool) -> str {
+    let out = Vec.new<str>()
+    for pair in w.overlapping_pairs(least, sensors) {
+        let cm = std.f32.round(pair.penetration * 100.0f32).to_i32()
+        out.push("${pair.a} ${pair.b} ${cm}")
+    }
+    std.text.join(out, ", ")
+}
+
+test "bodies that reach into each other are found, the deepest pair first" {
+    let w = Physics.default()
+    let block = box_of(0.5f32, 1.0f32, 1.0f32)
+    block.kind = .Static
+    // Two fixed ones, 40 cm in each other, and one that only touches the second
+    assert w.insert("wall_b", block, [4.6f32, 1.0f32, 0.0f32], NO_TURN) is .Ok(_)
+    assert w.insert("wall_a", block, [4.0f32, 1.0f32, 0.0f32], NO_TURN) is .Ok(_)
+    assert w.insert("wall_c", block, [5.6f32, 1.0f32, 0.0f32], NO_TURN) is .Ok(_)
+    // A ball 70 cm deep in the first, from its other side, and so 10 cm in the second
+    assert w.insert("ball", ball_of(0.5f32), [3.7f32, 1.0f32, 0.0f32], NO_TURN) is .Ok(_)
+    std.test.assert_eq("all", pairs_told(w, 0.005f32, false), "ball wall_a 70, wall_a wall_b 40, ball wall_b 10")
+    std.test.assert_eq("the deep one", pairs_told(w, 0.5f32, false), "ball wall_a 70")
+    let pairs = w.overlapping_pairs(0.005f32, false)
+    assert std.f32.abs(pairs[1u64].penetration - 0.4f32) < 0.001f32
+    assert std.f32.abs(std.f32.abs(pairs[1u64].normal[0u64]) - 1.0f32) < 0.001f32
+
+    // Who is switched off is in nobody's way
+    assert w.apply("ball", .Enabled { enabled: false }) is .Ok(_)
+    std.test.assert_eq("without the ball", pairs_told(w, 0.005f32, false), "wall_a wall_b 40")
+}
+
+test "sensors, groups and layers that do not meet do not overlap" {
+    let w = Physics.default()
+    let zone = box_of(1.0f32, 1.0f32, 1.0f32)
+    zone.kind = .Static
+    zone.sensor = true
+    assert w.insert("zone", zone, [0.0f32, 0.0f32, 0.0f32], NO_TURN) is .Ok(_)
+    let (left, right) = (ball_of(0.5f32), ball_of(0.5f32))
+    left.group = 3u32
+    right.group = 3u32
+    assert w.insert("left", left, [-0.1f32, 0.0f32, 0.0f32], NO_TURN) is .Ok(_)
+    assert w.insert("right", right, [0.1f32, 0.0f32, 0.0f32], NO_TURN) is .Ok(_)
+    let ghost = ball_of(0.5f32)
+    ghost.layer = 2u32
+    ghost.mask = 2u32
+    left = ball_of(0.5f32)
+    left.layer = 1u32
+    left.mask = 1u32
+    assert w.insert("ghost", ghost, [20.0f32, 0.0f32, 0.0f32], NO_TURN) is .Ok(_)
+    assert w.insert("solid", left, [20.1f32, 0.0f32, 0.0f32], NO_TURN) is .Ok(_)
+    std.test.assert_eq("nothing", pairs_told(w, 0.005f32, false), "")
+    let with_zone = w.overlapping_pairs(0.005f32, true)
+    assert with_zone.len() == 2u64 && with_zone[0u64].b == "zone" && with_zone[1u64].b == "zone"
+}
+
+test "a body has a box where it stands" {
+    let w = Physics.default()
+    assert w.insert("ball", ball_of(0.5f32), [1.0f32, 2.0f32, 3.0f32], NO_TURN) is .Ok(_)
+    let .Some((low, high)) = w.box_around("ball") else { assert false; return }
+    assert low == [0.5f32, 1.5f32, 2.5f32] && high == [1.5f32, 2.5f32, 3.5f32]
+    assert w.box_around("nobody") is .None
+}
+
+test "a way is found around a pier and none out of the level" {
+    let run = match Run.start(walks_level(), "", StillModule.new(), 1u32) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert run.ways().first_profile() == .Some("walk")
+    let bodies = run.state.play.physics.clone_physics()
+    assert bodies.apply("east", .Enabled { enabled: false }) is .Ok(_) && bodies.apply("west", .Enabled { enabled: false }) is .Ok(_)
+    let from: [f32; 3] = [-4.25f32, 0.0f32, 0.25f32]
+    let way = match run.ways().find_way(bodies, "walk", from, [4.25f32, 0.0f32, 0.25f32], std.u64.MAX) { .Ok(w) => move w, .Err(why) => { std.test.assert_eq("way", why, ""); return } }
+    assert way.reachable && way.status == "ready" && way.reason is .None
+    let .Some(cost) = way.cost else { assert false; return }
+    // Straight through the pier it would be 8.5 m
+    assert cost > 8.5f32 && cost < 14.0f32
+
+    // The middle of the pier, and a size that nobody has
+    let inside = match run.ways().find_way(bodies, "walk", from, [0.0f32, 0.0f32, 0.0f32], std.u64.MAX) { .Ok(w) => move w, .Err(why) => { std.test.assert_eq("inside", why, ""); return } }
+    assert !inside.reachable && inside.reason is .Some(_)
+    assert run.ways().find_way(bodies, "crawl", from, from, std.u64.MAX) is .Err(_)
+    assert WalkGround.none().find_way(bodies, "walk", from, from, 1u64) is .Err(_) && WalkGround.none().first_profile() is .None
+}
