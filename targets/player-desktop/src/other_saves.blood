@@ -1,0 +1,150 @@
+/// Saves that `open` does not give: another version of the game wrote them, or they are damaged. They
+/// stay where they are, so the version that wrote one still opens it.
+namespace pe_player_desktop
+
+/// The most that a menu is told of.
+const OTHER_SAVES: u64 = 32u64
+
+pub struct OtherSave {
+    pub slot: str
+    /// Neither of the two files can be read. Nothing else is known then.
+    pub damaged: bool
+    pub tick: u64
+    pub build: str
+    /// This build tried it, and it did not fit.
+    pub refused: bool
+}
+
+/// Reads every one of them whole, so not between two frames. The longest comes first.
+pub fn Saves.others(s: Saves) -> Vec<OtherSave> needs { std.sys.Fs } {
+    let marks = s.marks()
+    let out = Vec.new<OtherSave>()
+    let written = s.written()
+    for i in 0u64..written.len() {
+        let (simulation, slot) = (written[i].simulation.clone(), written[i].slot.clone())
+        let (found, _) = s.on_disk(simulation, slot)
+        match found {
+            .None => out.push(OtherSave { slot: slot.clone(), damaged: true, tick: 0u64, build: "", refused: false })
+            .Some(item) => {
+                let refused = marks.contains(mark_of(simulation, slot, item))
+                if refused || simulation != s.simulation {
+                    out.push(OtherSave { slot: slot.clone(), damaged: false, tick: item.played.tick, build: item.build.clone(), refused })
+                }
+            }
+        }
+    }
+    out.sort_by { a, b => {
+        if a.damaged != b.damaged { if b.damaged { .Less } else { .Greater } }
+        else if a.tick != b.tick { b.tick.cmp(a.tick) }
+        else if a.slot != b.slot { std.text.cmp(a.slot, b.slot) }
+        else { std.text.cmp(a.build, b.build) }
+    } }
+    out.truncate(std.num.min(out.len(), OTHER_SAVES))
+    out
+}
+
+/// What loading a slot tries: the save of this version, else the longest one that another version
+/// wrote there, with that version in `from`. Only playing its input shows whether it fits. One that
+/// did not is left out from then on.
+pub fn Saves.openable(mut s: Saves, slot: str) -> Option<SavedGame> needs { std.sys.Fs } {
+    let marks = s.marks()
+    let own = s.open(slot)
+    if own is .Some(item) && !marks.contains(mark_of(s.simulation, slot, item)) { return own }
+    let best: Option<SavedGame> = .None
+    let written = s.written()
+    for i in 0u64..written.len() {
+        let simulation = written[i].simulation.clone()
+        if written[i].slot != slot || simulation == s.simulation { continue }
+        let (found, _) = s.on_disk(simulation, slot)
+        let .Some(item) = found else { continue }
+        if marks.contains(mark_of(simulation, slot, item)) { continue }
+        let longer = match best {
+            .None => true
+            .Some(b) => item.played.tick > b.played.tick || (item.played.tick == b.played.tick && later_name(simulation, b.from))
+        }
+        if longer {
+            item.from = .Some(simulation)
+            best = .Some(move item)
+        }
+    }
+    best
+}
+
+/// Of two saves of one length, always the same one is tried first.
+priv fn later_name(name: str, than: Option<str>) -> bool {
+    match than { .Some(other) => std.text.cmp(name, other) == .Greater, .None => true }
+}
+
+/// Remembers that this build cannot go on from a save, so that it is not offered again.
+pub fn Saves.refuse(mut s: Saves, slot: str, item: SavedGame) needs { std.sys.Fs } {
+    let mark = match item.from { .Some(version) => mark_of(version, slot, item), .None => mark_of(s.simulation, slot, item) }
+    let marks = s.marks()
+    if !marks.contains(mark) { marks.push(move mark) }
+    let from = if marks.len() > 2u64 * OTHER_SAVES { marks.len() - 2u64 * OTHER_SAVES } else { 0u64 }
+    let kept = Vec.new<str>()
+    let out = world.JsonBuf.with_capacity(256u64)
+    out.push_raw("{\"build\":")
+    out.push_str(s.build)
+    out.push_raw(",\"saves\":[")
+    for i in from..marks.len() {
+        if i > from { out.push_raw(",") }
+        out.push_str(marks[i])
+        kept.push(marks[i].clone())
+    }
+    out.push_raw("]}")
+    let _ = s.folder.set(s.refused_key(), out.into_str())
+    s.refused = move kept
+}
+
+/// The saves that this build could not go on from. Another build may have another engine, so what it
+/// refused counts for nothing here.
+fn Saves.marks(s: Saves) -> Vec<str> needs { std.sys.Fs } {
+    if s.folder.get(s.refused_key()) is .Some(text) {
+        let read = read_marks(text, s.build) catch { _ => .None }
+        if read is .Some(marks) { return marks.clone() }
+    }
+    s.refused.clone()
+}
+
+/// The list of a file, if this build wrote it.
+priv fn read_marks(text: str, build: str) -> Option<Vec<str>> fails { std.json.Bad } {
+    let all: [u8] = text
+    let top = std.json.Cursor.new(all)
+    if top.str_or("build", "")? != build { return .None }
+    let .Some(list) = top.opt_field("saves")? else { return .None }
+    let out = Vec.new<str>()
+    while list.next_elem()? is .Some(e) { out.push(e.as_str()?) }
+    .Some(move out)
+}
+
+fn Saves.refused_key(s: Saves) -> str { "game.${s.game}.save-refused-v1" }
+
+/// One save of a slot, whatever comes after it there.
+fn mark_of(simulation: str, slot: str, item: SavedGame) -> str {
+    let number = match item.place { .Some(p) => "${p.generation}", .None => "null" }
+    "${simulation}.${number}.${slot}"
+}
+
+struct WrittenSlot {
+    simulation: str
+    slot: str
+}
+
+/// Every slot of this game, of whatever version.
+priv fn Saves.written(s: Saves) -> Vec<WrittenSlot> needs { std.sys.Fs } {
+    let family = "game.${s.game}.save-v1."
+    let keys = s.folder.keys(family)
+    let out = Vec.new<WrittenSlot>()
+    for i in 0u64..keys.len() {
+        let key: [u8] = keys[i]
+        let rest = std.text.from_utf8_lossy(key[family.len()..key.len()])
+        let dot = std.text.find(rest, ".head.") catch { _ => continue }
+        let parts: [u8] = rest
+        let simulation = std.text.from_utf8_lossy(parts[0u64..dot])
+        let slot = std.text.from_utf8_lossy(parts[dot + 6u64..parts.len()])
+        // A slot may itself be called `a.head.b`. The version of a game has no dot.
+        if simulation.contains(".") || !is_slot(slot) { continue }
+        out.push(WrittenSlot { simulation, slot })
+    }
+    out
+}
