@@ -95,6 +95,7 @@ test('a build is made by a process of its own and is the one of pe pack',{timeou
     await t.test('it is copied beneath dist as it was built',async()=>{
       const made=await service.ask('export.web',{session,path:'dist/web',revision:first.revision,requestKey:'web'})
       assert.equal(made.build,first.result.build,JSON.stringify(made))
+      assert.deepEqual(made.warnings,first.result.lacks.map(l=>l.message))
       const dist=path.join(project,'dist')
       assert.deepEqual(await folders(dist),['web'])
       assert.deepEqual(await fs.readFile(path.join(dist,'web','manifest.json')),await fs.readFile(path.join(builds,made.build,'manifest.json')))
