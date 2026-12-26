@@ -13,6 +13,7 @@ use crate::kernel::{
     check::Finding,
     doc::Axis,
     finish::Quality,
+    follow,
     model::Model,
     organic::skin::goal,
     photo::{Camera, LENS},
@@ -58,7 +59,16 @@ pub fn pose(model: &Model, value: &Value) -> Fallible<Pose> {
         let fix = p.parent.map_or("Pose the joints of its two ends.".into(), |up| format!("Pose the joints between `{}` and `{}`.", model.parts[up].name, p.reach.as_ref().map_or("", |r| &model.parts[r.to].name)));
         return Err(Fault::new("bad_pose", format!("`{}` reaches between two parts and has no value of its own. It follows them.", p.name)).fix(fix));
     }
-    let mut known: Vec<&str> = model.parts.iter().filter(|p| p.joint.is_some()).map(|p| p.name.as_str()).collect();
+    if let Some((name, i)) = map.keys().find_map(|k| model.find(k).filter(|&i| follow::of(&model.parts[i]).is_some()).map(|i| (k, i))) {
+        let unit = |i: usize, x: f64| if model.parts[i].joint.as_ref().is_some_and(|j| turns(j.kind)) { x.to_degrees() } else { x };
+        let goal = map[name].as_f64().filter(|x| x.is_finite()).unwrap_or(0.);
+        let goal = goal / unit(i, 1.);
+        let found = follow::back(&model.parts, i, goal);
+        let head = &model.parts[follow::head(&model.parts, i)].name;
+        let fix = found.map_or_else(|| format!("Pose `{head}`."), |(h, x)| format!("{{\"{head}\": {}}}", metres(unit(h, x))));
+        return Err(Fault::new("bad_pose", format!("The joint of `{name}` follows `{head}` and has no value of its own.")).fix(fix));
+    }
+    let mut known: Vec<&str> = model.parts.iter().filter(|p| p.joint.is_some() && follow::of(p).is_none()).map(|p| p.name.as_str()).collect();
     known.extend(&bones);
     let (mut out, mut bent) = (BTreeMap::new(), BTreeMap::new());
     for (name, value) in map {
@@ -234,6 +244,7 @@ fn opened(model: &Model) -> Value {
     let mut out = serde_json::Map::new();
     for p in &model.parts {
         if let Some(j) = &p.joint
+            && j.follows.is_none()
             && let Some([lo, hi]) = j.limits
         {
             let far = if hi.abs() >= lo.abs() { hi } else { lo };

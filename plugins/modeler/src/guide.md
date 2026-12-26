@@ -106,6 +106,26 @@ part("rod", [eye, cylinder(0.02, 0.6).at([0, 0.33, 0])], { reach: { from: arm.at
 - In a file of `model.export` the clips carry it along. Without a clip it stays as it was modelled.
 - It is straight. A slack hose that hangs or bends is not among this: draw it with `spline` as a part of one side, or let it run over a wheel.
 
+## linkage
+
+A joint that moves with another one says which in `follows`. Then only the one that leads has a value: poses, clips, the checks and the game move that joint, and the others go along. Without it the check moves every joint alone and finds gaps and collisions that never happen.
+
+```js
+const frame = part("frame", union(box(0.1, 2.2, 0.1).at([-1.05, 1.1, 0]), box(0.1, 2.2, 0.1).at([1.05, 1.1, 0]), box(2.2, 0.1, 0.1).at([0, 2.25, 0])))
+const leaf = box(0.99, 2.15, 0.04)
+const left = part("left", leaf.at([-0.5, 1.125, 0]), { parent: frame, joint: hinge({ axis: "y", at: [-0.98, 1.1, -0.02], limits: [0, 100] }) })
+part("right", leaf.at([0.5, 1.125, 0]), { parent: frame, joint: hinge({ axis: "y", at: [0.98, 1.1, -0.02], follows: { joint: left, times: -1 } }) })
+```
+
+- `follows: left` moves by the same amount. `{ joint: left, times: -1 }` is a ratio in recipe units: this one's degrees or metres for each of the other's. The second leaf of a door is -1, a gear with twice the teeth -0.5, a rack `times: 2 * Math.PI * r / 360`, the crossing arm of a scissor lift -2 about the middle of the first arm, and its deck 1 about the end of the second, which keeps it level.
+- `{ joint: lever, values: [[-25, -16], [-10, -6], [0, 0]] }` lists pairs of the other's value and its own, with straight lines between. They cover the whole range of the other joint and have 0 at 0. For a cam on a `spin` they cover one turn: `[[0, 0], [180, 0.04], [360, 0]]`.
+- **`{ joint: lever, keeps: "link" }` is for bars that push each other.** `link` is a part with `reach` from one to the other and without `stretch`. This joint then goes wherever `link` keeps the length it has at rest: a lever and the board it lifts, a crank and its piston, steering rods, folding legs. It stays on the side to which it is bent in the model. If all is in line at rest it could go either way: build it a little bent, or give this joint limits to one side. If the leader goes further than the link allows, the error names the value where it ends.
+- Leave out `limits` for a joint that follows. They come from the one that leads, and `model.inspect` shows them.
+- One can follow another that follows a third. Each fold of a bellows follows the board: `{ joint: board, times: (i + 0.5) / 4 }`.
+- What leads is a hinge, slider, spin or screw. A ball leads nothing, and neither a ball nor a screw follows. For a screw that follows, use a `spin` and a slider that follows it by the pitch / 360.
+- `touches` still names parts that rub on each other where the loop closes, such as a roller under a deck.
+- In a scene the script `linkage` moves those that follow, with the motors of their own joints. Drive only the leader: `joints: {"gate.left": {motorSpeed: 1, maxTorque: 40}}`. **It works one way.** A push on the second leaf does not move the first, and a load on the deck does not weigh on the arm that leads, so give the leader the strength that looks right.
+
 ## levels
 
 A game needs a detailed model near the camera and a cheap one far away. Both kinds of model, built and imported, get their levels the same way.

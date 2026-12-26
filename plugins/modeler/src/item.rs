@@ -2,7 +2,7 @@
 //! its parts, and `material:oak`, `clip:open`, `param:width`, `model:rig`,
 //! `model:finish` and `model:budget`.
 use super::{
-    graft::{self, extract, renumber, roots},
+    graft::{self, extract, only, renumber, roots},
     own_piece,
     record::{Hold, Kept},
 };
@@ -37,7 +37,10 @@ pub fn mark(doc: &Doc, key: &str) -> Result<Option<String>> {
         let piece = plain(extract(doc, &[key.to_owned()])?);
         let names: Vec<&str> = piece.materials.iter().map(|m| m.name.as_str()).collect();
         let touches: BTreeSet<&String> = part.touches.iter().collect();
-        return Ok(Some(world::fingerprint(&(&piece.nodes, &piece.parts, names, &part.parent, touches))));
+        let own = world::fingerprint(&(&piece.nodes, &piece.parts, names, &part.parent, touches));
+        // The piece alone has lost what its joint follows.
+        let follows = part.joint.as_ref().and_then(|j| j.follows.as_ref());
+        return Ok(Some(follows.map_or(own.clone(), |f| world::fingerprint(&(own, f)))));
     };
     Ok(match kind {
         "material" => doc.materials.iter().find(|m| m.name == name).map(|m| world::fingerprint(m)),
@@ -105,7 +108,7 @@ pub fn keep(own: &Doc, side: &Doc, key: &str, revision: &str) -> anyhow::Result<
             out.piece = extract(side, &[key.to_owned()]).map_err(super::explain)?;
             out.piece.clips.clear();
             out.piece.nodes.iter_mut().for_each(|n| n.line = None);
-            out.hold = Some(Hold { parent: part.parent.clone(), touches: part.touches.clone() });
+            out.hold = Some(Hold { parent: part.parent.clone(), touches: part.touches.clone(), follows: part.joint.as_ref().and_then(|j| j.follows.clone()) });
         } else {
             out.gone = true;
         }
@@ -168,6 +171,9 @@ pub fn put(doc: &mut Doc, kept: &BTreeMap<String, Kept>) -> Result<()> {
         if let (Some(hold), Some(p)) = (&k.hold, doc.parts.iter_mut().find(|p| p.name == *key)) {
             p.parent = hold.parent.clone().filter(|n| known.contains(n));
             p.touches = hold.touches.clone();
+            if let Some(j) = &mut p.joint {
+                j.follows = hold.follows.clone();
+            }
         }
     }
     let gone: BTreeSet<&String> = kept.iter().filter(|(k, v)| v.gone && !k.contains(':')).map(|(k, _)| k).collect();
@@ -182,6 +188,7 @@ pub fn put(doc: &mut Doc, kept: &BTreeMap<String, Kept>) -> Result<()> {
     }
     for p in &mut doc.parts {
         p.touches.retain(|n| known.contains(n));
+        only(p, |n| known.contains(n));
     }
     Ok(())
 }

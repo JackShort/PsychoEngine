@@ -23,6 +23,7 @@ pub mod eval;
 pub mod eye;
 pub mod fault;
 pub mod finish;
+pub mod follow;
 pub mod glb;
 pub mod keep;
 pub mod levels;

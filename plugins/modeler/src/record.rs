@@ -6,6 +6,7 @@ use engine::error::fault;
 use anyhow::Result;
 use crate::kernel::{
     doc::{Anchor, ColliderKind, Decal, Doc, JointKind},
+    follow::Way,
     glb,
     model::Model,
     solid::Bounds,
@@ -84,6 +85,8 @@ pub struct Kept {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Hold {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<crate::kernel::doc::Follows>,
     pub parent: Option<String>,
     pub touches: Vec<String>,
 }
@@ -165,8 +168,24 @@ pub struct Joint {
     /// Metres along the axis for each turn of a screw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pitch: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<Follows>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub physics: Map<String, Value>,
+}
+/// How a joint moves with another one, in radians and metres.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Follows {
+    pub joint: String,
+    /// The other one slides.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slides: bool,
+    /// The part whose length it keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeps: Option<String>,
+    #[serde(flatten)]
+    pub way: Way,
 }
 impl Joint {
     /// Degrees for turning joints, metres for a slider, as in the recipe.

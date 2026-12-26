@@ -626,7 +626,7 @@ struct Coarse {
 impl Shapes {
     #[allow(clippy::too_many_arguments)]
     fn new(model: &Model, settings: &Map<String, Value>, options: &Options, textured: Vec<bool>, weights: Vec<f64>, finest: f64, coarse: Option<Coarse>, spots: Vec<twins::Spot>) -> Self {
-        let joint = |j: &Joint| Joint { kind: j.kind, axis: DVec3::ZERO, limits: None, pitch: 0., physics: Map::new() };
+        let joint = |j: &Joint| Joint { kind: j.kind, axis: DVec3::ZERO, limits: None, pitch: 0., follows: None, physics: Map::new() };
         let part = |p: &Part| Part {
             name: String::new(),
             parent: p.parent,

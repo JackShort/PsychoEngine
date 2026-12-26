@@ -1,5 +1,6 @@
 //! What differs between two builds, part by part, in a few words each.
 use super::record::{Part, Record, turns};
+use crate::kernel::follow::Way;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -10,6 +11,12 @@ pub fn metres(x: f64) -> String {
     let text = text.trim_end_matches('0').trim_end_matches('.');
     if matches!(text, "-0" | "") { "0".into() } else { text.into() }
 }
+/// Four significant digits.
+fn digits(x: f64) -> String {
+    let places = (3 - x.abs().log10().floor() as i32).clamp(0, 9) as usize;
+    let text = format!("{x:.places$}");
+    if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').into() } else { text }
+}
 fn far(a: [f64; 3], b: [f64; 3], tolerance: f64) -> bool {
     (0..3).any(|i| (a[i] - b[i]).abs() > tolerance)
 }
@@ -19,9 +26,21 @@ pub fn joint(p: &Part) -> String {
     let kind = serde_json::to_value(j.kind).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
     let unit = if turns(j.kind) { "°" } else { " m" };
     let pitch = j.pitch.map_or(String::new(), |p| format!(", {} m a turn", metres(p)));
+    let follows = j.follows.as_ref().map_or(String::new(), |f| {
+        let how = match &f.way {
+            // As the recipe counts, in degrees and metres.
+            Way::Times(k) => match k * if f.slides == turns(j.kind) { if f.slides { 57.29577951308232 } else { 0.017453292519943295 } } else { 1. } {
+                k if (k - 1.).abs() < 1e-9 => String::new(),
+                k => format!(" {} times", digits(k)),
+            },
+            Way::Values(p) => format!(" by {} pairs", p.len()),
+            Way::Curve(_) => f.keeps.as_ref().map_or(String::new(), |k| format!(" and keeps {k}")),
+        };
+        format!(", follows {}{how}", f.joint)
+    });
     match j.range() {
-        Some([lo, hi]) => format!("{kind} {}..{}{unit}{pitch}", metres(lo), metres(hi)),
-        None => kind + &pitch,
+        Some([lo, hi]) => format!("{kind} {}..{}{unit}{pitch}{follows}", metres(lo), metres(hi)),
+        None => kind + &pitch + &follows,
     }
 }
 

@@ -347,3 +347,106 @@ fn an_exported_file_has_the_motion_in_its_clips_and_says_what_it_cannot() {
     let still = build(DIGGER.split("clip(\"dig\"").next().unwrap(), "digger");
     assert!(told(&still).contains("stand as they do at rest"), "{}", told(&still));
 }
+
+const PUMP: &str = include_str!("kernel/eval/samples/pump.psy");
+const LIFT: &str = include_str!("kernel/eval/samples/lift.psy");
+/// Two gears, a rack, and a leaf that opens the other way than the first.
+const TRAIN: &str = r#"const base = part("base", box(3, 0.1, 0.4).at([0, 0.05, 0]))
+part("second", cylinder(0.1, 0.05, { axis: "z" }).at([0.2, 0.5, 0]), { parent: base, joint: spin({ axis: "z", follows: { joint: "first", times: -3 } }) })
+const first = part("first", cylinder(0.3, 0.05, { axis: "z" }).at([-0.3, 0.5, 0]), { parent: base, joint: spin({ axis: "z" }) })
+part("cam", box(0.05, 0.2, 0.05).at([0.8, 0.5, 0]), { parent: base, joint: slider({ axis: "y", follows: { joint: first, values: [[0, 0], [180, 0.1], [360, 0]] } }) })
+part("left", box(0.5, 1, 0.03).at([-1.1, 0.7, -0.3]), { parent: base, joint: hinge({ axis: "y", at: [-1.4, 0.7, -0.3], limits: [0, 100] }) })
+part("right", box(0.5, 1, 0.03).at([1.1, 0.7, -0.3]), { parent: base, joint: hinge({ axis: "y", at: [1.4, 0.7, -0.3], follows: { joint: "left", times: -1 } }) })"#;
+
+/// How far any part is from where the model has it when the joints that lead stand as they do in
+/// the game, in metres. Also the values of those joints.
+fn apart(game: &Game, m: &Model) -> (f64, Vec<f64>) {
+    let rest = m.world(&Default::default());
+    let has: Vec<DAffine3> = m.parts.iter().map(|p| game.at(&if p.joint.is_some() || p.reach.is_some() { format!("m.{}", p.name) } else { "m".into() })).collect();
+    let mut pose = std::collections::BTreeMap::new();
+    for (i, p) in m.parts.iter().enumerate() {
+        let Some(j) = p.joint.as_ref().filter(|j| j.follows.is_none()) else { continue };
+        let up = has[p.parent.unwrap()] * if m.parts[p.parent.unwrap()].joint.is_some() { DAffine3::IDENTITY } else { DAffine3::from_translation(rest[p.parent.unwrap()].translation) };
+        let own = up.inverse() * has[i];
+        let q = own.to_scale_rotation_translation().1;
+        let x = if j.kind == crate::kernel::doc::JointKind::Slider { (own.translation - p.origin).dot(j.axis) } else { 2. * q.xyz().dot(j.axis).atan2(q.w) };
+        pose.insert(p.name.clone(), x);
+    }
+    let want = m.world(&pose);
+    let base = m.parts.iter().position(|p| p.joint.is_none() && p.reach.is_none()).unwrap();
+    let root = has[base];
+    let mut worst = 0f64;
+    for (i, p) in m.parts.iter().enumerate().filter(|(_, p)| p.joint.is_some() || p.reach.is_some()) {
+        worst = p.solid.points.iter().map(|&x| (root * want[i]).transform_point3(x).distance(has[i].transform_point3(x))).fold(worst, f64::max);
+    }
+    (worst, pose.into_values().collect())
+}
+
+#[test]
+fn a_linkage_stands_in_the_game_as_the_joint_that_leads_puts_it() {
+    for (source, stretches) in [
+        (PUMP, &[(60, &[("lever", -0.35)][..]), (130, &[("lever", 0.3)]), (240, &[("lever", 0.)])][..]),
+        (LIFT, &[(80, &[("arm", 0.5)][..]), (120, &[("arm", -0.4)]), (240, &[("arm", 0.)])][..]),
+        (TRAIN, &[(130, &[("first", 3.), ("left", 0.7)][..]), (170, &[("first", -5.), ("left", -0.5)]), (240, &[("first", 0.), ("left", 0.)])][..]),
+    ] {
+        let lab = Lab::new();
+        lab.put("scene.patch", json!({"base":lab.head(),"ops":[{"op":"terrain.configure","value":{"form":"flat"}}]})).unwrap();
+        let built = build(&lab, source, json!({"as":"m"}));
+        println!("{:#}\n{:#}", built["placed"]["bodies"], built["notices"]);
+        let m = model(source);
+        let mut game = Game::new(&lab, &m, &drive(stretches));
+        let (mut moving, mut first) = (vec![], vec![]);
+        let mut way = 0f64;
+        for _ in 0..19 {
+            game.step(10);
+            let (off, at) = apart(&game, &m);
+            moving.push(off);
+            first = if first.is_empty() { at.clone() } else { first };
+            way = at.iter().zip(&first).map(|(a, b)| (a - b).abs()).fold(way, f64::max);
+        }
+        assert!(way > 0.2, "nothing moved: {way}");
+        game.step(110);
+        let still = apart(&game, &m).0;
+        println!("off by {:?} mm in motion and {:.3} mm at rest", moving.iter().map(|x| (x * 1e5).round() / 1e2).collect::<Vec<_>>(), still * 1e3);
+        moving.sort_by(f64::total_cmp);
+        assert!(still < 1e-3 && moving[14] < 2e-3 && moving[18] < 2e-2, "{moving:?} {still}");
+    }
+}
+
+/// What a joint follows is in the record, the changes and a file, and stays when its part is restored.
+#[test]
+fn what_a_joint_follows_is_kept_told_and_exported() {
+    let lab = Lab::new();
+    let build = |mut a: Value| {
+        a["id"] = json!("model");
+        a["views"] = json!([]);
+        a["quality"] = json!("draft");
+        lab.build(a).unwrap()
+    };
+    let table = || lab.call("model.inspect", json!({"id":"model"})).unwrap().to_string();
+    let first = build(json!({"source":TRAIN}));
+    let other = build(json!({"source":TRAIN.replace("joint: \"left\", times: -1", "joint: \"left\", times: -0.5").replace("part(\"right\", box(0.5, 1,", "part(\"right\", box(0.5, 0.8,")}));
+    let told = other["changes"].to_string();
+    assert!(told.contains("follows left -0.5 times") && told.contains("follows left -1 times"), "{told}");
+    let half = table();
+    assert!(half.contains("follows left -0.5 times") && half.contains("follows first by 3 pairs"), "{half}");
+    // A leaf alone has nothing to follow, and that is no error.
+    build(json!({"only":["right"]}));
+    // An older shape comes back into the model as it is now, like what it hangs on and touches.
+    let back = build(json!({"restore":{"part":"right","revision":first["revision"]}}));
+    assert_eq!(back["restored"]["right"], first["revision"], "{back}");
+    assert!(table().contains("follows left -0.5 times") && !back["changes"].to_string().contains("follows"), "{}", back["changes"]);
+
+    let clip = "\nclip(\"go\", { loop: true, tracks: { first: [[0, 0], [1, 180], [2, 360]], left: [[0, 0], [1, 90, \"smooth\"], [2, 0]] } })";
+    build(json!({"source":format!("{TRAIN}{clip}")}));
+    lab.put("model.export", json!({"id":"model","path":"dist/train.glb"})).unwrap();
+    let file = std::fs::read(lab.project_root().join("dist/train.glb")).unwrap();
+    let long = u32::from_le_bytes(file[12..16].try_into().unwrap()) as usize;
+    let text: Value = serde_json::from_slice(&file[20..20 + long]).unwrap();
+    let node = |name: &str| text["nodes"].as_array().unwrap().iter().position(|n| n["name"] == name).unwrap();
+    let extras = |name: &str| text["nodes"][node(name)]["extras"]["joint"]["follows"].clone();
+    assert_eq!((extras("right")["joint"].clone(), extras("right")["times"].clone(), extras("cam")["values"][1][1].clone()), (json!("left"), json!(-1.0), json!(0.1)), "{text}");
+    for name in ["second", "cam", "right"] {
+        assert!(text["animations"][0]["channels"].as_array().unwrap().iter().any(|c| c["target"]["node"] == node(name)), "{name}");
+    }
+}

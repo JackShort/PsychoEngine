@@ -179,6 +179,30 @@ A joint that gravity would move out of the modelled pose holds itself with frict
 
 A standing body collides as it looks: with its own mesh up to 4,000 triangles, and above that with a simpler one that stays within 2 cm. Parts with a `collider` use those shapes instead. They may overlap, and openings between them stay open. A moving body uses boxes, cylinders and hulls for each part, or what `collider` asks for. A part whose hull would fill a cab or a room is split into several. Bodies of one placement share a `group`, so they never push each other: the joints hold them, and limits stop them. Physics wants the pieces of one moving body apart and at most 16 of them, so what two pieces share is cut from one, and above 16 the pieces that fill the least space between them become one hull. When that closes open space, or a collider fills the inside of its part, `notices` names the parts, the size and what to change. Weight is volume times a density, taking parts as solid. The density comes from the project's own material if the part wears one, then from the preset, then from a word in the material's name: `material("hull", "steel")` weighs 7800 kg/m³, and so does `darkSteel`. Several materials on one part count by the area they cover. `paint` is only a coat, so the name decides, and what nothing tells about weighs 700 like wood. The answer has the `kilograms` of each body and in `weighs` what they come from, heaviest first. A recipe draws sheet metal as a thick solid, so for something hollow state the weight of the real thing: `part("door", shape, { mass: 32 })`. That is in kilograms at the size it was modelled, it goes before the density, and a scaled placement scales it by volume too. `weighs` then says `stated`. When 300 kg or more of thick metal in a loose body was taken as solid, `notices` asks once whether that is meant. A `Body.mass` set in the scene goes before both and stays when the model is placed again. Joints, springs and brakes are chosen for the weight. The check `tips_over`, which finds a model whose centre of mass is outside its base, weighs the parts the same way, before anything is placed.
 
+### Joints that move together
+
+A lever and the board it lifts, two leaves of a door, gears, a scissor lift, steering rods and folding legs have one value between them. The joint that others go by is an ordinary one. Each of the others says which it `follows`, and by how much:
+
+```js
+const frame = part("frame", box(2.2, 0.1, 0.1).at([0, 2.25, 0]))
+const leaf = box(0.99, 2.15, 0.04)
+const left = part("left", leaf.at([-0.5, 1.125, 0]), { parent: frame, joint: hinge({ axis: "y", at: [-0.98, 1.1, -0.02], limits: [0, 100] }) })
+part("right", leaf.at([0.5, 1.125, 0]), { parent: frame, joint: hinge({ axis: "y", at: [0.98, 1.1, -0.02], follows: { joint: left, times: -1 } }) })
+```
+
+| `follows` | Where the joint is |
+| --- | --- |
+| `left` or `{joint:left}` | at the same value |
+| `{joint:left, times:-1}` | that many of its own degrees or metres for each of the other's |
+| `{joint:cam, values:[[0,0],[180,0.04],[360,0]]}` | on straight lines through pairs of the other's value and its own |
+| `{joint:lever, keeps:"link"}` | where the part `link` with a `reach` keeps the length it has at rest |
+
+The last is a linkage in the sense of mechanics: with a hinge on both sides a four-bar linkage, with a slider a crank and piston. While the recipe is built, the loop is solved in steps of half a degree or a 400th of the way, from rest outward, so it stays on the branch in which it was modelled. The result is stored as a smooth curve of up to 96 points, which the length of the link tests to 0.05 mm. A leader that goes further than the link allows is an error with the value where it ends (`follow_reach`), and so is a loop that is in line at rest and could go either way (`follow_either`).
+
+The limits of a joint that follows come from the one that leads. The checks move the whole linkage as one, and so do the pictures, `pose`, clips and exports. An exported file has no such links: the motion is sampled into the clips, and `extras.joint.follows` of the node says how the joints belong together.
+
+In a scene each part keeps its body and its joint, and the script `linkage` on the model's root drives the motors of the joints that follow. It aims for where they should be at the end of the tick, and corrects what is left. It runs only while one of those bodies moves. The motors are strong enough for 50 times the weight they carry. **It works one way**: what follows never pushes back. A blow against the right leaf does not move the left one, and a load on a deck does not weigh on the arm that leads.
+
 ### Parts that reach between two others
 
 A ram, a gas strut, a steering rod or a lift chain hangs between two parts that move on their own joints. Such a part has `reach` instead of a joint: the place where it begins and the place that it faces.

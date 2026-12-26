@@ -1,0 +1,72 @@
+// Moves the joints that follow another one: the driven side of a linkage,
+// gears, the second leaf of a door. The binding on each model has its numbers
+// and is written again with the model. Drive the joint that leads, with a motor
+// or by pushing its part. These go along, and a push on them moves nothing.
+// `heads`: the joints that lead. `rows`: each one that follows a head, or the
+// row `after` it. It goes by `times`, or through `points` of the other's value,
+// its own and, if the way is curved, how steep it is there.
+const TAU = 2 * Math.PI
+const wrap = (a) => a - TAU * Math.round(a / TAU)
+const within = (x, a, b) => Math.min(b, Math.max(a, x))
+
+function value(r, x) {
+  const p = r.points
+  if (!p) return r.times * x
+  let add = 0, a = 0, b = p.length - 1
+  if (r.round) {
+    const n = Math.floor((x - p[0][0]) / TAU)
+    x -= n * TAU
+    add = n * (p[b][1] - p[0][1])
+  }
+  if (x <= p[0][0]) return add + p[0][1]
+  if (x >= p[b][0]) return add + p[b][1]
+  while (b - a > 1) { const m = (a + b) >> 1; if (p[m][0] <= x) a = m; else b = m }
+  const [from, y, s] = p[a], [to, z, t] = p[b], h = to - from, u = (x - from) / h
+  if (s === undefined) return add + y + (z - y) * u
+  return add + y + (z - y) * u * u * (3 - 2 * u) + h * u * (1 - u) * ((1 - u) * s - u * t)
+}
+// A joint tells an angle within one turn, so count on from the last one.
+function read(c, j, last) {
+  const now = c.joint(j.joint)
+  if (!now) return null
+  if (j.travel) return now.travel / (j.climb ?? 1)
+  const near = last ?? j.middle ?? 0
+  return near + wrap(now.angle - near)
+}
+
+function look(c) {
+  const s = c.state
+  if (s.tick === c.tick) return
+  s.tick = c.tick
+  const { heads, rows } = c.params, seen = [], done = [], rates = []
+  // Where each leading joint is, and where it will be when this tick ends.
+  const lead = heads.map((j, i) => {
+    const last = s.heads?.[i], x = read(c, j, last)
+    seen.push(x ?? last ?? 0)
+    if (x === null) return null
+    const to = x + (last === undefined ? 0 : x - last)
+    return [x, j.stops ? within(to, Math.min(x, j.stops[0]), Math.max(x, j.stops[1])) : to]
+  })
+  let moving = false
+  rows.forEach((r, i) => {
+    const x = r.after === undefined ? lead[r.head] : done[r.after], old = s.rates?.[i] ?? 0
+    const at = x && [value(r, x[0]), value(r, x[1])]
+    done.push(at)
+    const own = at && read(c, r, s.own?.[i])
+    if (own === null || own === undefined) { rates.push(old); return }
+    const off = r.free ? wrap(at[0] - own) : at[0] - own
+    const go = (at[1] - at[0]) / c.dt, still = Math.abs(go) < 1e-5 && Math.abs(off) < 1e-4
+    const rate = still ? 0 : go + within(0.8 * off / c.dt, -10, 10)
+    if (rate !== old) c.tuneJoint(r.joint, { motorSpeed: rate })
+    if (rate) moving = true
+    rates.push(rate)
+    seen.push(own)
+  })
+  s.heads = seen.slice(0, heads.length)
+  s.own = seen.length === heads.length + rows.length ? seen.slice(heads.length) : []
+  s.rates = rates
+  if (moving) c.schedule("look", 1)
+}
+// The binding watches the bodies, so this runs when one of them moves, and once
+// more after that, to stop.
+return { onBatch: (_, all) => all.forEach(look), onTimer: look }

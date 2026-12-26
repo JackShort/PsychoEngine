@@ -11,9 +11,9 @@ Limit: 100 million steps. A turn of a loop or a call takes 1 or 2, `Math.sqrt` o
 - `params({ name: { value, min, max, options, about } })` returns the values. Once.
 - `part(name, shape, { parent, joint, material, sockets, collider="auto", touches, decals, bone, mass })` Parts are for what moves. `mass`: kilograms, if not solid material. `parent` defaults to what it was placed on or hinged to. `touches` lists parts it may overlap. A `gap` below 0 adds its support.
 - `part(name, shape, { coat: "fur" })` or feathers down scales shingles leaves straw: `coat: { kind, length, width, cover, lift, bend, flow: "back", on, bare, vary, color, tip, triangles }`, or a list. The paint below gives the color. `guide "model coats"`
-- Joints: `hinge({ axis, at, limits })`, `slider(...)` alike, `spin({ axis, at="center" })`, `screw({ axis, at, pitch, limits })` (metres a turn), `ball({ at, lean })` either way. `axis` is `"x"` or a direction. Model it at joint value 0. `physics: {}` passes extra settings.
+- Joints: `hinge({ axis, at, limits })`, `slider(...)` alike, `spin({ axis, at="center" })`, `screw({ axis, at, pitch, limits })` (metres a turn), `ball({ at, lean })`. `axis` is `"x"` or a direction. Model it at joint value 0. `physics: {}`: extra settings. `follows: lever` or `{ joint: lever, times: -1 }`: moves with it. `guide "model linkage"`
 - `reach: { from: a.at("pin"), to: b.at("pin"), stretch }` for a joint: rams, chains. `guide "model reach"`
-- `at` is a spot: `other.at("top")`, `spot([0, 1, 0], "front")`, a point, or `"bottom"` of the part itself.
+- `at` is a spot: `other.at("top")`, `spot([0, 1, 0], "front")`, a point, or the part's own `"bottom"`.
 - `sockets: { muzzle: "front", rail: { at: spot, accepts: ["scope"] } }`
 - `collider`: auto, box, sphere, capsule, hull, hulls, none, a simpler shape, or a list that does not overlap.
 - `clip(name, { seconds, loop=false, tracks: { part: [[time, value, ease="linear"], ...] } })` Values are in the joint's units. Without one: `{ time, move, rotate, scale, ease }`, turning x, y, then z about [0, 0, 0] or the jointed part above. Eases: linear smooth step.
@@ -29,8 +29,8 @@ Limit: 100 million steps. A turn of a loop or a call takes 1 or 2, `Math.sqrt` o
 - Presets: steel stainless gunmetal iron aluminium titanium chrome silver brass bronze copper gold rust paint plastic rubber carbon wood oak walnut leather fabric glass ceramic concrete stone brick skin bone plaster rooftile foliage. None: a flat color: `color`, else one that a whole word of the name says (`red_door`, `cast_iron`), else grey.
 - Patterns have real size. Grain runs along a piece's longest side, so make planks boxes, or set it: `.paint(oak, { grain: "x" })`. `relief`: `"cast"`, `"sand"` or `"hammered"`, no triangles. `wear` bares edges, `dirt` fills corners. 0 new, 0.4 used, 0.8 derelict.
 - `layers: [{ preset: "paint", color, except: { edges: mm(8) } }]` lays coats over a material. Masks: `edges corners cavities height slope near`. `guide "model materials"`
-- `finish({ wear, dirt, detail: { body: 2 }, atlas, bake=true })` for all. `detail` sharpens a part, `atlas`: texture size. `levels: [2000, { triangles: 300, maps: true }]` sets the versions for far away (chosen if left out).
-- Signs and text: `part("door", shape, { decals: [{ text: "UNIT 07", at: "front", size: 0.1 }] })`, or `image: "logo.png"`, or a `sign`: stripe hazard arrow warning circle panel screw vent. `size`: height or `[width, height]`. Also `offset: [right, up]`, `angle`, `color`, `glow`, `strength`, `depth` engraves (below 0 raises). `at` is a spot.
+- `finish({ wear, dirt, detail: { body: 2 }, atlas, bake=true })` for all. `detail` sharpens a part, `atlas`: texture size. `levels: [2000, { triangles: 300, maps: true }]` sets the versions for far away (else chosen).
+- Signs and text: `part("door", shape, { decals: [{ text: "UNIT 07", at: "front", size: 0.1 }] })`, or `image: "logo.png"`, or a `sign`: stripe hazard arrow warning circle panel screw vent. `size`: height or `[width, height]`. `offset: [right, up]`, `angle`, `color`, `glow`, `strength`, `depth` engraves (below 0 raises). `at` is a spot.
 
 ## solids
 
@@ -41,7 +41,7 @@ Centred on the origin. Round shapes take `axis="y"` and `segments`.
 - `tube(radius, wall, height)`, `sphere(radius)`, `capsule(radius, height)`, `torus(radius, tube)`
 - `extrude(outline, height, { axis, taper=1, twist=0 })`
 - `revolve(outline, { axis, angle=360 })` Points: `[distance from axis, position along it]`.
-- `sweep(outline or radius, path, { scale: [1, 0.5], twist, segments })` `rect(wide, thick)` lies flat on a level path. `segments`: steps in a bend, a spline span and a turn of `twist`.
+- `sweep(outline or radius, path, { scale: [1, 0.5], twist, segments })` `rect(wide, thick)` lies flat. `segments`: steps in a bend, a spline span and a turn of `twist`.
 - `loft([[outline, height], ...], { smooth, axis })` at those heights
 - `mesh(points, faces, { names, crease })`
 - `union(...)`, `hull(...)`
@@ -72,17 +72,17 @@ Centred on the origin. Round shapes take `axis="y"` and `segments`.
 - `subdivide(levels, { keep: edges, hold })` rounds all, a box to a pebble. To hold the form bevel first, or `keep` edges: sharp, or a tight round with `hold: 1.5`.
 - `displace(by, size, { relief="soft", seed, detail, stretch })` adds bumps up to `by`, `size` apart. Relief: soft ridged plates. `stretch: 5` draws out along limbs, `[1, 5, 1]` along an axis. Last, after blending. Finer than 2 cm: use a material's `relief`.
 - `reduce(triangles)` rebuilds evenly, fewer where flat
-- `mirror(axis, { at=0, both=true })` `row(count, [x, y, z])` `ring(count, { axis="y", center, angle=360 })` `grid([x, y, z], [stepX, stepY, stepZ], { centered })` all include the original
-- `scatter(shapes, places, { seed=1, turn, shift, scale })` puts one at each place, `[x, y, z]` or `{ at, turn, scale }`, varied by up to these.
+- `mirror(axis, { at=0, both=true })` `row(count, [x, y, z])` `ring(count, { axis="y", center, angle=360 })` `grid([x, y, z], [stepX, stepY, stepZ], { centered })` include the original
+- `scatter(shapes, places, { seed=1, turn, shift, scale })` puts one at each place, `[x, y, z]` or `{ at, turn, scale }`, varied that much.
 - `paint(material, where?)` `where`: a surface name, or a shape, and what lies in it takes the color: `body.paint(white, belly)`. `name(newName, surface?)` `mark(name, point, normal)`
 
 ## placing
 
 - `on(target)` stands it on top, `on([0, 0, 0])` on the ground. `on(base.at("front"))` turns it to stand out there.
-- Placing centres the whole size: add what sticks out on one side later.
+- Placing centres the whole size: add what sticks out later.
 - `under(target)` `against(target, "front")` `beside(target, "right")`, level floors
-- These start centred and slide to touch. `touch: false` stops at bounds.
-- Options: `gap` (below 0 sinks in), `align: "left"` or `["front", "left"]` lines edges up, `inset` moves in, `spin`, `offset: [right, up]` from outside, `tilt: true` for slopes
+- These start centred, slide to touch. `touch: false` stops at bounds.
+- `gap` (below 0 sinks in), `align: "left"` or `["front", "left"]` lines edges up, `inset` moves in, `spin`, `offset: [right, up]` from outside, `tilt: true` for slopes
 - `at([x, y, z])` puts its centre there. `move([x, y, z])` `turn("y", 45, { pivot })` `scale(2 or [x, y, z])`. Turn and scale go about the origin, so move last.
 - `facing(direction, side="front")` aims a side: `rod.facing([0, 1, 1], "top")`
 - `at("top")`, `at("top", "back")`, `at("top", ["front", "left"])` is a spot at the middle, an edge or a corner. Marks, surface names and copies work too: `"bore.0"`.
@@ -113,4 +113,4 @@ part("arm", [post, beam], {
 clip("swing", { loop: true, tracks: { arm: [[0, -60, "smooth"], [2, 60, "smooth"], [4, -60]] } })
 ```
 
-Bevel edges that catch light. Sink joined pieces in a few mm.
+Bevel edges that catch light. Sink joined pieces a few mm.

@@ -69,6 +69,7 @@ fn jointed() -> Model {
         axis: DVec3::X,
         limits: Some([0., 1.4]),
         pitch: 0.,
+        follows: None,
         physics: serde_json::Map::new(),
     });
     m
@@ -402,7 +403,7 @@ fn a_strip_keeps_its_frame_and_explains_missing_joints() {
     assert!(tile(0).iter().zip(tile(2)).all(|(a, b)| (a - b).abs() < 40));
     let e = strip(&m, "post", 3, &Shot::default(), [200, 200]).err().unwrap();
     assert!(e.code == "no_joint" && e.message.contains("lever"));
-    let slider = Joint { kind: JointKind::Slider, axis: DVec3::X, limits: None, pitch: 0., physics: serde_json::Map::new() };
+    let slider = Joint { kind: JointKind::Slider, axis: DVec3::X, limits: None, pitch: 0., follows: None, physics: serde_json::Map::new() };
     let mut m = m;
     m.parts[3].joint = Some(slider);
     assert_eq!(strip(&m, "lever", 3, &Shot::default(), [200, 200]).err().unwrap().code, "no_limits");
@@ -729,7 +730,7 @@ fn a_closeup_shows_a_small_place_wherever_the_pose_has_put_it() {
     m.parts[1].material = Some(1);
     m.parts[1].parent = Some(0);
     m.parts[0].joint =
-        Some(Joint { kind: JointKind::Hinge, axis: DVec3::Y, limits: None, pitch: 0., physics: serde_json::Map::new() });
+        Some(Joint { kind: JointKind::Hinge, axis: DVec3::Y, limits: None, pitch: 0., follows: None, physics: serde_json::Map::new() });
     m.parts[1].sockets = vec![crate::kernel::model::Socket {
         name: "tip".into(),
         frame: glam::DAffine3::from_mat3_translation(crate::kernel::solid::basis(-DVec3::X), DVec3::X * -0.01),

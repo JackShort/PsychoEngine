@@ -542,6 +542,24 @@ pub struct Reach {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stretch: Option<f64>,
 }
+/// How a joint moves with another. At most one of `times`, `values` and
+/// `keeps` says how, and without any it moves by the same amount. Degrees or
+/// metres.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Follows {
+    /// The part that owns the joint it follows.
+    pub joint: String,
+    /// How much it moves for each degree or metre of the other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub times: Option<f64>,
+    /// Pairs of the other's value and its own, straight between them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<Point2>>,
+    /// A part that reaches, whose two places stay as far apart as at rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeps: Option<String>,
+}
 /// The kilograms that a part may state, as many as a body can have.
 pub const MASS: std::ops::RangeInclusive<f64> = 0.001..=1e6;
 
@@ -573,6 +591,9 @@ pub struct Joint {
     /// thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pitch: Option<f64>,
+    /// Another joint that this one moves with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<Follows>,
     /// Extra settings passed to the physics joint, such as `motorSpeed`.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub physics: Map<String, Value>,

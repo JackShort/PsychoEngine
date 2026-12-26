@@ -13,6 +13,7 @@
 //! links lie exactly on links. Pieces that are not needed yet lie in the first.
 use crate::kernel::{
     doc::JointKind,
+    follow,
     model::{Clip, Part, Target},
 };
 use glam::{DAffine3, DQuat, DVec3};
@@ -182,15 +183,14 @@ fn spread(ranges: &[[f64; 2]]) -> Vec<Vec<f64>> {
 /// all parts are in it. None if one of the joints has no end.
 pub fn poses<T>(parts: &[Part], clips: &[Clip], a: usize, b: usize, mut see: impl FnMut(&[DAffine3], Moment) -> Option<T>) -> (Vec<T>, bool) {
     let paths = paths(parts);
-    let joints = between(&paths[a], &paths[b]);
+    // One that follows another goes where that one takes it.
+    let joints: BTreeSet<usize> = between(&paths[a], &paths[b]).into_iter().map(|j| follow::head(parts, j)).collect();
     let known: Vec<(usize, [f64; 2])> = joints.iter().filter_map(|&j| Some((j, range(&parts[j])?))).collect();
     let mut out = vec![];
     for values in spread(&known.iter().map(|k| k.1).collect::<Vec<_>>()) {
         let moved: Vec<(usize, f64)> = known.iter().map(|k| k.0).zip(values).collect();
-        let at = world(parts, |i, p| {
-            let turn = p.joint.as_ref().zip(moved.iter().find(|m| m.0 == i)).map_or(DAffine3::IDENTITY, |(j, m)| j.motion(m.1));
-            DAffine3::from_translation(p.origin) * turn
-        });
+        let values = follow::values(parts, |i| moved.iter().find(|m| m.0 == i).map_or(0., |m| m.1));
+        let at = world(parts, |i, p| DAffine3::from_translation(p.origin) * p.joint.as_ref().filter(|_| values[i] != 0.).map_or(DAffine3::IDENTITY, |j| j.motion(values[i])));
         out.extend(see(&at, Moment::Joints(moved)));
     }
     for c in clips {

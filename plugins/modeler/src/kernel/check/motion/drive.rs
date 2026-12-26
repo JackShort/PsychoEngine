@@ -3,6 +3,7 @@ use super::sample;
 use crate::kernel::{
     check::scene::Scene,
     doc::JointKind,
+    follow::{self, Follow, Way},
     model::{Clip, Joint},
     solid::basis,
 };
@@ -25,14 +26,54 @@ pub struct Drive {
     pub ball: bool,
     /// Rubbing this close to the axis is what a hinge does.
     pub hub: f64,
+    /// The joints that follow this one.
+    pub riders: Vec<Rider>,
 }
+/// A joint that moves with the one of a drive.
+#[derive(Clone, Debug)]
+pub struct Rider {
+    pub joint: usize,
+    pub axis: DVec3,
+    pub slide: bool,
+    pub hub: f64,
+    /// What it does for a value of the drive, one after the other.
+    row: Vec<Follow>,
+    /// How much faster than the drive it may go.
+    steep: f64,
+}
+impl Rider {
+    fn all(scene: &Scene, head: usize) -> Vec<Self> {
+        let parts = &scene.model.parts;
+        let one = |i: usize| {
+            let j = parts[i].joint.as_ref()?;
+            let mut row: Vec<Follow> = std::iter::successors(follow::of(&parts[i]), |f| follow::of(&parts[f.leader])).cloned().collect();
+            if row.last()?.leader != head {
+                return None;
+            }
+            row.reverse();
+            let steep = row.iter().map(Follow::steepest).product();
+            Some(Self { joint: i, axis: j.axis, slide: j.kind == JointKind::Slider, hub: hub(scene, i, j), row, steep })
+        };
+        (0..parts.len()).filter_map(one).collect()
+    }
+    fn motion(&self, lead: f64) -> DAffine3 {
+        let x = self.row.iter().fold(lead, |x, f| f.value(x));
+        if self.slide { DAffine3::from_translation(self.axis * x) } else { DAffine3::from_axis_angle(self.axis, x) }
+    }
+}
+/// Turns of an endless joint that show all that goes slower with it.
+const TURNS: f64 = 16.;
 
 impl Drive {
     /// Every way the model's joints move. A slider without limits has none.
     pub fn all(scene: &Scene) -> Vec<Self> {
         let mut out = vec![];
         for (i, p) in scene.model.parts.iter().enumerate() {
-            let Some(j) = &p.joint else { continue };
+            let Some(j) = p.joint.as_ref().filter(|j| j.follows.is_none()) else { continue };
+            let riders = Rider::all(scene, i);
+            // An hour hand needs twelve turns of the minute hand to go round.
+            let slow = riders.iter().filter(|r| r.row.iter().all(|f| matches!(f.way, Way::Times(_)))).map(|r| r.steep).filter(|&k| k < 1.);
+            let turns = slow.map(|k| (1. / k - 1e-9).ceil()).fold(1., f64::max).min(TURNS);
             let one = |axis: DVec3, range: [f64; 2]| Self {
                 joint: i,
                 axis,
@@ -42,10 +83,11 @@ impl Drive {
                 endless: j.kind == JointKind::Spin && j.limits.is_none(),
                 ball: j.kind == JointKind::Ball,
                 hub: hub(scene, i, j),
+                riders: riders.clone(),
             };
             match (j.kind, j.limits) {
                 (JointKind::Slider, None) => {}
-                (JointKind::Spin | JointKind::Screw, None) => out.push(one(j.axis, [0., TAU])),
+                (JointKind::Spin | JointKind::Screw, None) => out.push(one(j.axis, [0., TAU * turns])),
                 (JointKind::Hinge, None) => out.push(one(j.axis, [-PI, PI])),
                 (JointKind::Ball, limits) => {
                     let lean = limits.map_or(PI / 4., |l| l[1].abs());
@@ -68,9 +110,35 @@ impl Drive {
             DAffine3::from_translation(self.axis * self.climb * value) * DAffine3::from_axis_angle(self.axis, value)
         }
     }
+    /// Every joint that moves with this drive, its own first.
+    pub fn joints(&self) -> impl Iterator<Item = usize> + '_ {
+        [self.joint].into_iter().chain(self.riders.iter().map(|r| r.joint))
+    }
+    /// What it does to the joint of `part`, if anything.
+    fn carry(&self, part: usize, value: f64) -> Option<DAffine3> {
+        if part == self.joint {
+            return Some(self.motion(value));
+        }
+        self.riders.iter().find(|r| r.joint == part).map(|r| r.motion(value))
+    }
     /// The furthest any point of `part` travels for one unit of this joint,
-    /// whatever the joints in `free` below it do.
-    pub fn speed(&self, scene: &Scene, part: usize, free: &[usize]) -> f64 {
+    /// whatever the joints in `free` below it do. Joints that `not` lists carry
+    /// the other part of a pair as well.
+    pub fn speed(&self, scene: &Scene, part: usize, free: &[usize], not: &[usize]) -> f64 {
+        let on = |j: usize| scene.items[part].joints.contains(&j) && !not.contains(&j);
+        let own = if on(self.joint) || self.riders.is_empty() { self.alone(scene, part, free) } else { 0. };
+        if self.riders.is_empty() {
+            return own;
+        }
+        let free: Vec<usize> = free.iter().copied().chain(self.joints()).collect();
+        let own = if own > 0. { self.alone(scene, part, &free) } else { 0. };
+        let rides = self.riders.iter().filter(|r| on(r.joint)).map(|r| {
+            let one = Self { joint: r.joint, axis: r.axis, slide: r.slide, climb: 0., riders: vec![], ..self.clone() };
+            r.steep * one.alone(scene, part, &free)
+        });
+        own + rides.sum::<f64>()
+    }
+    fn alone(&self, scene: &Scene, part: usize, free: &[usize]) -> f64 {
         if self.slide {
             return 1.;
         }
@@ -196,7 +264,7 @@ impl<'a> Pose<'a> {
                 continue;
             }
             let rest = DAffine3::from_translation(p.origin);
-            let own = moved.iter().filter(|(d, _)| d.joint == i).fold(rest, |m, (d, x)| m * d.motion(*x));
+            let own = moved.iter().filter_map(|(d, x)| d.carry(i, *x)).fold(rest, |m, t| m * t);
             pose.moved.push(p.parent.map_or(own, |k| pose.part(k) * own));
         }
         pose

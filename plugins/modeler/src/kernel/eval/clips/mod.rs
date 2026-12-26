@@ -5,10 +5,11 @@
 //! its curve. A loop ends in the pose it started from.
 mod goals;
 
-use super::line;
+use super::{line, reaches};
 use crate::kernel::{
     doc::{self, Doc, JointKind, PoseKey},
     fault::{Fault, Result, nearest},
+    follow,
     model::{Bone, Clip, Joint, Key, Part, Skeleton, Target, Track, slerp},
     place::sin_cos,
 };
@@ -25,6 +26,8 @@ const JUMP: f64 = 1e-4;
 const TURN: f64 = 60.;
 /// How far an eased turn may stray from its curve, in degrees.
 const STRAY: f64 = 0.25;
+/// How far a joint that follows another may stray from it, in metres.
+const FOLLOWS: f64 = 1e-4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ease {
@@ -80,9 +83,77 @@ pub(super) fn resolve(doc: &Doc, parts: &[Part], skeleton: Option<&Skeleton>) ->
         if goals {
             tracks = goals::tracks(clip, parts, skeleton)?;
         }
+        led(doc, clip, parts, &mut tracks)?;
         out.push(Clip { name: clip.name.clone(), seconds: clip.seconds, looping: clip.looping, tracks });
     }
     Ok(out)
+}
+
+/// Joints that follow others move along with what the clip gives those.
+fn led(doc: &Doc, clip: &doc::Clip, parts: &[Part], tracks: &mut Vec<Track>) -> Result<()> {
+    let at = |i: usize, e: Box<Fault>| e.part(&parts[i].name).line(doc.parts.iter().find(|p| p.name == parts[i].name).and_then(|p| line(doc, p.node)));
+    for t in tracks.iter() {
+        if let Target::Part(i) = t.target
+            && follow::of(&parts[i]).is_some()
+        {
+            let (name, head) = (&parts[i].name, &parts[follow::head(parts, i)].name);
+            return Err(at(i, Fault::new("clip_follows", format!("Clip `{}` moves `{name}`, whose joint follows `{head}` and has no value of its own.", clip.name))
+                .fix(format!("Leave `{name}` out and move `{head}`. The other goes along by itself."))));
+        }
+    }
+    // Nothing in a clip can be further away than this.
+    let far = parts.iter().map(|p| p.origin.length() + p.solid.points.iter().map(|q| q.length()).fold(0., f64::max)).fold(0.05, f64::max);
+    for i in (0..parts.len()).filter(|&i| follow::of(&parts[i]).is_some()) {
+        let head = follow::head(parts, i);
+        let (Some(j), Some(lead)) = (&parts[i].joint, &parts[head].joint) else { continue };
+        let (Some(led), Some(source)) = (tracks.iter().find(|t| t.target == Target::Part(head)), clip.tracks.iter().find(|t| t.part == parts[head].name)) else { continue };
+        let slides = lead.kind == JointKind::Slider;
+        let mut value = pick(&ordered(clip, source)?, if slides { Unit::Metres } else { Unit::Degrees }, &|k| k.value.map(|x| DVec3::new(x, 0., 0.)));
+        if value.keys.is_empty() {
+            return Err(at(head, Fault::new("clip_follows", format!("Clip `{}` moves `{}` freely, but `{}` follows its joint, and that has no value here.", clip.name, parts[head].name, parts[i].name))
+                .fix("Give the keys a value of the joint, such as [0.5, 45].")));
+        }
+        if clip.looping {
+            close(&mut value, clip, &source.part, lead.kind == JointKind::Screw)?;
+        }
+        let times: Vec<f64> = led.keys.iter().map(|k| k.time).collect();
+        // What a player shows of the leader, which goes straight between keys.
+        let leads: Vec<f64> = times.iter().map(|&t| value.at(t).map_or(0., |v| if slides { v.x } else { v.x.to_radians() })).collect();
+        let own = |time: f64| {
+            let k = times.partition_point(|t| *t <= time).clamp(1, times.len().max(2) - 1);
+            let x = match (times.get(k - 1), times.get(k)) {
+                (Some(a), Some(b)) => leads[k - 1] + (leads[k] - leads[k - 1]) * (time - a) / (b - a),
+                _ => leads[0],
+            };
+            follow::values(parts, |p| if p == head { x } else { 0. })[i]
+        };
+        let pose = |time: f64| {
+            let y = own(time);
+            let (translation, rotation) = if j.kind == JointKind::Slider { (j.axis * y, DQuat::IDENTITY) } else { (DVec3::ZERO, turn(j.axis, y.to_degrees())) };
+            Key { time, translation: parts[i].origin + translation, rotation, scale: DVec3::ONE }
+        };
+        let steep: f64 = std::iter::successors(follow::of(&parts[i]), |f| follow::of(&parts[f.leader])).map(|f| f.steepest()).product();
+        let lead_at = |time: f64| times.iter().position(|t| *t >= time).map_or(0., |k| leads[k]);
+        let steps = |from: f64, to: f64| {
+            let turn = if j.kind == JointKind::Slider { 0. } else { ((lead_at(to) - lead_at(from)).abs() * steep).to_degrees() };
+            (turn / TURN).ceil().clamp(1., MAX_KEYS as f64)
+        };
+        let tip = crate::kernel::solid::basis(j.axis).x_axis * far;
+        let keys = reaches::sampled(&times, steps, pose, tip, FOLLOWS);
+        if keys.len() > MAX_KEYS {
+            return Err(at(i, Fault::new("clip_keys", format!("Clip `{}` needs more than {MAX_KEYS} samples for `{}`, which is the limit.", clip.name, parts[i].name)).fix("Loop a shorter clip, or turn less between its keys.")));
+        }
+        if clip.looping
+            && let (Some(a), Some(b)) = (keys.first(), keys.last())
+            && a.translation.distance(b.translation) + a.rotation.angle_between(b.rotation) > 1e-3
+        {
+            let back = |y: f64| if j.kind == JointKind::Slider { y } else { y.to_degrees() };
+            return Err(at(i, Fault::new("clip_open_loop", format!("Clip `{}` loops, but `{}`, which follows `{}`, starts at {:.2} and ends at {:.2}, so it would jump.", clip.name, parts[i].name, parts[head].name, back(own(0.)), back(own(clip.seconds))))
+                .fix(format!("Let `{}` turn as often as it takes for both to be back.", parts[head].name))));
+        }
+        tracks.push(Track { target: Target::Part(i), keys });
+    }
+    Ok(())
 }
 
 fn target(clip: &doc::Clip, t: &doc::Track, parts: &[Part], bones: &[Bone]) -> Result<Target> {
