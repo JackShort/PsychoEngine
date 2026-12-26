@@ -531,7 +531,7 @@ test('objects are edited by hand like an agent edits them',{timeout:700_000},asy
       assert.equal((await pe('runtime.selection',{attachment},sid)).liveBuild,build)
       // A game that starts from this build reads it, and refuses.
       await assert.rejects(pe('runtime.open',{build,width:640,height:360,visible:false,controls:true,editable:true,requestKey:key()},sid).then(async other=>{
-        await pe('runtime.close',{instance:other.instance,requestKey:key()},sid);return other}))
+        await pe('runtime.close',{instance:other.instance,requestKey:key()},sid);return other}),/could not start[^]*Content has changed • scenery.*foundation\.mesh/)
       await mend()
     })
 
