@@ -70,13 +70,15 @@ impl ReadyPage{
  pub(crate) fn id(&self)->u32{self.id}
 }
 impl Resources{
- pub fn new(d:&w::Device,q:&w::Queue,p:&world::Project,mut manifest:Manifest,base:&[u8],budgets:&crate::tier::RenderBudgets,sims:Option<&dyn crate::gpu_sim::SimPrograms>)->Result<Self,String>{
+ /// `base` is let go as soon as it is decoded, if it is given away.
+ pub fn new<'a>(d:&w::Device,q:&w::Queue,p:&world::Project,mut manifest:Manifest,base:impl Into<std::borrow::Cow<'a,[u8]>>,budgets:&crate::tier::RenderBudgets,sims:Option<&dyn crate::gpu_sim::SimPrograms>)->Result<Self,String>{
     let compact=budgets.tier.compact();
     let native=p.budgets().is_unlimited();
     check_manifest(&manifest,native)?;
+    let base=base.into();
+    let fixed_signature=fixed_signature(&manifest,&base);
     let mut g=Geometry::decode_for(&manifest.pages[0],base,native)?;
     art::refinement::validate_prototypes(&manifest,&g)?;
-    let fixed_signature=fixed_signature(&manifest,base);
     // Traced geometry comes from the same resident pages. The compact profile has none.
     let scenery_trace=crate::traced::scenery(&g,&manifest.traced,if compact{0}else{crate::traced::SCENERY_ROWS});
     let visuals=crate::visual::Visuals::new(d,q,p,&manifest,std::mem::take(&mut g.visuals),if compact{0}else{crate::traced::VISUAL_ROWS},budgets,sims)?;
