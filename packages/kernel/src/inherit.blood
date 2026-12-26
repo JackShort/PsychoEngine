@@ -1,0 +1,143 @@
+/// What a cut lays bare is made of what was cut.
+///
+/// The faces a tool leaves behind carry the tool's materials. A face of a tool that nobody painted
+/// takes the material it touches most, so a slot through a painted rail is painted and a hole in oak
+/// is oak.
+namespace kernel.inherit
+
+/// Stands for "not decided yet" while a cut runs. No document has this many materials.
+priv const OPEN: u32 = 0xffff_ffff
+
+@deterministic
+priv fn is_open(s: kernel.Surface) -> bool { s.material == .Some(OPEN) }
+
+/// Marks the unpainted faces of a tool. Nothing changes for a solid without paint, which takes its
+/// material from the part.
+@deterministic
+pub fn open(from: kernel.Solid, mut tool: kernel.Solid) {
+    if (from.surfaces.all({ s => s.material is .None })) { return }
+    for i in 0..tool.surfaces.len() { if tool.surfaces[i].material is .None { tool.surfaces[i].material = .Some(OPEN) } }
+}
+
+/// The materials of a solid that is cut and of its tools.
+pub struct Paints {
+    first: Option<u32>
+    /// Every painted face has the same material.
+    one: bool
+    /// Every face of the tools is painted.
+    painted: bool
+}
+@deterministic
+pub fn Paints.of(from: kernel.Solid) -> Paints {
+    let first: Option<u32> = if from.surfaces.is_empty() { .None } else { from.surfaces[0].material }
+    Paints { first, one: from.surfaces.all({ s => s.material == first }), painted: true }
+}
+@deterministic
+pub fn Paints.with(mut p: Paints, tool: kernel.Solid) {
+    for s in tool.surfaces {
+        if s.material is .None { p.painted = false } else if s.material != p.first { p.one = false }
+    }
+}
+/// Whether several cuts give the same materials at once as one after another. Borders between two
+/// materials move with each cut, so there they may not.
+@deterministic
+pub fn Paints.any_order(p: Paints) -> bool { p.one || p.painted }
+
+/// Marks the faces that a slice has added.
+@deterministic
+pub fn open_new(from: kernel.Solid, mut out: kernel.Solid) {
+    if (from.surfaces.all({ s => s.material is .None })) { return }
+    for i in 0..out.surfaces.len() {
+        if out.surfaces[i].material is .Some(_) { continue }
+        let had = for s in from.surfaces { if s.material is .None && s.name == out.surfaces[i].name { break true } } else { false }
+        if !had { out.surfaces[i].material = .Some(OPEN) }
+    }
+}
+
+/// How much speaks for each material.
+priv struct Votes { list: std.BTreeMap<i64, f64> }
+@deterministic
+priv fn Votes.new() -> Votes { Votes { list: std.BTreeMap.new() } }
+@deterministic
+priv fn Votes.add(mut v: Votes, material: Option<u32>, by: f64) {
+    // No material counts first where two are equal.
+    let key = match material { .Some(m) => m.to_i64(), .None => -1 }
+    v.list.insert(key, (v.list.get_cloned(key) ?? 0.0) + by)
+}
+@deterministic
+priv fn Votes.most(v: Votes) -> Option<u32> {
+    let (best, much) = (-1i64, -1.0f64)
+    for (key, by) in v.list.entries_cloned() {
+        if by > much {
+            best = key
+            much = by
+        }
+    }
+    if best < 0 { .None } else { .Some(best.to_u32()) }
+}
+
+/// The length that a marked surface shares with another.
+@derive(Copy)
+priv struct Border {
+    of: u32
+    with: u32
+    length: f64
+}
+@deterministic
+priv fn borders(solid: kernel.Solid) -> Vec<Border> {
+    let edge = |a: u32, b: u32| -> u64 { a.to_u64() << 32 | b.to_u64() }
+    let sides: std.Map<u64, u32> = std.Map.with_capacity(solid.triangles.len() * 3)
+    for t in 0..solid.triangles.len() {
+        let c = solid.triangles[t]
+        for k in 0u64..3 { sides.insert(edge(c[k], c[(k + 1) % 3]), solid.owner[t]) }
+    }
+    let shared = std.BTreeMap.new<u64, f64>()
+    for t in 0..solid.triangles.len() {
+        let (c, o) = (solid.triangles[t], solid.owner[t])
+        if !is_open(solid.surfaces[o.to_u64()]) { continue }
+        for k in 0u64..3 {
+            let (a, b) = (c[k], c[(k + 1) % 3])
+            let .Some(other) = sides.get_cloned(edge(b, a)) else { continue }
+            if other == o { continue }
+            let key = edge(o, other)
+            shared.insert(key, (shared.get_cloned(key) ?? 0.0) + kernel.distance(solid.points[a.to_u64()], solid.points[b.to_u64()]))
+        }
+    }
+    [Border { of: (key >> 32).to_u32(), with: (key & 0xffff_ffff).to_u32(), length } for (key, length) in shared.entries_cloned()]
+}
+
+/// Gives every marked face the material along most of its border. The floor of a blind hole touches
+/// only its walls, so it comes after them.
+@deterministic
+pub fn close(mut solid: kernel.Solid) {
+    if (solid.surfaces.all({ s => !is_open(s) })) { return }
+    let shared = borders(solid)
+    while true {
+        let next: Vec<Option<u32>> = [s.material for s in solid.surfaces]
+        let any = false
+        let i: u64 = 0
+        while i < shared.len() {
+            let of = shared[i].of
+            let votes = Votes.new()
+            while i < shared.len() && shared[i].of == of {
+                let with = solid.surfaces[shared[i].with.to_u64()]
+                if !is_open(with) { votes.add(with.material, shared[i].length) }
+                i += 1
+            }
+            if is_open(solid.surfaces[of.to_u64()]) && !votes.list.is_empty() {
+                next[of.to_u64()] = votes.most()
+                any = true
+            }
+        }
+        if !any { break }
+        for k in 0..next.len() { solid.surfaces[k].material = next[k] }
+    }
+    // A hollow that touches nothing takes what most of the outside has.
+    let area = Votes.new()
+    for t in 0..solid.owner.len() {
+        let own = solid.surfaces[solid.owner[t].to_u64()]
+        if !is_open(own) { area.add(own.material, DVec3.length(solid.cross(t))) }
+    }
+    let most = area.most()
+    for i in 0..solid.surfaces.len() { if is_open(solid.surfaces[i]) { solid.surfaces[i].material = most } }
+}

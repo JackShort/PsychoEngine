@@ -1,0 +1,106 @@
+/// The section of a bevel. A section is a curve from one trimmed surface to the other, held by the point
+/// where their tangents meet. It is an affine mix of those three points, so a skewed or mitred section still
+/// lies on the same swept surface and a section between points of one plane stays in it.
+namespace kernel.bevel
+
+@derive(Copy)
+pub struct Curve {
+    pub start: DVec3
+    /// Where the two tangents meet: the edge itself between flat faces.
+    pub apex: DVec3
+    pub end: DVec3
+    /// 0 is straight, 1 round, -1 scooped.
+    pub shape: f64
+    /// Direction of the edge, or zero when the section is square to it. A section set aslant is the square
+    /// one, sheared along the edge.
+    pub along: DVec3 = DVec3.ZERO
+    /// Where a section is set aslant, for scoops.
+    pub bend: Bend = Bend {}
+}
+@derive(Copy)
+pub struct Bend {
+    /// Directions of the edge before and after the section, or zero.
+    pub before: DVec3 = DVec3.ZERO
+    pub after: DVec3 = DVec3.ZERO
+    /// Normal of the plane between them, or zero when unknown.
+    pub mitre: DVec3 = DVec3.ZERO
+}
+
+@deterministic
+pub fn Curve.at(c: Curve, t: f64) -> DVec3 {
+    if t <= 0.0 { return c.start }
+    if t >= 1.0 { return c.end }
+    // Up to 120 degrees the shares of a scoop add up to 2 at most.
+    if c.shape < 0.0 && (blunt(c, c.bend.before) || blunt(c, c.bend.after)) {
+        let (p, q) = (scoop(c, c.bend.before, t), scoop(c, c.bend.after, t))
+        return kernel.lerp(kernel.lerp(c.start, c.end, t), (p + q) / 2.0, -c.shape)
+    }
+    let (a, b) = weights(angle_along(c, c.along), t, c.shape)
+    c.apex + (c.start - c.apex) * a + (c.end - c.apex) * b
+}
+@deterministic
+priv fn blunt(c: Curve, along: DVec3) -> bool { along != DVec3.ZERO && kernel.cos(angle_along(c, along) / 2.0) < 0.5 }
+/// The scoop of a blunt edge, turned around the apex from the distance of one end to that of the other. As a
+/// mix of the three points its shares add up to many times one, and an end a little off its place moves the
+/// middle of the section by several widths.
+@deterministic
+priv fn scoop(c: Curve, along: DVec3, t: f64) -> DVec3 {
+    let (a, b) = (c.start - c.apex, c.end - c.apex)
+    let (x, y) = (a.dot(along), b.dot(along))
+    let (u, v) = (a - along * x, b - along * y)
+    let half = angle_along(c, along) / 2.0
+    let (s, k) = (kernel.sin(half), kernel.cos(half))
+    if k < 0.02 { return kernel.lerp(c.start, c.end, t) }
+    let p = between(u.normalize_or_zero(), v.normalize_or_zero(), t) * (u.length() + (v.length() - u.length()) * t)
+    // How far along the edge the mitre plane passes a point of the square section. What the ends miss it by
+    // is shared out between them.
+    let slope = c.bend.mitre.dot(along)
+    let lean = |p: DVec3| -> f64 { if std.f64.abs(slope) > 0.02 { -p.dot(c.bend.mitre) / slope } else { 0.0 } }
+    let (x, y) = (x - lean(u), y - lean(v))
+    let turn = half * (1.0 - 2.0 * t)
+    let sum = 1.0 + (kernel.cos(turn) / k - 1.0) * kernel.powi(kernel.min(k / (1.0 - k), 1.0), 3)
+    c.apex + p + along * (lean(p) + (x + y) / 2.0 * sum + (x - y) / 2.0 * kernel.sin(turn) / s)
+}
+/// Direction of travel.
+@deterministic
+pub fn Curve.tangent(c: Curve, t: f64) -> DVec3 { (c.at(kernel.min(t + 1.0e-5, 1.0)) - c.at(kernel.max(t - 1.0e-5, 0.0))).normalize_or_zero() }
+/// The angle between the two sides, seen along `way`.
+@deterministic
+priv fn angle_along(c: Curve, way: DVec3) -> f64 {
+    let u = (c.start - c.apex) - way * (c.start - c.apex).dot(way)
+    let v = (c.end - c.apex) - way * (c.end - c.apex).dot(way)
+    kernel.angle_of(u.cross(v).length(), u.dot(v))
+}
+
+/// Shares of the start and the end, measured from the apex.
+@deterministic
+priv fn weights(angle: f64, t: f64, shape: f64) -> (f64, f64) {
+    let straight = (1.0 - t, t)
+    let half = angle / 2.0
+    let (s, c) = (kernel.sin(half), kernel.cos(half))
+    if shape == 0.0 || s < 1.0e-6 { return straight }
+    // A blunt edge makes the circle too large to compute with. A parabola is the same curve there.
+    let (one, two) = if c < 0.02 {
+        if shape > 0.0 { ((1.0 - t) * (1.0 - t), t * t) } else { straight }
+    } else if shape > 0.0 {
+        // The circle that touches both tangents one unit from the apex.
+        let a = (kernel.PI / 2.0 - half) * (1.0 - 2.0 * t)
+        let (sum, gap) = (1.0 / (c * c) - pe_math.libm_tan(half) * kernel.cos(a) / c, kernel.sin(a) / c)
+        ((sum + gap) / 2.0, (sum - gap) / 2.0)
+    } else {
+        // The unit circle around the apex.
+        let a = half * (1.0 - 2.0 * t)
+        let (sum, gap) = (kernel.cos(a) / c, kernel.sin(a) / s)
+        ((sum + gap) / 2.0, (sum - gap) / 2.0)
+    }
+    let k = kernel.min(std.f64.abs(shape), 1.0)
+    (straight.0 + (one - straight.0) * k, straight.1 + (two - straight.1) * k)
+}
+
+/// A half turn or less between unit vectors, at constant speed.
+@deterministic
+pub fn between(a: DVec3, b: DVec3, t: f64) -> DVec3 {
+    let angle = kernel.angle_of(a.cross(b).length(), a.dot(b))
+    if !(angle >= 1.0e-9 && angle < kernel.PI - 1.0e-9) { return kernel.normalize_or(kernel.lerp(a, b, t), a) }
+    (a * kernel.sin(angle * (1.0 - t)) + b * kernel.sin(angle * t)) / kernel.sin(angle)
+}

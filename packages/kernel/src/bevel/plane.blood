@@ -1,0 +1,124 @@
+/// Triangulates flat outlines without losing a border point, then flips inner edges until every one is
+/// locally Delaunay (Lawson, 1977).
+namespace kernel.bevel
+
+/// Two directions across a plane, so that `u`, `v` and the normal are right-handed.
+@derive(Copy)
+pub struct Axes {
+    pub u: DVec3
+    pub v: DVec3
+}
+/// A corner of a flat outline, with the number that the result names it by.
+@derive(Copy)
+pub struct Corner {
+    pub id: u32
+    pub at: DVec2
+}
+
+@deterministic
+pub fn axes(normal: DVec3) -> Axes {
+    let u = kernel.any_orthonormal_vector(normal)
+    Axes { u, v: normal.cross(u) }
+}
+@inline @deterministic
+pub fn flatten(p: DVec3, flat: Axes) -> DVec2 { DVec2.new(p.dot(flat.u), p.dot(flat.v)) }
+@deterministic
+priv fn area(ring: [Corner]) -> f64 {
+    if ring.len() < 3 { return 0.0 }
+    let o = ring[0].at
+    let sum = 0.0
+    for i in 1..ring.len() - 1 { sum += kernel.perp_dot(ring[i].at - o, ring[i + 1].at - o) }
+    sum / 2.0
+}
+
+/// Outer rings turn counter-clockwise and holes clockwise. None when the outline is not a valid area.
+@deterministic
+pub fn triangulate(rings: [Vec<Corner>]) -> Option<Vec<[u32; 3]>> {
+    let whole = 0.0
+    let points: Vec<Corner> = []
+    for r in rings {
+        whole += area(r)
+        points.append_copy(r)
+    }
+    if whole <= 0.0 { return .None }
+    for r in rings { if r.len() < 3 { return .None } }
+    if points.len() == 3 && rings.len() == 1 { return .Some([[points[0].id, points[1].id, points[2].id]]) }
+    let at = 0i32
+    let polygons: Vec<Vec<boolean.PolyVert>> = []
+    for r in rings {
+        let polygon: Vec<boolean.PolyVert> = Vec.with_capacity(r.len())
+        for c in r {
+            polygon.push(boolean.PolyVert.new(c.at, at))
+            at += 1
+        }
+        polygons.push(move polygon)
+    }
+    let out: Vec<[u32; 3]> = [[t[0].to_u32(), t[1].to_u32(), t[2].to_u32()] for t in boolean.triangulate_idx(polygons.view_of(), 1.0e-9, true)]
+    let (sum, gross) = (0.0f64, 0.0f64)
+    for t in out {
+        let o = points[t[0].to_u64()].at
+        let twice = kernel.perp_dot(points[t[1].to_u64()].at - o, points[t[2].to_u64()].at - o)
+        sum += twice / 2.0
+        gross += std.f64.abs(twice) / 2.0
+    }
+    // Crossed outlines give folded triangles or the wrong amount of surface.
+    if std.f64.abs(sum - whole) > 1.0e-6 * whole || gross - sum > 1.0e-6 * whole { return .None }
+    flip(mut out, points.view_of())
+    for i in 0..out.len() {
+        let t = out[i]
+        out[i] = [points[t[0].to_u64()].id, points[t[1].to_u64()].id, points[t[2].to_u64()].id]
+    }
+    .Some(out)
+}
+
+@deterministic
+priv fn flip(mut triangles: Vec<[u32; 3]>, points: [Corner]) {
+    // The triangle on the left of each directed edge.
+    let left = Map.with_capacity<u64, u32>(triangles.len() * 3)
+    // An edge with its lower point first, in one number.
+    let stack: Vec<u64> = []
+    for i in 0..triangles.len() {
+        let t = triangles[i]
+        for k in 0u64..3u64 {
+            let (a, b) = (t[k], t[(k + 1) % 3])
+            let key = kernel.edges.side_key(a, b)
+            if a < b && !left.contains(key) { stack.push(key) }
+            left.insert(key, i.to_u32())
+        }
+    }
+    stack.sort_unstable()
+    let budget = 40 * triangles.len() + 100
+    while (try stack.pop()).ok() is .Some(key) {
+        budget -= 1
+        if budget == 0 { return }
+        let (a, b) = ((key >> 32).to_u32(), key.to_u32())
+        let .Some(s) = left.get_cloned(key) else { continue }
+        let .Some(t) = left.get_cloned(kernel.edges.side_key(b, a)) else { continue }
+        let far = |t: [u32; 3]| -> u32 {
+            for i in t { if i != a && i != b { return i } }
+            a
+        }
+        let (c, d) = (far(triangles[s.to_u64()]), far(triangles[t.to_u64()]))
+        if c == a || d == a || c == d || left.contains(kernel.edges.side_key(c, d)) || left.contains(kernel.edges.side_key(d, c)) { continue }
+        let (pa, pb, pc, pd) = (points[a.to_u64()].at, points[b.to_u64()].at, points[c.to_u64()].at, points[d.to_u64()].at)
+        // The other diagonal must stay inside the pair.
+        let (one, two) = (kernel.perp_dot(pd - pa, pc - pa), kernel.perp_dot(pb - pd, pc - pd))
+        let least = 1.0e-9 * DVec2.length_sq(pc - pd)
+        if one <= least || two <= least { continue }
+        // Opposite angles above a half turn mean the edge should flip.
+        let turn = |x: DVec2| -> f64 {
+            let (u, v) = (pa - x, pb - x)
+            kernel.angle_of(std.f64.abs(kernel.perp_dot(u, v)), u.dot(v))
+        }
+        if turn(pc) + turn(pd) <= kernel.PI + 1.0e-9 { continue }
+        triangles[s.to_u64()] = [a, d, c]
+        triangles[t.to_u64()] = [d, b, c]
+        left.remove(key)
+        left.remove(kernel.edges.side_key(b, a))
+        for i in [s, t] {
+            let x = triangles[i.to_u64()]
+            for k in 0u64..3u64 { left.insert(kernel.edges.side_key(x[k], x[(k + 1) % 3]), i) }
+        }
+        for (x, y) in [(a, d), (d, b), (b, c), (c, a)] { stack.push(if x < y { kernel.edges.side_key(x, y) } else { kernel.edges.side_key(y, x) }) }
+    }
+}

@@ -1,0 +1,283 @@
+/// A solid prepared for questions: how far, how deep. The tree is a plain median split over triangle
+/// bounds. The sign of a distance comes from angle weighted normals, after Baerentzen and Aanaes,
+/// "Signed Distance Computation Using the Angle Weighted Pseudonormal" (2005).
+namespace kernel.check
+
+/// Triangles in one leaf.
+priv const LEAF: u64 = 4
+priv const NONE: u32 = 0xffff_ffff
+
+@derive(Copy)
+pub struct Node {
+    pub center: DVec3
+    pub half: DVec3
+    /// The first triangle slot of a leaf, or the second child. The first child follows its parent
+    /// directly.
+    pub first: u64
+    /// Zero for a branch.
+    pub count: u64
+}
+/// Corners and normal of a triangle.
+@derive(Copy)
+priv struct Facet {
+    corners: [DVec3; 3]
+    normal: DVec3
+}
+
+pub struct Body {
+    pub triangles: Vec<[u32; 3]>
+    pub normals: Vec<DVec3>
+    pub nodes: Vec<Node>
+    /// Triangle of each leaf slot, and what it looks like.
+    pub order: Vec<u32>
+    faces: Vec<Facet>
+    /// Separate connected shell of each triangle.
+    pub shell: Vec<u32>
+    corner_normals: Vec<DVec3>
+    edge_normals: Vec<[DVec3; 3]>
+}
+
+/// The surface point nearest to a place.
+@derive(Copy)
+pub struct Near {
+    /// Negative inside.
+    pub signed: f64
+    pub point: DVec3
+    pub triangle: u32
+}
+@derive(Copy)
+pub struct Gap {
+    /// On the first body and on the second, both in the first body's space.
+    pub span: Span
+    pub triangles: [u32; 2]
+}
+
+@derive(Copy)
+priv struct Extent {
+    low: DVec3
+    high: DVec3
+}
+
+@deterministic
+pub fn Body.new(solid: kernel.Solid) -> Body {
+    let n = solid.triangles.len()
+    let b = Body {
+        triangles: solid.triangles.clone(), normals: [solid.normal(t) for t in 0..n], nodes: Vec.with_capacity(n)
+        order: [t.to_u32() for t in 0..n], faces: [], shell: Vec.filled(n, 0u32), corner_normals: [], edge_normals: []
+    }
+    let shells = solid.shells()
+    for i in 0..shells.len() { for t in shells[i] { b.shell[t.to_u64()] = i.to_u32() } }
+    b.add_normals(solid)
+    if n > 0 {
+        let boxes: Vec<Extent> = [Extent { low: low3(solid.corners(t)), high: high3(solid.corners(t)) } for t in 0..n]
+        b.split(boxes, 0, n)
+        b.faces = [Facet { corners: solid.corners(t.to_u64()), normal: b.normals[t.to_u64()] } for t in b.order]
+    }
+    b
+}
+
+/// The normals of corners and edges, from the triangles around them.
+@deterministic
+priv fn Body.add_normals(mut b: Body, solid: kernel.Solid) {
+    b.corner_normals = Vec.filled(solid.points.len(), DVec3.ZERO)
+    b.edge_normals = Vec.with_capacity(b.triangles.len())
+    let across = neighbours(solid)
+    for t in 0..b.triangles.len() {
+        let (c, n) = (solid.corners(t), b.normals[t])
+        let edges: [DVec3; 3] = [n, n, n]
+        for k in 0u64..3 {
+            let (u, v) = (c[(k + 1) % 3] - c[k], c[(k + 2) % 3] - c[k])
+            let angle = pe_math.libm_atan2(DVec3.length(DVec3.cross(u, v)), DVec3.dot(u, v))
+            let i = b.triangles[t][k].to_u64()
+            b.corner_normals[i] = b.corner_normals[i] + n * angle
+            if across[t][k] != NONE { edges[k] = n + b.normals[across[t][k].to_u64()] }
+        }
+        b.edge_normals.push(edges)
+    }
+}
+
+/// Makes the node for the triangles from `start` to `end` in `order`, and those below it.
+@deterministic
+priv fn Body.split(mut b: Body, boxes: Vec<Extent>, start: u64, end: u64) {
+    let first = boxes[b.order[start].to_u64()]
+    let (low, high) = (first.low, first.high)
+    let (near, far) = (first.low + first.high, first.low + first.high)
+    for t in b.order[start..end] {
+        let x = boxes[t.to_u64()]
+        low = kernel.min3(low, x.low)
+        high = kernel.max3(high, x.high)
+        near = kernel.min3(near, x.low + x.high)
+        far = kernel.max3(far, x.low + x.high)
+    }
+    let at = b.nodes.len()
+    // Rounding must never leave a corner outside its own box.
+    let half = (high - low) * 0.5 * (1.0 + 1.0e-12) + DVec3.new(1.0e-15, 1.0e-15, 1.0e-15)
+    b.nodes.push(Node { center: (low + high) * 0.5, half, first: start, count: end - start })
+    if end - start <= LEAF { return }
+    let spread = far - near
+    let axis: u64 = if spread.y > spread.x { if spread.z > spread.y { 2 } else { 1 } } else if spread.z > spread.x { 2 } else { 0 }
+    let place = |t: u32| -> f64 {
+        let x = boxes[t.to_u64()]
+        if axis == 0 { x.low.x + x.high.x } else if axis == 1 { x.low.y + x.high.y } else { x.low.z + x.high.z }
+    }
+    let own = [t for t in b.order[start..end]]
+    own.sort_by { p, q =>
+        match unwrap.f64_total_cmp(place(p), place(q)) { .Equal => unwrap.u32_cmp(p, q), o => o }
+    }
+    for i in 0..own.len() { b.order[start + i] = own[i] }
+    let middle = start + (end - start) / 2
+    b.split(boxes, start, middle)
+    b.nodes[at].first = b.nodes.len()
+    b.nodes[at].count = 0
+    b.split(boxes, middle, end)
+}
+
+/// Something to look at later, and how near it can be.
+@derive(Copy)
+priv struct Later {
+    node: u64
+    bound: f64
+}
+@derive(Copy)
+priv struct Found {
+    at: Closest
+    triangle: u32
+}
+
+/// The nearest surface point within `limit`.
+@deterministic
+pub fn Body.nearest(b: Body, p: DVec3, limit: f64) -> Option<Near> {
+    if b.nodes.is_empty() { return .None }
+    let best = limit * limit
+    let found: Option<Found> = .None
+    let far_off = |i: u64| -> f64 {
+        let n = b.nodes[i]
+        DVec3.length_squared(kernel.max3(kernel.abs3(p - n.center) - n.half, DVec3.ZERO))
+    }
+    let stack: Vec<Later> = [Later { node: 0, bound: 0.0 }]
+    while (try stack.pop()).ok() is .Some(top) {
+        if top.bound > best { continue }
+        let n = b.nodes[top.node]
+        if n.count == 0 {
+            let left = Later { node: top.node + 1, bound: far_off(top.node + 1) }
+            let right = Later { node: n.first, bound: far_off(n.first) }
+            let far = if right.bound < left.bound { left } else { right }
+            if far.bound <= best { stack.push(far) }
+            stack.push(if right.bound < left.bound { right } else { left })
+            continue
+        }
+        for slot in n.first..n.first + n.count {
+            let f = b.faces[slot]
+            // Nothing on a triangle is nearer than its plane.
+            let above = std.f64.abs(DVec3.dot(p - f.corners[0], f.normal)) - 1.0e-12
+            if above > 0.0 && above * above > best * (1.0 + 1.0e-9) { continue }
+            let own = Found { at: closest(p, f.corners), triangle: b.order[slot] }
+            let d = kernel.distance_squared(p, own.at.point)
+            let .Some(old) = found else {
+                if d <= best {
+                    best = d
+                    found = .Some(own)
+                }
+                continue
+            }
+            if d < best {
+                best = d
+                found = .Some(own)
+            } else if d <= best * (1.0 + 1.0e-12) && b.shell[old.triangle.to_u64()] != b.shell[own.triangle.to_u64()] && b.before(p, old) && !b.before(p, own) {
+                // Two shells share this face, and one of them holds `p`.
+                found = .Some(own)
+            }
+        }
+    }
+    let .Some(f) = found else { return .None }
+    let away = std.f64.sqrt(best)
+    .Some(Near { signed: if b.before(p, f) { away } else { -away }, point: f.at.point, triangle: f.triangle })
+}
+/// Whether `p` lies on the outer side of the surface point nearest to it.
+@deterministic
+priv fn Body.before(b: Body, p: DVec3, f: Found) -> bool {
+    let t = f.triangle.to_u64()
+    let n = match f.at.feature {
+        .Face => b.normals[t]
+        .Edge(k) => b.edge_normals[t][k]
+        .Corner(k) => b.corner_normals[b.triangles[t][k].to_u64()]
+    }
+    DVec3.dot(p - f.at.point, n) >= 0.0
+}
+
+/// Two nodes to look at later.
+@derive(Copy)
+priv struct Pair {
+    bound: f64
+    a: u64
+    b: u64
+}
+/// How far the boxes of two nodes are from each other. `place` takes the second one's space to the
+/// first.
+@deterministic
+priv fn box_gap(a: Node, b: Node, place: kernel.Affine) -> f64 {
+    let m = place.matrix
+    let half = kernel.Mat3.from_cols(kernel.abs3(m.x_axis), kernel.abs3(m.y_axis), kernel.abs3(m.z_axis)).vec(b.half)
+    DVec3.length(kernel.max3(kernel.abs3(place.point(b.center) - a.center) - a.half - half, DVec3.ZERO))
+}
+
+/// The smallest distance to another body, if it is under `limit`. `place` takes the other body's space
+/// to this one and must not scale.
+@deterministic
+pub fn Body.gap(a: Body, b: Body, place: kernel.Affine, limit: f64) -> Option<Gap> {
+    if a.nodes.is_empty() || b.nodes.is_empty() { return .None }
+    let best: Option<Gap> = .None
+    let bound = limit
+    let stack: Vec<Pair> = [Pair { bound: box_gap(a.nodes[0], b.nodes[0], place), a: 0, b: 0 }]
+    while (try stack.pop()).ok() is .Some(top) {
+        if top.bound >= bound { continue }
+        let (m, n) = (a.nodes[top.a], b.nodes[top.b])
+        if m.count == 0 || n.count == 0 {
+            // Open the larger node, or the only one that is a branch.
+            let mine = n.count > 0 || m.count == 0 && kernel.max_element(m.half) >= kernel.max_element(n.half)
+            let pair = |i: u64, j: u64| -> Pair { Pair { bound: box_gap(a.nodes[i], b.nodes[j], place), a: i, b: j } }
+            let one = if mine { pair(m.first, top.b) } else { pair(top.a, n.first) }
+            let two = if mine { pair(top.a + 1, top.b) } else { pair(top.a, top.b + 1) }
+            stack.push(if one.bound < two.bound { two } else { one })
+            stack.push(if one.bound < two.bound { one } else { two })
+            continue
+        }
+        for i in m.first..m.first + m.count {
+            for j in n.first..n.first + n.count {
+                let (f, g) = (a.faces[i], b.faces[j])
+                let corners: [DVec3; 3] = [place.point(g.corners[0]), place.point(g.corners[1]), place.point(g.corners[2])]
+                let normal = place.matrix.vec(g.normal)
+                // Most pairs are ruled out for much less than it costs to measure them.
+                if apart(f.corners, corners, f.normal, normal) > bound { continue }
+                let span = between(f.corners, corners, f.normal, normal)
+                if span.distance < bound {
+                    bound = span.distance
+                    best = .Some(Gap { span, triangles: [a.order[i], b.order[j]] })
+                }
+            }
+        }
+        if bound <= 0.0 { break }
+    }
+    best
+}
+
+/// The triangle across each edge, or none at a hole or where more than two triangles meet.
+@deterministic
+priv fn neighbours(solid: kernel.Solid) -> Vec<[u32; 3]> {
+    let out: Vec<[u32; 3]> = Vec.filled(solid.triangles.len(), [NONE, NONE, NONE])
+    let edges = kernel.solid_edges(solid.triangles.view_of())
+    let at: u64 = 0
+    while at < edges.len() {
+        let end = at
+        while end < edges.len() && edges[end].lo == edges[at].lo && edges[end].hi == edges[at].hi { end += 1 }
+        if end - at == 2 {
+            let (g, h) = (edges[at].half_edge.to_u64(), edges[at + 1].half_edge.to_u64())
+            if solid.triangles[g / 3][g % 3] != solid.triangles[h / 3][h % 3] {
+                out[g / 3][g % 3] = (h / 3).to_u32()
+                out[h / 3][h % 3] = (g / 3).to_u32()
+            }
+        }
+        at = end
+    }
+    out
+}

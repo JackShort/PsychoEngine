@@ -11,6 +11,8 @@ pub enum Remark {
     /// How far a wall may be off where its inside follows the distance to all faces, because they do
     /// not meet when each one moves inward.
     Rounded(f64)
+    /// Triangles before and after a region was painted, whose border parts those that it crosses.
+    Parted([u64; 2])
 }
 
 pub struct Made {
@@ -34,9 +36,34 @@ priv fn make(op: recipe.Op, pool: [Shape]) -> Made fails { Fault } {
         return Made { shape: Shape.of(move solid), remark: match note { .Some(n) => .Some(Remark.Joined(n)), .None => .None } }
     }
     match op {
+        .Union { items } => {
+            some(items.view_of(), "union")?
+            Made.of(Shape { solid: kernel.csg.union(solids_of(pool, items).view_of())?, marks: marks(pool, items, .None) })
+        }
+        .Intersect { items } => {
+            some(items.view_of(), "intersect")?
+            Made.of(Shape { solid: kernel.csg.intersect(solids_of(pool, items).view_of())?, marks: marks(pool, items, .None) })
+        }
+        .Hull { items } => {
+            some(items.view_of(), "hull")?
+            Made.of(Shape { solid: kernel.csg.hull(solids_of(pool, items).view_of())?, marks: marks(pool, items, .None) })
+        }
+        .Cut { from, tools, label } => Made.of(cut(pool[from.to_u64()], pool, tools, label, .None)?)
+        .Slice { of, point, normal, label } => {
+            let s = pool[of.to_u64()]
+            let solid = kernel.csg.slice(s.solid, DVec3.from_array(point), direction(normal, "The plane's normal")?, label)?
+            kernel.inherit.open_new(s.solid, mut solid)
+            kernel.inherit.close(mut solid)
+            Made.of(s.with_solid(move solid))
+        }
+        .Shell { of, wall, open } => {
+            let s = pool[of.to_u64()]
+            let (solid, off) = kernel.csg.shell_noted(s.solid, wall, open.view_of())?
+            Made { shape: s.with_solid(move solid), remark: match off { .Some(by) => .Some(Remark.Rounded(by)), .None => .None } }
+        }
         .Transform { of, move_by, rotate, scale, pivot } => {
             let s = pool[of.to_u64()].clone()
-            s.transform(motion(move_by, rotate, scale, pivot)?)
+            s.transform(moves(move_by, rotate, scale, pivot)?)
             Made.of(move s)
         }
         .Place { of, from, to, gap, offset, spin, face, contact, tilt } => {
@@ -128,8 +155,60 @@ priv fn make(op: recipe.Op, pool: [Shape]) -> Made fails { Fault } {
             s.marks.insert(name.clone(), Frame.new(DVec3.from_array(point), direction(normal, "The mark's normal")?))
             Made.of(move s)
         }
+        .Bevel { of, edges, width, segments, shape, fit } => {
+            let own = pool[of.to_u64()]
+            // A bevel with a shape of its own needs steps to show it, and one with steps is round.
+            let steps = segments ?? (if (shape ?? 0.0) != 0.0 { 6 } else { 1 })
+            let settings = kernel.bevel.Settings { width, segments: steps, shape: shape ?? (if steps > 1 { 1.0 } else { 0.0 }) }
+            let (solid, used) = kernel.bevel.fitted(own.solid, kernel.edges.select(own.solid, edges)?.view_of(), settings, fit ?? 1.0)?
+            Made { shape: own.with_solid(move solid), remark: if used < width { .Some(Remark.Narrowed(used)) } else { .None } }
+        }
         _ => fail Fault.new("not_ported", "`${op_name(op)}` is not ported yet.")
     }
+}
+
+/// A cut of a shape whose solid may have been read before.
+pub fn cut_again(of: Shape, pool: [Shape], op: recipe.Op, known: Option<kernel.csg.Read>) -> Shape fails { Fault } {
+    let .Cut { tools, label, .. } = op else { fail Fault.new("not_a_cut", "This step is not a cut.") }
+    let out = cut(of, pool, tools, label, known)?
+    trust(op, out.solid)?
+    out
+}
+priv fn cut(of: Shape, pool: [Shape], tools: Vec<u32>, label: Option<str>, known: Option<kernel.csg.Read>) -> Shape fails { Fault } {
+    some(tools.view_of(), "cut")?
+    let kept = of.marks.clone()
+    add_marks(mut kept, pool, tools, label)
+    let all: Vec<Solid> = [of.solid.clone()]
+    for t in tools { all.push(opened(of.solid, pool[t.to_u64()].solid)) }
+    let solid = kernel.csg.cut_again(all.view_of(), label, known)?
+    kernel.inherit.close(mut solid)
+    Shape { solid: move solid, marks: move kept }
+}
+/// A tool with its unpainted faces marked.
+pub fn opened(from: Solid, tool: Solid) -> Solid {
+    let own = tool.clone()
+    kernel.inherit.open(from, mut own)
+    own
+}
+/// Adds the marks of a cut's tools. A name that is taken stays what it is.
+pub fn add_marks(mut kept: std.BTreeMap<str, Frame>, pool: [Shape], tools: Vec<u32>, label: Option<str>) {
+    for (name, frame) in marks(pool, tools, label).entries_cloned() { if !kept.contains(name) { kept.insert(name.clone(), frame) } }
+}
+
+/// Lists of solids are read as one slice, so they are copied out of the pool.
+priv fn solids_of(pool: [Shape], items: Vec<u32>) -> Vec<Solid> { [pool[i.to_u64()].solid.clone() for i in items] }
+
+/// The marks of several shapes, behind `label.` when one is given. The first shape to use a name keeps
+/// it.
+pub fn marks(pool: [Shape], items: Vec<u32>, label: Option<str>) -> std.BTreeMap<str, Frame> {
+    let out = std.BTreeMap.new<str, Frame>()
+    for i in items {
+        for (own, frame) in pool[i.to_u64()].marks.entries_cloned() {
+            let name = match label { .Some(l) => "$l.$own", .None => own.clone() }
+            if !out.contains(name) { out.insert(name, frame) }
+        }
+    }
+    out
 }
 
 /// The word that a recipe's document has for an operation.
@@ -140,7 +219,7 @@ pub fn op_name(op: recipe.Op) -> str {
 }
 
 /// Rejects a result that later steps could not trust.
-priv fn trust(op: recipe.Op, solid: Solid) fails { Fault } {
+pub fn trust(op: recipe.Op, solid: Solid) fails { Fault } {
     solid.validate()?
     if solid.is_empty() {
         fail Fault.new("empty_shape", "Nothing is left after `${op_name(op)}`.").with_fix(match op {
@@ -204,7 +283,7 @@ priv fn named(name: str) fails { Fault } {
 pub fn axis_vector(a: recipe.Axis) -> DVec3 { match a { .X => DVec3.X, .Y => DVec3.Y, .Z => DVec3.Z } }
 
 /// Scale and turn about `pivot`, then move.
-priv fn motion(move_by: [f64; 3], rotate: [f64; 3], scale: [f64; 3], pivot: [f64; 3]) -> Affine fails { Fault } {
+priv fn moves(move_by: [f64; 3], rotate: [f64; 3], scale: [f64; 3], pivot: [f64; 3]) -> Affine fails { Fault } {
     let (by, turn, size, about) = (DVec3.from_array(move_by), DVec3.from_array(rotate), DVec3.from_array(scale), DVec3.from_array(pivot))
     if !(is_finite(by) && is_finite(turn) && is_finite(about)) {
         fail Fault.new("bad_transform", "A move, rotation or pivot is not a finite number.")
@@ -239,7 +318,7 @@ priv fn repeat(shape: Shape, copies: [Affine]) -> Shape fails { Fault } {
         }
         solids.push(copy.solid.clone())
     }
-    if !apart(solids.view_of()) { fail Fault.new("not_ported", "Copies that touch are not ported yet.") }
+    if !apart(solids.view_of()) { return Shape { solid: kernel.csg.union(solids.view_of())?, marks: move marks } }
     let solid = solids[0].clone()
     for i in 1..solids.len() { solid.append(solids[i]) }
     Shape { solid: move solid, marks: move marks }

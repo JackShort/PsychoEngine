@@ -1,0 +1,156 @@
+/// Exact combinations of closed solids.
+///
+/// `scan` finds solids that overlap themselves, `snap` makes nearly flush faces flush, `bench` talks
+/// to the package `boolean`, `clean` turns its triangles into a mesh fit for bevels, and `near`
+/// explains tools that miss. `hull` and `shell` build on those.
+namespace kernel.csg
+
+/// Volumes below this share of a solid's own surface times a tenth of a micrometre are contact, not
+/// overlap.
+const SKIN: f64 = 1.0e-7
+
+priv fn unlabelled(_: u64) -> Option<str> { .None }
+/// For messages that count the solids from one.
+priv fn as_item(i: u64) -> Role { Role.Item(i) }
+
+/// Surfaces keep their names, kinds and materials in every operation here. Flush surfaces with the
+/// same description become one.
+pub fn union(items: [kernel.Solid]) -> kernel.Solid fails { kernel.Fault } {
+    if items.is_empty() { fail kernel.Fault.new("empty_input", "A union needs at least one solid.").with_fix("pass the shapes to join") }
+    let bench = Bench.new(items, unlabelled, as_item)?
+    bench.finish(bench.combine(boolean.Op.Add)?, boolean.Op.Add)
+}
+
+/// Takes the other solids away from the first. Surfaces that come from a tool gain `label.` when one
+/// is given.
+pub fn cut(all: [kernel.Solid], label: Option<str>) -> kernel.Solid fails { kernel.Fault } { cut_again(all, label, .None)? }
+/// The same after [[cut_together]] gave up on this solid.
+pub fn cut_again(all: [kernel.Solid], label: Option<str>, known: Option<Read>) -> kernel.Solid fails { kernel.Fault } {
+    if all.len() < 2 { fail kernel.Fault.new("empty_input", "A cut needs at least one tool.").with_fix("pass the shapes to remove") }
+    let count = all.len() - 1
+    let role = |i: u64| -> Role { if i == 0 { Role.Body } else { Role.Tool(i - 1, count) } }
+    let bench = Bench.again(all, |i: u64| -> Option<str> { if i > 0 { label.clone() } else { .None } }, role, known)?
+    let left = bench.combine(boolean.Op.Subtract)?
+    let cuts = cutters(bench, left)
+    for i in 1..all.len() {
+        if !cuts[i] && shared(bench.items[0], bench.items[i])? == 0.0 && !already_cut(all[0], all[i], label) { fail missed(all[0], all[i], role(i), label) }
+    }
+    if left.is_empty() {
+        let what = if count == 1 { "The tool covers" } else { "The tools cover" }
+        fail kernel.Fault.new("cut_removed_everything", "$what the whole solid (${surfaces_told(all[0])}), so nothing is left. ${sizes(all)}")
+            .with_fix("make the tool smaller, or swap `from` and the tool")
+    }
+    bench.finish(left, boolean.Op.Subtract)
+}
+
+/// Whether two solids are too far apart to share a face or be made flush.
+@deterministic
+pub fn clear(a: kernel.Solid, b: kernel.Solid) -> bool {
+    match (a.bounds(), b.bounds()) {
+        (.Some(a), .Some(b)) => kernel.max_element(kernel.max3(a.min - b.max, b.min - a.max)) > 1.0e-5
+        _ => false
+    }
+}
+
+/// The same as cutting with one labelled tool after another, but far quicker, since each cut costs
+/// time for the whole solid. The tools must be [[clear]] of each other. None when anything is unusual
+/// enough that the order might matter, or that a fault should say which tool it is about. `known` then
+/// has what is worth keeping for [[cut_again]].
+pub fn cut_together(all: [kernel.Solid], labels: [Option<str>], mut known: Option<Read>) -> Option<kernel.Solid> {
+    let label = |i: u64| -> Option<str> { if i > 0 { labels[i - 1].clone() } else { .None } }
+    let .Some(bench) = (try Bench.new(all, label, as_item)).ok() else { return .None }
+    let .Some(left) = (try bench.combine(boolean.Op.Subtract)).ok() else { return .None }
+    let cuts = cutters(bench, left)
+    let idle = for i in 1..all.len() { if !cuts[i] { break true } } else { false }
+    if left.is_empty() || idle {
+        known = .Some(bench.first())
+        return .None
+    }
+    let out = bench.finish_quick(left)
+    if folds(out) > 0 {
+        known = .Some(bench.first())
+        return .None
+    }
+    .Some(out)
+}
+
+pub fn intersect(items: [kernel.Solid]) -> kernel.Solid fails { kernel.Fault } {
+    if items.is_empty() { fail kernel.Fault.new("empty_input", "An intersection needs at least one solid.").with_fix("pass the shapes to intersect") }
+    let bench = Bench.new(items, unlabelled, as_item)?
+    let out = bench.combine(boolean.Op.Intersect)?
+    if out.is_empty() || out.volume() <= SKIN * out.surface() {
+        for i in 0..items.len() {
+            for j in i + 1..items.len() {
+                if shared(bench.items[i], bench.items[j])? == 0.0 { fail apart_told(items[i], items[j], Role.Item(i), Role.Item(j)) }
+            }
+        }
+        fail kernel.Fault.new("intersect_empty", "No point lies inside all of these solids, although every two of them overlap.")
+            .with_fix("intersect them in pairs to find the one that is out of place")
+    }
+    bench.finish(out, boolean.Op.Intersect)
+}
+
+/// Keeps the side that `normal` points to and caps it with a surface named `label`, or `cut`.
+pub fn slice(of: kernel.Solid, point: DVec3, normal: DVec3, label: Option<str>) -> kernel.Solid fails { kernel.Fault } {
+    let .Some(up) = unit(normal) else {
+        fail kernel.Fault.new("slice_normal", "The slice normal ${listed(normal)} has no direction.").with_fix("`normal: [0, 1, 0]` keeps the top half")
+    }
+    if !kernel.is_finite(point) { fail kernel.Fault.new("slice_point", "The slice point ${listed(point)} is not finite.").with_fix("`point: [0, 0, 0]`") }
+    of.validate()?
+    let (low, high, far) = (kernel.INFINITY, -kernel.INFINITY, 0.0f64)
+    for p in of.points {
+        let d = DVec3.dot(p - point, up)
+        low = kernel.min(low, d)
+        high = kernel.max(high, d)
+        far = kernel.max(far, kernel.distance(p, point))
+    }
+    if low >= -kernel.WELD || high <= kernel.WELD { fail slice_missed(of, point, up, low, high) }
+    let block = half_space(point, up, far * 2.0 + 1.0, label ?? "cut")
+    let bench = Bench.new([of.clone(), block], unlabelled, |i: u64| -> Role { if i == 0 { Role.Body } else { Role.Item(1) } })?
+    bench.finish(bench.combine(boolean.Op.Intersect)?, boolean.Op.Intersect)
+}
+priv fn slice_missed(of: kernel.Solid, point: DVec3, up: DVec3, low: f64, high: f64) -> kernel.Fault {
+    let ahead = low >= -kernel.WELD
+    let side = if ahead { "in front of" } else { "behind" }
+    let far = kernel.max(if ahead { low } else { -high }, 0.0)
+    kernel.Fault.new("slice_missed", "The plane does not pass through the solid (${surfaces_told(of)}). All of it lies $side the plane, ${length(far)} away.")
+        .with_fix("`point: ${triple(point + up * ((low + high) * 0.5))}` cuts through the middle")
+}
+/// A block standing on a plane, wide enough to hold everything in front.
+@deterministic
+priv fn half_space(point: DVec3, up: DVec3, reach: f64, cap_name: str) -> kernel.Solid {
+    let block = kernel.Solid.empty()
+    let cap = block.surface(kernel.Surface.new(cap_name, unwrap.SurfaceKind.Flat))
+    let walls = block.surface(kernel.Surface.new("beyond", unwrap.SurfaceKind.Flat))
+    for y in [0.0f64, reach] {
+        block.point(DVec3.new(-reach, y, -reach))
+        block.point(DVec3.new(-reach, y, reach))
+        block.point(DVec3.new(reach, y, reach))
+        block.point(DVec3.new(reach, y, -reach))
+    }
+    block.fan([3, 2, 1, 0], cap)
+    block.fan([4, 5, 6, 7], walls)
+    for i in 0u32..4 {
+        let j = (i + 1) % 4
+        block.fan([i, j, j + 4, i + 4], walls)
+    }
+    block.transform(kernel.Affine.new(kernel.basis(up), point))
+    block
+}
+
+/// Resolves a solid that overlaps itself: what is inside any part of it is in.
+pub fn heal(of: kernel.Solid) -> kernel.Solid fails { kernel.Fault } { union([of.clone()])? }
+
+/// Shared volume of two solids in cubic metres. Zero when they only touch.
+pub fn overlap_volume(a: kernel.Solid, b: kernel.Solid) -> f64 fails { kernel.Fault } {
+    if a.is_empty() || b.is_empty() { return 0.0 }
+    let bench = Bench.new([a.clone(), b.clone()], unlabelled, as_item)?
+    shared(bench.items[0], bench.items[1])?
+}
+priv fn shared(a: boolean.Mesh, b: boolean.Mesh) -> f64 fails { kernel.Fault } {
+    if !a.bounds.overlaps(b.bounds) { return 0.0 }
+    let both = a.with(b, boolean.Op.Intersect)
+    check_status(both)?
+    let volume = both.volume()
+    if volume <= SKIN * both.surface() { 0.0 } else { volume }
+}

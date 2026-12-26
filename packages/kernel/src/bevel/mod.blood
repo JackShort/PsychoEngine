@@ -1,0 +1,170 @@
+/// Chamfers and fillets on any chain of edges, including where cuts meet.
+///
+/// Each surface beside a chosen edge is trimmed along a line one width away. The strip between the two
+/// trimmed borders is bridged by a section placed at every point of the edge, and the gaps where strips meet
+/// get a patch. Trimming is exact on flat faces (`inset`) and follows the facets on curved ones (`walk`,
+/// `carve`). Nothing is approximated by a cut, so untouched surfaces keep their triangles and a border point
+/// always lies on the surface that it came from.
+namespace kernel.bevel
+
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    /// Distance from the edge to each side of the bevel, along the surfaces.
+    pub width: f64
+    /// One is a chamfer.
+    pub segments: u32
+    /// 0 is a chamfer, 1 a round, negative scoops inward.
+    pub shape: f64
+}
+
+/// The narrowest bevel, in metres.
+priv const LEAST: f64 = 1.0e-5
+/// The surface name of every new face.
+pub const NAME: str = "bevel"
+
+/// Replaces the chosen edges. New faces belong to surfaces named `bevel` of kind `Bevel`. The result is
+/// closed whenever the input is. Where the width uses up a face exactly, a sliver of up to two hundredths of
+/// the width is left of it. A width that does not fit is refused with the largest that does.
+pub fn bevel(solid: kernel.Solid, chains: [kernel.edges.Chain], settings: Settings) -> kernel.Solid fails { kernel.Fault } {
+    let (done, _) = fitted(solid, chains, settings, 1.0)?
+    done
+}
+
+/// Like `bevel`, but a width that does not fit shrinks to the largest that does, down to `least` as a share of
+/// the width asked for. Gives the width used.
+pub fn fitted(solid: kernel.Solid, chains: [kernel.edges.Chain], settings: Settings, least: f64) -> (kernel.Solid, f64) fails { kernel.Fault } {
+    let Settings { width, segments, shape } = settings
+    if !(std.f64.is_finite(width) && width >= LEAST) {
+        fail kernel.Fault.new("bevel_width", "`width` is ${kernel.short(width)}. It must be at least 0.00001 metres.").with_fix("width: 0.01")
+    }
+    if !(segments >= 1 && segments <= 64) {
+        fail kernel.Fault.new("bevel_segments", "`segments` is $segments. It must be from 1 to 64.").with_fix("segments: 3")
+    }
+    if !(shape >= -1.0 && shape <= 1.0) {
+        fail kernel.Fault.new("bevel_shape", "`shape` is ${kernel.short(shape)}. It must be from -1, a scoop, to 1, a round.").with_fix("shape: 1")
+    }
+    let any = for c in chains { if !c.edges.is_empty() { break true } } else { false }
+    if !any { return (solid.clone(), width) }
+    if !(least > 0.0 && least <= 1.0) {
+        fail kernel.Fault.new("bevel_fit", "`fit` is ${kernel.short(least)}. It must be above 0 and at most 1, as a share of the width.").with_fix("fit: 0.5")
+    }
+    let net = Net.new(solid, chains)?
+    let work = Work { known: corners_of(solid), stages: split(net, chains), net: move net }
+    let wrong = match try work.attempt(settings) {
+        .Ok(done) => return (done, width)
+        .Err(t) => t
+    }
+    // Half the thickness of a plate is a natural width to ask for.
+    for share in [0.995f64, 0.98] {
+        if (try work.attempt(Settings { width: width * share, segments, shape })).ok() is .Some(done) { return (done, width) }
+    }
+    // Close in on the largest width that works, by halving on a log scale.
+    let (low, high, guess) = (0.0f64, width, width / 2.0)
+    for _ in 0u64..18u64 {
+        // A width nobody may ask for is no advice.
+        if guess < LEAST { break }
+        if (try work.attempt(Settings { width: guess, segments, shape })).ok() is .Some(_) { low = guess } else { high = guess }
+        guess = if low == 0.0 { high / 3.0 } else { (low + high) / 2.0 }
+        if low > 0.0 && high - low < 0.01 * high { break }
+    }
+    let place = "near [${kernel.fixed(wrong.at.x, 3)}, ${kernel.fixed(wrong.at.y, 3)}, ${kernel.fixed(wrong.at.z, 3)}]"
+    let label = work.net.nearest_label(wrong.at)
+    if low == 0.0 {
+        fail kernel.Fault.new("bevel_failed", "No width works for the edge `$label` $place: ${wrong.why}.")
+            .with_fix("bevel fewer edges at once, or bevel before the cut that made this edge")
+    }
+    // Two digits are enough to act on. Round down, so that it still fits.
+    let digits = pe_math.libm_pow(10.0, 2.0 - std.f64.ceil(pe_math.libm_log10(low)))
+    let best = std.f64.floor(low * digits) / digits
+    let done = (try work.attempt(Settings { width: best, segments, shape })).ok()
+    if done is .None {
+        best = low
+        done = (try work.attempt(Settings { width: best, segments, shape })).ok()
+    }
+    if best >= width * least { if done is .Some(s) { return (s, best) } }
+    let limit = if least < 1.0 { " `fit` allows no less than ${kernel.fixed(width * least, 3)} m." } else { "" }
+    fail kernel.Fault.new(
+        "bevel_too_wide"
+        "A bevel ${kernel.short(width)} m wide does not fit the edge `$label` $place: ${wrong.why}. The largest width that fits here is ${kernel.short(best)} m.$limit"
+    ).with_fix("width: ${kernel.short(best)}")
+}
+/// The label of the beveled run nearest to a point.
+priv fn Net.nearest_label(net: Net, p: DVec3) -> str {
+    let (least, best) = (0.0f64, net.runs.len())
+    for r in 0..net.runs.len() {
+        if !net.runs[r].picked { continue }
+        let gap = std.f64.MAX
+        for e in net.runs[r].edges { gap = kernel.min(gap, off_line(p, net.at(net.start(e)), net.at(net.stop(e)))) }
+        if best == net.runs.len() || total(gap, least) is .Less { least = gap; best = r }
+    }
+    if best == net.runs.len() { "" } else { net.label(best) }
+}
+
+/// The bits of a triangle's corners in rising order.
+@derive(Copy, Eq, Hash)
+pub struct Bits {
+    a: [u64; 3]
+    b: [u64; 3]
+    c: [u64; 3]
+}
+@inline @deterministic
+priv fn bits_before(p: [u64; 3], q: [u64; 3]) -> bool { p[0] < q[0] || p[0] == q[0] && (p[1] < q[1] || p[1] == q[1] && p[2] < q[2]) }
+@deterministic
+priv fn bits_of(c: [DVec3; 3]) -> Bits {
+    let own = |p: DVec3| -> [u64; 3] { [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()] }
+    let (x, y, z) = (own(c[0]), own(c[1]), own(c[2]))
+    if bits_before(y, x) { std.mem.swap(mut x, mut y) }
+    if bits_before(z, y) { std.mem.swap(mut y, mut z) }
+    if bits_before(y, x) { std.mem.swap(mut x, mut y) }
+    Bits { a: x, b: y, c: z }
+}
+/// The triangles of a solid, for telling which ones a bevel leaves as they were.
+@deterministic
+priv fn corners_of(s: kernel.Solid) -> Set<Bits> {
+    let out: Set<Bits> = Set.new()
+    for t in 0..s.triangles.len() { out.insert(bits_of(s.corners(t))) }
+    out
+}
+
+/// What stays the same for every width that is tried.
+priv struct Work {
+    net: Net
+    /// The triangles of the solid as it was.
+    known: Set<Bits>
+    stages: Option<Stages>
+}
+priv fn Work.attempt(w: Work, settings: Settings) -> kernel.Solid fails { Trouble } {
+    if w.stages is .Some(s) { if w.in_turn(s, settings) is .Some(done) { return done } }
+    together(w.net, w.known, settings)?
+}
+/// One kind of edge after the other, or None if that does not work.
+priv fn Work.in_turn(w: Work, stages: Stages, settings: Settings) -> Option<kernel.Solid> {
+    let old = w.net.solid.surfaces.len()
+    let first = (try Net.new(w.net.solid, stages.first.view_of())).ok()?
+    let half = (try together(first, w.known, settings)).ok()?
+    let rest = stages.second(half, old, settings.width)?
+    let next = (try Net.new(half, rest.view_of())).ok()?
+    let done = (try together(next, corners_of(half), settings)).ok()?
+    merge(mut done, old)
+    .Some(done)
+}
+priv fn together(net: Net, known: Set<Bits>, settings: Settings) -> kernel.Solid fails { Trouble } {
+    // Borders that turn on the creases of a curved surface need the fewest triangles. Where a crease runs too
+    // far aslant they cannot follow it.
+    if (try once(net, known, settings, 0.7)).ok() is .Some(done) { return done }
+    once(net, known, settings, 0.995)?
+}
+priv fn once(net: Net, known: Set<Bits>, settings: Settings, square: f64) -> kernel.Solid fails { Trouble } {
+    let out = build(net, Plan.new(net, settings, square)?)?
+    let middle = |net: Net| -> DVec3 {
+        for r in net.runs { if r.picked { return net.at(net.start(r.edges[0])) } }
+        net.at(net.start(0))
+    }
+    if !out.closure().is_closed() { fail Trouble { at: middle(net), why: "the bevels leave no closed surface" } }
+    let fresh = [!known.contains(bits_of(out.corners(t))) for t in 0..out.triangles.len()]
+    if crossing(out, fresh.view_of()) is .Some(at) { fail Trouble { at, why: "the bevels run into each other or into another surface" } }
+    let made = [fresh[t] && out.owner[t] >= net.solid.surfaces.len() for t in 0..fresh.len()]
+    if fold(out, made.view_of(), net.knives().view_of(), settings.width) is .Some(at) { fail Trouble { at, why: "the bevel folds back onto itself" } }
+    if out.volume() <= 0.0 && net.solid.volume() > 0.0 { fail Trouble { at: middle(net), why: "nothing would be left of the shape" } }
+    out
+}

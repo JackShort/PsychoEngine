@@ -1,0 +1,301 @@
+/// The space inside walls of one thickness.
+namespace kernel.csg
+
+/// How far a corner may lie from its moved faces, as a share of the wall, before the shape is trimmed
+/// by planes instead or refused.
+priv const UNEVEN: f64 = 0.01
+priv const REFUSED: f64 = 0.6
+/// The same between corners, where the facets of a curve sag toward the wall.
+priv const SAG: f64 = 0.05
+/// Blocks to take out of a solid at most, and others that each one meets.
+priv const BLOCKS: f64 = 12_000.0
+priv const CROWD_OF_BLOCKS: f64 = 80.0
+/// Planes to slice off one after another, times the triangles there are.
+priv const SLICES: u64 = 2_000_000
+/// How much slower the exact way is.
+priv const EXACT: u64 = 30
+/// Crossings for each triangle.
+priv const TANGLED: u64 = 2
+
+/// The space inside, with the solid's own surface numbers. It pokes out a little through the open
+/// surfaces. None when the walls fill everything.
+fn hollow(solid: kernel.Solid, wall: f64, open: Vec<bool>) -> Option<kernel.Solid> fails { kernel.Fault } {
+    let poke = pokes(solid, wall, open)
+    let shift: Vec<f64> = [if open[s] { -poke[s] } else { wall } for s in 0..open.len()]
+    let corners = Corners.new(solid)
+    let moved = corners.solve(solid, shift)
+    let cavity = solid.clone()
+    cavity.points = moved.points.clone()
+    let turned = for t in 0..solid.triangles.len() {
+        let old = solid.cross(t)
+        if DVec3.dot(old, cavity.cross(t)) <= 1.0e-9 * DVec3.length_squared(old) { break true }
+    } else { false }
+    let (worst, at) = (0.0f64, 0u64)
+    for i in 0..moved.miss.len() {
+        if moved.miss[i] > worst {
+            worst = moved.miss[i]
+            at = i
+        }
+    }
+    if (turned || worst > UNEVEN * wall) && is_convex(solid) { return trim_convex(solid, shift)? }
+    let closed: Vec<bool> = [!open[o.to_u64()] for o in solid.owner]
+    // Off by being too thick is safe. Off by being too thin is not.
+    let even = !turned && worst <= REFUSED * wall && !(corners.short(solid.points, cavity.points, shift).any({ (s: f64) -> bool => !(s <= UNEVEN * wall) }))
+    if even && closer(cavity.points, solid, wall * (1.0 - UNEVEN), closed).is_empty() && !crosses(cavity)? {
+        bend(mut cavity)
+        return .Some(cavity)
+    }
+    if worst > REFUSED * wall { fail uneven(solid, wall, at) }
+    // Every block takes room and time of its own, and meets all those within two walls of it.
+    let count = solid.triangles.len().to_f64()
+    let near = count * kernel.min(4.0 * std.f64.PI * wall * wall / solid.area(), 1.0)
+    if count > BLOCKS || count * near > BLOCKS * CROWD_OF_BLOCKS { fail too_detailed(solid, wall) }
+    let outer = corners.solve(solid, [if open[s] { -poke[s] } else { -wall * 0.01 } for s in 0..open.len()]).points
+    let blocks = try under_blocks(solid, cavity, outer, wall, closed)
+    let folded = match blocks {
+        .Ok(space) => match space { .Some(s) => folds(s) > 0, .None => false }
+        .Err(e) => e.code == "csg_failed"
+    }
+    if folded { if let_out(solid, cavity, outer, wall, closed) is .Some(done) { return .Some(done.clone()) } }
+    blocks?
+}
+priv fn uneven(solid: kernel.Solid, wall: f64, at: u64) -> kernel.Fault {
+    let around: Vec<str> = []
+    for t in 0..solid.triangles.len() { if has_corner(solid.triangles[t], at.to_u32()) { around.push(solid.surfaces[solid.owner[t].to_u64()].name.clone()) } }
+    kernel.Fault.new("shell_uneven", "More than three faces meet at ${triple(solid.points[at])}, and walls of ${length(wall)} cannot all meet there. The surfaces are ${names_told(around)}.")
+        .with_fix("hollow the shape before adding the detail there, or cut the inside out with a smaller copy")
+}
+priv fn too_detailed(solid: kernel.Solid, wall: f64) -> kernel.Fault {
+    kernel.Fault.new("shell_too_detailed", "Faces of this solid run into each other as they move in by ${length(wall)}, and its ${solid.triangles.len()} triangles are too many to sort that out.")
+        .with_fix("use fewer `segments`, a thinner wall, or hollow the shape before adding the detail")
+}
+
+/// How far the space reaches past each open surface. A surface that ends in an inner corner stays put,
+/// or the opening would eat into the wall there.
+@deterministic
+priv fn pokes(solid: kernel.Solid, wall: f64, open: Vec<bool>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(open.len(), wall * 0.01)
+    let across = directed(solid)
+    for t in 0..solid.triangles.len() {
+        for k in 0u64..3 {
+            let (a, b) = (solid.triangles[t][k], solid.triangles[t][(k + 1) % 3])
+            if a > b { continue }
+            let .Some(other) = across.get_cloned(pair_of(b, a)) else { continue }
+            if !turns_in(solid, t, other, solid.points[b.to_u64()] - solid.points[a.to_u64()]) { continue }
+            out[solid.owner[t].to_u64()] = 0.0
+            out[solid.owner[other].to_u64()] = 0.0
+        }
+    }
+    out
+}
+/// Whether two neighbours meet in a visible inner corner. `along` runs as `left` winds their edge.
+@deterministic
+priv fn turns_in(solid: kernel.Solid, left: u64, right: u64, along: DVec3) -> bool {
+    let (a, b) = (solid.owner[left].to_u64(), solid.owner[right].to_u64())
+    let free = solid.surfaces[a].kind == unwrap.SurfaceKind.Free && solid.surfaces[b].kind == unwrap.SurfaceKind.Free
+    if a == b && !free { return false }
+    let (n, m) = (solid.normal(left), solid.normal(right))
+    let turn = DVec3.cross(n, m)
+    let angle = pe_math.libm_atan2(DVec3.length(turn), DVec3.dot(n, m))
+    // Flatter than three degrees there is no edge to see.
+    !(angle < if free { unwrap.CREASE } else { 0.0524 }) && !(DVec3.dot(turn, along) > 0.0)
+}
+
+/// Takes the wall under each closed triangle out of the solid.
+priv fn under_blocks(solid: kernel.Solid, moved: kernel.Solid, outer: Vec<DVec3>, wall: f64, closed: Vec<bool>) -> Option<kernel.Solid> fails { kernel.Fault } {
+    let blocks: Vec<kernel.Solid> = []
+    for t in 0..solid.triangles.len() {
+        if closed[t] { add_block(mut blocks, picked(outer, solid.triangles[t]), picked(moved.points, solid.triangles[t]), solid.owner[t]) }
+    }
+    let .Some(cavity) = without(solid, solid, move blocks)? else { return .None }
+    // Corners that crowd together leave part of the wall outside the blocks. A straight one holds all
+    // that is closer than the wall, but many of them side by side leave seams, so only the faces in
+    // need get one.
+    let thin = closer(cavity.points, solid, wall * (1.0 - UNEVEN), closed)
+    if !thin.is_empty() {
+        let straight: Vec<kernel.Solid> = []
+        for t in thin { add_straight(mut straight, solid, t, wall) }
+        let .Some(better) = without(cavity, solid, move straight)? else { return .None }
+        if folds(better) == 0 { cavity = better.clone() }
+    }
+    bend(mut cavity)
+    .Some(cavity)
+}
+/// Moved faces that ran past each other enclose pockets that are inside out. Dropping those leaves the
+/// true inside, as in flat outlines (Chen and McMains 2005, "Polygon Offsetting by Computing Winding
+/// Numbers"). A step can still come too close to a face further off, which then gets a block. None when
+/// that does not end in even walls, which happens where whole faces vanish.
+priv fn let_out(solid: kernel.Solid, moved: kernel.Solid, outer: Vec<DVec3>, wall: f64, closed: Vec<bool>) -> Option<kernel.Solid> {
+    // Where every face runs into every other, exact arithmetic takes minutes.
+    let most = TANGLED * moved.triangles.len()
+    let .Some(met) = (try crossings(moved, most + 1)).ok() else { return .None }
+    if met.len() > most { return .None }
+    let start = moved.clone()
+    number(mut start)
+    let .Some(bench) = (try Bench.new([start], unlabelled, as_item)).ok() else { return .None }
+    let space = adopt(bench.finish_quick(bench.items[0]), solid)
+    for _ in 0..2 {
+        let faces = too_near(space, solid, wall, closed)
+        if faces.is_empty() { break }
+        if faces.len() > solid.triangles.len() / 4 { return .None }
+        let blocks: Vec<kernel.Solid> = []
+        for t in faces {
+            add_block(mut blocks, picked(outer, solid.triangles[t]), picked(moved.points, solid.triangles[t]), solid.owner[t])
+            add_straight(mut blocks, solid, t, wall)
+        }
+        let .Some(left) = (try without(space, solid, move blocks)).ok() else { return .None }
+        let .Some(next) = left else { return .None }
+        space = next.clone()
+    }
+    let good = !space.is_empty() && space.volume() > 0.0 && too_near(space, solid, wall, closed).is_empty() && folds(space) == 0
+    bend(mut space)
+    if good { .Some(space) } else { .None }
+}
+@deterministic
+priv fn too_near(space: kernel.Solid, solid: kernel.Solid, wall: f64, closed: Vec<bool>) -> Vec<u64> { closer(samples(space, wall), solid, wall * (1.0 - SAG), closed) }
+
+/// Points all over the faces, about a wall apart.
+@deterministic
+priv fn samples(solid: kernel.Solid, wall: f64) -> Vec<DVec3> {
+    let out = solid.points.clone()
+    for t in 0..solid.triangles.len() {
+        let c = solid.corners(t)
+        let longest = kernel.max(kernel.max(kernel.distance(c[0], c[1]), kernel.distance(c[1], c[2])), kernel.distance(c[2], c[0]))
+        let n = kernel.clamp(std.f64.ceil(longest / wall), 2.0, 12.0).to_u64()
+        for i in 0..n + 1 {
+            for j in 0..n - i + 1 {
+                let (u, v) = (i.to_f64() / n.to_f64(), j.to_f64() / n.to_f64())
+                out.push(c[0] + (c[1] - c[0]) * u + (c[2] - c[0]) * v)
+            }
+        }
+    }
+    out
+}
+/// What the blocks leave of a space, or None when that is nothing.
+priv fn without(space: kernel.Solid, solid: kernel.Solid, move blocks: Vec<kernel.Solid>) -> Option<kernel.Solid> fails { kernel.Fault } {
+    let all: Vec<kernel.Solid> = [space.clone()]
+    number(mut all[0])
+    all.append_move(move blocks)
+    let bench = Bench.new(all.view_of(), unlabelled, as_item)?
+    let left = bench.combine(boolean.Op.Subtract)?
+    if left.is_empty() || left.volume() <= SKIN * left.surface() { return .None }
+    .Some(adopt(bench.finish_quick(left), solid))
+}
+/// A flat face that had to bend at a crowded corner is no longer flat.
+@deterministic
+priv fn bend(mut cavity: kernel.Solid) {
+    let seed: Vec<Option<(DVec3, DVec3)>> = Vec.filled(cavity.surfaces.len(), .None)
+    for t in by_size(cavity) {
+        let (o, c) = (cavity.owner[t].to_u64(), cavity.corners(t))
+        let (p, n) = seed[o] ?? (c[0], cavity.normal(t))
+        seed[o] = .Some((p, n))
+        if cavity.surfaces[o].kind != unwrap.SurfaceKind.Flat { continue }
+        for x in c { if std.f64.abs(DVec3.dot(x - p, n)) > kernel.WELD { cavity.surfaces[o].kind = unwrap.SurfaceKind.Free } }
+    }
+}
+
+@inline @deterministic
+priv fn picked(from: Vec<DVec3>, t: [u32; 3]) -> [DVec3; 3] { [from[t[0].to_u64()], from[t[1].to_u64()], from[t[2].to_u64()]] }
+
+/// The wall under one triangle, reaching a little out of the solid.
+@deterministic
+priv fn add_block(mut blocks: Vec<kernel.Solid>, outer: [DVec3; 3], inner: [DVec3; 3], owner: u32) {
+    let raw = export(boolean.hull([outer[0], outer[1], outer[2], inner[0], inner[1], inner[2]]))
+    if raw.triangles.is_empty() { return }
+    let out = kernel.Solid.empty()
+    out.points = raw.points.clone()
+    let floor = out.surface(kernel.Surface.new("$owner", unwrap.SurfaceKind.Free))
+    let side = out.surface(kernel.Surface.new("side", unwrap.SurfaceKind.Free))
+    for t in raw.triangles {
+        let low = true
+        for i in t {
+            let p = out.points[i.to_u64()]
+            if !(kernel.distance(inner[0], p) < kernel.WELD || kernel.distance(inner[1], p) < kernel.WELD || kernel.distance(inner[2], p) < kernel.WELD) { low = false }
+        }
+        out.triangle(t, if low { floor } else { side })
+    }
+    blocks.push(out)
+}
+/// The same straight down from triangle `t`.
+@deterministic
+priv fn add_straight(mut blocks: Vec<kernel.Solid>, solid: kernel.Solid, t: u64, wall: f64) {
+    let (c, n) = (solid.corners(t), solid.normal(t))
+    let (up, down) = (n * wall * 0.01, n * wall)
+    add_block(mut blocks, [c[0] + up, c[1] + up, c[2] + up], [c[0] - down, c[1] - down, c[2] - down], solid.owner[t])
+}
+/// Names surfaces by their number, so that pieces can find their way back.
+@deterministic
+priv fn number(mut solid: kernel.Solid) { for i in 0..solid.surfaces.len() { solid.surfaces[i].name = "$i" } }
+/// Replaces surfaces named by number with the solid's own.
+@deterministic
+priv fn adopt(cavity: kernel.Solid, solid: kernel.Solid) -> kernel.Solid {
+    let known: std.Map<str, u32> = std.Map.new()
+    for i in 0..solid.surfaces.len() { known.insert("$i", i.to_u32()) }
+    let map: Vec<u32> = [known.get_cloned(s.name) ?? 0u32 for s in cavity.surfaces]
+    let out = cavity.clone()
+    out.owner = [map[o.to_u64()] for o in cavity.owner]
+    out.surfaces = solid.surfaces.clone()
+    out
+}
+
+@deterministic
+priv fn is_convex(solid: kernel.Solid) -> bool {
+    if solid.shells().len() != 1 { return false }
+    let across = directed(solid)
+    for i in 0..solid.triangles.len() {
+        for k in 0u64..3 {
+            let (a, b) = (solid.triangles[i][k], solid.triangles[i][(k + 1) % 3])
+            let .Some(u) = across.get_cloned(pair_of(b, a)) else { return false }
+            let t = across.get_cloned(pair_of(a, b)) ?? i
+            let far = far_corner(solid.triangles[u], a, b) ?? a
+            if !(DVec3.dot(solid.points[far.to_u64()] - solid.points[a.to_u64()], solid.normal(t)) <= kernel.WELD) { return false }
+        }
+    }
+    true
+}
+/// A convex space is what its moved planes leave of a larger block.
+priv fn trim_convex(solid: kernel.Solid, shift: Vec<f64>) -> Option<kernel.Solid> fails { kernel.Fault } {
+    // Open planes move outward, so they are the solid's own.
+    let inward: Vec<Plane> = [p for p in planes(solid) if shift[solid.owner[p.triangle].to_u64()] > 0.0]
+    let space = Convex.new(solid)
+    let end = Left.Some
+    for p in inward {
+        let o = solid.owner[p.triangle]
+        end = space.cut(p.normal * (p.offset - shift[o.to_u64()]), p.normal, o)
+        if end != Left.Some { break }
+    }
+    if end == Left.Nothing { return .None }
+    if end == Left.Some { if space.solid(solid) is .Some(s) { if s.closure().is_closed() { return .Some(s.clone()) } } }
+    slice_off(solid, inward, shift)?
+}
+/// Rounding got in the way. A cut through all that is left for each plane is slow and sure.
+priv fn slice_off(solid: kernel.Solid, inward: Vec<Plane>, shift: Vec<f64>) -> Option<kernel.Solid> fails { kernel.Fault } {
+    let left = solid.clone()
+    number(mut left)
+    if inward.len() * solid.triangles.len() > SLICES {
+        let wall = 0.0f64
+        for p in inward { wall = kernel.max(wall, shift[solid.owner[p.triangle].to_u64()]) }
+        fail too_detailed(solid, wall)
+    }
+    let (work, crossed) = (0u64, false)
+    for i in 0..inward.len() {
+        let p = inward[i]
+        let o = solid.owner[p.triangle]
+        let by = shift[o.to_u64()]
+        // Slivers can leave it running through itself by a hair. Then every cut takes it apart exactly,
+        // which is far slower. A look now and then is enough to notice.
+        if i % 8 == 0 { crossed = crosses(left)? }
+        work += left.triangles.len() * if crossed { EXACT } else { 1 }
+        if work > SLICES { fail too_detailed(solid, by) }
+        let at = p.normal * (p.offset - by)
+        let (behind, ahead) = (false, false)
+        for x in left.points {
+            let d = DVec3.dot(x - at, p.normal)
+            if !(d > -kernel.WELD) { behind = true }
+            if d > kernel.WELD { ahead = true }
+        }
+        if !behind { return .None }
+        if ahead { left = slice(left, at, -p.normal, .Some("$o"))? }
+    }
+    .Some(adopt(left, solid))
+}

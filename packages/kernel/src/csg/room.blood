@@ -1,0 +1,72 @@
+/// How much room there is inside a solid, before any work on walls.
+namespace kernel.csg
+
+/// Cells to look at. Few shapes need a hundredth of it.
+priv const MOST: u64 = 100_000
+
+@derive(Copy)
+struct Room {
+    /// The greatest distance from a point inside to the closed faces, found so far.
+    depth: f64
+    /// No point is further from them than this.
+    limit: f64
+}
+/// A cube in which the search may go on.
+@derive(Copy)
+priv struct Cell {
+    middle: DVec3
+    half: f64
+}
+priv struct Search {
+    whole: kernel.check.Body
+    closed: Option<kernel.check.Body>
+    found: Room
+    /// The most that a point in each cell can have, then its number.
+    open: std.BinaryHeap<(u64, std.Reverse<u64>)>
+    cells: Vec<Cell>
+}
+
+/// Looks for the point furthest from the closed faces, until one is further than `enough` or the depth
+/// is known to a hundredth, or a little less where many points are as deep as the deepest. A cell
+/// cannot hold a point much further off than its middle, so the most promising cells are halved first
+/// and most of the solid is never looked at.
+@deterministic
+fn room(solid: kernel.Solid, open: Vec<bool>, enough: f64) -> Room {
+    let .Some(bounds) = solid.bounds() else { return Room { depth: 0.0, limit: 0.0 } }
+    let part = solid.clone()
+    part.retain(|t: u64, _: [u32; 3]| -> bool { !open[solid.owner[t].to_u64()] })
+    let closed: Option<kernel.check.Body> = if part.triangles.len() < solid.triangles.len() { .Some(kernel.check.Body.new(part)) } else { .None }
+    let s = Search { whole: kernel.check.Body.new(solid), closed, found: Room { depth: 0.0, limit: kernel.INFINITY }, open: std.BinaryHeap.new(), cells: [] }
+    s.look(bounds.center(), kernel.max_element(bounds.size()) * 0.5)
+    while s.open.pop() is .Some(top) {
+        s.found.limit = std.f64.from_bits(top.0)
+        if s.found.depth > enough || s.found.limit <= s.found.depth * 1.01 || s.cells.len() > MOST { return s.found }
+        let cell = s.cells[top.1.value]
+        let half = cell.half * 0.5
+        for k in 0u64..8 {
+            let step = DVec3.new(side_of(k & 1), side_of(k >> 1 & 1), side_of(k >> 2))
+            s.look(cell.middle + step * half, half)
+        }
+    }
+    s.found.limit = s.found.depth * 1.01
+    s.found
+}
+@inline @deterministic
+priv fn side_of(bit: u64) -> f64 { if bit == 0 { -1.0 } else { 1.0 } }
+
+@deterministic
+priv fn Search.look(mut s: Search, middle: DVec3, half: f64) {
+    let reach = half * std.f64.sqrt(3.0)
+    let .Some(near) = s.whole.nearest(middle, kernel.INFINITY) else { return }
+    if near.signed > reach { return }
+    let far = match s.closed {
+        .Some(c) => match c.nearest(middle, kernel.INFINITY) { .Some(n) => std.f64.abs(n.signed), .None => 1.7976931348623157e308 }
+        .None => std.f64.abs(near.signed)
+    }
+    if near.signed < 0.0 { s.found.depth = kernel.max(s.found.depth, far) }
+    if far + reach > s.found.depth * 1.01 {
+        // Positive numbers sort by their bits.
+        s.open.push((std.f64.to_bits(far + reach), std.Reverse.new(s.cells.len())))
+        s.cells.push(Cell { middle, half })
+    }
+}

@@ -1,0 +1,432 @@
+/// Turns a finished plan into triangles.
+namespace kernel.bevel
+
+/// The bevel surfaces made so far, one for each material that the bevel touches.
+priv struct Paints { made: Vec<(Option<u32>, u32)> = [] }
+priv fn Paints.surface(mut p: Paints, mut out: kernel.Solid, net: Net, run: u64) -> u32 {
+    let sides = net.owners(run)
+    let (a, b) = (net.solid.surfaces[sides[0]].material, net.solid.surfaces[sides[1]].material)
+    let material = if a is .Some(_) { a } else { b }
+    for (own, id) in p.made { if own == material { return id } }
+    let s = kernel.Surface.new(NAME, unwrap.SurfaceKind.Bevel)
+    s.material = material
+    let id = out.surface(move s)
+    p.made.push((material, id))
+    id
+}
+
+pub fn build(net: Net, move plan: Plan) -> kernel.Solid fails { Trouble } {
+    let out = kernel.Solid.empty()
+    out.surfaces = net.solid.surfaces.clone()
+    let paints = Paints {}
+    for p in 0..net.patches.len() { for x in patch(net, plan, p)? { out.triangle(x.corners, x.of) } }
+    let part: Vec<[u32; 3]> = []
+    for run in 0..net.runs.len() {
+        if plan.strips[run].is_none() { continue }
+        let surface = paints.surface(mut out, net, run)
+        let count = plan.strips[run].rows.len()
+        for i in 0..if net.runs[run].closed { count } else { count - 1 } {
+            let ways = plan.outward(net, run, i)
+            part.clear()
+            plan.step(mut part, run, i)
+            for t in part {
+                // A triangle of the bevel that faces into the solid is refused.
+                if behind([plan.at(t[0]), plan.at(t[1]), plan.at(t[2])], ways.view_of(), plan.settings.width) is .Some(at) {
+                    fail Trouble { at, why: "a surface is narrower than the bevels around it" }
+                }
+                out.triangle(t, surface)
+            }
+        }
+    }
+    for n in 0..net.nodes.len() {
+        let list = plan.fill(net, n)?
+        if plan.folded(net, n, list.view_of()) / (plan.settings.width * plan.settings.width) > FOLDED {
+            fail Trouble { at: net.at(net.nodes[n].vertex), why: "bevels cross at a corner" }
+        }
+        let active = plan.actives(net, n)
+        if active.is_empty() { continue }
+        let surface = if plan.cap_owner(net, n) is .Some(own) { own } else { paints.surface(mut out, net, active[0].run) }
+        for t in list { out.triangle(t, surface) }
+    }
+    out.points = std.mem.replace(mut plan.points, [])
+    out.weld(kernel.WELD)
+    pinch(mut out)
+    part_sides(mut out)
+    straighten(mut out)
+    out
+}
+
+/// The half edges that leave each point, in rising order.
+priv struct Leaving {
+    first: Vec<u32>
+    after: Vec<u32>
+    to: Vec<u32>
+}
+@deterministic
+priv fn Leaving.new(s: kernel.Solid) -> Leaving {
+    let count = s.triangles.len() * 3
+    let out = Leaving { first: Vec.filled(s.points.len(), NONE), after: Vec.filled(count, NONE), to: Vec.filled(count, NONE) }
+    for i in 0..count {
+        let h = count - 1 - i
+        let t = s.triangles[h / 3]
+        let v = t[h % 3].to_u64()
+        out.to[h] = t[(h + 1) % 3]
+        out.after[h] = out.first[v]
+        out.first[v] = h.to_u32()
+    }
+    out
+}
+/// The triangles that have the directed side from `a` to `b`, in rising order.
+@deterministic
+priv fn Leaving.having(l: Leaving, a: u32, b: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let h = l.first[a.to_u64()]
+    while h != NONE {
+        if l.to[h.to_u64()] == b { out.push((h / 3).to_u64()) }
+        h = l.after[h.to_u64()]
+    }
+    out
+}
+@deterministic
+priv fn Leaving.has(l: Leaving, a: u32, b: u32) -> bool {
+    let h = l.first[a.to_u64()]
+    while h != NONE {
+        if l.to[h.to_u64()] == b { return true }
+        h = l.after[h.to_u64()]
+    }
+    false
+}
+/// The corner of a triangle that is neither `a` nor `b`.
+@deterministic
+priv fn far_corner(t: [u32; 3], a: u32, b: u32) -> Option<u32> {
+    for x in t { if x != a && x != b { return .Some(x) } }
+    .None
+}
+
+/// A border point in the middle of a neighbour's long side leaves a triangle without area between the two.
+/// Joins it to the neighbour, which is then divided at that point.
+@deterministic
+priv fn straighten(mut out: kernel.Solid) {
+    for _ in 0u64..8u64 {
+        let thin: Vec<u64> = [t for t in 0..out.triangles.len() if out.cross(t).length_squared() < 1.0e-24]
+        if thin.is_empty() { return }
+        let sides = Leaving.new(out)
+        let moved: Vec<u64> = []
+        let made: Vec<(u32, u32)> = []
+        for t in thin {
+            let own = out.triangles[t]
+            let long = |k: u64| -> f64 { kernel.distance(out.points[own[k].to_u64()], out.points[own[(k + 1) % 3].to_u64()]) }
+            // Of equal sides the last counts.
+            let k = 0u64
+            for i in 1u64..3u64 { if !(total(long(i), long(k)) is .Less) { k = i } }
+            let (a, b, c) = (own[k], own[(k + 1) % 3], own[(k + 2) % 3])
+            let beside = sides.having(b, a)
+            if beside.is_empty() { continue }
+            let u = beside[0]
+            let .Some(d) = far_corner(out.triangles[u], a, b) else { continue }
+            let link = (std.num.min(c, d), std.num.max(c, d))
+            if c == d || sides.has(c, d) || sides.has(d, c) || made.contains(link) || moved.contains(t) || moved.contains(u) { continue }
+            if out.cross(t).length() > kernel.WELD * long(k) { continue }
+            out.triangles[t] = [a, d, c]
+            out.triangles[u] = [d, b, c]
+            out.owner[t] = out.owner[u]
+            made.push(link)
+            moved.push(t)
+            moved.push(u)
+        }
+        if moved.is_empty() { return }
+    }
+}
+
+/// Drops triangles that lie back to back. A border that bends sharply where it crosses a facet leaves such
+/// pairs on both of its sides.
+@deterministic
+priv fn pinch(mut out: kernel.Solid) {
+    let sides = Leaving.new(out)
+    let keep = Vec.filled<bool>(out.triangles.len(), true)
+    let all = true
+    for i in 0..out.triangles.len() {
+        let t = out.triangles[i]
+        // The other one has the same corners in the opposite order.
+        for j in sides.having(t[1], t[0]) {
+            let o = out.triangles[j]
+            for k in 0u64..3u64 { if o[k] == t[1] && o[(k + 1) % 3] == t[0] && o[(k + 2) % 3] == t[2] { keep[i] = false; all = false } }
+        }
+    }
+    if all { return }
+    out.triangles = [out.triangles[i] for i in 0..keep.len() if keep[i]]
+    out.owner = [out.owner[i] for i in 0..keep.len() if keep[i]]
+}
+
+/// Two surfaces that meet along a bent line may both cut the bend short with the same side. Turns that side
+/// in one of them, so that no side is used by four triangles.
+@deterministic
+priv fn part_sides(mut out: kernel.Solid) {
+    for _ in 0u64..8u64 {
+        let sides = Leaving.new(out)
+        let shared: Vec<u64> = []
+        for v in 0..sides.first.len() {
+            let h = sides.first[v]
+            while h != NONE {
+                let to = sides.to[h.to_u64()]
+                if v.to_u32() < to {
+                    let g = sides.after[h.to_u64()]
+                    while g != NONE {
+                        if sides.to[g.to_u64()] == to { shared.push(kernel.edges.side_key(v.to_u32(), to)); break }
+                        g = sides.after[g.to_u64()]
+                    }
+                }
+                h = sides.after[h.to_u64()]
+            }
+        }
+        if shared.is_empty() { return }
+        shared.sort_unstable()
+        let moved: Vec<u64> = []
+        for s in 0..shared.len() {
+            if s > 0 && shared[s] == shared[s - 1] { continue }
+            let (a, b) = ((shared[s] >> 32).to_u32(), shared[s].to_u32())
+            let area = |t: [u32; 3]| -> DVec3 {
+                let (p, q, r) = (out.points[t[0].to_u64()], out.points[t[1].to_u64()], out.points[t[2].to_u64()])
+                (q - p).cross(r - p)
+            }
+            let (best, one, two, turned_to) = (0.0f64, NONE.to_u64(), 0u64, [[0u32, 0, 0], [0, 0, 0]])
+            for i in sides.having(a, b) {
+                for j in sides.having(b, a) {
+                    if out.owner[i] != out.owner[j] || moved.contains(i) || moved.contains(j) { continue }
+                    let (c, d) = (far_corner(out.triangles[i], a, b) ?? a, far_corner(out.triangles[j], a, b) ?? a)
+                    if c == d || sides.has(c, d) || sides.has(d, c) { continue }
+                    let new = [[a, d, c], [d, b, c]]
+                    let up = (area(out.triangles[i]) + area(out.triangles[j])).normalize_or_zero()
+                    let good = kernel.min(kernel.min(1.0, area(new[0]).normalize_or_zero().dot(up)), area(new[1]).normalize_or_zero().dot(up))
+                    // Of equal ways the last counts.
+                    if good > 0.5 && (one == NONE.to_u64() || !(total(good, best) is .Less)) { best = good; one = i; two = j; turned_to = new }
+                }
+            }
+            if one != NONE.to_u64() {
+                out.triangles[one] = turned_to[0]
+                out.triangles[two] = turned_to[1]
+                moved.push(one)
+                moved.push(two)
+            }
+        }
+        if moved.is_empty() { return }
+    }
+}
+
+/// Drops points that repeat the one before them, also around the end of the ring.
+@deterministic
+priv fn close_ring(mut ring: Vec<u32>) {
+    let count = 0u64
+    for i in 0..ring.len() { if count == 0 || ring[count - 1] != ring[i] { ring[count] = ring[i]; count += 1 } }
+    while count > 1 && ring[0] == ring[count - 1] { count -= 1 }
+    ring.truncate(count)
+}
+/// The piece of the patch's border at the corner that a visit starts from.
+@deterministic
+priv fn keeps_corner(net: Net, plan: Plan, v: Visit) -> bool {
+    if net.sector_before(v) is .Some((n, k)) { !(plan.pieces[n][k] is .Points(_)) } else { false }
+}
+/// Triangles of one patch inside its new borders.
+priv fn patch(net: Net, plan: Plan, p: u64) -> Vec<Owned> fails { Trouble } {
+    let own = net.patches[p]
+    let rings: Vec<Vec<u32>> = []
+    let changed = false
+    let split: Vec<(u32, Spot)> = []
+    for walk in own.loops {
+        let ring: Vec<u32> = []
+        for i in 0..walk.len() {
+            let v = walk[i]
+            if net.sector_before(v) is .Some((n, k)) {
+                match plan.pieces[n][k] {
+                    .Points(list) => { changed = true; ring.append_copy(list) }
+                    .Keep => ring.push(net.nodes[n].vertex)
+                    .Same => {}
+                }
+            }
+            let strip = plan.strips[v.run]
+            if !strip.is_none() {
+                changed = true
+                let side = strip.sides[if v.forward { 0 } else { 1 }]
+                let line: Vec<u32> = []
+                for k in 0..side.ids.len() {
+                    line.push(side.ids[k])
+                    if k < side.full.len() { line.append_copy(side.full[k]) }
+                }
+                if !v.forward { line.reverse() }
+                ring.append_copy(line)
+                continue
+            }
+            let (here, after) = (keeps_corner(net, plan, v), keeps_corner(net, plan, walk[(i + 1) % walk.len()]))
+            let line = plan.rest(net, v.run, if v.forward { [here, after] } else { [after, here] })
+            if !v.forward { line.reverse() }
+            for end in 0u64..2u64 {
+                if plan.trims[slot(v.run, end)] is .Some(t) {
+                    changed = true
+                    if t.far > 0.0 { if plan.spot(t.id) is .Some(x) { split.push((t.id, x)) } }
+                }
+            }
+            ring.append_copy(line)
+        }
+        close_ring(mut ring)
+        rings.push(move ring)
+    }
+    if !changed { return [Owned { corners: net.solid.triangles[t.to_u64()], of: net.solid.owner[t.to_u64()] } for t in own.triangles] }
+    let o = own.triangles[0].to_u64()
+    let centre = net.solid.corners(o)[0]
+    for r in rings { if r.len() < 3 { fail Trouble { at: centre, why: "a surface is narrower than the bevels around it" } } }
+    if net.is_plain(p) {
+        let flat = axes(own.flat ?? DVec3.Y)
+        let outline: Vec<Vec<Corner>> = [[Corner { id: i, at: flatten(plan.at(i), flat) } for i in r if !plan.is_spare(i)] for r in rings]
+        let .Some(list) = triangulate(outline.view_of()) else {
+            fail Trouble { at: tightest(plan, outline.view_of()), why: "bevels on one surface run into each other" }
+        }
+        return [Owned { corners: t, of: net.solid.owner[o] } for t in list]
+    }
+    let .Some(list) = carve(net, plan, p, split.view_of(), rings.view_of()) else {
+        fail Trouble { at: centre, why: "bevels on one surface run into each other" }
+    }
+    if turned(net, plan, p, list.view_of()) is .Some(at) { fail Trouble { at, why: "bevels on one surface run into each other" } }
+    list
+}
+
+/// Where what is left of a curved patch faces away from how it was, unless that is no more than a dimple.
+@deterministic
+pub fn turned(net: Net, plan: Plan, p: u64, list: [Owned]) -> Option<DVec3> {
+    let width = plan.settings.width
+    let grown = DVec3.splat(width)
+    let was: Vec<(kernel.Bounds, DVec3)> = []
+    for t in net.patches[p].triangles {
+        let b = bounds_of(net.solid.corners(t.to_u64()))
+        was.push((kernel.Bounds { min: b.min - grown, max: b.max + grown }, net.normal[t.to_u64()]))
+    }
+    let (area, most, worst) = (0.0f64, 0.0f64, Option<DVec3>.None)
+    for x in list {
+        let c = [plan.at(x.corners[0]), plan.at(x.corners[1]), plan.at(x.corners[2])]
+        let .Some(n) = facing(c, width) else { continue }
+        let b = bounds_of(c)
+        // It is turned over when it faces against every facet that was near it.
+        let near = 0u64
+        let against = for (o, m) in was {
+            if o.min.x <= b.max.x && o.min.y <= b.max.y && o.min.z <= b.max.z && o.max.x >= b.min.x && o.max.y >= b.min.y && o.max.z >= b.min.z {
+                near += 1
+                if !turns_back(n, m) { break false }
+            }
+        } else { true }
+        if !against || near == 0 { continue }
+        let size = (c[1] - c[0]).cross(c[2] - c[0]).length() / 2.0
+        area += size
+        if size > most { most = size; worst = .Some(middle_of(c)) }
+    }
+    if area > FOLDED * width * width { worst } else { .None }
+}
+
+/// The new border point with the least room to the rest of the outline, for a message that says where a
+/// bevel does not fit.
+@deterministic
+priv fn tightest(plan: Plan, rings: [Vec<Corner>]) -> DVec3 {
+    let sides: Vec<(Corner, Corner)> = []
+    for r in rings { for i in 0..r.len() { sides.push((r[i], r[(i + 1) % r.len()])) } }
+    let (least, best) = (std.f64.MAX, rings[0][0].id)
+    for (own, after) in sides {
+        if own.id < plan.old { continue }
+        // Sides nearby on a fine curve are always close, so only sides that run the other way count.
+        for (a, b) in sides {
+            let d = b.at - a.at
+            if a.id == own.id || b.id == own.id || !(d.dot(after.at - own.at) < 0.0) { continue }
+            let off = own.at - a.at
+            let gap = (off - d * kernel.clamp(off.dot(d) / kernel.max(DVec2.length_sq(d), 1.0e-30), 0.0, 1.0)).length()
+            if gap < least { least = gap; best = own.id }
+        }
+    }
+    plan.at(best)
+}
+
+/// The place among a run's edges where a station lies.
+@deterministic
+priv fn edge_at(net: Net, edges: [u32], place: Place) -> u64 {
+    match place {
+        .Vertex(v) => { for k in 0..edges.len() { if net.start(edges[k]) == v { return k } }; edges.len() }
+        .Edge(h) => { for k in 0..edges.len() { if edges[k] == h { return k } }; 0 }
+        .Face(_) => 0
+    }
+}
+/// Where the edge faces between a station and the next: halfway between the two faces beside it.
+@deterministic
+pub fn Plan.outward(plan: Plan, net: Net, run: u64, i: u64) -> Vec<DVec3> {
+    let list = plan.strips[run].stations
+    let edges = net.runs[run].edges
+    let n = edges.len()
+    let start = std.num.min(edge_at(net, edges.view_of(), list[i % list.len()].spot.place), n - 1)
+    let next = list[(i + 1) % list.len()].spot.place
+    let stop = edge_at(net, edges.view_of(), next) + (if next is .Vertex(_) { 0 } else { 1 })
+    if stop <= start { stop += n }
+    [net.outward(edges[k % n]) for k in start..stop]
+}
+/// An edge that ends at a node, as a line, with the way it faces.
+@derive(Copy)
+pub struct Beside {
+    pub start: DVec3
+    pub stop: DVec3
+    pub out: DVec3
+}
+/// Where the surface may face around a node.
+@deterministic
+pub fn Net.around(net: Net, n: u64) -> Vec<Beside> {
+    [Beside { start: net.at(net.start(s.edge)), stop: net.at(net.stop(s.edge)), out: net.outward(s.edge) } for s in net.nodes[n].spokes]
+}
+
+/// Adds the part of a strip from one section to the next.
+@deterministic
+pub fn Plan.step(plan: Plan, mut out: Vec<[u32; 3]>, run: u64, i: u64) {
+    let s = plan.strips[run]
+    if s.is_none() { return }
+    let m = plan.settings.segments.to_u64()
+    let near = s.rows[i]
+    let far = s.rows[(i + 1) % s.rows.len()]
+    let (here, there) = (cells(near.view_of(), m, plan), cells(far.view_of(), m, plan))
+    let ring: Vec<u32> = []
+    for j in 0..m {
+        ring.clear()
+        for k in here[j]..here[j + 1] + 1 { ring.push(near[k]) }
+        if j + 1 == m { ring.append_copy(s.sides[1].between[i]) }
+        for k in 0..there[j + 1] - there[j] + 1 { ring.push(far[there[j + 1] - k]) }
+        if j == 0 {
+            let line = s.sides[0].between[i]
+            for k in 0..line.len() { ring.push(line[line.len() - 1 - k]) }
+        }
+        close_ring(mut ring)
+        if ring.len() == 3 { out.push([ring[0], ring[1], ring[2]]) } else if ring.len() == 4 { plan.quad(mut out, [ring[0], ring[1], ring[2], ring[3]]) } else if ring.len() > 4 { plan.zip(mut out, ring.view_of()) }
+    }
+}
+/// The places in a section where each step starts, and where the last one ends. A section that lies on a
+/// curved surface has extra points where that surface bends.
+@deterministic
+priv fn cells(row: [u32], m: u64, plan: Plan) -> Vec<u64> {
+    if row.len() == m + 1 { return [j for j in 0..m + 1] }
+    // Extra points belong to the step they fall in, by share of the length.
+    let length: Vec<f64> = [0.0]
+    for i in 1..row.len() { length.push(length[i - 1] + kernel.distance(plan.at(row[i - 1]), plan.at(row[i]))) }
+    let whole = length[length.len() - 1]
+    let out: Vec<u64> = [0]
+    let at = 0u64
+    for j in 0..m {
+        let start = at
+        let goal = whole * (j + 1).to_f64() / m.to_f64()
+        while at + 1 < row.len() && (j + 1 == m || length[at + 1] <= goal + 1.0e-9 || at == start) && row.len() - 1 - at > m - 1 - j { at += 1 }
+        out.push(at)
+    }
+    out
+}
+/// Triangulates a step with extra border points.
+@deterministic
+priv fn Plan.zip(plan: Plan, mut out: Vec<[u32; 3]>, ring: [u32]) {
+    let n = ring.len()
+    if plan.level(ring, .None) is .Some(list) { out.append_copy(list); return }
+    let sum = DVec3.ZERO
+    for i in ring { sum = sum + plan.at(i) }
+    let middle = sum / n.to_f64()
+    // A folded step still closes as a fan from its most central point.
+    let k = 0u64
+    for i in 1..n { if total(kernel.distance(plan.at(ring[i]), middle), kernel.distance(plan.at(ring[k]), middle)) is .Less { k = i } }
+    for i in 1..n - 1 { out.push([ring[k], ring[(k + i) % n], ring[(k + i + 1) % n]]) }
+}

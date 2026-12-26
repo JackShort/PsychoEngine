@@ -1,0 +1,108 @@
+/// The angle of a point, rounded only once. Bevels compare angles with each other and build on them, so an
+/// angle that differs in its last bit can give other triangles.
+namespace kernel
+
+/// A number as the sum of two, the second no more than half a unit in the last place of the first. It holds
+/// about 106 bits.
+@derive(Copy)
+priv struct Long {
+    high: f64
+    low: f64 = 0.0
+}
+/// The angles whose tangents are 0/16, 1/16 and so on up to 16/16.
+priv const ANGLES: [Long; 17] = [
+    Long { high: 0.0, low: 0.0 }
+    Long { high: 0.06241880999595735, low: -1.5490756308295046e-18 }
+    Long { high: 0.12435499454676144, low: -3.1253241424539383e-18 }
+    Long { high: 0.18534794999569476, low: 4.180692268843079e-18 }
+    Long { high: 0.24497866312686414, low: 1.0698755618734451e-17 }
+    Long { high: 0.3028848683749714, low: -1.1010827903001369e-17 }
+    Long { high: 0.35877067027057225, low: -2.4623815582638635e-17 }
+    Long { high: 0.4124104415973873, low: -1.587652227770689e-17 }
+    Long { high: 0.4636476090008061, low: 2.2698777452961687e-17 }
+    Long { high: 0.5123894603107377, low: -2.5462781472855804e-17 }
+    Long { high: 0.5585993153435624, low: -5.4556305485916264e-18 }
+    Long { high: 0.6022873461349642, low: 2.950430737228402e-17 }
+    Long { high: 0.6435011087932844, low: 1.5834785051444286e-17 }
+    Long { high: 0.6823165548747481, low: 6.943223671560008e-18 }
+    Long { high: 0.7188299996216245, low: -2.1478388444456983e-17 }
+    Long { high: 0.7531512809621944, low: -2.4256934659182068e-17 }
+    Long { high: 0.7853981633974483, low: 3.061616997868383e-17 }
+]
+priv const QUARTER: Long = Long { high: 1.5707963267948966, low: 6.123233995736766e-17 }
+priv const HALF: Long = Long { high: 3.141592653589793, low: 1.2246467991473532e-16 }
+priv const THIRD: Long = Long { high: 0.3333333333333333, low: 1.850371707708594e-17 }
+priv const FIFTH: Long = Long { high: 0.2, low: -1.1102230246251566e-17 }
+priv const SEVENTH: Long = Long { high: 0.14285714285714285, low: 7.93016446160826e-18 }
+
+/// The exact sum of two numbers, the first of which is not the smaller one.
+@inline @deterministic
+priv fn sum_in_order(a: f64, b: f64) -> Long {
+    let s = a + b
+    Long { high: s, low: b - (s - a) }
+}
+/// The exact sum of two numbers.
+@inline @deterministic
+priv fn sum(a: f64, b: f64) -> Long {
+    let s = a + b
+    let v = s - a
+    Long { high: s, low: (a - (s - v)) + (b - v) }
+}
+/// The exact product of two numbers, from halves of 26 bits (Dekker, "A floating-point technique for
+/// extending the available precision", 1971).
+@inline @deterministic
+priv fn product(a: f64, b: f64) -> Long {
+    let p = a * b
+    let (s, t) = (134217729.0 * a, 134217729.0 * b)
+    let (a1, b1) = (s - (s - a), t - (t - b))
+    let (a2, b2) = (a - a1, b - b1)
+    Long { high: p, low: ((a1 * b1 - p) + a1 * b2 + a2 * b1) + a2 * b2 }
+}
+@inline @deterministic
+priv fn Long.minus(a: Long) -> Long { Long { high: -a.high, low: -a.low } }
+@inline @deterministic
+priv fn Long.add(a: Long, b: Long) -> Long {
+    let (s, t) = (sum(a.high, b.high), sum(a.low, b.low))
+    let u = sum_in_order(s.high, s.low + t.high)
+    sum_in_order(u.high, u.low + t.low)
+}
+@inline @deterministic
+priv fn Long.times(a: Long, b: Long) -> Long {
+    let p = product(a.high, b.high)
+    sum_in_order(p.high, p.low + (a.high * b.low + a.low * b.high))
+}
+@inline @deterministic
+priv fn Long.over(a: Long, b: Long) -> Long {
+    let q = a.high / b.high
+    let r = a.add(Long { high: q }.times(b).minus())
+    let q2 = r.high / b.high
+    let q3 = r.add(Long { high: q2 }.times(b).minus()).high / b.high
+    let s = sum_in_order(q, q2)
+    sum_in_order(s.high, s.low + q3)
+}
+
+/// The angle from the first axis to the point (`x`, `y`) in radians, from minus a half turn to a half turn.
+/// It is the number nearest to the true angle.
+@deterministic
+pub fn angle_of(y: f64, x: f64) -> f64 {
+    let (up, across) = (std.f64.abs(y), std.f64.abs(x))
+    let steep = up > across
+    let (small, large) = if steep { (across, up) } else { (up, across) }
+    // Zeros and what is not a usual size have no rounding to improve.
+    if !(small > 1.0e-140 && large < 1.0e140) { return pe_math.libm_atan2(y, x) }
+    // The nearest angle of the table, and the tangent of what is left.
+    let i = std.f64.round(small / large * 16.0)
+    let a = i / 16.0
+    let u = Long { high: small }.add(product(a, large).minus()).over(Long { high: large }.add(product(a, small)))
+    let z = u.times(u)
+    let w = z.high
+    let tail = w * (1.0 / 9.0 - w * (1.0 / 11.0 - w * (1.0 / 13.0 - w * (1.0 / 15.0 - w * (1.0 / 17.0 - w / 19.0)))))
+    let s = SEVENTH.add(Long { high: -tail })
+    s = FIFTH.add(z.times(s).minus())
+    s = THIRD.add(z.times(s).minus())
+    let r = ANGLES[i.to_u64()].add(u.add(u.times(z).times(s).minus()))
+    if steep { r = QUARTER.add(r.minus()) }
+    if x < 0.0 { r = HALF.add(r.minus()) }
+    let angle = r.high + r.low
+    if y < 0.0 { -angle } else { angle }
+}

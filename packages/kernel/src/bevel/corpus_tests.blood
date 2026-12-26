@@ -1,0 +1,413 @@
+/// Named shapes that every bevel must handle, and measurements of a finished bevel. Neither knows how a
+/// bevel is made.
+namespace kernel.bevel
+
+priv struct Sample {
+    name: str
+    solid: kernel.Solid
+    edges: recipe.EdgeQuery
+    /// A small and a large width. Both must work.
+    widths: [f64; 2]
+    /// A width that cannot fit. The answer is a valid mesh or a fault that names the largest width.
+    too_wide: f64
+    exact: Formula = Formula.None_
+}
+/// Volume after the bevel where a formula exists.
+@derive(Copy, Eq)
+priv enum Formula { None_, Top, One }
+
+priv fn word(w: str) -> recipe.EdgeQuery { recipe.EdgeQuery.Word(w.clone()) }
+priv fn meeting(a: str, b: str) -> recipe.EdgeQuery {
+    let r = recipe.EdgeRule.empty()
+    r.between = .Some([a.clone(), b.clone()])
+    recipe.EdgeQuery.Rule(r)
+}
+priv fn sample(name: str, move solid: kernel.Solid, move edges: recipe.EdgeQuery, widths: [f64; 2], too_wide: f64) -> Sample {
+    Sample { name: name.clone(), solid: move solid, edges: move edges, widths, too_wide }
+}
+
+priv fn shapes() -> Vec<Sample> {
+    let l: Vec<[f64; 2]> = [[0.0, 0.0], [1.0, 0.0], [1.0, 0.4], [0.4, 0.4], [0.4, 1.0], [0.0, 1.0]]
+    let t: Vec<[f64; 2]> = [[-0.6, 0.0], [0.6, 0.0], [0.6, 0.35], [0.2, 0.35], [0.2, 0.9], [-0.2, 0.9], [-0.2, 0.35], [-0.6, 0.35]]
+    let (s, c) = (kernel.sin(kernel.radians(20.0)), kernel.cos(kernel.radians(20.0)))
+    let sharp: Vec<[f64; 2]> = [[0.0, 0.0], [1.0, 0.0], [c, s]]
+    let (s, c) = (kernel.sin(kernel.radians(80.0)), kernel.cos(kernel.radians(80.0)))
+    let blunt: Vec<[f64; 2]> = [[-s, 0.0], [-s, -0.4], [s, -0.4], [s, 0.0], [0.0, c]]
+    let size = DVec3.new(1.0, 0.6, 0.8)
+    let top = sample("box_top", block(size), word("top"), [0.02, 0.35], 0.45)
+    top.exact = .Top
+    let one = sample("box_one", block(size), meeting("top", "front"), [0.02, 0.5], 0.9)
+    one.exact = .One
+    let drills: Vec<Vec<[f64; 2]>> = [hole([(i % 8).to_f64() * 0.19 - 0.665, (i / 8).to_f64() * 0.19 - 0.38], 0.05, 20) for i in 0u64..40u64]
+    let plate = DVec3.new(1.0, 0.12, 1.0)
+    let out: Vec<Sample> = [
+        sample("box_all", block(size), word("all"), [0.02, 0.2], 0.4)
+        top
+        one
+        sample("cylinder_rims", drum(0.4, 0.5, 32), word("all"), [0.015, 0.2], 0.3)
+        sample("tube_rims", bored(circle(0.4, 48, 0.5), [hole([0.0, 0.0], 0.28, 48)], 0.5, "bore"), word("all"), [0.01, 0.05], 0.09)
+        sample("plate_hole", bored(oblong(plate), [hole([0.0, 0.0], 0.25, 40)], plate.y, "bore"), word("bore"), [0.01, 0.05], 0.08)
+        sample("plate_forty_holes", bored(oblong(DVec3.new(1.6, 0.1, 1.0)), drills, 0.1, "hole"), word("all"), [0.004, 0.02], 0.06)
+        sample("l_block_all", extruded(l, 0.5, true), word("all"), [0.02, 0.12], 0.3)
+        sample("l_block_top", extruded(l, 0.5, true), word("top"), [0.02, 0.15], 0.3)
+        sample("l_block_one", extruded(l, 0.5, true), meeting("top", "side.2"), [0.02, 0.15], 0.6)
+        sample("t_block_all", extruded(t, 0.4, false), word("all"), [0.015, 0.1], 0.25)
+        sample("t_block_inner", extruded(t, 0.4, false), word("concave"), [0.015, 0.2], 0.6)
+        sample("wedge_20", extruded(sharp, 0.5, false), word("all"), [0.004, 0.025], 0.2)
+        sample("wedge_20_tip", extruded(sharp, 0.5, false), meeting("side.0", "side.2"), [0.01, 0.3], 1.2)
+        sample("wedge_160", extruded(blunt, 0.5, false), word("all"), [0.01, 0.12], 0.35)
+        sample("hex_nut", bored(circle(0.5, 6, 0.0), [hole([0.0, 0.0], 0.26, 36)], 0.35, "bore"), word("all"), [0.01, 0.06], 0.2)
+        sample("gear_top", extruded(gear(14, 0.5, 0.11), 0.2, true), word("top"), [0.005, 0.02], 0.2)
+        sample("gear_all", extruded(gear(14, 0.5, 0.11), 0.2, true), word("all"), [0.004, 0.014], 0.2)
+        sample("again_top", rounded_block(), word("top"), [0.01, 0.1], 0.5)
+        sample("again_part", rounded_block(), .Any([meeting("top", "right"), meeting("top", "side.0")]), [0.01, 0.1], 0.5)
+        sample("thin_plate", block(DVec3.new(1.0, 0.05, 0.8)), word("all"), [0.005, 0.024], 0.05)
+        sample("hole_near_side", bored(oblong(plate), [hole([0.28, 0.0], 0.2, 40)], plate.y, "bore"), word("all"), [0.004, 0.0095], 0.03)
+    ]
+    out
+}
+/// Awkward shapes for choosing edges at random. All edges of each are listed.
+priv fn awkward() -> Vec<Sample> {
+    let spire = kernel.Solid.empty()
+    for i in 0u64..5u64 { spire.surface(kernel.Surface.new(if i == 4 { "base" } else { "side.$i" }, unwrap.SurfaceKind.Flat)) }
+    for p in [DVec3.new(-0.5, 0.0, 0.5), DVec3.new(0.5, 0.0, 0.5), DVec3.new(0.5, 0.0, -0.5), DVec3.new(-0.5, 0.0, -0.5), DVec3.new(0.0, 0.7, 0.0)] { spire.point(p) }
+    spire.fan([3u32, 2, 1, 0], 4)
+    for i in 0u32..4u32 { spire.triangle([i, (i + 1) % 4, 4], i) }
+    let skew = spire.clone()
+    skew.points[4] = DVec3.new(0.2, 0.7, 0.1)
+    // One free surface whose edges come from the angle between its faces.
+    let l: Vec<[f64; 2]> = [[0.0, 0.0], [1.0, 0.0], [1.0, 0.4], [0.4, 0.4], [0.4, 1.0], [0.0, 1.0]]
+    let free = extruded(l, 0.5, true)
+    for t in 0..free.owner.len() { free.owner[t] = 0 }
+    free.surfaces = [kernel.Surface.new("body", unwrap.SurfaceKind.Free)]
+    let stair: Vec<[f64; 2]> = [[0.0, 0.0], [0.9, 0.0], [0.9, 0.2], [0.6, 0.2], [0.6, 0.4], [0.3, 0.4], [0.3, 0.6], [0.0, 0.6]]
+    [
+        sample("pyramid", spire, word("all"), [0.01, 0.02], 1.0)
+        sample("skewed_pyramid", skew, word("all"), [0.01, 0.02], 1.0)
+        sample("free_l_block", free, word("all"), [0.01, 0.02], 1.0)
+        sample("stairs", extruded(stair, 0.5, false), word("all"), [0.01, 0.02], 1.0)
+    ]
+}
+priv fn find(name: str) -> Sample {
+    for s in shapes() { if s.name == name { return s.clone() } }
+    assert name == "the name of a shape"
+    sample(name, block(DVec3.ONE), word("all"), [0.02, 0.2], 0.4)
+}
+
+// Building blocks, centred on the origin.
+
+priv fn oblong(size: DVec3) -> Vec<[f64; 2]> {
+    let h = size / 2.0
+    [[-h.x, -h.z], [h.x, -h.z], [h.x, h.z], [-h.x, h.z]]
+}
+priv fn block(size: DVec3) -> kernel.Solid {
+    let s = extruded(oblong(size), size.y, true)
+    for i in 0u64..4u64 { s.surfaces[i + 2].name = ["back", "right", "front", "left"][i].clone() }
+    s
+}
+priv fn drum(radius: f64, height: f64, n: u64) -> kernel.Solid { extruded(circle(radius, n, 0.5), height, true) }
+priv fn circle(radius: f64, n: u64, turn: f64) -> Vec<[f64; 2]> {
+    let at = |i: u64| -> f64 { (i.to_f64() + turn) * kernel.TAU / n.to_f64() }
+    [[radius * kernel.cos(at(i)), radius * kernel.sin(at(i))] for i in 0..n]
+}
+/// A round hole, which turns clockwise.
+priv fn hole(middle: [f64; 2], radius: f64, n: u64) -> Vec<[f64; 2]> {
+    let ring = circle(radius, n, 0.5)
+    [[middle[0] + ring[n - 1 - i][0], middle[1] + ring[n - 1 - i][1]] for i in 0..n]
+}
+priv fn gear(teeth: u64, radius: f64, depth: f64) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = []
+    for i in 0..teeth {
+        for (at, r) in [(0.25f64, radius - depth), (0.37, radius), (0.63, radius), (0.75, radius - depth)] {
+            let a = (i.to_f64() + at) * kernel.TAU / teeth.to_f64()
+            out.push([r * kernel.cos(a), r * kernel.sin(a)])
+        }
+    }
+    out
+}
+priv fn extruded(outline: Vec<[f64; 2]>, height: f64, upright: bool) -> kernel.Solid { prism([outline.clone()], height, upright) }
+/// A plate with holes, whose walls are named after `label`.
+priv fn bored(outline: Vec<[f64; 2]>, holes: Vec<Vec<[f64; 2]>>, height: f64, label: str) -> kernel.Solid {
+    let outlines: Vec<Vec<[f64; 2]>> = [outline.clone()]
+    for h in holes { outlines.push(h.clone()) }
+    let s = prism(outlines, height, true)
+    for i in s.surfaces.len() - holes.len()..s.surfaces.len() { s.surfaces[i].name = "$label.side" }
+    if s.surfaces.len() == holes.len() + 6 { for i in 0u64..4u64 { s.surfaces[i + 2].name = ["back", "right", "front", "left"][i].clone() } }
+    s
+}
+/// Corners sharper than 30 degrees. A straight run of one edge between two of them is a flat wall.
+priv fn sharp_corners(o: [[f64; 2]]) -> Vec<bool> {
+    let n = o.len()
+    let p = |i: u64| -> DVec2 { DVec2.from_array(o[i % n]) }
+    [std.f64.abs(kernel.angle_of(kernel.perp_dot(p(i) - p(i + n - 1), p(i + 1) - p(i)), (p(i) - p(i + n - 1)).dot(p(i + 1) - p(i)))) > kernel.radians(30.0) for i in 0..n]
+}
+/// Extrudes outlines along Y where `upright` is set, and along Z where not. The first is the outer one and
+/// turns counter-clockwise, the others are holes and turn clockwise. Walls split at corners.
+priv fn prism(outlines: Vec<Vec<[f64; 2]>>, height: f64, upright: bool) -> kernel.Solid {
+    let s = kernel.Solid.empty()
+    s.surface(kernel.Surface.new("top", unwrap.SurfaceKind.Flat))
+    s.surface(kernel.Surface.new("bottom", unwrap.SurfaceKind.Flat))
+    let n = 0u32
+    for o in outlines { n += o.len().to_u32() }
+    for h in [-height / 2.0, height / 2.0] {
+        for o in outlines { for p in o { s.point(if upright { DVec3.new(p[0], h, -p[1]) } else { DVec3.new(p[0], p[1], h) }) } }
+    }
+    let polygons: Vec<Vec<boolean.PolyVert>> = []
+    let at = 0i32
+    let sharp = 0u64
+    for o in outlines {
+        polygons.push([boolean.PolyVert.new(DVec2.from_array(o[i]), at + i.to_i32()) for i in 0..o.len()])
+        at += o.len().to_i32()
+        for c in sharp_corners(o.view_of()) { if c { sharp += 1 } }
+    }
+    for t in boolean.triangulate_idx(polygons.view_of(), 1.0e-9, true) {
+        let (a, b, c) = (t[0].to_u32(), t[1].to_u32(), t[2].to_u32())
+        s.triangle([a + n, b + n, c + n], 0)
+        s.triangle([a, c, b], 1)
+    }
+    let (first, count) = (0u32, 0u64)
+    for o in outlines {
+        let corners = sharp_corners(o.view_of())
+        let m = o.len()
+        let start = 0u64
+        let round = !corners.contains(true)
+        while !round && !corners[start] { start += 1 }
+        let side = 0u32
+        for step in 0..m {
+            let i = (start + step) % m
+            let j = (i + 1) % m
+            if step == 0 || corners[i] {
+                side = s.surface(kernel.Surface.new(if sharp == 0 { "side" } else { "side.$count" }, unwrap.SurfaceKind.Flat))
+                count += 1
+            }
+            if !corners[j] { s.surfaces[side.to_u64()].kind = unwrap.SurfaceKind.Curved }
+            let (a, b) = (first + i.to_u32(), first + j.to_u32())
+            s.fan([a, b, b + n, a + n], side)
+        }
+        first += m.to_u32()
+    }
+    assert s.closure().is_closed() && s.volume() > 0.0
+    s
+}
+/// A block with one upright edge that is round already. The wall runs straight, round and straight again, so
+/// the three have names of their own.
+priv fn rounded_block() -> kernel.Solid {
+    let r = 0.15
+    let ring: Vec<[f64; 2]> = [[0.0, 0.0], [1.0, 0.0]]
+    for i in 0u64..7u64 {
+        let a = kernel.TAU / 24.0 * i.to_f64()
+        ring.push([1.0 - r + r * kernel.cos(a), 0.7 - r + r * kernel.sin(a)])
+    }
+    ring.push([0.0, 0.7])
+    let s = extruded(ring, 0.5, true)
+    let round = 0u64
+    while s.surfaces[round].kind != unwrap.SurfaceKind.Curved { round += 1 }
+    s.surfaces[round] = kernel.Surface.new("bevel", unwrap.SurfaceKind.Bevel)
+    let right = s.surface(kernel.Surface.new("right", unwrap.SurfaceKind.Flat))
+    let back = s.surface(kernel.Surface.new("back", unwrap.SurfaceKind.Flat))
+    for t in 0..s.triangles.len() {
+        if s.owner[t] != round { continue }
+        if s.normal(t).x > 1.0 - 1.0e-9 { s.owner[t] = right } else if s.normal(t).z < -1.0 + 1.0e-9 { s.owner[t] = back }
+    }
+    s
+}
+
+// Measurements.
+
+priv struct Measured {
+    open: u64
+    shared: u64
+    degenerate: u64
+    /// Pairs of triangles that pass through or lie on each other.
+    crossings: u64
+    volume: f64
+    /// Volume before, less the sections swept along the edges.
+    expected: f64
+    /// Volume the bevel moves, counting added and removed alike.
+    moved: f64
+    /// Largest distance of a bevel point from the ideal section, away from corners, as a share of the width.
+    strip_error: f64
+}
+/// The section a bevel should have along one chosen edge.
+priv struct Ideal {
+    start: DVec3
+    along: DVec3
+    length: f64
+    /// Unit directions into the two faces, square to the edge.
+    left: DVec3
+    right: DVec3
+    /// Angle between the two faces, through the solid when convex.
+    angle: f64
+    convex: bool
+    /// Whether each end is a corner of the shape.
+    corner: [bool; 2]
+}
+priv fn ideals(s: kernel.Solid, picked: [kernel.edges.Chain]) -> Vec<Ideal> {
+    // A corner is where chains end or meet.
+    let ends = Vec.filled<u64>(s.points.len(), 0)
+    for c in kernel.edges.chains(s) { for e in c.edges { for v in e.ends { ends[v.to_u64()] += 1 } } }
+    let out: Vec<Ideal> = []
+    for c in picked {
+        for e in c.edges {
+            let (a, b) = (s.points[e.ends[0].to_u64()], s.points[e.ends[1].to_u64()])
+            let along = (b - a).normalize()
+            let left = s.normal(e.left.to_u64()).cross(along)
+            let right = -s.normal(e.right.to_u64()).cross(along)
+            out.push(Ideal {
+                start: a, along, length: kernel.distance(a, b), left, right
+                angle: kernel.angle_of(left.cross(right).length(), left.dot(right)), convex: e.convex
+                corner: [ends[e.ends[0].to_u64()] != 2, ends[e.ends[1].to_u64()] != 2]
+            })
+        }
+    }
+    out
+}
+/// The volume between the edges and their ideal sections. Added volume counts against removed one unless
+/// `gross` is set.
+priv fn removed(sides: [Ideal], w: f64, segments: u32, gross: bool) -> f64 {
+    let sum = 0.0
+    for e in sides {
+        // The kite between edge and centre, less the inscribed fan.
+        let r = w * pe_math.libm_tan(e.angle / 2.0)
+        let step = (kernel.PI - e.angle) / segments.to_f64()
+        let area = if segments == 1 { w * w * kernel.sin(e.angle) / 2.0 } else { w * r - segments.to_f64() * r * r * kernel.sin(step) / 2.0 }
+        sum += if e.convex || gross { area * e.length } else { -area * e.length }
+    }
+    sum
+}
+/// Distance from the nearest ideal section, and whether a corner is close.
+priv fn off_ideal(sides: [Ideal], w: f64, segments: u32, p: DVec3) -> (f64, bool) {
+    let (best, near) = (std.f64.MAX, std.f64.MAX)
+    for e in sides {
+        let q = p - e.start
+        let s = q.dot(e.along)
+        if e.corner[0] { near = kernel.min(near, q.length()) }
+        if e.corner[1] { near = kernel.min(near, (q - e.along * e.length).length()) }
+        // Past its ends a side still guides its neighbours on a curve.
+        if s < -w || s > e.length + w { continue }
+        let flat = q - e.along * s
+        let up = (e.right - e.left * e.left.dot(e.right)).normalize_or_zero()
+        let v = DVec2.new(flat.dot(e.left), flat.dot(up))
+        let l = DVec2.new(w, 0.0)
+        let r = DVec2.new(kernel.cos(e.angle), kernel.sin(e.angle)) * w
+        let d = if segments == 1 {
+            let t = kernel.clamp((v - l).dot(r - l) / DVec2.length_sq(r - l), 0.0, 1.0)
+            (v - l - (r - l) * t).length()
+        } else {
+            let radius = w * pe_math.libm_tan(e.angle / 2.0)
+            let centre = DVec2.new(w, radius)
+            // The full circle continues past both ends of the arc.
+            if (v - centre).dot((l + r) / 2.0 - centre) >= -1.0e-9 { std.f64.abs((v - centre).length() - radius) } else { kernel.min((v - l).length(), (v - r).length()) }
+        }
+        best = kernel.min(best, d)
+    }
+    (best, near < w * 3.0)
+}
+priv fn measured(before: kernel.Solid, picked: [kernel.edges.Chain], after: kernel.Solid, width: f64, segments: u32) -> Measured {
+    let closure = after.closure()
+    let sides = ideals(before, picked)
+    let error = 0.0
+    // A shape that was beveled before keeps its old bevel surface first.
+    let seen = Vec.filled<bool>(after.points.len(), false)
+    for t in 0..after.triangles.len() {
+        if after.owner[t] < before.surfaces.len() { continue }
+        for i in after.triangles[t] {
+            if seen[i.to_u64()] { continue }
+            seen[i.to_u64()] = true
+            let (off, corner) = off_ideal(sides.view_of(), width, segments, after.points[i.to_u64()])
+            if !corner { error = kernel.max(error, off / width) }
+        }
+    }
+    Measured {
+        open: closure.open, shared: closure.shared, degenerate: closure.degenerate, crossings: crossings(after)
+        volume: after.volume(), expected: before.volume() - removed(sides.view_of(), width, segments, false)
+        moved: removed(sides.view_of(), width, segments, true), strip_error: error
+    }
+}
+
+/// How many pairs of triangles cross or overlap. Neighbours that only share an edge or a corner are fine.
+priv fn crossings(s: kernel.Solid) -> u64 {
+    let boxes = [bounds_of(s.corners(t)) for t in 0..s.triangles.len()]
+    let order: Vec<u64> = [t for t in 0..s.triangles.len()]
+    order.sort_by({ a, b => total(boxes[a].min.x, boxes[b].min.x) })
+    let count = 0u64
+    for i in 0..order.len() {
+        let a = boxes[order[i]]
+        for j in i + 1..order.len() {
+            let b = boxes[order[j]]
+            if b.min.x > a.max.x { break }
+            if a.min.y > b.max.y || a.min.z > b.max.z || b.min.y > a.max.y || b.min.z > a.max.z { continue }
+            if pass_through(s, order[i], order[j]) { count += 1 }
+        }
+    }
+    count
+}
+priv const CLOSE: f64 = 1.0e-9
+priv fn pass_through(s: kernel.Solid, a: u64, b: u64) -> bool {
+    let (ca, cb) = (s.corners(a), s.corners(b))
+    let (na, nb) = (s.normal(a), s.normal(b))
+    if na == DVec3.ZERO || nb == DVec3.ZERO { return false }
+    let off = [(cb[0] - ca[0]).dot(na), (cb[1] - ca[0]).dot(na), (cb[2] - ca[0]).dot(na)]
+    if off[0] > CLOSE && off[1] > CLOSE && off[2] > CLOSE || off[0] < -CLOSE && off[1] < -CLOSE && off[2] < -CLOSE { return false }
+    if std.f64.abs(off[0]) < CLOSE && std.f64.abs(off[1]) < CLOSE && std.f64.abs(off[2]) < CLOSE { return shares_area(ca, cb, na) }
+    side_passes(ca, cb, nb) || side_passes(cb, ca, na)
+}
+priv fn side_passes(own: [DVec3; 3], to: [DVec3; 3], n: DVec3) -> bool {
+    let shared = |p: DVec3| -> bool { kernel.distance(to[0], p) < CLOSE || kernel.distance(to[1], p) < CLOSE || kernel.distance(to[2], p) < CLOSE }
+    for k in 0u64..3u64 {
+        let (p, q) = (own[k], own[(k + 1) % 3])
+        if shared(p) || shared(q) { continue }
+        let (dp, dq) = ((p - to[0]).dot(n), (q - to[0]).dot(n))
+        if !(dp > CLOSE && dq < -CLOSE || dp < -CLOSE && dq > CLOSE) { continue }
+        let x = p + (q - p) * (dp / (dp - dq))
+        let within = for j in 0u64..3u64 {
+            let (u, v) = (to[j], to[(j + 1) % 3])
+            if !(n.cross((v - u).normalize()).dot(x - u) > CLOSE) { break false }
+        } else { true }
+        if within { return true }
+    }
+    false
+}
+/// Whether two triangles in one plane share some area.
+priv fn shares_area(a: [DVec3; 3], b: [DVec3; 3], n: DVec3) -> bool {
+    let poly: Vec<DVec3> = [b[0], b[1], b[2]]
+    for k in 0u64..3u64 {
+        let (u, v) = (a[k], a[(k + 1) % 3])
+        let into = n.cross((v - u).normalize())
+        let rest: Vec<DVec3> = []
+        for i in 0..poly.len() {
+            let (p, q) = (poly[i], poly[(i + 1) % poly.len()])
+            let (dp, dq) = (into.dot(p - u), into.dot(q - u))
+            if dp >= 0.0 { rest.push(p) }
+            if dp * dq < 0.0 { rest.push(p + (q - p) * (dp / (dp - dq))) }
+        }
+        poly = move rest
+    }
+    let sum = DVec3.ZERO
+    for i in 2..std.num.max(poly.len(), 2) { sum = sum + (poly[i - 1] - poly[0]).cross(poly[i] - poly[0]) }
+    sum.length() > 1.0e-10
+}
+/// What is wrong with the triangles of a bevel: those that face into the solid, fold back onto a neighbour,
+/// or lie further from the chosen edges than a bevel of this width can.
+priv fn astray(before: kernel.Solid, picked: [kernel.edges.Chain], after: kernel.Solid, width: f64) -> (u64, u64, u64) {
+    let edges: Vec<kernel.edges.Edge> = []
+    for c in picked { edges.append_copy(c.edges) }
+    let off = |p: DVec3, e: kernel.edges.Edge| -> f64 { off_line(p, before.points[e.ends[0].to_u64()], before.points[e.ends[1].to_u64()]) }
+    let sides = kernel.edges.directed(after)
+    let (wrong, far, folded) = (0u64, 0u64, 0u64)
+    for t in 0..after.triangles.len() {
+        if !(after.owner[t] >= before.surfaces.len() && after.cross(t).length() > 0.5 * width * width) { continue }
+        let (n, c) = (after.normal(t), after.corners(t))
+        let middle = middle_of(c)
+        let faces = |e: kernel.edges.Edge| -> f64 { n.dot((before.normal(e.left.to_u64()) + before.normal(e.right.to_u64())).normalize()) }
+        let good = for e in edges { if off(middle, e) < 2.5 * width && faces(e) > -0.1 { break true } } else { false }
+        if !good { wrong += 1 }
+        for k in 0u64..3u64 {
+            let beside = for e in edges { if off(c[k], e) <= 2.5 * width { break true } } else { false }
+            if !beside { far += 1 }
+            let u = (sides.get_cloned(kernel.edges.side_key(after.triangles[t][(k + 1) % 3], after.triangles[t][k])) ?? 0).to_u64()
+            if after.cross(u).length() > 0.5 * width * width && n.dot(after.normal(u)) < -0.82 { folded += 1 }
+        }
+    }
+    (wrong, far, folded)
+}

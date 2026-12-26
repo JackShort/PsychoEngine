@@ -1,0 +1,124 @@
+/// What happens where runs meet: the new border of every sector, and how the gap between the strips will
+/// close.
+namespace kernel.bevel
+
+/// How many widths a border may reach out past a tip on a curved surface.
+pub const MITRE: f64 = 2.0
+
+pub fn Plan.join(mut plan: Plan, net: Net, n: u64) fails { Trouble } {
+    let node = net.nodes[n]
+    let count = node.spokes.len()
+    let active = plan.actives(net, n).len()
+    if active == 0 { return }
+    for k in 0..count {
+        let (a, b) = (node.spokes[k], node.spokes[(k + 1) % count])
+        let Sector { patch, angle } = node.sectors[k]
+        plan.pieces[n][k] = match (plan.active(a), plan.active(b)) {
+            (true, true) => {
+                let id = if net.patches[patch].flat is .Some(_) {
+                    plan.border_point(net, patch, plan.flat_end(b, true) ?? net.at(node.vertex))?
+                } else { plan.point(bisect(plan, net, a, patch, angle)?) }
+                Piece.Points([id])
+            }
+            (true, false) => trimmed_end(plan, b)
+            (false, true) => trimmed_end(plan, a)
+            (false, false) => Piece.Keep
+        }
+    }
+    let joint = if active == 2 && !plan.pieces[n].contains(Piece.Keep) { Joint.Seam }
+        // A lone strip ends on the surface across from it.
+        else if active == 1 { if count == 3 { Joint.Seam } else { Joint.Cap } }
+        else { Joint.Patch }
+    if active == 3 && count == 3 && plan.settings.segments > 1 {
+        let convex = |k: u64| -> bool { net.runs[node.spokes[k % 3].run].convex }
+        let odd = for k in 0u64..3u64 { if convex(k + 1) == convex(k + 2) && convex(k) != convex(k + 1) { break k } } else { 3 }
+        if odd < 3 { if sweep(mut plan, net, n, odd)? { joint = Joint.Sweep(odd) } }
+    }
+    plan.joints[n] = joint
+    if joint != Joint.Patch { return }
+    // Between two shortened spokes the old corner is in the way.
+    for k in 0..count {
+        let (a, b) = (node.spokes[k], node.spokes[(k + 1) % count])
+        if plan.pieces[n][k] != Piece.Keep { continue }
+        let .Some(p) = plan.trims[slot(a.run, a.end)] else { continue }
+        let .Some(q) = plan.trims[slot(b.run, b.end)] else { continue }
+        if !(p.far > 0.0 && q.far > 0.0) { continue }
+        let (full, _) = plan.connect(net, node.sectors[k].patch, p.id, q.id)?
+        let whole: Vec<u32> = [p.id]
+        whole.append_copy(full)
+        whole.push(q.id)
+        plan.pieces[n][k] = Piece.Points(move whole)
+    }
+}
+@deterministic
+priv fn trimmed_end(plan: Plan, s: Spoke) -> Piece {
+    if plan.trims[slot(s.run, s.end)] is .Some(t) { Piece.Points([t.id]) } else { Piece.Points([]) }
+}
+/// The corner of a curved patch between two beveled edges.
+priv fn bisect(plan: Plan, net: Net, a: Spoke, patch: u64, angle: f64) -> Spot fails { Trouble } {
+    let v = net.start(a.edge)
+    let start = Spot { place: .Vertex(v), at: net.at(v) }
+    let half = angle / 2.0
+    // Turn half the sector from the first spoke, one facet after another.
+    let (left, way) = (half, net.heading(a))
+    for t in net.fan(net.back(a.edge)) {
+        let span = net.angle(t, v)
+        if left <= span {
+            let n = net.normal[t.to_u64()]
+            let first = way
+            for h in t * 3..t * 3 + 3 { if net.stop(h) == v { first = (if net.start(h) == v { net.along(h) } else { -net.along(h) }).normalize(); break } }
+            // Clockwise from the side that arrives at the corner.
+            way = first * kernel.cos(left) + first.cross(n) * kernel.sin(left)
+            break
+        }
+        left -= span
+    }
+    // Round a sharp tip the full mitre would run far out over whatever lies beyond it.
+    let mitre = 1.0 / kernel.sin(half)
+    let size = plan.settings.width * (if angle > kernel.PI { kernel.min(mitre, MITRE) } else { mitre })
+    let .Some(x) = net.trace(patch, start, way, size) else { fail Trouble { at: start.at, why: "a curved surface is narrower than the bevels around it" } }
+    x.spot
+}
+/// Rounds the outer corner opposite a spoke that turns the other way, so that the ball rolling along that
+/// spoke's fillet carries the bevel round. False where that is not possible.
+priv fn sweep(mut plan: Plan, net: Net, n: u64, odd: u64) -> bool fails { Trouble } {
+    let node = net.nodes[n]
+    let at = (odd + 1) % 3
+    let Sector { patch, angle } = node.sectors[at]
+    let .Some(normal) = net.patches[patch].flat else { return false }
+    if !(angle > kernel.PI * 1.03) { return false }
+    let vertex = net.at(node.vertex)
+    let (a, b) = (node.spokes[at], node.spokes[(at + 1) % 3])
+    let first = |k: u64| -> DVec3 { plan.at(if plan.pieces[n][k % 3] is .Points(p) { p[0] } else { 0 }) }
+    let corner = first(at)
+    let width = plan.settings.width
+    // Level with where each strip's other side begins.
+    let begin = |s: Spoke, other: DVec3, into: DVec3| -> (DVec3, f64) {
+        let d = net.heading(s)
+        let far = (other - vertex).dot(d)
+        (vertex + d * far + into.normalize() * width, far - (corner - vertex).dot(d))
+    }
+    // The patch lies to the right of the first spoke, left of the second.
+    let (p, before) = begin(a, first(odd), net.heading(a).cross(normal))
+    let (q, after) = begin(b, first(at + 1), normal.cross(net.heading(b)))
+    if before < 0.05 * width || after < 0.05 * width { return false }
+    let curve = Curve { start: p, apex: corner, end: q, shape: std.f64.abs(plan.settings.shape) }
+    let m = plan.settings.segments
+    let arc: Vec<Vec<u32>> = []
+    let last = plan.border_point(net, patch, p)?
+    let whole: Vec<u32> = [last]
+    for i in 1..m + 1 {
+        let next = plan.border_point(net, patch, curve.at(i.to_f64() / m.to_f64()))?
+        let (full, bends) = plan.connect(net, patch, last, next)?
+        whole.append_copy(full)
+        whole.push(next)
+        let step: Vec<u32> = [last]
+        step.append_copy(bends)
+        step.push(next)
+        arc.push(move step)
+        last = next
+    }
+    plan.arcs[n] = move arc
+    plan.pieces[n][at] = Piece.Points(move whole)
+    true
+}

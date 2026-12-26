@@ -1,0 +1,214 @@
+/// Makes faces that should be flush exactly flush. Turning a shape leaves its numbers wrong in the
+/// last digit, so a lid turned by 30 degrees sits a hair above or below its box. Cutting would then
+/// keep paper-thin sheets between them. Coordinates that nearly agree are made equal first, in the
+/// frame of the faces that touch.
+namespace kernel.csg
+
+/// Coordinates closer than this are meant to be equal.
+priv const NEAR: f64 = 1.0e-8
+
+/// A place as its bits, or a rounded one.
+@derive(Copy, Eq, Hash)
+struct Key {
+    x: i64
+    y: i64
+    z: i64
+    w: i64
+}
+@inline @deterministic @overflow(wrap)
+priv fn bits(x: f64) -> i64 { std.f64.to_bits(x).to_i64() }
+@inline @deterministic
+priv fn key_of(p: DVec3) -> Key { Key { x: bits(p.x), y: bits(p.y), z: bits(p.z), w: 0 } }
+
+/// Solids in a common frame, and the way back.
+struct Stage {
+    /// Frame axes as rows. None is the model's own frame.
+    turn: Option<kernel.Mat3>
+    solids: Vec<kernel.Solid>
+    /// Input points by their place in the frame, so they return unchanged.
+    home: std.Map<Key, DVec3>
+}
+
+@deterministic
+fn Stage.new(solids: [kernel.Solid]) -> Stage {
+    let turn = frame(solids)
+    let out: Vec<kernel.Solid> = [s.clone() for s in solids]
+    if turn is .Some(m) {
+        for s in 0..out.len() { for i in 0..out[s].points.len() { out[s].points[i] = m.vec(out[s].points[i]) } }
+    }
+    for axis in 0u64..3 { settle(mut out, axis) }
+    let home: std.Map<Key, DVec3> = std.Map.new()
+    if turn is .Some(_) {
+        for s in 0..out.len() {
+            for i in 0..out[s].points.len() {
+                let key = key_of(out[s].points[i])
+                if !home.contains(key) { home.insert(key, solids[s].points[i]) }
+            }
+        }
+    }
+    Stage { turn, solids: out, home }
+}
+
+@deterministic
+fn Stage.back(s: Stage, mut points: Vec<DVec3>) {
+    let .Some(m) = s.turn else { return }
+    let back = m.transpose()
+    for i in 0..points.len() { points[i] = s.home.get_cloned(key_of(points[i])) ?? back.vec(points[i]) }
+}
+
+@inline @deterministic
+priv fn coordinate(p: DVec3, axis: u64) -> f64 { if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z } }
+
+/// Where a point of a solid is on one axis.
+@derive(Copy)
+priv struct Spot {
+    x: f64
+    solid: u32
+    point: u32
+}
+/// Gives near-equal values on one axis the value of the earliest solid.
+@deterministic
+priv fn settle(mut solids: Vec<kernel.Solid>, axis: u64) {
+    let all: Vec<Spot> = []
+    for s in 0..solids.len() {
+        for i in 0..solids[s].points.len() {
+            all.push(Spot { x: coordinate(solids[s].points[i], axis) + 0.0, solid: s.to_u32(), point: i.to_u32() })
+        }
+    }
+    // They come in the order of solids and points, which a stable sort keeps among equal ones.
+    all.sort_by { a, b => unwrap.f64_total_cmp(a.x, b.x) }
+    let at: u64 = 0
+    while at < all.len() {
+        let end = at
+        // The first solid is the one being worked on, so its numbers win.
+        let lead = all[at]
+        while end < all.len() && all[end].x - all[at].x <= NEAR {
+            if all[end].solid < lead.solid { lead = all[end] }
+            end += 1
+        }
+        for k in at..end {
+            let (s, i) = (all[k].solid.to_u64(), all[k].point.to_u64())
+            let p = solids[s].points[i]
+            solids[s].points[i] = if axis == 0 { DVec3.new(lead.x, p.y, p.z) } else if axis == 1 { DVec3.new(p.x, lead.x, p.z) } else { DVec3.new(p.x, p.y, lead.x) }
+        }
+        at = end
+    }
+}
+
+@derive(Copy)
+struct Plane {
+    normal: DVec3
+    offset: f64
+    area: f64
+    /// The first triangle found in it.
+    triangle: u64
+}
+/// The distinct planes of a solid, largest first.
+@deterministic
+fn planes(s: kernel.Solid) -> Vec<Plane> {
+    let seen: std.Map<Key, u64> = std.Map.new()
+    let out: Vec<Plane> = []
+    for t in 0..s.triangles.len() {
+        let cross = s.cross(t)
+        let .Some(normal) = unit(cross) else { continue }
+        let offset = DVec3.dot(normal, s.corners(t)[0])
+        let key = Key { x: cell(normal.x * 1.0e5), y: cell(normal.y * 1.0e5), z: cell(normal.z * 1.0e5), w: cell(offset * 1.0e6) }
+        let i = seen.get_cloned(key) ?? out.len()
+        if i == out.len() {
+            seen.insert(key, i)
+            out.push(Plane { normal, offset, area: 0.0, triangle: t })
+        }
+        out[i].area += DVec3.length(cross)
+    }
+    out.sort_by { a, b => unwrap.f64_total_cmp(b.area, a.area) }
+    out
+}
+@inline @deterministic
+priv fn cell(x: f64) -> i64 { std.f64.round(x).to_i64() }
+
+@deterministic
+priv fn along(n: DVec3) -> bool { kernel.max_element(kernel.abs3(n)) > 1.0 - 1.0e-14 }
+
+/// A plane that two solids share, and how large its smaller face is.
+@derive(Copy)
+priv struct Flush {
+    area: f64
+    normal: DVec3
+}
+/// The larger one first, and equal ones by the bits of their normals.
+@deterministic
+priv fn flush_order(a: Flush, b: Flush) -> Ordering {
+    let by = |x: f64, y: f64| -> Ordering {
+        let (x, y) = (std.f64.to_bits(x), std.f64.to_bits(y))
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    match unwrap.f64_total_cmp(b.area, a.area) {
+        .Equal => match by(a.normal.x, b.normal.x) {
+            .Equal => match by(a.normal.y, b.normal.y) { .Equal => by(a.normal.z, b.normal.z), o => o }
+            o => o
+        }
+        o => o
+    }
+}
+
+/// Faces of different solids that touch back to back or lie side by side.
+@deterministic
+priv fn flush_faces(all: Vec<Vec<Plane>>) -> Vec<Flush> {
+    let grid: std.Map<Key, Vec<[u32; 2]>> = std.Map.new()
+    let out: Vec<Flush> = []
+    for s in 0..all.len() {
+        for p in all[s] {
+            for back in [false, true] {
+                let n = if back { -p.normal } else { p.normal }
+                let d = if back { -p.offset } else { p.offset }
+                let (x, y) = (cell(n.x * 1.0e4), cell(d * 1.0e5))
+                for i in 0i64..3 {
+                    for j in 0i64..3 {
+                        let .Some(list) = grid.get_view(Key { x: x + i - 1, y: y + j - 1, z: 0, w: 0 }) else { continue }
+                        for at in list {
+                            let q = all[at[0].to_u64()][at[1].to_u64()]
+                            if kernel.distance(q.normal, n) < 1.0e-7 && std.f64.abs(q.offset - d) < NEAR {
+                                out.push(Flush { area: kernel.min(p.area, q.area), normal: q.normal })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..all[s].len() {
+            let p = all[s][i]
+            grid.push_entry(Key { x: cell(p.normal.x * 1.0e4), y: cell(p.offset * 1.0e5), z: 0, w: 0 }, [s.to_u32(), i.to_u32()])
+        }
+    }
+    out.sort_by(flush_order)
+    out
+}
+
+/// Axes that make every pair of touching faces face along one of them, as far as three axes can.
+@deterministic
+priv fn frame(solids: [kernel.Solid]) -> Option<kernel.Mat3> {
+    if solids.len() < 2 { return .None }
+    let all: Vec<Vec<Plane>> = [planes(s) for s in solids]
+    let flush = flush_faces(all)
+    if (flush.all { f => along(f.normal) }) { return .None }
+    let first = flush[0].normal
+    let second = second_axis(first, flush, all)
+    if along(first) && along(second) { return .None }
+    .Some(kernel.Mat3.from_cols(first, second, DVec3.cross(first, second)).transpose())
+}
+@deterministic
+priv fn second_axis(first: DVec3, flush: Vec<Flush>, all: Vec<Vec<Plane>>) -> DVec3 {
+    let across = |n: DVec3| -> DVec3 { n - first * DVec3.dot(n, first) }
+    for f in flush {
+        let n = across(f.normal)
+        if DVec3.length(n) > 1.0e-3 { return DVec3.normalize(n) }
+    }
+    for list in all {
+        for p in list {
+            if std.f64.abs(DVec3.dot(p.normal, first)) >= 1.0e-7 { continue }
+            let n = across(p.normal)
+            if DVec3.length(n) > 1.0e-3 { return DVec3.normalize(n) }
+        }
+    }
+    kernel.any_orthonormal_vector(first)
+}

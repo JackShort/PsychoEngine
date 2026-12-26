@@ -1,0 +1,130 @@
+/// Bevels in two steps where an outer and an inner edge end at one corner and a third edge there stays sharp.
+/// No single patch looks right in that place. So one kind goes first, and the other then runs on along the
+/// new bend.
+namespace kernel.bevel
+
+/// The chosen edges in the order they are beveled.
+pub struct Stages {
+    pub first: Vec<kernel.edges.Chain>
+    later: Vec<[DVec3; 2]>
+    convex: bool
+    /// Where the later edges meet a bevel from the first step.
+    corners: Vec<DVec3>
+}
+
+/// None when everything can be beveled at once.
+@deterministic
+pub fn split(net: Net, chains: [kernel.edges.Chain]) -> Option<Stages> {
+    let later = Vec.filled<bool>(net.runs.len(), false)
+    let any = false
+    for n in 0..net.nodes.len() {
+        let list = net.nodes[n].spokes
+        for k in 0..list.len() { if net.beaten(n, k) { later[list[k].run] = true; any = true } }
+    }
+    if !any { return .None }
+    // Edges of one kind that share a corner stay together.
+    while true {
+        let grown = false
+        for node in net.nodes {
+            let (out, in_) = (false, false)
+            for s in node.spokes { if later[s.run] { if net.runs[s.run].convex { out = true } else { in_ = true } } }
+            for s in node.spokes {
+                let r = net.runs[s.run]
+                if r.picked && !later[s.run] && (if r.convex { out } else { in_ }) { later[s.run] = true; grown = true }
+            }
+        }
+        if !grown { break }
+    }
+    let convex: Option<bool> = .None
+    let sides: Set<u64> = Set.new()
+    let lines: Vec<[DVec3; 2]> = []
+    for r in 0..later.len() {
+        if !later[r] { continue }
+        let run = net.runs[r]
+        if (convex ?? run.convex) != run.convex { return .None }
+        convex = .Some(run.convex)
+        for e in run.edges {
+            let (a, b) = (e / 3, net.back(e) / 3)
+            sides.insert(kernel.edges.side_key(a, b))
+            sides.insert(kernel.edges.side_key(b, a))
+            lines.push([net.at(net.start(e)), net.at(net.stop(e))])
+        }
+    }
+    let first: Vec<kernel.edges.Chain> = []
+    for c in chains {
+        let rest: Vec<kernel.edges.Edge> = [e for e in c.edges if !sides.contains(kernel.edges.side_key(e.left, e.right))]
+        if !rest.is_empty() { first.push(kernel.edges.Chain { surfaces: c.surfaces, edges: move rest, closed: c.closed, convex: c.convex }) }
+    }
+    if first.is_empty() { return .None }
+    let corners: Vec<DVec3> = []
+    for node in net.nodes {
+        let (one, two) = (false, false)
+        for s in node.spokes { if net.runs[s.run].picked { if later[s.run] { one = true } else { two = true } } }
+        if one && two { corners.push(net.at(node.vertex)) }
+    }
+    .Some(Stages { first: move first, later: move lines, convex: convex ?? true, corners: move corners })
+}
+
+/// The later edges as they run after the first step, with the bends that lead on from them. `old` surfaces
+/// were there before.
+@deterministic
+pub fn Stages.second(s: Stages, now: kernel.Solid, old: u64, width: f64) -> Option<Vec<kernel.edges.Chain>> {
+    let all: Vec<kernel.edges.Edge> = [e for e in kernel.edges.features(now) if e.convex == s.convex]
+    let slack = width * 1.0e-3
+    let whole = |e: kernel.edges.Edge| -> bool {
+        let (p, q) = (now.points[e.ends[0].to_u64()], now.points[e.ends[1].to_u64()])
+        for l in s.later {
+            if off_line(p, l[0], l[1]) < slack && off_line(q, l[0], l[1]) < slack && std.f64.abs((q - p).normalize_or_zero().dot((l[1] - l[0]).normalize_or_zero())) > 0.99 { return true }
+        }
+        false
+    }
+    let picked: Vec<bool> = [whole(e) for e in all]
+    let met = Vec.filled<bool>(now.points.len(), false)
+    let any = false
+    for i in 0..all.len() {
+        if picked[i] {
+            any = true
+            for v in all[i].ends { met[v.to_u64()] = true }
+        }
+    }
+    if !any { return .None }
+    let new = |t: u32| -> bool { now.owner[t.to_u64()] >= old }
+    let near = |v: u32| -> bool {
+        for c in s.corners { if kernel.distance(c, now.points[v.to_u64()]) < width * 8.0 { return true } }
+        false
+    }
+    let bends: Vec<u64> = [i for i in 0..all.len() if !picked[i] && new(all[i].left) != new(all[i].right) && near(all[i].ends[0]) && near(all[i].ends[1])]
+    while true {
+        let grown = false
+        for i in bends {
+            let ends = all[i].ends
+            if picked[i] || !(met[ends[0].to_u64()] || met[ends[1].to_u64()]) { continue }
+            picked[i] = true
+            met[ends[0].to_u64()] = true
+            met[ends[1].to_u64()] = true
+            grown = true
+        }
+        if !grown { break }
+    }
+    .Some([kernel.edges.Chain { surfaces: [0, 0], edges: [all[i] for i in 0..all.len() if picked[i]], closed: false, convex: s.convex }])
+}
+
+/// Gives the bevel of the second step the surface of the first one.
+pub fn merge(mut done: kernel.Solid, old: u64) {
+    let to: Vec<u32> = []
+    let kept: Vec<kernel.Surface> = []
+    // Which of the kept ones the bevels made.
+    let made: Vec<bool> = []
+    for i in 0..done.surfaces.len() {
+        let s = done.surfaces[i]
+        let twin = kept.len()
+        if i >= old && s.kind == unwrap.SurfaceKind.Bevel { for k in 0..kept.len() { if made[k] && kept[k] == s { twin = k; break } } }
+        to.push(twin.to_u32())
+        if twin == kept.len() {
+            kept.push(s.clone())
+            made.push(i >= old)
+        }
+    }
+    for t in 0..done.owner.len() { done.owner[t] = to[done.owner[t].to_u64()] }
+    done.surfaces = move kept
+}

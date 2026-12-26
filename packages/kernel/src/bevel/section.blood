@@ -1,0 +1,247 @@
+/// Cross sections between two trimmed borders, and how they end at a corner.
+namespace kernel.bevel
+
+/// Where the line from `p` along `d` passes the plane through `o` with the normal `n`.
+@deterministic
+priv fn hit(p: DVec3, d: DVec3, o: DVec3, n: DVec3) -> Option<DVec3> {
+    let x = p + d * ((o - p).dot(n) / d.dot(n))
+    if std.f64.is_finite(x.x) && std.f64.is_finite(x.y) && std.f64.is_finite(x.z) { .Some(x) } else { .None }
+}
+/// Where the tangents of the two surfaces beside a section meet. That is the edge itself between flat faces.
+@deterministic
+priv fn meeting_point(net: Net, run: u64, start: DVec3, end: DVec3, one: Option<DVec3>, two: Option<DVec3>) -> Option<DVec3> {
+    let sides = net.runs[run].sides
+    if one is .Some(u) {
+        if two is .Some(v) {
+            let across = u.cross(v)
+            let size = across.length_squared()
+            if !(size > 1.0e-6) { return .None }
+            let s = (end - start).cross(v).dot(across) / size
+            let t = (end - start).cross(u).dot(across) / size
+            return .Some((start + u * s + end + v * t) / 2.0)
+        }
+        let .Some(n) = net.patches[sides[1]].flat else { return .None }
+        return hit(start, u, end, n)
+    }
+    let .Some(v) = two else { return .None }
+    let .Some(n) = net.patches[sides[0]].flat else { return .None }
+    hit(end, v, start, n)
+}
+
+@deterministic
+pub fn Plan.curve(plan: Plan, net: Net, run: u64, i: u64) -> Curve {
+    let strip = plan.strips[run]
+    let (start, end) = (plan.at(strip.sides[0].ids[i]), plan.at(strip.sides[1].ids[i]))
+    let edge = strip.stations[i].spot.at
+    let apex = edge
+    if meeting_point(net, run, start, end, strip.sides[0].ways[i], strip.sides[1].ways[i]) is .Some(p) {
+        if kernel.distance(p, edge) < 0.6 * kernel.max(kernel.distance(edge, start), kernel.distance(edge, end)) { apex = p }
+    }
+    let (before, after) = plan.ways(net, run, i)
+    Curve {
+        start: start + strip.sides[0].leans[i], apex, end: end + strip.sides[1].leans[i]
+        shape: plan.settings.shape, along: (before + after).normalize_or_zero(), bend: plan.bend(net, run, i)
+    }
+}
+/// Directions of a run before and after a station, or zero past its ends.
+@deterministic
+priv fn Plan.ways(plan: Plan, net: Net, run: u64, i: u64) -> (DVec3, DVec3) {
+    let list = plan.strips[run].stations
+    let n = list.len()
+    let way = |a: u64, b: u64| -> DVec3 { (list[b % n].spot.at - list[a % n].spot.at).normalize_or_zero() }
+    let closed = net.runs[run].closed
+    (if i > 0 || closed { way(i + n - 1, i) } else { DVec3.ZERO }, if i + 1 < n || closed { way(i, i + 1) } else { DVec3.ZERO })
+}
+@deterministic
+pub fn Plan.bend(plan: Plan, net: Net, run: u64, i: u64) -> Bend {
+    let (a, b) = plan.ways(net, run, i)
+    if a == DVec3.ZERO { return Bend { before: b, after: b, mitre: DVec3.ZERO } }
+    if b == DVec3.ZERO { return Bend { before: a, after: a, mitre: DVec3.ZERO } }
+    Bend { before: a, after: b, mitre: (a + b).normalize_or_zero() }
+}
+@deterministic
+pub fn Plan.sections(mut plan: Plan, net: Net) {
+    let m = plan.settings.segments
+    for run in 0..plan.strips.len() {
+        let count = plan.strips[run].stations.len()
+        let closed = net.runs[run].closed
+        let rows: Vec<Vec<u32>> = Vec.with_capacity(count)
+        for i in 0..count {
+            let (l, r) = (plan.strips[run].sides[0].ids[i], plan.strips[run].sides[1].ids[i])
+            let row: Vec<u32> = Vec.with_capacity(m.to_u64() + 1)
+            row.push(l)
+            if m > 1 && l == r {
+                for _ in 1..m { row.push(l) }
+            } else if m > 1 {
+                let curve = plan.curve(net, run, i)
+                if !closed && (i == 0 || i == count - 1) {
+                    let end: u64 = if i == 0 { 0 } else { 1 }
+                    curve.apex = plan.tip_apex(net, run, end, curve)
+                    curve.bend.mitre = plan.mitre(net, run, end)
+                }
+                for k in 1..m { row.push(plan.free(curve.at(k.to_f64() / m.to_f64()))) }
+            }
+            row.push(r)
+            rows.push(move row)
+        }
+        plan.strips[run].rows = move rows
+    }
+}
+/// The tangents' meeting point for the section at a node.
+@deterministic
+pub fn Plan.tip_apex(plan: Plan, net: Net, run: u64, end: u64, curve: Curve) -> DVec3 {
+    let .Some(node) = net.runs[run].nodes[end] else { return curve.apex }
+    let vertex = net.at(net.nodes[node].vertex)
+    if plan.joints[node] is .Seam | .Untouched { return vertex }
+    let .Some(k) = net.spoke_at(node, run, end) else { return vertex }
+    let s = net.nodes[node].spokes[k]
+    let d = net.heading(s)
+    // Sections that fan out from a corner stay square to the round they land on, so the end away from the
+    // fan's pole sets the place.
+    let (left, right) = if s.end == 0 { (curve.start, curve.end) } else { (curve.end, curve.start) }
+    let foot = (curve.start + curve.end) / 2.0
+    if plan.pole(net, node) is .Some(p) { if p == k { foot = left } else if (p + 1) % 3 == k { foot = right } }
+    vertex + d * (foot - vertex).dot(d)
+}
+/// Normal of the plane that a seam's section lies in: between two strips it halves the bend of the edge, and
+/// a lone strip ends in the face across.
+@deterministic
+priv fn Plan.mitre(plan: Plan, net: Net, run: u64, end: u64) -> DVec3 {
+    let .Some(n) = net.runs[run].nodes[end] else { return DVec3.ZERO }
+    if plan.joints[n] != Joint.Seam { return DVec3.ZERO }
+    let active = plan.actives(net, n)
+    if active.len() > 1 { return (net.heading(active[0]) - net.heading(active[1])).normalize_or_zero() }
+    let .Some(k) = plan.kept(n) else { return DVec3.ZERO }
+    net.patches[net.nodes[n].sectors[k].patch].flat ?? DVec3.ZERO
+}
+/// The first sector of a node whose patch keeps its corner.
+@deterministic
+pub fn Plan.kept(plan: Plan, n: u64) -> Option<u64> {
+    for k in 0..plan.pieces[n].len() { if plan.pieces[n][k] is .Keep { return .Some(k) } }
+    .None
+}
+/// The sharpest sector of a corner where three strips meet.
+@deterministic
+pub fn Plan.pole(plan: Plan, net: Net, n: u64) -> Option<u64> {
+    let sectors = net.nodes[n].sectors
+    if plan.joints[n] != Joint.Patch || sectors.len() != 3 { return .None }
+    let best = 0u64
+    for k in 1u64..3u64 { if total(sectors[k].angle, sectors[best].angle) is .Less { best = k } }
+    .Some(best)
+}
+/// The section at a node, read from left to right as seen leaving it.
+@deterministic
+pub fn Plan.leaving_row(plan: Plan, s: Spoke) -> Vec<u32> {
+    let rows = plan.strips[s.run].rows
+    if rows.is_empty() { return [] }
+    let row = rows[if s.end == 0 { 0 } else { rows.len() - 1 }].clone()
+    if s.end == 1 { row.reverse() }
+    row
+}
+/// The same section read from right to left.
+@deterministic
+pub fn Plan.arriving_row(plan: Plan, s: Spoke) -> Vec<u32> {
+    let row = plan.leaving_row(s)
+    row.reverse()
+    row
+}
+@deterministic
+priv fn Plan.set_leaving_row(mut plan: Plan, s: Spoke, move row: Vec<u32>) {
+    if s.end == 1 { row.reverse() }
+    let count = plan.strips[s.run].rows.len()
+    if count > 0 { plan.strips[s.run].rows[if s.end == 0 { 0 } else { count - 1 }] = move row }
+}
+
+/// Whether the patch across from a lone strip gains ground at the corner.
+@deterministic
+pub fn Plan.grows(plan: Plan, net: Net, n: u64, sector: u64) -> bool {
+    if net.nodes[n].sectors[sector].angle > kernel.PI { return true }
+    for s in net.nodes[n].spokes { if plan.trims[slot(s.run, s.end)] is .Some(t) { if t.far < 0.0 { return true } } }
+    false
+}
+/// Whether a node joins edges that turn out with edges that turn in.
+@deterministic
+pub fn Net.mixes(net: Net, n: u64) -> bool {
+    let list = net.nodes[n].spokes
+    for s in list { if net.runs[s.run].convex != net.runs[list[0].run].convex { return true } }
+    false
+}
+/// Where edges of both turns meet, two strips side by side run almost together at first. Join them there, or
+/// they would weave through each other.
+@deterministic
+pub fn Plan.sew(mut plan: Plan, net: Net, n: u64) {
+    let count = net.nodes[n].spokes.len()
+    if plan.joints[n] != Joint.Patch || count < 3 || !net.mixes(n) { return }
+    for k in 0..count {
+        let (a, b) = (net.nodes[n].spokes[k], net.nodes[n].spokes[(k + 1) % count])
+        if !plan.active(a) || !plan.active(b) { continue }
+        // Both start at the corner they share.
+        let one = plan.arriving_row(a)
+        let two = plan.leaving_row(b)
+        if one[0] != two[0] || one.len() != two.len() { continue }
+        for j in 1..one.len() - 1 {
+            let (p, q) = (plan.at(one[j]), plan.at(two[j]))
+            if kernel.distance(p, q) > 0.35 * kernel.distance(p, plan.at(one[j - 1])) { break }
+            plan.points[one[j].to_u64()] = (p + q) / 2.0
+            two[j] = one[j]
+        }
+        one.reverse()
+        plan.set_leaving_row(a, move one)
+        plan.set_leaving_row(b, move two)
+    }
+}
+
+/// Finishes a seam: averages two sections, or lays one onto a surface.
+pub fn Plan.land(mut plan: Plan, net: Net, n: u64) fails { Trouble } {
+    if plan.joints[n] != Joint.Seam { return }
+    let active = plan.actives(net, n)
+    let row = plan.leaving_row(active[0])
+    if active.len() == 2 {
+        let other = plan.arriving_row(active[1])
+        for i in 1..row.len() - 1 { plan.points[row[i].to_u64()] = (plan.at(row[i]) + plan.at(other[i])) / 2.0 }
+        row.reverse()
+        plan.set_leaving_row(active[1], move row)
+        return
+    }
+    // The sector across from the strip runs from its right to its left.
+    let .Some(k) = plan.kept(n) else { return }
+    let patch = net.nodes[n].sectors[k].patch
+    if net.is_plain(patch) {
+        row.reverse()
+        plan.pieces[n][k] = Piece.Points(move row)
+        return
+    }
+    let d = net.heading(active[0])
+    let limit = 4.0 * plan.settings.width
+    let hits: Vec<Spot> = []
+    let fits = !plan.grows(net, n, k)
+    if fits {
+        for i in 1..row.len() - 1 {
+            let p = plan.at(row[i])
+            if net.cast(patch, p, d) is .Some((_, x)) {
+                if kernel.distance(x.at, p) < limit { hits.push(x); continue }
+            }
+            fits = false
+            break
+        }
+    }
+    if !fits {
+        plan.joints[n] = Joint.Cap
+        return
+    }
+    let landed: Vec<u32> = [row[0]]
+    for h in hits { landed.push(plan.point(h)) }
+    landed.push(row[row.len() - 1])
+    let wide: Vec<u32> = [landed[0]]
+    let path: Vec<u32> = [landed[0]]
+    for i in 1..landed.len() {
+        let (full, bends) = plan.connect(net, patch, landed[i - 1], landed[i])?
+        path.append_copy(full)
+        path.push(landed[i])
+        wide.append_copy(bends)
+        wide.push(landed[i])
+    }
+    path.reverse()
+    plan.set_leaving_row(active[0], move wide)
+    plan.pieces[n][k] = Piece.Points(move path)
+}

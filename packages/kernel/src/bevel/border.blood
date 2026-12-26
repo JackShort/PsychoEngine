@@ -1,0 +1,237 @@
+/// Trimmed borders along the runs, on flat and on curved patches.
+namespace kernel.bevel
+
+/// The places and widths of a run's stations as a visit passes them. An untouched run has a station of width
+/// 0 at each of its points.
+@deterministic
+priv fn visit_stations(plan: Plan, net: Net, v: Visit) -> Vec<(DVec3, f64)> {
+    let strip = plan.strips[v.run]
+    let out: Vec<(DVec3, f64)> = if strip.is_none() { [(net.at(i), 0.0) for i in net.line(v.run)] } else { [(x.spot.at, x.width) for x in strip.stations] }
+    if !v.forward { out.reverse() }
+    out
+}
+pub fn Plan.inset_flat(mut plan: Plan, net: Net) fails { Trouble } {
+    let base = 0u64
+    for patch in net.patches {
+        let .Some(normal) = patch.flat else { continue }
+        let flat = axes(normal)
+        let height = net.solid.corners(patch.triangles[0].to_u64())[0].dot(normal)
+        for ring in patch.loops {
+            let any = for v in ring { if net.runs[v.run].picked { break true } } else { false }
+            if !any { continue }
+            let lines: Vec<Line> = []
+            let starts: Vec<u64> = []
+            for v in ring {
+                starts.push(lines.len())
+                let list = visit_stations(plan, net, v)
+                for i in 0..if net.runs[v.run].closed { list.len() } else { list.len() - 1 } {
+                    let (a, b) = (list[i], list[(i + 1) % list.len()])
+                    lines.push(Line { start: flatten(a.0, flat), stop: flatten(b.0, flat), widths: [a.1, b.1] })
+                }
+            }
+            let .Some(r) = inset(lines.view_of()) else {
+                fail Trouble { at: visit_stations(plan, net, ring[0])[0].0, why: "a surface is narrower than the bevels around it" }
+            }
+            let lift = |i: u64| -> Image { Image { corner: base + i, at: flat.u * r.corners[i].x + flat.v * r.corners[i].y + normal * height } }
+            for k in 0..ring.len() {
+                let v = ring[k]
+                let end = if k + 1 < starts.len() { starts[k + 1] } else { lines.len() }
+                let list = [lift(r.image[j]) for j in starts[k]..end]
+                if !net.runs[v.run].closed { list.push(lift(r.image[end % lines.len()])) }
+                if !v.forward { list.reverse() }
+                plan.flat[slot(v.run, if v.forward { 0 } else { 1 })] = move list
+            }
+            base += r.corners.len()
+        }
+    }
+}
+/// Where a flat patch wants the end of a run's border.
+@deterministic
+pub fn Plan.flat_end(plan: Plan, s: Spoke, left: bool) -> Option<DVec3> {
+    let list = plan.flat[slot(s.run, outgoing_side(s, left))]
+    if list.is_empty() { return .None }
+    .Some(if s.end == 0 { list[0].at } else { list[list.len() - 1].at })
+}
+
+/// The end point of a run's border on one side, at its start or its finish.
+@deterministic
+priv fn tip(plan: Plan, net: Net, run: u64, side: u64, end: u64, fades: bool) -> Option<u32> {
+    let node = net.runs[run].nodes[end]?
+    let k = net.spoke_at(node, run, end)?
+    if fades { return .Some(if plan.trims[slot(run, end)] is .Some(t) { t.id } else { net.nodes[node].vertex }) }
+    let list = net.nodes[node].spokes
+    let before = outgoing_side(list[k], true) == side
+    let piece = plan.pieces[node][if before { (k + list.len() - 1) % list.len() } else { k }]
+    if piece is .Points(p) { if !p.is_empty() { return .Some(if before { p[p.len() - 1] } else { p[0] }) } }
+    .None
+}
+/// The marked ones of a list.
+@deterministic
+priv fn only<T: std.Clone>(list: Vec<T>, keep: [bool]) -> Vec<T> { [list[i].clone() for i in 0..list.len() if keep[i]] }
+
+pub fn Plan.trim_sides(mut plan: Plan, net: Net) fails { Trouble } {
+    for run in 0..net.runs.len() {
+        if plan.strips[run].is_none() { continue }
+        let strip = std.mem.replace(mut plan.strips[run], Strip {})
+        for side in 0u64..2u64 { strip.sides[side] = trim_side(mut plan, net, run, side, strip)? }
+        let closed = net.runs[run].closed
+        if !closed {
+            // Stations swallowed by a corner on both sides add nothing.
+            let n = strip.stations.len()
+            let same = |i: u64, j: u64| -> bool { strip.sides[0].ids[i] == strip.sides[0].ids[j] && strip.sides[1].ids[i] == strip.sides[1].ids[j] }
+            let keep = [i == 0 || i == n - 1 || !(same(i, 0) || same(i, n - 1)) for i in 0..n]
+            strip.stations = only(strip.stations, keep.view_of())
+            for k in 0u64..2u64 {
+                strip.sides[k].ids = only(strip.sides[k].ids, keep.view_of())
+                strip.sides[k].ways = only(strip.sides[k].ways, keep.view_of())
+                strip.sides[k].leans = only(strip.sides[k].leans, keep.view_of())
+            }
+        }
+        for side in 0u64..2u64 {
+            let patch = net.runs[run].sides[side]
+            let count = strip.sides[side].ids.len()
+            for i in 0..if closed { count } else { count - 1 } {
+                let (full, between) = plan.connect(net, patch, strip.sides[side].ids[i], strip.sides[side].ids[(i + 1) % count])?
+                strip.sides[side].full.push(move full)
+                strip.sides[side].between.push(move between)
+            }
+        }
+        plan.strips[run] = move strip
+    }
+}
+/// How far along a line the point nearest to `p` is. `length` tells it for each point of the line.
+@deterministic
+priv fn reach_along(line: [DVec3], length: [f64], p: DVec3) -> f64 {
+    let (least, far) = (std.f64.MAX, 0.0f64)
+    for i in 1..line.len() {
+        let d = line[i] - line[i - 1]
+        let t = kernel.clamp((p - line[i - 1]).dot(d) / d.length_squared(), 0.0, 1.0)
+        let gap = kernel.distance(p, line[i - 1] + d * t)
+        if gap < least - 1.0e-12 { least = gap; far = length[i - 1] + d.length() * t }
+    }
+    far
+}
+priv fn trim_side(mut plan: Plan, net: Net, run: u64, side: u64, strip: Strip) -> Side fails { Trouble } {
+    let r = net.runs[run]
+    let stations = strip.stations
+    let (n, closed, patch) = (stations.len(), r.closed, r.sides[side])
+    let tips = [tip(plan, net, run, side, 0, strip.fades[0]), tip(plan, net, run, side, 1, strip.fades[1])]
+    let line = [s.spot.at for s in stations]
+    let out = Side { ids: Vec.filled(n, 0), ways: Vec.filled(n, .None), leans: Vec.filled(n, DVec3.ZERO) }
+    // How far along the run each corner reaches.
+    let length = Vec.filled<f64>(n, 0.0)
+    for i in 1..n { length[i] = length[i - 1] + kernel.distance(line[i], line[i - 1]) }
+    let low = if tips[0] is .Some(t) { reach_along(line.view_of(), length.view_of(), plan.at(t)) } else { -1.0 }
+    let high = if tips[1] is .Some(t) { reach_along(line.view_of(), length.view_of(), plan.at(t)) } else { std.f64.MAX }
+    let flat = plan.flat[slot(run, side)].clone()
+    // The border point of each corner of a flat patch, once it is made.
+    let known: Map<u64, u32> = Map.new()
+    if !flat.is_empty() && !closed {
+        if tips[0] is .Some(t) { known.insert(flat[0].corner, t) }
+        if tips[1] is .Some(t) { known.insert(flat[n - 1].corner, t) }
+    }
+    for i in 0..n {
+        if !closed && (i == 0 || i == n - 1) {
+            let .Some(id) = tips[if i == 0 { 0u64 } else { 1u64 }] else { fail Trouble { at: line[i], why: "a bevel ends in an unknown corner" } }
+            out.ids[i] = id
+            continue
+        }
+        if !flat.is_empty() {
+            let (key, at) = (flat[i].corner, flat[i].at)
+            if known.get_cloned(key) is .Some(id) { out.ids[i] = id; continue }
+            // A rounded corner takes a little more than the mitre did.
+            let id = NONE
+            for end in 0u64..2u64 {
+                if id != NONE || strip.fades[end] { continue }
+                let .Some(t) = tips[end] else { continue }
+                let past = if end == 0 { (at - plan.at(t)).dot(line[1] - line[0]) * 1.0 } else { (at - plan.at(t)).dot(line[n - 1] - line[n - 2]) * -1.0 }
+                let far = if end == 0 { length[i] } else { length[n - 1] - length[i] }
+                if past < 0.0 && far < 3.0 * plan.settings.width { id = t }
+            }
+            if id == NONE { id = plan.border_point(net, patch, at)? }
+            known.insert(key, id)
+            out.ids[i] = id
+            continue
+        }
+        if !closed && length[i] <= low + SNAP { out.ids[i] = out.ids[0]; continue }
+        if !closed && length[i] >= high - SNAP { out.ids[i] = tips[1] ?? 0; continue }
+        let (a, b) = (line[(i + n - 1) % n], line[(i + 1) % n])
+        let (into, away) = ((line[i] - a).normalize_or_zero(), (b - line[i]).normalize_or_zero())
+        let spot = stations[i].spot
+        let normal = smooth_normal(net, patch, spot)
+        let along = kernel.normalize_or(into + away, away)
+        let (u, v) = (into - normal * into.dot(normal), away - normal * away.dot(normal))
+        let turn = kernel.angle_of(u.cross(v).length(), u.dot(v))
+        let outer = (u.cross(v).dot(normal) > 0.0) == (side == 1)
+        let way = (if side == 0 { normal.cross(along) } else { along.cross(normal) }).normalize_or_zero()
+        let mitre = 1.0 / kernel.cos(turn / 2.0)
+        let size = stations[i].width * (if outer { kernel.min(mitre, MITRE) } else { mitre })
+        let found = net.crease(patch, spot, way, [into, away], stations[i].width, plan.square)
+        if found is .None {
+            found = net.trace(patch, spot, way, size)
+            if found is .Some(x) { out.leans[i] = lean(net, run, side, spot, way * size, x.spot.at) }
+        }
+        let .Some(x) = found else { fail Trouble { at: line[i], why: "a curved surface is narrower than the bevels around it" } }
+        out.ids[i] = plan.point(x.spot)
+        out.ways[i] = .Some(x.back)
+    }
+    if !flat.is_empty() { return out }
+    // On a tight inner curve the border would run backwards.
+    for i in 0..if closed { n } else { n - 1 } {
+        let (a, b) = (out.ids[i], out.ids[(i + 1) % n])
+        if a != b && (plan.at(b) - plan.at(a)).dot(line[(i + 1) % n] - line[i]) <= 0.0 {
+            fail Trouble { at: line[i], why: "the edge curves more tightly than the bevel is wide" }
+        }
+    }
+    out
+}
+/// Where facets of a curved surface meet at a point of the edge, the border point lies on one of them, and a
+/// section through it would lean that way all along the edge. The mean of both facets has no such bias.
+@deterministic
+priv fn lean(net: Net, run: u64, side: u64, from_spot: Spot, reach: DVec3, to: DVec3) -> DVec3 {
+    let .Vertex(v) = from_spot.place else { return DVec3.ZERO }
+    let facets: Vec<u32> = []
+    for e in net.runs[run].edges { if net.start(e) == v || net.stop(e) == v { facets.push(if side == 0 { e / 3 } else { net.back(e) / 3 }) } }
+    if facets.len() != 2 { return DVec3.ZERO }
+    // A border beyond the next crease is no longer set by these facets.
+    let (m, n) = (net.normal[facets[0].to_u64()], net.normal[facets[1].to_u64()])
+    let off = to - from_spot.at
+    if !(std.f64.abs(off.dot(m)) < SNAP) && !(std.f64.abs(off.dot(n)) < SNAP) { return DVec3.ZERO }
+    let one = (reach - m * reach.dot(m)).normalize_or_zero() * reach.length()
+    let two = (reach - n * reach.dot(n)).normalize_or_zero() * reach.length()
+    from_spot.at + (one + two) / 2.0 - to
+}
+/// A smooth normal at a spot from the facets of one patch.
+@deterministic
+priv fn smooth_normal(net: Net, patch: u64, spot: Spot) -> DVec3 {
+    let sum = DVec3.ZERO
+    for t in net.touching(patch, spot) {
+        let n = net.normal[t.to_u64()]
+        sum = sum + (if spot.place is .Vertex(v) { n * net.angle(t, v) } else { n })
+    }
+    sum.normalize_or_zero()
+}
+/// Joins two border points across a patch. Gives every point between them, then only those where the surface
+/// really bends.
+pub fn Plan.connect(mut plan: Plan, net: Net, patch: u64, a: u32, b: u32) -> (Vec<u32>, Vec<u32>) fails { Trouble } {
+    let full: Vec<u32> = []
+    let bends: Vec<u32> = []
+    if a == b || net.is_plain(patch) { return (move full, move bends) }
+    let ends = (plan.spot(a), plan.spot(b))
+    let .Some(start) = ends.0 else { fail Trouble { at: plan.at(a), why: "a bevel runs off its surface" } }
+    let .Some(stop) = ends.1 else { fail Trouble { at: plan.at(a), why: "a bevel runs off its surface" } }
+    let .Some(path) = net.path(patch, start, stop) else { fail Trouble { at: start.at, why: "a curved surface is narrower than the bevels around it" } }
+    let last = a
+    for spot in path {
+        let level = if spot.place is .Edge(h) {
+            net.normal_at(h).dot(net.normal_at(net.back(h))) > 1.0 - 1.0e-10 && net.solid.owner[(h / 3).to_u64()] == net.solid.owner[(net.back(h) / 3).to_u64()]
+        } else { false }
+        let id = plan.point(spot)
+        full.push(id)
+        if level { plan.spare[id.to_u64() - plan.old] = true } else { bends.push(id) }
+        plan.cuts[patch].push([last, id])
+        last = id
+    }
+    plan.cuts[patch].push([last, b])
+    (move full, move bends)
+}

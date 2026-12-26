@@ -1,0 +1,151 @@
+/// The parts of a bevel on their own: sections, outlines, patches.
+namespace kernel.bevel
+
+priv fn section_of(end: DVec3, shape: f64) -> Curve { Curve { start: DVec3.X, apex: DVec3.ZERO, end, shape } }
+priv fn across(p: DVec3) -> f64 { DVec2.new(p.x, p.y).length() }
+
+test "a_round_section_is_a_circle_tangent_to_both_faces" {
+    for angle in [20.0f64, 60.0, 90.0, 135.0, 170.0] {
+        let a = kernel.radians(angle)
+        let c = section_of(DVec3.new(kernel.cos(a), kernel.sin(a), 0.0), 1.0)
+        let radius = pe_math.libm_tan(a / 2.0)
+        for i in 0u64..9u64 {
+            let p = c.at(i.to_f64() / 8.0)
+            assert std.f64.abs(kernel.distance(p, DVec3.new(1.0, radius, 0.0)) - radius) < 1.0e-9 * kernel.max(radius, 1.0)
+        }
+        assert c.tangent(1.0e-4).cross(DVec3.X).length() < 1.0e-2
+    }
+}
+test "a_slanted_section_lies_on_the_same_round" {
+    let end = DVec3.new(-0.5, std.f64.sqrt(0.75), 0.0)
+    let square = Curve { start: DVec3.X, apex: DVec3.ZERO, end, shape: 1.0, along: DVec3.Z }
+    let slanted = Curve { start: DVec3.new(1.0, 0.0, 0.8), apex: DVec3.ZERO, end: end - DVec3.Z * 0.3, shape: 1.0, along: DVec3.Z }
+    for i in 0u64..9u64 { assert across(square.at(i.to_f64() / 8.0) - slanted.at(i.to_f64() / 8.0)) < 1.0e-12 }
+}
+test "a_scoop_keeps_its_distance_from_the_edge" {
+    let c = section_of(DVec3.Y, -1.0)
+    for i in 0u64..9u64 { assert std.f64.abs(c.at(i.to_f64() / 8.0).length() - 1.0) < 1.0e-12 }
+}
+test "a_blunt_scoop_shrugs_off_an_end_out_of_place" {
+    // An edge of 170 degrees, with both ends pushed along it by a fifth.
+    let half = kernel.radians(85.0)
+    let side = |x: f64| -> DVec3 { DVec3.new(x * kernel.sin(half), kernel.cos(half), 0.2) }
+    for mitre in [DVec3.ZERO, DVec3.Z] {
+        let c = Curve { start: side(1.0), apex: DVec3.ZERO, end: side(-1.0), shape: -1.0, along: DVec3.Z, bend: Bend { before: DVec3.Z, after: DVec3.Z, mitre } }
+        for i in 0u64..9u64 {
+            let p = c.at(i.to_f64() / 8.0)
+            assert std.f64.abs(across(p) - 1.0) < 1.0e-9 && p.z >= 0.19 && p.z < 0.41
+        }
+    }
+}
+
+test "a_folded_outline_is_folded_along_its_crease" {
+    // Two squares that share the side from [1, 0, 0] to [1, 1, 0].
+    let ring: Vec<DVec3> = [DVec3.ZERO, DVec3.X, DVec3.new(1.0, 0.0, 1.0), DVec3.ONE, DVec3.new(1.0, 1.0, 0.0), DVec3.Y]
+    let list = darn(ring.view_of())
+    assert list.len() == 4
+    let area = 0.0
+    for t in list { area += (ring[t[1]] - ring[t[0]]).cross(ring[t[2]] - ring[t[0]]).length() / 2.0 }
+    assert std.f64.abs(area - 2.0) < 1.0e-9
+}
+
+priv fn outline(points: Vec<DVec2>, widths: Vec<f64>) -> Vec<Line> {
+    [Line { start: points[i], stop: points[(i + 1) % points.len()], widths: [widths[i], widths[i]] } for i in 0..points.len()]
+}
+/// Whether corner `i` of an outline moved to `to`.
+priv fn went(r: Option<Inset>, i: u64, to: DVec2) -> bool { if r is .Some(r) { (r.corners[r.image[i]] - to).length() < 1.0e-12 } else { false } }
+test "a_square_shrinks_only_where_asked" {
+    let s: Vec<DVec2> = [DVec2.new(0.0, 0.0), DVec2.new(1.0, 0.0), DVec2.new(1.0, 1.0), DVec2.new(0.0, 1.0)]
+    let r = inset(outline(s, [0.1, 0.0, 0.0, 0.2]).view_of())
+    assert went(r, 0, DVec2.new(0.2, 0.1)) && went(r, 1, DVec2.new(1.0, 0.1)) && went(r, 2, DVec2.new(1.0, 1.0)) && went(r, 3, DVec2.new(0.2, 1.0))
+}
+test "an_inner_corner_moves_into_the_shape" {
+    let s: Vec<DVec2> = [DVec2.new(0.0, 0.0), DVec2.new(2.0, 0.0), DVec2.new(2.0, 1.0), DVec2.new(1.0, 1.0), DVec2.new(1.0, 2.0), DVec2.new(0.0, 2.0)]
+    assert went(inset(outline(s, [0.0, 0.0, 0.1, 0.1, 0.0, 0.0]).view_of()), 3, DVec2.new(0.9, 0.9))
+    // One side alone runs on past the corner, in line with the other.
+    assert went(inset(outline(s, [0.0, 0.0, 0.1, 0.0, 0.0, 0.0]).view_of()), 3, DVec2.new(1.0, 0.9))
+}
+test "a_long_arm_does_not_vanish_as_a_small_side_does" {
+    // A plate with an arm 0.1 wide, long or short.
+    let fits = |length: f64, width: f64| -> bool {
+        let arm: Vec<DVec2> = [DVec2.new(0.0, 0.0), DVec2.new(2.0, 0.0), DVec2.new(2.0, 1.0), DVec2.new(0.1, 1.0), DVec2.new(0.1, 1.0 + length), DVec2.new(0.0, 1.0 + length)]
+        inset(outline(arm, Vec.filled(6, width)).view_of()) is .Some(_)
+    }
+    assert fits(1.0, 0.04) && !fits(1.0, 0.06) && !fits(1.0, 0.2) && fits(0.05, 0.2)
+}
+test "small_sides_vanish_into_one_corner" {
+    // A square with one corner cut off, moved further than the cut.
+    let s: Vec<DVec2> = [DVec2.new(0.0, 0.0), DVec2.new(1.0, 0.0), DVec2.new(1.0, 0.95), DVec2.new(0.95, 1.0), DVec2.new(0.0, 1.0)]
+    let r = inset(outline(s, Vec.filled(5, 0.2)).view_of())
+    assert went(r, 2, DVec2.new(0.8, 0.8)) && went(r, 3, DVec2.new(0.8, 0.8))
+    if r is .Some(r) { assert r.corners.len() == 4 }
+    assert inset(outline(s, Vec.filled(5, 0.6)).view_of()) is .None
+}
+
+test "border_points_on_a_straight_side_are_kept" {
+    let ring: Vec<Vec<Corner>> = [[
+        Corner { id: 10, at: DVec2.new(0.0, 0.0) }, Corner { id: 11, at: DVec2.new(1.0, 0.0) }, Corner { id: 12, at: DVec2.new(2.0, 0.0) }
+        Corner { id: 13, at: DVec2.new(3.0, 0.0) }, Corner { id: 14, at: DVec2.new(3.0, 1.0) }, Corner { id: 15, at: DVec2.new(0.0, 1.0) }
+    ]]
+    let list = triangulate(ring.view_of()) ?? []
+    assert list.len() == 4
+    for i in 10u32..16u32 { assert (for t in list { if t[0] == i || t[1] == i || t[2] == i { break true } } else { false }) }
+}
+test "inner_edges_take_the_rounder_diagonal" {
+    // A hole in a wide plate. No triangle may span the hole's far side.
+    let points: Vec<DVec2> = [DVec2.new(-9.0, -2.0), DVec2.new(9.0, -2.0), DVec2.new(9.0, 2.0), DVec2.new(-9.0, 2.0)]
+    for i in 0u64..24u64 {
+        let a = (23 - i).to_f64() * kernel.TAU / 24.0
+        points.push(DVec2.new(kernel.cos(a), kernel.sin(a)))
+    }
+    let part = |start: u64, stop: u64| -> Vec<Corner> { [Corner { id: i.to_u32(), at: points[i] } for i in start..stop] }
+    let rings: Vec<Vec<Corner>> = [part(0, 4), part(4, 28)]
+    let list = triangulate(rings.view_of()) ?? []
+    assert list.len() == 28
+    for t in list {
+        for k in 0u64..3u64 {
+            let (a, b, c) = (points[t[k].to_u64()], points[t[(k + 1) % 3].to_u64()], points[t[(k + 2) % 3].to_u64()])
+            // Delaunay: no other point sees a side at a wider angle.
+            let sees = |x: DVec2| -> f64 { kernel.angle_of(std.f64.abs(kernel.perp_dot(a - x, b - x)), (a - x).dot(b - x)) }
+            for x in points {
+                let left = kernel.perp_dot(b - a, x - a) > 1.0e-9
+                let hidden = x.length() > 1.5 && x.x * c.x < 0.0
+                assert !left || hidden || sees(x) <= sees(c) + 1.0e-6
+            }
+        }
+    }
+}
+test "a_crossed_outline_is_refused" {
+    let bow: Vec<Vec<Corner>> = [[
+        Corner { id: 0, at: DVec2.new(0.0, 0.0) }, Corner { id: 1, at: DVec2.new(2.0, 2.0) }
+        Corner { id: 2, at: DVec2.new(2.0, 0.0) }, Corner { id: 3, at: DVec2.new(0.0, 1.0) }
+    ]]
+    assert triangulate(bow.view_of()) is .None
+}
+
+test "a_plate_between_level_points_is_flat" {
+    // Nine points in a line, the outer four fixed on a slope.
+    let at = |i: u64, weight: f64| -> Knot { if i < 2 || i > 6 { Knot { free: NONE, at: DVec3.new(i.to_f64(), 2.0 * i.to_f64(), 0.0), weight } } else { Knot { free: (i - 2).to_u32(), weight } } }
+    let bends = Bends {}
+    for i in 1u64..8u64 {
+        bends.knots.push(at(i - 1, 1.0))
+        bends.knots.push(at(i, -2.0))
+        bends.knots.push(at(i + 1, 1.0))
+        bends.close()
+    }
+    let points = relax(bends, 5, DVec3.Z)
+    for i in 0u64..5u64 { assert kernel.distance(points[i], DVec3.new(i.to_f64() + 2.0, 2.0 * i.to_f64() + 4.0, 0.0)) < 1.0e-6 }
+}
+
+test "a_curved_surface_may_not_be_turned_over" {
+    let solid = drum(0.2, 0.5, 24)
+    let .Some(net) = (try Net.new(solid, kernel.edges.chains(solid).view_of())).ok() else { assert false; return }
+    let .Some(plan) = (try Plan.new(net, Settings { width: 0.01, segments: 3, shape: 1.0 }, 0.7)).ok() else { assert false; return }
+    let side = 0u64
+    while net.patches[side].flat is .Some(_) { side += 1 }
+    let list: Vec<Owned> = [Owned { corners: net.solid.triangles[t.to_u64()], of: 0 } for t in net.patches[side].triangles]
+    assert turned(net, plan, side, list.view_of()) is .None
+    let c = list[5].corners
+    list[5].corners = [c[1], c[0], c[2]]
+    assert turned(net, plan, side, list.view_of()) is .Some(_)
+}

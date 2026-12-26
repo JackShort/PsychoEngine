@@ -1,0 +1,408 @@
+/// Turns the triangles of a cut into the mesh that a bevel wants. Coplanar triangles of one face
+/// become a region, points that only divide a straight line go, and each region is triangulated again
+/// without slivers.
+///
+/// A point is kept or removed for every region that uses it at once, so the result cannot have
+/// T-junctions.
+namespace kernel.csg
+
+/// How far a point may lie from the plane of its region, or from the straight line that replaces it.
+/// Rounding in a chain of cuts stays far below this.
+priv const PLANE: f64 = 2.0e-7
+/// The same on a line between coplanar regions, where a point may belong to a finely divided curve.
+priv const CURVE: f64 = 1.0e-9
+/// Largest sine between normals of one plane. A 1000-sided cylinder has 6e-3.
+priv const SINE: f64 = 1.0e-3
+
+/// Pairs of neighbours that lie on each other, back to back. A sheet without thickness is left where
+/// two faces should have cancelled. A mesh that is not closed has more than can be counted.
+@deterministic
+fn folds(s: kernel.Solid) -> u64 {
+    match twins(s.triangles) { .Some(twin) => folded(s.points, s.triangles, twin), .None => OPEN_FOLDS }
+}
+priv const OPEN_FOLDS: u64 = 0xffff_ffff_ffff
+
+@deterministic
+fn clean(given: Raw, pool: Pool) -> kernel.Solid {
+    let raw = Raw { points: given.points.clone(), triangles: given.triangles.clone(), face: given.face.clone() }
+    collapse(raw.points, mut raw.triangles, mut raw.face, kernel.WELD, |_: [u32; 3]| -> bool { true })
+    let surfaces: Vec<u32> = [pool.faces[f.to_u64()] for f in raw.face]
+    let .Some(twin) = twins(raw.triangles) else { return plain(raw, surfaces, pool) }
+    let origin = surfaces.clone()
+    join_flush(raw, twin, mut surfaces, pool)
+    for t in 0..surfaces.len() {
+        let s = surfaces[t]
+        raw.face[t] = if pool.surfaces[s.to_u64()].kind != unwrap.SurfaceKind.Free { s } else { raw.face[t] + pool.surfaces.len().to_u32() }
+    }
+    let areas = regions(raw, twin, surfaces, origin)
+    let frozen = std.BitSet.new()
+    // A region that will not triangulate keeps the triangles it has.
+    for _ in 0..6 {
+        let next = rebuild(raw, twin, areas, surfaces, frozen)
+        if next.bad.is_empty() {
+            let out = tidy(kernel.Solid { points: raw.points.clone(), triangles: next.triangles.clone(), owner: next.owner.clone(), surfaces: [s.clone() for s in pool.surfaces] })
+            if std.f64.abs(out.volume() - raw.volume()) <= PLANE * out.area() { return out }
+            break
+        }
+        if !frozen.union_changed(next.bad) { break }
+    }
+    plain(raw, surfaces, pool)
+}
+
+@deterministic
+priv fn plain(raw: Raw, surfaces: Vec<u32>, pool: Pool) -> kernel.Solid {
+    tidy(kernel.Solid { points: raw.points.clone(), triangles: raw.triangles.clone(), owner: surfaces.clone(), surfaces: [s.clone() for s in pool.surfaces] })
+}
+@deterministic
+priv fn tidy(move solid: kernel.Solid) -> kernel.Solid {
+    let s = solid
+    polish(mut s, kernel.WELD, CURVE)
+    // Tools a micrometre out of line leave steps that small. Those that are too small to have a
+    // direction are closed, and nothing else moves.
+    for step in [kernel.WELD * 20.0, kernel.WELD * 200.0] {
+        if flat_count(s) == 0 { break }
+        let before = s.closure()
+        if !before.is_closed() { break }
+        let other = s.clone()
+        polish(mut other, step, kernel.WELD)
+        let after = other.closure()
+        if after.is_closed() && after.degenerate < before.degenerate && std.f64.abs(other.volume() - s.volume()) <= step * s.area() { s = other }
+    }
+    s.compact()
+    s
+}
+/// How many triangles have no area.
+@deterministic
+priv fn flat_count(s: kernel.Solid) -> u64 {
+    let out: u64 = 0
+    for t in s.triangles { if DVec3.length_squared(cross_of(s.points, t)) < 1.0e-24 { out += 1 } }
+    out
+}
+/// Removes edges without length, triangles without height and folds.
+@deterministic
+priv fn polish(mut s: kernel.Solid, short: f64, height: f64) {
+    let points = s.points.clone()
+    let flat = |t: [u32; 3]| -> bool { short <= kernel.WELD || DVec3.length_squared(cross_of(points, t)) < 1.0e-24 }
+    collapse(points, mut s.triangles, mut s.owner, short, flat)
+    part(mut s.points, mut s.triangles, mut s.owner, kernel.WELD)
+    flatten(mut s, height, false)
+    let left = flat_count(s)
+    if left > 0 {
+        // Points added for the rest can cut a fold up before it cancels. One fold may show for each
+        // triangle that goes, which hid it.
+        let other = s.clone()
+        flatten(mut other, height, true)
+        let rest = flat_count(other)
+        if rest < left && folds(other) + rest <= folds(s) + left { s = other }
+    }
+}
+/// Removes triangles without height, then folds and what those leave.
+@deterministic
+priv fn flatten(mut s: kernel.Solid, height: f64, force: bool) {
+    absorb(mut s.points, mut s.triangles, mut s.owner, height, force)
+    if folds(s) > 0 {
+        unfold(mut s.points, mut s.triangles, mut s.owner, CURVE)
+        absorb(mut s.points, mut s.triangles, mut s.owner, height, force)
+    }
+}
+
+/// Two flush boxes both have a `top`. Where surfaces with one description meet flat and nowhere
+/// sharply they are one surface, and the seam goes.
+@deterministic
+priv fn join_flush(raw: Raw, twin: Vec<u32>, mut surfaces: Vec<u32>, pool: Pool) {
+    let meets = flat_meetings(raw, twin, surfaces, pool)
+    if meets.is_empty() { return }
+    let root = [i.to_u32() for i in 0..pool.surfaces.len()]
+    for m in meets { if m.level && m.smooth { unite(mut root, m.a, m.b) } }
+    for t in 0..surfaces.len() { surfaces[t] = find(mut root, surfaces[t]) }
+}
+/// Two surfaces with one description that meet.
+@derive(Copy)
+priv struct Meeting {
+    a: u32
+    b: u32
+    /// Flat somewhere.
+    level: bool
+    /// Never sharply.
+    smooth: bool
+}
+@deterministic
+priv fn flat_meetings(raw: Raw, twin: Vec<u32>, surfaces: Vec<u32>, pool: Pool) -> Vec<Meeting> {
+    let normal = |t: u64| -> DVec3 { DVec3.normalize_or_zero(raw.cross(t)) }
+    let flat_kind = |s: u32| -> bool { pool.surfaces[s.to_u64()].kind == unwrap.SurfaceKind.Flat }
+    let out: Vec<Meeting> = []
+    let place: std.Map<u64, u64> = std.Map.new()
+    let (large, bend) = (largest(raw, surfaces, pool), sharpest(raw, twin, surfaces, pool))
+    for h in 0..twin.len() {
+        let (t, u) = (h / 3, twin[h].to_u64() / 3)
+        let (a, b) = (surfaces[t], surfaces[u])
+        if a >= b || pool.surfaces[a.to_u64()] != pool.surfaces[b.to_u64()] { continue }
+        let round = !flat_kind(a)
+        if !round {
+            t = large[a.to_u64()]
+            u = large[b.to_u64()]
+        } else if raw.thin(t) || raw.thin(u) { continue }
+        let level = raw.level(t, u)
+        let smooth = level || round && DVec3.dot(normal(t), normal(u)) > kernel.min(bend[a.to_u64()], bend[b.to_u64()]) - SINE
+        let at = place.get_cloned(pair_of(a, b)) ?? out.len()
+        if at == out.len() {
+            place.insert(pair_of(a, b), at)
+            out.push(Meeting { a, b, level: false, smooth: true })
+        }
+        out[at].level = out[at].level || level
+        out[at].smooth = out[at].smooth && smooth
+    }
+    out
+}
+/// The largest triangle of each surface, which stands for its plane.
+@deterministic
+priv fn largest(raw: Raw, surfaces: Vec<u32>, pool: Pool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(pool.surfaces.len(), 0u64)
+    let best: Vec<f64> = Vec.filled(pool.surfaces.len(), 0.0f64)
+    for t in 0..surfaces.len() {
+        let (size, s) = (DVec3.length_squared(raw.cross(t)), surfaces[t].to_u64())
+        if size > best[s] {
+            best[s] = size
+            out[s] = t
+        }
+    }
+    out
+}
+/// The sharpest turn inside a round surface is the turn between its own facets, so the same turn
+/// between two of them is no corner. As a cosine.
+@deterministic
+priv fn sharpest(raw: Raw, twin: Vec<u32>, surfaces: Vec<u32>, pool: Pool) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(pool.surfaces.len(), 1.0f64)
+    for h in 0..twin.len() {
+        let (t, u) = (h / 3, twin[h].to_u64() / 3)
+        if t >= u || surfaces[t] != surfaces[u] { continue }
+        let s = surfaces[t].to_u64()
+        if pool.surfaces[s].kind == unwrap.SurfaceKind.Flat || raw.thin(t) || raw.thin(u) { continue }
+        out[s] = kernel.min(out[s], DVec3.dot(DVec3.normalize_or_zero(raw.cross(t)), DVec3.normalize_or_zero(raw.cross(u))))
+    }
+    out
+}
+
+@inline @deterministic
+fn Raw.cross(r: Raw, t: u64) -> DVec3 { cross_of(r.points, r.triangles[t]) }
+@deterministic
+fn Raw.volume(r: Raw) -> f64 {
+    let o = if r.points.is_empty() { DVec3.ZERO } else { r.points[0] }
+    let sum: f64 = 0.0
+    for t in r.triangles {
+        let (a, b, c) = (r.points[t[0].to_u64()] - o, r.points[t[1].to_u64()] - o, r.points[t[2].to_u64()] - o)
+        sum += DVec3.dot(a, DVec3.cross(b, c))
+    }
+    sum / 6.0
+}
+/// Too narrow for its normal to mean anything.
+@deterministic
+priv fn Raw.thin(r: Raw, t: u64) -> bool {
+    let c = r.triangles[t]
+    let (a, b, d) = (r.points[c[0].to_u64()], r.points[c[1].to_u64()], r.points[c[2].to_u64()])
+    let longest = kernel.max(kernel.max(kernel.max(0.0, kernel.distance_squared(a, b)), kernel.distance_squared(b, d)), kernel.distance_squared(d, a))
+    DVec3.length(r.cross(t)) <= PLANE * 4.0 * std.f64.sqrt(longest)
+}
+/// Whether two triangles share a plane.
+@deterministic
+priv fn Raw.level(r: Raw, t: u64, u: u64) -> bool {
+    let first = DVec3.length_squared(r.cross(t)) >= DVec3.length_squared(r.cross(u))
+    let seed = if first { t } else { u }
+    r.fits(r.points[r.triangles[seed][0].to_u64()], DVec3.normalize_or_zero(r.cross(seed)), if first { u } else { t })
+}
+@deterministic
+priv fn Raw.fits(r: Raw, origin: DVec3, normal: DVec3, t: u64) -> bool {
+    for i in r.triangles[t] { if std.f64.abs(DVec3.dot(r.points[i.to_u64()] - origin, normal)) > PLANE { return false } }
+    let cross = r.cross(t)
+    r.thin(t) || DVec3.dot(cross, normal) > 0.0 && DVec3.length(DVec3.cross(cross, normal)) <= SINE * DVec3.length(cross)
+}
+
+/// Connected triangles of one face in one plane, grown from the largest. Gives each triangle the
+/// number of the one where its region began. A repeated cut mixes pieces of two equal tools, so those
+/// may join as well.
+@deterministic
+fn regions(raw: Raw, twin: Vec<u32>, surfaces: Vec<u32>, origin: Vec<u32>) -> Vec<u32> {
+    let size: Vec<f64> = [DVec3.length_squared(raw.cross(t)) for t in 0..raw.triangles.len()]
+    let order = [t.to_u32() for t in 0..size.len()]
+    order.sort_by { a, b => unwrap.f64_total_cmp(size[b.to_u64()], size[a.to_u64()]) }
+    let out: Vec<u32> = Vec.filled(size.len(), NONE)
+    let stack: Vec<u64> = []
+    for seed in order {
+        let s = seed.to_u64()
+        if out[s] != NONE { continue }
+        let from = raw.points[raw.triangles[s][0].to_u64()]
+        let normal = DVec3.normalize_or_zero(raw.cross(s))
+        out[s] = seed
+        stack.push(s)
+        while (try stack.pop()).ok() is .Some(t) {
+            for k in 0u64..3 {
+                let u = twin[3 * t + k].to_u64() / 3
+                if out[u] != NONE { continue }
+                let one = raw.face[t] == raw.face[u] || surfaces[t] == surfaces[u] && origin[t] != origin[u]
+                if one && raw.fits(from, normal, u) {
+                    out[u] = seed
+                    stack.push(u)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The regions triangulated again, or those that must keep their triangles for that to work.
+priv struct Rebuilt {
+    triangles: Vec<[u32; 3]>
+    owner: Vec<u32>
+    bad: std.BitSet
+}
+@deterministic
+priv fn rebuild(raw: Raw, twin: Vec<u32>, areas: Vec<u32>, surfaces: Vec<u32>, frozen: std.BitSet) -> Rebuilt {
+    let keep = corners(raw, twin, areas, frozen)
+    let out = Rebuilt { triangles: Vec.with_capacity(raw.triangles.len()), owner: Vec.with_capacity(raw.triangles.len()), bad: std.BitSet.new() }
+    let seen: Vec<bool> = Vec.filled(twin.len(), false)
+    // The triangles of every region, one region after another.
+    let list = [t.to_u32() for t in 0..areas.len()]
+    list.sort_by { a, b => unwrap.u32_cmp(areas[a.to_u64()], areas[b.to_u64()]) }
+    let at: u64 = 0
+    while at < list.len() {
+        let area = areas[list[at].to_u64()]
+        let end = at
+        while end < list.len() && areas[list[end].to_u64()] == area { end += 1 }
+        let own = list[at..end]
+        at = end
+        let surface = surfaces[area.to_u64()]
+        let lone = own.len() == 1 && raw.triangles[area.to_u64()].all { i => keep[i.to_u64()] }
+        if frozen.get(area.to_u64()) || lone {
+            for t in own {
+                out.triangles.push(raw.triangles[t.to_u64()])
+                out.owner.push(surface)
+            }
+            continue
+        }
+        let loops = border_loops(raw, twin, areas, own, keep, mut seen)
+        // A strip whose two sides fell on one line closes up by itself.
+        if loops.len() == 1 && loops[0].len() == 2 { continue }
+        let normal = DVec3.ZERO
+        for t in own { normal += raw.cross(t.to_u64()) }
+        if fill(raw.points, loops, normal) is .Some(filled) {
+            for t in filled {
+                out.triangles.push(t)
+                out.owner.push(surface)
+            }
+        } else { out.bad.set(area.to_u64()) }
+    }
+    if out.bad.is_empty() {
+        for h in unpaired(out.triangles) {
+            // Freeze every region that touches the broken edge.
+            let (a, b) = (start(out.triangles, h), start(out.triangles, next(h)))
+            for t in 0..raw.triangles.len() {
+                if has_corner(raw.triangles[t], a) || has_corner(raw.triangles[t], b) { out.bad.set(areas[t].to_u64()) }
+            }
+        }
+    }
+    out
+}
+
+@inline @deterministic
+priv fn on_border(areas: Vec<u32>, twin: Vec<u32>, h: u64) -> bool { areas[h / 3] != areas[twin[h].to_u64() / 3] }
+/// The next border edge of the same region.
+@deterministic
+priv fn along_border(areas: Vec<u32>, twin: Vec<u32>, from: u64) -> u64 {
+    let h = next(from)
+    while !on_border(areas, twin, h) { h = next(twin[h].to_u64()) }
+    h
+}
+/// The border of a region as loops of kept points.
+@deterministic
+priv fn border_loops(raw: Raw, twin: Vec<u32>, areas: Vec<u32>, own: [u32], keep: Vec<bool>, mut seen: Vec<bool>) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for t in own {
+        for first in 3 * t.to_u64()..3 * t.to_u64() + 3 {
+            if seen[first] || !on_border(areas, twin, first) { continue }
+            let points: Vec<u32> = []
+            let h = first
+            while true {
+                seen[h] = true
+                let i = start(raw.triangles, h)
+                if keep[i.to_u64()] { points.push(i) }
+                h = along_border(areas, twin, h)
+                if h == first { break }
+            }
+            out.push(points)
+        }
+    }
+    out
+}
+
+/// Which points stay: every meeting of three regions, and every point where a line between two
+/// regions turns.
+@deterministic
+priv fn corners(raw: Raw, twin: Vec<u32>, areas: Vec<u32>, frozen: std.BitSet) -> Vec<bool> {
+    // Border edges leaving each point.
+    let degree: Vec<u32> = Vec.filled(raw.points.len(), 0u32)
+    let keep: Vec<bool> = Vec.filled(raw.points.len(), false)
+    for h in 0..twin.len() {
+        let i = start(raw.triangles, h).to_u64()
+        if on_border(areas, twin, h) { degree[i] += 1 }
+        if frozen.get(areas[h / 3].to_u64()) { keep[i] = true }
+    }
+    for i in 0..degree.len() { if degree[i] > 2 { keep[i] = true } }
+    let done: Vec<bool> = Vec.filled(twin.len(), false)
+    for h in 0..twin.len() {
+        if on_border(areas, twin, h) && !done[h] && keep[start(raw.triangles, h).to_u64()] { keep_turns(raw, twin, areas, h, false, mut keep, mut done) }
+    }
+    // Loops that touch no corner start at their first point.
+    for h in 0..twin.len() {
+        if on_border(areas, twin, h) && !done[h] {
+            keep[start(raw.triangles, h).to_u64()] = true
+            keep_turns(raw, twin, areas, h, true, mut keep, mut done)
+        }
+    }
+    keep
+}
+/// Follows the line between two regions from `first` to the next kept point, and keeps the points
+/// where it turns.
+@deterministic
+priv fn keep_turns(raw: Raw, twin: Vec<u32>, areas: Vec<u32>, first: u64, closed: bool, mut keep: Vec<bool>, mut done: Vec<bool>) {
+    let chain: Vec<u32> = [start(raw.triangles, first)]
+    let h = first
+    while true {
+        done[h] = true
+        done[twin[h].to_u64()] = true
+        let end = start(raw.triangles, next(h))
+        chain.push(end)
+        if keep[end.to_u64()] || closed && end == chain[0] { break }
+        h = along_border(areas, twin, h)
+    }
+    let normal = |r: u32| -> DVec3 { DVec3.normalize_or_zero(raw.cross(r.to_u64())) }
+    let parallel = DVec3.length(DVec3.cross(normal(areas[first / 3]), normal(areas[twin[first].to_u64() / 3]))) < SINE
+    straighten(raw.points, chain, if parallel { CURVE } else { PLANE }, mut keep)
+}
+
+/// Ramer, Douglas and Peucker: keep the farthest point while it matters.
+@deterministic
+priv fn straighten(points: Vec<DVec3>, chain: Vec<u32>, tolerance: f64, mut keep: Vec<bool>) {
+    let stack: Vec<[u64; 2]> = [[0, chain.len() - 1]]
+    while (try stack.pop()).ok() is .Some(span) {
+        let (a, b) = (span[0], span[1])
+        if b - a < 2 { continue }
+        let p = points[chain[a].to_u64()]
+        let along = points[chain[b].to_u64()] - p
+        let far: f64 = -1.0
+        let at = a
+        for i in a + 1..b {
+            let v = points[chain[i].to_u64()] - p
+            let s = if along == DVec3.ZERO { 0.0 } else { kernel.clamp(DVec3.dot(v, along) / DVec3.length_squared(along), 0.0, 1.0) }
+            let d = DVec3.length(v - along * s)
+            if d > far {
+                far = d
+                at = i
+            }
+        }
+        if far > tolerance {
+            keep[chain[at].to_u64()] = true
+            stack.push([a, at])
+            stack.push([at, b])
+        }
+    }
+}

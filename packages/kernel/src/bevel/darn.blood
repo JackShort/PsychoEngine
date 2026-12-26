@@ -1,0 +1,54 @@
+/// Closes an outline in space without new points, bending as little as possible: the best triangulation of
+/// every stretch of the outline is built from the best ones of shorter stretches (Barequet and Sharir,
+/// "Filling gaps in the boundary of a polyhedron", 1995, with the angle weight of Liepa, "Filling holes in
+/// meshes", 2003).
+namespace kernel.bevel
+
+/// The best way to fill one stretch of the outline.
+@derive(Copy)
+priv struct Stretch {
+    /// The sharpest bend, from 0 to 2.
+    bend: f64
+    area: f64
+    /// The third corner of the triangle on the stretch's own chord, or NONE where nothing is to fill.
+    middle: u32
+}
+
+/// Triangles as places in `ring`, which turns counter-clockwise from outside.
+@deterministic
+pub fn darn(ring: [DVec3]) -> Vec<[u64; 3]> {
+    let n = ring.len()
+    if n < 3 { return [] }
+    let cross = |a: u64, b: u64, c: u64| -> DVec3 { (ring[b] - ring[a]).cross(ring[c] - ring[a]) }
+    let best = Vec.filled<Stretch>(n * n, Stretch { bend: 0.0, area: 0.0, middle: NONE })
+    for span in 2..n {
+        for i in 0..n - span {
+            let j = i + span
+            let least = Stretch { bend: std.f64.MAX, area: std.f64.MAX, middle: NONE }
+            for k in i + 1..j {
+                let here = cross(i, k, j)
+                let way = here.normalize_or_zero()
+                let (worst, area) = (0.0f64, here.length())
+                for (a, b) in [(i, k), (k, j)] {
+                    let part = best[a * n + b]
+                    worst = kernel.max(worst, part.bend)
+                    area += part.area
+                    if part.middle != NONE { worst = kernel.max(worst, 1.0 - way.dot(cross(a, part.middle.to_u64(), b).normalize_or_zero())) }
+                }
+                // Bends within a few degrees count as equal.
+                if worst < least.bend - 1.0e-3 || worst < least.bend + 1.0e-3 && area < least.area { least = Stretch { bend: worst, area, middle: k.to_u32() } }
+            }
+            best[i * n + j] = least
+        }
+    }
+    let out: Vec<[u64; 3]> = []
+    let stack: Vec<(u64, u64)> = [(0, n - 1)]
+    while (try stack.pop()).ok() is .Some((i, j)) {
+        if j - i < 2 { continue }
+        let k = best[i * n + j].middle.to_u64()
+        out.push([i, k, j])
+        stack.push((i, k))
+        stack.push((k, j))
+    }
+    out
+}

@@ -1,0 +1,179 @@
+/// Does a closed mesh overlap itself? An exact answer would take most of the time of a cut. Contact is
+/// harmless here, so plain numbers with a small tolerance are enough.
+namespace kernel.csg
+
+/// Where two triangles of a mesh pass through each other.
+@derive(Copy)
+pub struct Crossing {
+    pub a: u64
+    pub b: u64
+    pub at: DVec3
+}
+
+@derive(Copy)
+priv struct Face {
+    corners: [DVec3; 3]
+    ids: [i32; 3]
+    /// Zero for a sliver, which has no plane worth testing. Its neighbours do.
+    normal: DVec3
+}
+
+@deterministic
+fn overlaps_itself(m: boolean.Mesh) -> bool { !overlaps(m, 1).is_empty() }
+
+/// Pairs of triangles that share more than their border, and a point where each pair meets. Stops
+/// after `most`.
+@deterministic
+fn overlaps(m: boolean.Mesh, most: u64) -> Vec<Crossing> {
+    let faces = faces_of(m)
+    let found: Vec<Crossing> = []
+    let near: Vec<u32> = []
+    for a in 0..faces.len() {
+        if found.len() >= most { break }
+        near.clear()
+        m.tree.touching(box_of(faces[a]), mut near)
+        for other in near {
+            let b = other.to_u64()
+            if found.len() >= most || a >= b { continue }
+            if overlap(faces[a], faces[b]) is .Some(at) { found.push(Crossing { a, b, at }) }
+        }
+    }
+    found
+}
+
+/// Pairs that cross. At this many the exact engine needs some ten seconds.
+priv const WORK: u64 = 40_000
+/// One pair costs as much as this many squares.
+priv const CROWD: u64 = 1000
+
+/// Whether an engine in exact fractions could take these solids apart in a few seconds. Its time goes
+/// with the number of triangles that cross, and with the square of how many cross the same one.
+/// Counting them is quick, and unlike a clock it gives the same answer always.
+@deterministic
+fn exact_is_quick(solids: [boolean.Mesh]) -> bool {
+    let sets: Vec<Vec<Face>> = [faces_of(m) for m in solids]
+    let on: Vec<Vec<u64>> = [Vec.filled(s.len(), 0u64) for s in sets]
+    let work: u64 = 0
+    let near: Vec<u32> = []
+    for i in 0..sets.len() {
+        for j in i..sets.len() {
+            let hits: Vec<[u64; 2]> = []
+            for b in 0..sets[j].len() {
+                if hits.len() > WORK { break }
+                near.clear()
+                solids[i].tree.touching(box_of(sets[j][b]), mut near)
+                for other in near {
+                    let a = other.to_u64()
+                    if hits.len() <= WORK && (i != j || a < b) && overlap(sets[i][a], sets[j][b]) is .Some(_) { hits.push([a, b]) }
+                }
+            }
+            for h in hits {
+                // The sum of these is the sum of squares.
+                work += CROWD + 2 * on[i][h[0]]
+                on[i][h[0]] += 1
+                work += CROWD + 2 * on[j][h[1]]
+                on[j][h[1]] += 1
+            }
+            if work > 2 * CROWD * WORK { return false }
+        }
+    }
+    true
+}
+
+@deterministic
+priv fn faces_of(m: boolean.Mesh) -> Vec<Face> {
+    let out: Vec<Face> = Vec.with_capacity(m.triangles())
+    for t in 0..m.triangles() {
+        let ids: [i32; 3] = [m.edges[3 * t].start, m.edges[3 * t + 1].start, m.edges[3 * t + 2].start]
+        let corners: [DVec3; 3] = [m.points[ids[0].to_u64()], m.points[ids[1].to_u64()], m.points[ids[2].to_u64()]]
+        let cross = DVec3.cross(corners[1] - corners[0], corners[2] - corners[0])
+        let longest = kernel.max(kernel.max(kernel.distance(corners[0], corners[1]), kernel.distance(corners[1], corners[2])), kernel.distance(corners[2], corners[0]))
+        out.push(Face { corners, ids, normal: if DVec3.length(cross) > kernel.WELD * longest { DVec3.normalize(cross) } else { DVec3.ZERO } })
+    }
+    out
+}
+@deterministic
+priv fn box_of(f: Face) -> boolean.Box3 {
+    boolean.Box3.from_points(kernel.min3(kernel.min3(f.corners[0], f.corners[1]), f.corners[2]), kernel.max3(kernel.max3(f.corners[0], f.corners[1]), f.corners[2]))
+}
+
+@deterministic
+priv fn overlap(a: Face, b: Face) -> Option<DVec3> {
+    if a.normal == DVec3.ZERO || b.normal == DVec3.ZERO { return .None }
+    let (p, q) = (heights(a, b), heights(b, a))
+    let level = |h: [f64; 3]| -> bool { std.f64.abs(h[0]) < kernel.WELD && std.f64.abs(h[1]) < kernel.WELD && std.f64.abs(h[2]) < kernel.WELD }
+    if level(p) || level(q) {
+        if !(std.f64.abs(DVec3.dot(a.normal, b.normal)) > 0.999 && side_by_side(a, b)) { return .None }
+        let sum = DVec3.ZERO
+        for c in a.corners { sum += c }
+        for c in b.corners { sum += c }
+        return .Some(sum / 6.0)
+    }
+    // Neighbours around a corner meet only there.
+    if apart(p) || apart(q) { return .None }
+    let hit = pierces(a, p, b)
+    if hit is .Some(_) { hit } else { pierces(b, q, a) }
+}
+/// All corners on one side.
+@deterministic
+priv fn apart(h: [f64; 3]) -> bool {
+    h[0] > -kernel.WELD && h[1] > -kernel.WELD && h[2] > -kernel.WELD || h[0] < kernel.WELD && h[1] < kernel.WELD && h[2] < kernel.WELD
+}
+/// Heights of one triangle's corners over the other's plane. A shared corner is exactly on it.
+@deterministic
+priv fn heights(of: Face, over: Face) -> [f64; 3] {
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for k in 0u64..3 {
+        let id = of.ids[k]
+        if over.ids[0] != id && over.ids[1] != id && over.ids[2] != id { out[k] = DVec3.dot(of.corners[k] - over.corners[0], over.normal) }
+    }
+    out
+}
+/// Where an edge of `a` passes through `b`.
+@deterministic
+priv fn pierces(a: Face, height: [f64; 3], b: Face) -> Option<DVec3> {
+    for k in 0u64..3 {
+        let (h, g) = (height[k], height[(k + 1) % 3])
+        if kernel.min(h, g) > -kernel.WELD || kernel.max(h, g) < kernel.WELD { continue }
+        let (p, q) = (a.corners[k], a.corners[(k + 1) % 3])
+        let hit = p + (q - p) * (h / (h - g))
+        if holds(b, hit) { return .Some(hit) }
+    }
+    .None
+}
+/// Past the tip of a needle a point is close to the lines along both sides, but not to the sides.
+@deterministic
+priv fn holds(b: Face, hit: DVec3) -> bool {
+    for j in 0u64..3 {
+        let (u, v) = (b.corners[j], b.corners[(j + 1) % 3])
+        let (side, along) = (DVec3.normalize_or_zero(v - u), hit - u)
+        let out = DVec3.dot(DVec3.cross(side, along), b.normal)
+        if out >= 0.0 { continue }
+        let near = side * kernel.clamp(DVec3.dot(along, side), 0.0, kernel.distance(u, v))
+        if !(out > -kernel.WELD && kernel.distance(along, near) < kernel.WELD) { return false }
+    }
+    true
+}
+/// Two triangles of one plane share some area, by separating axes.
+@deterministic
+priv fn side_by_side(a: Face, b: Face) -> bool {
+    let (u, v) = plane(a.normal)
+    let at = |p: DVec3| -> DVec2 { DVec2.new(DVec3.dot(p - a.corners[0], u), DVec3.dot(p - a.corners[0], v)) }
+    let p: [DVec2; 3] = [at(a.corners[0]), at(a.corners[1]), at(a.corners[2])]
+    let q: [DVec2; 3] = [at(b.corners[0]), at(b.corners[1]), at(b.corners[2])]
+    !(parted(p, p, q) || parted(q, p, q))
+}
+/// Whether a line along a side of `t` parts `p` from `q`.
+@deterministic
+priv fn parted(t: [DVec2; 3], p: [DVec2; 3], q: [DVec2; 3]) -> bool {
+    for k in 0u64..3 {
+        let axis = kernel.normalize_or2(kernel.perp(t[(k + 1) % 3] - t[k]), DVec2.ZERO)
+        let span = |t: [DVec2; 3]| -> DVec2 {
+            let (x, y, z) = (DVec2.dot(t[0], axis), DVec2.dot(t[1], axis), DVec2.dot(t[2], axis))
+            DVec2.new(kernel.min(kernel.min(x, y), z), kernel.max(kernel.max(x, y), z))
+        }
+        let (m, n) = (span(p), span(q))
+        if m.y <= n.x + kernel.WELD || n.y <= m.x + kernel.WELD { return true }
+    }
+    false
+}

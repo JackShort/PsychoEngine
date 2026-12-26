@@ -1,0 +1,367 @@
+/// Patches for the gaps where several strips meet.
+namespace kernel.bevel
+
+/// Triangles that close the gap around a node.
+pub fn Plan.fill(mut plan: Plan, net: Net, n: u64) -> Vec<[u32; 3]> fails { Trouble } {
+    let joint = plan.joints[n]
+    if joint is .Untouched | .Seam { return [] }
+    let ring = plan.gap(net, n)
+    let centre = net.at(net.nodes[n].vertex)
+    if joint is .Cap {
+        let .Some(list) = plan.level(ring.view_of(), .None) else { fail Trouble { at: centre, why: "a bevel ends in a corner it cannot close" } }
+        return list
+    }
+    if joint is .Patch && plan.settings.segments == 1 {
+        let .Some(list) = plan.level(ring.view_of(), .None) else { fail Trouble { at: centre, why: "bevels cross at a corner" } }
+        return list
+    }
+    // The best patch first. One that would cross its surroundings or fold makes way for the next. Where
+    // edges of both turns meet, every patch may fold a little: then the least fold.
+    let best: Vec<[u32; 3]> = []
+    let (least, found) = (0.0f64, false)
+    for way in 0u64..5u64 {
+        let made = if joint is .Sweep(odd) { plan.swept(net, n, odd, way) } else { plan.patched(net, n, ring.view_of(), way) }
+        let .Some(list) = made else { continue }
+        let folded = plan.folded(net, n, list.view_of())
+        let size = if plan.is_clear(net, n, list.view_of()) { folded } else { std.f64.MAX }
+        if size == 0.0 { return list }
+        if !found || size < least { least = size; best = move list; found = true }
+    }
+    if !found { fail Trouble { at: centre, why: "bevels cross at a corner" } }
+    best
+}
+@deterministic
+priv fn Plan.swept(mut plan: Plan, net: Net, n: u64, odd: u64, way: u64) -> Option<Vec<[u32; 3]>> {
+    if way == 0 { return .Some(plan.sweep_patch(net, n, odd)) }
+    if way == 4 { return .Some(plan.darned(plan.gap(net, n).view_of())) }
+    if way != 1 { return .None }
+    let arc: Vec<u32> = []
+    for s in plan.arcs[n] {
+        if s.len() != 2 { return .None }
+        arc.push(s[0])
+    }
+    if !plan.arcs[n].is_empty() { arc.push(plan.arcs[n][plan.arcs[n].len() - 1][1]) }
+    arc.reverse()
+    let row = |k: u64| -> Vec<u32> { plan.arriving_row(net.nodes[n].spokes[(odd + k) % 3]) }
+    let sides: Vec<Vec<u32>> = [row(0), row(2), arc, row(1)]
+    .Some(plan.web(sides.view_of(), { p, outer => p.inward(net, n, outer) }))
+}
+@deterministic
+priv fn Plan.patched(mut plan: Plan, net: Net, n: u64, ring: [u32], way: u64) -> Option<Vec<[u32; 3]>> {
+    let node = net.nodes[n]
+    let m = plan.settings.segments.to_u64()
+    let plain = for p in plan.pieces[n] { if p is .Points(list) { if list.len() == 1 { continue } }; break false } else { true }
+    for s in node.spokes { if !plan.active(s) { plain = false } }
+    let three = node.spokes.len() == 3 && plain
+    let bends = net.mixes(n)
+    let rows = |k: u64| -> Vec<u32> { plan.leaving_row(node.spokes[k]) }
+    if way == 0 && three {
+        let all: Vec<Vec<u32>> = [rows(0), rows(1), rows(2)]
+        if plan.ball(net, n, all.view_of()) is .Some(list) { return .Some(list) }
+        let narrow = for s in node.sectors { if s.angle < kernel.PI / 3.0 { break true } } else { false }
+        return if !bends && narrow { .Some(plan.fan(net, n, all.view_of())) } else { .None }
+    }
+    if way == 1 && plain {
+        // Rows leave the corner left to right, clockwise from outside.
+        let sides: Vec<Vec<u32>> = [plan.arriving_row(node.spokes[node.spokes.len() - 1 - k]) for k in 0..node.spokes.len()]
+        for s in sides { if s.len() != m + 1 { return .None } }
+        return .Some(plan.web(sides.view_of(), { p, outer => p.lead_in(net, n, outer) }))
+    }
+    if way == 2 {
+        let ways = plan.lead_in(net, n, ring)
+        return .Some(plan.dome(ring, ways.view_of()))
+    }
+    if way == 3 && three && bends {
+        let all: Vec<Vec<u32>> = [rows(0), rows(1), rows(2)]
+        return .Some(plan.fan(net, n, all.view_of()))
+    }
+    if way == 4 { return .Some(plan.darned(ring)) }
+    .None
+}
+@deterministic
+priv fn Plan.darned(plan: Plan, ring: [u32]) -> Vec<[u32; 3]> {
+    let points = [plan.at(i) for i in ring]
+    [[ring[t[0]], ring[t[1]], ring[t[2]]] for t in darn(points.view_of())]
+}
+/// Area of the triangles in a patch that face into the solid. A patch that runs far along one edge must face
+/// as that edge does, not as another at the same corner.
+@deterministic
+pub fn Plan.folded(plan: Plan, net: Net, n: u64, list: [[u32; 3]]) -> f64 {
+    if list.is_empty() { return 0.0 }
+    let (around, width) = (net.around(n), plan.settings.width)
+    let mean = DVec3.ZERO
+    for x in around { mean = mean + x.out }
+    mean = mean.normalize_or_zero()
+    let sum = 0.0
+    for t in list {
+        let c = [plan.at(t[0]), plan.at(t[1]), plan.at(t[2])]
+        let .Some(m) = facing(c, width) else { continue }
+        let middle = (DVec3.ZERO + c[0] + c[1] + c[2]) / 3.0
+        let least = std.f64.MAX
+        for x in around { least = kernel.min(least, off_line(middle, x.start, x.stop)) }
+        let ways: Vec<DVec3> = [x.out for x in around if off_line(middle, x.start, x.stop) <= least + 3.0 * width]
+        let size = (c[1] - c[0]).cross(c[2] - c[0]).length() / 2.0
+        // Edges at a sharp corner may excuse a triangle that faces against all of them taken together, as
+        // long as it is small.
+        if behind(c, ways.view_of(), width) is .Some(_) { sum += size } else if m.dot(mean) < -0.5 { sum += size / 4.0 }
+    }
+    sum
+}
+/// Whether a patch stays clear of itself and of the strips around it.
+@deterministic
+priv fn Plan.is_clear(plan: Plan, net: Net, n: u64, list: [[u32; 3]]) -> bool {
+    let all: Vec<[u32; 3]> = [t for t in list]
+    for s in net.nodes[n].spokes {
+        if !plan.active(s) { continue }
+        let count = plan.strips[s.run].rows.len()
+        plan.step(mut all, s.run, if s.end == 0 || count < 2 { 0 } else { count - 2 })
+    }
+    let solid = kernel.Solid.empty()
+    let ids: Map<u32, u32> = Map.new()
+    for t in all {
+        let own: [u32; 3] = [0, 0, 0]
+        for k in 0u64..3u64 {
+            own[k] = if ids.get_cloned(t[k]) is .Some(i) { i } else {
+                let i = solid.point(plan.at(t[k]))
+                ids.insert(t[k], i)
+                i
+            }
+        }
+        solid.triangle(own, 0)
+    }
+    let fresh = [i < list.len() for i in 0..all.len()]
+    crossing(solid, fresh.view_of()) is .None
+}
+/// A cap that lies on the surface across from the strip belongs to it.
+@deterministic
+pub fn Plan.cap_owner(plan: Plan, net: Net, n: u64) -> Option<u32> {
+    let .Some(k) = plan.kept(n) else { return .None }
+    if plan.joints[n] != Joint.Cap || !plan.grows(net, n, k) { return .None }
+    .Some(net.solid.owner[net.fan(net.back(net.nodes[n].spokes[k].edge))[0].to_u64()])
+}
+/// The gap's outline, counter-clockwise from outside.
+@deterministic
+priv fn Plan.gap(plan: Plan, net: Net, n: u64) -> Vec<u32> {
+    let node = net.nodes[n]
+    let ring: Vec<u32> = []
+    for k in 0..node.spokes.len() {
+        if plan.active(node.spokes[k]) { ring.append_copy(plan.leaving_row(node.spokes[k])) }
+        match plan.pieces[n][k] {
+            .Points(p) => { for i in p { if !plan.is_spare(i) { ring.push(i) } } }
+            .Keep => ring.push(node.vertex)
+            .Same => {}
+        }
+    }
+    // Strips sewn together leave spikes that close on themselves.
+    let out: Vec<u32> = []
+    for i in ring {
+        let c = out.len()
+        if c > 0 && out[c - 1] == i { continue }
+        if c > 1 && out[c - 2] == i { out.truncate(c - 1); continue }
+        out.push(i)
+    }
+    let first = 0u64
+    while out.len() - first > 1 && (out[first] == out[out.len() - 1] || out.len() - first > 2 && out[first + 1] == out[out.len() - 1]) {
+        if out[first] == out[out.len() - 1] { out.truncate(out.len() - 1) } else { first += 1 }
+    }
+    [out[out.len() - 1 - i] for i in 0..out.len() - first]
+}
+/// Fills a nearly flat outline without new points.
+@deterministic
+pub fn Plan.level(plan: Plan, ring: [u32], normal: Option<DVec3>) -> Option<Vec<[u32; 3]>> {
+    if ring.is_empty() { return .None }
+    let across = normal ?? plan.newell(ring)
+    let share = 1.0 / across.length()
+    if !(std.f64.is_finite(share) && share > 0.0) { return .None }
+    if ring.len() == 3 { return .Some([[ring[0], ring[1], ring[2]]]) }
+    let flat = axes(across * share)
+    let rings: Vec<Vec<Corner>> = [[Corner { id: i, at: flatten(plan.at(i), flat) } for i in ring]]
+    triangulate(rings.view_of())
+}
+/// Twice the area vector of an outline.
+@deterministic
+pub fn Plan.newell(plan: Plan, ring: [u32]) -> DVec3 {
+    let o = plan.at(ring[0])
+    let sum = DVec3.ZERO
+    for i in 1..ring.len() { sum = sum + (plan.at(ring[i - 1]) - o).cross(plan.at(ring[i]) - o) }
+    sum
+}
+
+/// Triangles between rows of 1, 2, 3... points. The two outer sides and the last row are given, and `inner`
+/// makes the rest.
+@deterministic
+priv fn Plan.lattice(mut plan: Plan, left: [u32], right: [u32], last: [u32], inner: |u64, u64| -> DVec3) -> Vec<[u32; 3]> {
+    let m = last.len() - 1
+    let out: Vec<[u32; 3]> = []
+    let above: Vec<u32> = [left[0]]
+    for j in 1..m + 1 {
+        let row: Vec<u32> = []
+        for i in 0..j + 1 { row.push(if j == m { last[i] } else if i == 0 { left[j] } else if i == j { right[j] } else { plan.free(inner(i, j)) }) }
+        for i in 0..j {
+            out.push([above[i], row[i], row[i + 1]])
+            if i + 1 < j { out.push([above[i], row[i + 1], above[i + 1]]) }
+        }
+        above = move row
+    }
+    out
+}
+@deterministic
+priv fn reversed(row: [u32]) -> Vec<u32> { [row[row.len() - 1 - i] for i in 0..row.len()] }
+
+/// Three equal rounds meet in part of a ball.
+@deterministic
+priv fn Plan.ball(mut plan: Plan, net: Net, n: u64, rows: [Vec<u32>]) -> Option<Vec<[u32; 3]>> {
+    let sectors = net.nodes[n].sectors
+    // The centre is as far from every border point as from the corners.
+    let .Some(a) = net.patches[sectors[2].patch].flat else { return .None }
+    let .Some(b) = net.patches[sectors[0].patch].flat else { return .None }
+    let .Some(c) = net.patches[sectors[1].patch].flat else { return .None }
+    if std.f64.abs(a.dot(b.cross(c))) < 1.0e-6 || plan.settings.shape != 1.0 { return .None }
+    // Balls that touch all three corners: tips[k] = centre + r * normal.
+    let (tip, other) = (plan.at(rows[0][0]), plan.at(rows[1][0]))
+    let r = (other - tip).dot(b - a) / (b - a).length_squared()
+    let centre = tip - a * r
+    let size = std.f64.abs(r)
+    for row in rows { for i in row { if !(std.f64.abs(kernel.distance(plan.at(i), centre) - size) < 1.0e-6 * size) { return .None } } }
+    let m = rows[0].len() - 1
+    // Counter-clockwise from the corner where rows[0] starts.
+    let (left, last) = (reversed(rows[2].view_of()), reversed(rows[1].view_of()))
+    let ways = |row: [u32]| -> Vec<DVec3> { [(plan.at(i) - centre) / size for i in row] }
+    let (to_left, to_right, to_last) = (ways(left.view_of()), ways(rows[0].view_of()), ways(last.view_of()))
+    .Some(plan.lattice(left.view_of(), rows[0].view_of(), last.view_of(), { i, j =>
+        // Three great arcs pass through each point, one along each side.
+        let k = j - i
+        let sum = between(to_left[j], to_right[j], i.to_f64() / j.to_f64())
+            + between(to_right[i], to_last[i], k.to_f64() / (m - i).to_f64())
+            + between(to_left[k], to_last[m - k], i.to_f64() / (m - k).to_f64())
+        centre + sum.normalize() * size
+    }))
+}
+
+/// Rounds at a tip: sections fan out from the sharpest corner to the round across from it, tangent at both
+/// ends.
+@deterministic
+priv fn Plan.fan(mut plan: Plan, net: Net, n: u64, rows: [Vec<u32>]) -> Vec<[u32; 3]> {
+    let node = net.nodes[n]
+    // rows[k] runs from the corner in sector k - 1 to the one in sector k.
+    let k = plan.pole(net, n) ?? 0
+    let (next, far) = ((k + 1) % 3, (k + 2) % 3)
+    let (left, last) = (reversed(rows[k].view_of()), reversed(rows[far].view_of()))
+    let shape = plan.settings.shape
+    let base = plan.section(net, node.spokes[far])
+    let (m, start) = (last.len() - 1, plan.at(left[0]))
+    let flat = net.patches[node.sectors[k].patch].flat
+    let run = net.heading(node.spokes[far])
+    plan.lattice(left.view_of(), rows[next].view_of(), last.view_of(), { i, j =>
+        let (t, u) = (i.to_f64() / j.to_f64(), j.to_f64() / m.to_f64())
+        let end = base.at(1.0 - t)
+        let apex = end
+        // Two tangent planes hold the apex: the flat face at the pole and the plane that touches the far
+        // round where this section lands.
+        let roll = base.tangent(1.0 - t).cross(run).normalize_or_zero()
+        if flat is .Some(n) {
+            let line = n.cross(roll)
+            let size = line.length_squared()
+            if size > 1.0e-4 {
+                let (a, b) = ((start - apex).dot(n), (end - apex).dot(roll))
+                apex = apex + (roll.cross(line) * a + line.cross(n) * b) / size
+            }
+        }
+        Curve { start, apex, end, shape }.at(u)
+    })
+}
+/// The section of a strip at a node, from left to right leaving it.
+@deterministic
+priv fn Plan.section(plan: Plan, net: Net, s: Spoke) -> Curve {
+    let row = plan.leaving_row(s)
+    let c = Curve { start: plan.at(row[0]), apex: DVec3.ZERO, end: plan.at(row[row.len() - 1]), shape: plan.settings.shape }
+    c.apex = plan.tip_apex(net, s.run, s.end, c)
+    c.bend = plan.bend(net, s.run, if s.end == 0 { 0 } else { plan.strips[s.run].stations.len() - 1 })
+    c
+}
+
+/// Carries the bevel around the fillet of the odd spoke.
+@deterministic
+priv fn Plan.sweep_patch(mut plan: Plan, net: Net, n: u64, odd: u64) -> Vec<[u32; 3]> {
+    let node = net.nodes[n]
+    let (a, b, o) = (node.spokes[(odd + 1) % 3], node.spokes[(odd + 2) % 3], node.spokes[odd])
+    let normal = net.patches[node.sectors[(odd + 1) % 3].patch].flat ?? DVec3.Y
+    let steps = plan.arcs[n].clone()
+    let arc: Vec<u32> = [s[0] for s in steps]
+    if !steps.is_empty() {
+        let end = steps[steps.len() - 1]
+        arc.push(end[end.len() - 1])
+    }
+    // The fillet's section from the side of spoke `a` to that of spoke `b`.
+    let foot = plan.arriving_row(o)
+    let along = net.heading(o)
+    let rows: Vec<Vec<u32>> = [plan.leaving_row(a)]
+    let m = rows[0].len() - 1
+    for v in 1..m {
+        let (p, q) = (plan.at(foot[v]), plan.at(arc[v]))
+        let apex = p + along * ((q - p).dot(normal) / along.dot(normal))
+        let curve = Curve { start: p, apex, end: q, shape: plan.settings.shape }
+        let row: Vec<u32> = [foot[v]]
+        for u in 1..m { row.push(plan.free(curve.at(u.to_f64() / m.to_f64()))) }
+        row.push(arc[v])
+        rows.push(move row)
+    }
+    rows.push(plan.arriving_row(b))
+    let out: Vec<[u32; 3]> = []
+    for v in 0..m {
+        for u in 0..m {
+            let four = [rows[v][u + 1], rows[v][u], rows[v + 1][u], rows[v + 1][u + 1]]
+            // The border may bend between two steps of the arc.
+            if steps[v].len() > 2 && u + 1 == m {
+                let ring: Vec<u32> = [four[0], four[1], four[2], four[3]]
+                for i in 2..steps[v].len() { ring.push(steps[v][steps[v].len() - i]) }
+                if plan.level(ring.view_of(), .None) is .Some(list) { out.append_copy(list); continue }
+            }
+            plan.quad(mut out, four)
+        }
+    }
+    out
+}
+
+/// The direction into the gap at each point of its outline: against every strip that ends there.
+@deterministic
+priv fn Plan.inward(plan: Plan, net: Net, n: u64, ring: [u32]) -> Vec<DVec3> {
+    let out = Vec.filled<DVec3>(ring.len(), DVec3.ZERO)
+    for s in net.nodes[n].spokes {
+        if !plan.active(s) { continue }
+        let (row, way) = (plan.leaving_row(s), net.heading(s))
+        for i in 0..ring.len() { if row.contains(ring[i]) { out[i] = out[i] - way } }
+    }
+    out
+}
+/// The same, as unit vectors, and towards the corner where no strip ends.
+@deterministic
+priv fn Plan.lead_in(plan: Plan, net: Net, n: u64, ring: [u32]) -> Vec<DVec3> {
+    let centre = net.at(net.nodes[n].vertex)
+    let out = plan.inward(net, n, ring)
+    for i in 0..ring.len() { out[i] = kernel.normalize_or(out[i], (centre - plan.at(ring[i])).normalize_or_zero()) }
+    out
+}
+
+/// Adds two triangles over four points, along the diagonal that bends least.
+@deterministic
+pub fn Plan.quad(plan: Plan, mut out: Vec<[u32; 3]>, four: [u32; 4]) {
+    let (a, b, c, d) = (four[0], four[1], four[2], four[3])
+    if a == b || a == c || a == d || b == c || b == d || c == d {
+        if a != b && b != c && a != c { out.push([a, b, c]) } else if a != c && c != d && a != d { out.push([a, c, d]) }
+        return
+    }
+    let (p, q, r, s) = (plan.at(a), plan.at(b), plan.at(c), plan.at(d))
+    let face = |p: DVec3, q: DVec3, r: DVec3| -> DVec3 { (q - p).cross(r - p).normalize_or_zero() }
+    let one = face(p, q, r).dot(face(p, r, s))
+    let two = face(p, q, s).dot(face(q, r, s))
+    // Where both are as flat, the shorter one gives rounder triangles.
+    let first = if std.f64.abs(one - two) < 0.02 { kernel.distance(p, r) <= kernel.distance(q, s) * (1.0 + 1.0e-9) } else { one > two }
+    if first {
+        out.push([a, b, c])
+        out.push([a, c, d])
+    } else {
+        out.push([a, b, d])
+        out.push([b, c, d])
+    }
+}

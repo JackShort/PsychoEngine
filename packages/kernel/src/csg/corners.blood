@@ -1,0 +1,169 @@
+/// Moves the corners of a solid to where its moved faces meet.
+namespace kernel.csg
+
+/// A plane at a corner: unit normal and surface.
+@derive(Copy)
+priv struct Facing {
+    normal: DVec3
+    owner: u32
+}
+/// The faces around every point, each plane once.
+struct Corners {
+    faces: Vec<Vec<Facing>>
+}
+/// Moved points, and how far each lies from the worst of its moved faces.
+struct Moved {
+    points: Vec<DVec3>
+    miss: Vec<f64>
+}
+
+/// Triangles, the largest first.
+@deterministic
+fn by_size(solid: kernel.Solid) -> Vec<u64> {
+    let size: Vec<f64> = [DVec3.length_squared(solid.cross(t)) for t in 0..solid.triangles.len()]
+    let order: Vec<u64> = [t for t in 0..solid.triangles.len()]
+    order.sort_by { a, b => unwrap.f64_total_cmp(size[b], size[a]) }
+    order
+}
+
+@deterministic
+fn Corners.new(solid: kernel.Solid) -> Corners {
+    let faces: Vec<Vec<Facing>> = [[] for _ in 0..solid.points.len()]
+    // Large triangles have the most exact normals.
+    for t in by_size(solid) {
+        let f = Facing { normal: solid.normal(t), owner: solid.owner[t] }
+        if f.normal == DVec3.ZERO { continue }
+        for i in solid.triangles[t] {
+            let known = for g in faces[i.to_u64()] { if g.owner == f.owner && DVec3.dot(g.normal, f.normal) > 1.0 - 1.0e-10 { break true } } else { false }
+            if !known { faces[i.to_u64()].push(f) }
+        }
+    }
+    Corners { faces }
+}
+/// Moves every face inward by the `shift` of its surface. Where too many faces meet to agree, walls
+/// get thicker rather than thinner.
+@deterministic
+fn Corners.solve(c: Corners, solid: kernel.Solid, shift: Vec<f64>) -> Moved {
+    let out = Moved { points: Vec.with_capacity(c.faces.len()), miss: Vec.with_capacity(c.faces.len()) }
+    for i in 0..c.faces.len() {
+        let (x, y, z, b) = (DVec3.ZERO, DVec3.ZERO, DVec3.ZERO, DVec3.ZERO)
+        let largest = 0.0f64
+        for f in c.faces[i] {
+            let (n, by) = (f.normal, shift[f.owner.to_u64()])
+            x += n * n.x
+            y += n * n.y
+            z += n * n.z
+            b = b - n * by
+            largest = kernel.max(largest, std.f64.abs(by))
+        }
+        let by = least(kernel.Mat3.from_cols(x, y, z), b)
+        if worst(c.faces[i], shift, by) > 1.0e-6 * largest { by = past_all(c.faces[i], shift) ?? by }
+        out.miss.push(worst(c.faces[i], shift, by))
+        out.points.push(solid.points[i] + by)
+    }
+    out
+}
+@deterministic
+priv fn worst(faces: Vec<Facing>, shift: Vec<f64>, by: DVec3) -> f64 {
+    let out = 0.0f64
+    for f in faces { out = kernel.max(out, std.f64.abs(DVec3.dot(f.normal, by) + shift[f.owner.to_u64()])) }
+    out
+}
+/// How much thinner than asked the wall is at every moved point.
+@deterministic
+fn Corners.short(c: Corners, from: Vec<DVec3>, to: Vec<DVec3>, shift: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(from.len())
+    for i in 0..from.len() {
+        let most = 0.0f64
+        for f in c.faces[i] {
+            let by = shift[f.owner.to_u64()]
+            if by > 0.0 { most = kernel.max(most, by + DVec3.dot(f.normal, to[i] - from[i])) }
+        }
+        out.push(most)
+    }
+    out
+}
+
+@inline @deterministic
+priv fn col(m: kernel.Mat3, i: u64) -> DVec3 { if i == 0 { m.x_axis } else if i == 1 { m.y_axis } else { m.z_axis } }
+@inline @deterministic
+priv fn entry(v: DVec3, i: u64) -> f64 { if i == 0 { v.x } else if i == 1 { v.y } else { v.z } }
+
+/// The shortest least-squares solution of a symmetric system, by Jacobi rotations. Directions that no
+/// face constrains stay at zero.
+@deterministic
+priv fn least(from: kernel.Mat3, b: DVec3) -> DVec3 {
+    let (m, v) = (from, kernel.Mat3.IDENTITY)
+    for _ in 0..12 {
+        for pair in [[0u64, 1], [0, 2], [1, 2]] {
+            let (p, q) = (pair[0], pair[1])
+            let off = entry(col(m, q), p)
+            if std.f64.abs(off) < 1.0e-18 { continue }
+            let theta = 0.5 * pe_math.libm_atan2(2.0 * off, entry(col(m, q), q) - entry(col(m, p), p))
+            let (s, c) = pe_math.libm_sin_cos(theta)
+            let r = rotation(p, q, s, c)
+            m = r.transpose().mul(m).mul(r)
+            v = v.mul(r)
+        }
+    }
+    let largest = 0.0f64
+    for i in 0u64..3 { largest = kernel.max(largest, entry(col(m, i), i)) }
+    let out = DVec3.ZERO
+    for i in 0u64..3 {
+        let own = entry(col(m, i), i)
+        if own > 1.0e-5 * largest { out += col(v, i) * (DVec3.dot(col(v, i), b) / own) }
+    }
+    out
+}
+/// Turns axis `p` toward axis `q`.
+@deterministic
+priv fn rotation(p: u64, q: u64, s: f64, c: f64) -> kernel.Mat3 {
+    if p == 0 && q == 1 { return kernel.Mat3.from_cols(DVec3.new(c, -s, 0.0), DVec3.new(s, c, 0.0), DVec3.Z) }
+    if p == 0 { return kernel.Mat3.from_cols(DVec3.new(c, 0.0, -s), DVec3.Y, DVec3.new(s, 0.0, c)) }
+    kernel.Mat3.from_cols(DVec3.X, DVec3.new(0.0, c, -s), DVec3.new(0.0, s, c))
+}
+
+/// Points `x` with `n . x >= d`.
+@derive(Copy)
+priv struct Rule {
+    n: DVec3
+    d: f64
+}
+/// The shortest move that puts a corner behind every closed face's wall and past every open one. The
+/// answer always lies on at most three of them.
+@deterministic
+priv fn past_all(faces: Vec<Facing>, shift: Vec<f64>) -> Option<DVec3> {
+    let rules: Vec<Rule> = []
+    let most = 0.0f64
+    for f in faces {
+        let by = shift[f.owner.to_u64()]
+        rules.push(if by > 0.0 { Rule { n: -f.normal, d: by } } else { Rule { n: f.normal, d: -by } })
+        most = kernel.max(most, std.f64.abs(by))
+    }
+    let slack = 1.0e-9 * most
+    let best: Option<DVec3> = .None
+    for i in 0..rules.len() {
+        let (a, d) = (rules[i].n, rules[i].d)
+        best = shorter(rules, slack, best, a * d)
+        for j in i + 1..rules.len() {
+            let (b, e) = (rules[j].n, rules[j].d)
+            let c = DVec3.dot(a, b)
+            let wide = 1.0 - c * c
+            if wide > 1.0e-9 { best = shorter(rules, slack, best, (a * (d - c * e) + b * (e - c * d)) / wide) }
+            for k in j + 1..rules.len() {
+                let (g, f) = (rules[k].n, rules[k].d)
+                let volume = DVec3.dot(a, DVec3.cross(b, g))
+                if std.f64.abs(volume) > 1.0e-6 {
+                    best = shorter(rules, slack, best, (DVec3.cross(b, g) * d + DVec3.cross(g, a) * e + DVec3.cross(a, b) * f) / volume)
+                }
+            }
+        }
+    }
+    best
+}
+@deterministic
+priv fn shorter(rules: Vec<Rule>, slack: f64, best: Option<DVec3>, x: DVec3) -> Option<DVec3> {
+    if best is .Some(b) { if !(DVec3.length_squared(x) < DVec3.length_squared(b)) { return best } }
+    for r in rules { if !(DVec3.dot(r.n, x) >= r.d - slack) { return best } }
+    .Some(x)
+}

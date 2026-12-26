@@ -1,0 +1,134 @@
+/// Triangle geometry behind every measurement. Closest points follow Ericson, "Real-Time Collision
+/// Detection" (2005), sections 5.1.5 and 5.1.9.
+namespace kernel.check
+
+/// Which piece of a triangle a closest point lies on.
+@derive(Copy, Eq)
+pub enum Feature {
+    Face
+    /// From corner `k` to corner `k + 1`.
+    Edge(u64)
+    Corner(u64)
+}
+@derive(Copy)
+pub struct Closest {
+    pub point: DVec3
+    pub feature: Feature
+}
+
+@deterministic
+pub fn closest(p: DVec3, t: [DVec3; 3]) -> Closest {
+    let at = |point: DVec3, feature: Feature| -> Closest { Closest { point, feature } }
+    let (a, b, c) = (t[0], t[1], t[2])
+    let (ab, ac, ap) = (b - a, c - a, p - a)
+    let (d1, d2) = (DVec3.dot(ab, ap), DVec3.dot(ac, ap))
+    if d1 <= 0.0 && d2 <= 0.0 { return at(a, Feature.Corner(0)) }
+    let bp = p - b
+    let (d3, d4) = (DVec3.dot(ab, bp), DVec3.dot(ac, bp))
+    if d3 >= 0.0 && d4 <= d3 { return at(b, Feature.Corner(1)) }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 { return at(a + ab * (d1 / (d1 - d3)), Feature.Edge(0)) }
+    let cp = p - c
+    let (d5, d6) = (DVec3.dot(ab, cp), DVec3.dot(ac, cp))
+    if d6 >= 0.0 && d5 <= d6 { return at(c, Feature.Corner(2)) }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 { return at(a + ac * (d2 / (d2 - d6)), Feature.Edge(2)) }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 { return at(b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6))), Feature.Edge(1)) }
+    let sum = va + vb + vc
+    if sum <= 0.0 { return at(a, Feature.Corner(0)) }
+    at(a + ab * (vb / sum) + ac * (vc / sum), Feature.Face)
+}
+
+/// Closest points of two segments.
+@deterministic
+pub fn segments(p1: DVec3, q1: DVec3, p2: DVec3, q2: DVec3) -> (DVec3, DVec3) {
+    let (d1, d2, r) = (q1 - p1, q2 - p2, p1 - p2)
+    let (a, e, f) = (DVec3.length_squared(d1), DVec3.length_squared(d2), DVec3.dot(d2, r))
+    if a <= 1.0e-30 && e <= 1.0e-30 { return (p1, p2) }
+    if a <= 1.0e-30 { return (p1 + d1 * 0.0, p2 + d2 * kernel.clamp(f / e, 0.0, 1.0)) }
+    let c = DVec3.dot(d1, r)
+    if e <= 1.0e-30 { return (p1 + d1 * kernel.clamp(-c / a, 0.0, 1.0), p2 + d2 * 0.0) }
+    let b = DVec3.dot(d1, d2)
+    let denominator = a * e - b * b
+    let s = if denominator > 1.0e-14 * a * e { kernel.clamp((b * f - c * e) / denominator, 0.0, 1.0) } else { 0.0 }
+    let t = (b * s + f) / e
+    if t < 0.0 {
+        t = 0.0
+        s = kernel.clamp(-c / a, 0.0, 1.0)
+    } else if t > 1.0 {
+        t = 1.0
+        s = kernel.clamp((b - c) / a, 0.0, 1.0)
+    }
+    (p1 + d1 * s, p2 + d2 * t)
+}
+
+/// Where segment `p q` passes through a triangle, as a fraction of the way. None when either end is
+/// within `slack` of the plane, so faces that only touch do not count.
+@deterministic
+pub fn pierce(p: DVec3, q: DVec3, tri: [DVec3; 3], normal: DVec3, slack: f64) -> Option<f64> {
+    let (dp, dq) = (DVec3.dot(p - tri[0], normal), DVec3.dot(q - tri[0], normal))
+    if std.f64.abs(dp) <= slack || std.f64.abs(dq) <= slack || (dp > 0.0) == (dq > 0.0) { return .None }
+    let t = dp / (dp - dq)
+    let x = p + (q - p) * t
+    // Both triangles beside a shared edge may accept the point. The caller merges equal fractions.
+    for k in 0u64..3 {
+        let (a, b) = (tri[k], tri[(k + 1) % 3])
+        if !(DVec3.dot(DVec3.cross(b - a, x - a), normal) >= -1.0e-9 * DVec3.length(b - a)) { return .None }
+    }
+    .Some(t)
+}
+
+@inline @deterministic
+priv fn low3(t: [DVec3; 3]) -> DVec3 { kernel.min3(kernel.min3(t[0], t[1]), t[2]) }
+@inline @deterministic
+priv fn high3(t: [DVec3; 3]) -> DVec3 { kernel.max3(kernel.max3(t[0], t[1]), t[2]) }
+
+/// How far `t` lies on one side of the plane through `o`.
+@deterministic
+priv fn off_plane(t: [DVec3; 3], o: DVec3, n: DVec3) -> f64 {
+    let (x, y, z) = (DVec3.dot(t[0] - o, n), DVec3.dot(t[1] - o, n), DVec3.dot(t[2] - o, n))
+    kernel.max(kernel.min(kernel.min(x, y), z), -kernel.max(kernel.max(x, y), z))
+}
+/// A distance that two triangles are never nearer than: how far one lies on one side of the other's
+/// plane, or their boxes from each other.
+@deterministic
+pub fn apart(a: [DVec3; 3], b: [DVec3; 3], na: DVec3, nb: DVec3) -> f64 {
+    let boxes = DVec3.length(kernel.max3(kernel.max3(low3(b) - high3(a), low3(a) - high3(b)), DVec3.ZERO))
+    // A little less, for rounding.
+    kernel.max(kernel.max(off_plane(b, a[0], na), off_plane(a, b[0], nb)), boxes) - 1.0e-12
+}
+
+/// Two places and how far they are from each other.
+@derive(Copy)
+pub struct Span {
+    pub distance: f64
+    pub from: DVec3
+    pub to: DVec3
+}
+/// The smallest distance between two triangles and the points that have it.
+@deterministic
+pub fn between(a: [DVec3; 3], b: [DVec3; 3], na: DVec3, nb: DVec3) -> Span {
+    let best = Span { distance: kernel.INFINITY, from: a[0], to: b[0] }
+    let nearer = |best: Span, from: DVec3, to: DVec3| -> Span {
+        let d = kernel.distance_squared(from, to)
+        if d < best.distance { Span { distance: d, from, to } } else { best }
+    }
+    for p in a { best = nearer(best, p, closest(p, b).point) }
+    for q in b { best = nearer(best, closest(q, a).point, q) }
+    for i in 0u64..3 {
+        for j in 0u64..3 {
+            let (p, q) = segments(a[i], a[(i + 1) % 3], b[j], b[(j + 1) % 3])
+            best = nearer(best, p, q)
+        }
+    }
+    if best.distance > 0.0 {
+        for k in 0u64..3 {
+            let (p, q) = (a[k], a[(k + 1) % 3])
+            if pierce(p, q, b, nb, 0.0) is .Some(x) { return Span { distance: 0.0, from: p + (q - p) * x, to: p + (q - p) * x } }
+            let (r, s) = (b[k], b[(k + 1) % 3])
+            if pierce(r, s, a, na, 0.0) is .Some(x) { return Span { distance: 0.0, from: r + (s - r) * x, to: r + (s - r) * x } }
+        }
+    }
+    Span { distance: std.f64.sqrt(best.distance), from: best.from, to: best.to }
+}

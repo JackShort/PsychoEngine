@@ -1,0 +1,191 @@
+/// Decides where every new border point goes: how far each neighbour surface is trimmed along a run, and
+/// what happens where runs meet.
+namespace kernel.bevel
+
+/// Why one width does not work, and where.
+pub struct Trouble {
+    pub at: DVec3
+    pub why: str
+}
+
+/// A cross section is placed at every station.
+@derive(Copy)
+pub struct Station {
+    pub spot: Spot
+    pub width: f64
+    /// Never dropped to even out the spacing.
+    pub fixed: bool
+}
+
+/// One trimmed border along a run.
+pub struct Side {
+    /// The border point of each station. Neighbours may share one.
+    pub ids: Vec<u32> = []
+    /// Points between stations where the border crosses facets.
+    pub between: Vec<Vec<u32>> = []
+    /// The same with points that only the patch needs.
+    pub full: Vec<Vec<u32>> = []
+    /// Direction from the border point back to the edge, on curved patches.
+    pub ways: Vec<Option<DVec3>> = []
+    /// How far a smooth surface would move the border point. See `lean`.
+    pub leans: Vec<DVec3> = []
+}
+
+/// A run being beveled. One without stations is left alone.
+pub struct Strip {
+    pub stations: Vec<Station> = []
+    pub sides: [Side; 2] = [Side {}, Side {}]
+    pub fades: [bool; 2] = [false, false]
+    /// Points of each section from left to right.
+    pub rows: Vec<Vec<u32>> = []
+}
+@inline @deterministic
+pub fn Strip.is_none(s: Strip) -> bool { s.stations.is_empty() }
+
+/// The new border of one sector, from its first spoke to its second.
+@derive(Eq)
+pub enum Piece {
+    /// Nothing changed around the node here.
+    Same
+    /// The patch keeps its old corner although its spokes were shortened.
+    Keep
+    Points(Vec<u32>)
+}
+
+/// How the gap around a node closes.
+@derive(Copy, Eq)
+pub enum Joint {
+    Untouched
+    /// Two strips share one section, or a strip ends on a surface.
+    Seam
+    /// The strip ends in a flat cap.
+    Cap
+    /// A patch between sections. The spoke is the odd one out, turning the other way than its two
+    /// neighbours.
+    Sweep(u64)
+    Patch
+}
+
+/// Where an untouched run now starts or ends: the distance from its node and the point there.
+@derive(Copy)
+pub struct Trim {
+    pub far: f64
+    pub id: u32
+}
+/// The image of a station on a flat patch: the number of its corner and the position.
+@derive(Copy)
+pub struct Image {
+    pub corner: u64
+    pub at: DVec3
+}
+
+pub struct Plan {
+    pub settings: Settings
+    pub points: Vec<DVec3>
+    /// How many of the points were there before. The two lists below begin after them.
+    pub old: u64
+    /// Where each new point lies on the old solid, for those on a curved patch.
+    pub spots: Vec<Option<Spot>>
+    /// Marks points on the seam between two facets of one plane.
+    pub spare: Vec<bool>
+    /// One for each run.
+    pub strips: Vec<Strip>
+    /// Two for each run, one for each end. `slot` finds the place.
+    pub trims: Vec<Option<Trim>>
+    /// Points from a node to a run's new end, where that lies before the node. Two for each run.
+    pub lead: Vec<Vec<u32>>
+    pub pieces: Vec<Vec<Piece>>
+    pub joints: Vec<Joint>
+    /// Steps of the border around a swept corner, for each node.
+    pub arcs: Vec<Vec<Vec<u32>>>
+    /// Steps of new borders across each patch.
+    pub cuts: Vec<Vec<[u32; 2]>>
+    /// Images of the stations on flat patches. Two for each run, one for each side.
+    pub flat: Vec<Vec<Image>>
+    /// How square to its edge a crease must be to carry the border point. 1 is a right angle.
+    pub square: f64
+}
+/// The place of one end or side of a run in a list with two for each run.
+@inline @deterministic
+pub fn slot(run: u64, which: u64) -> u64 { run * 2 + which }
+
+pub fn Plan.new(net: Net, settings: Settings, square: f64) -> Plan fails { Trouble } {
+    let (nodes, runs) = (net.nodes.len(), net.runs.len())
+    let plan = Plan {
+        settings, square
+        points: net.solid.points.clone()
+        old: net.solid.points.len()
+        spots: [], spare: [], strips: []
+        trims: Vec.filled(runs * 2, .None)
+        lead: Vec.from_fn<Vec<u32>>(runs * 2, { _ => [] })
+        pieces: Vec.from_fn<Vec<Piece>>(nodes, { n => Vec.from_fn<Piece>(net.nodes[n].spokes.len(), { _ => Piece.Same }) })
+        joints: Vec.filled(nodes, Joint.Untouched)
+        arcs: Vec.from_fn<Vec<Vec<u32>>>(nodes, { _ => [] })
+        cuts: Vec.from_fn<Vec<[u32; 2]>>(net.patches.len(), { _ => [] })
+        flat: Vec.from_fn<Vec<Image>>(runs * 2, { _ => [] })
+    }
+    plan.place_stations(net)
+    plan.inset_flat(net)?
+    plan.trim_spokes(net)?
+    for node in 0..nodes { plan.join(net, node)? }
+    plan.trim_sides(net)?
+    plan.sections(net)
+    for node in 0..nodes {
+        plan.land(net, node)?
+        plan.sew(net, node)
+    }
+    plan
+}
+
+/// The number of the point at a spot, a new one unless the spot is an old point.
+@deterministic
+pub fn Plan.point(mut plan: Plan, spot: Spot) -> u32 {
+    if spot.place is .Vertex(v) { return v }
+    let id = plan.free(spot.at)
+    plan.set_spot(id, spot)
+    id
+}
+/// A point that lies on no curved patch.
+@deterministic
+pub fn Plan.free(mut plan: Plan, at: DVec3) -> u32 {
+    plan.points.push(at)
+    plan.spots.push(.None)
+    plan.spare.push(false)
+    plan.points.len().to_u32() - 1
+}
+@deterministic
+pub fn Plan.set_spot(mut plan: Plan, id: u32, spot: Spot) { plan.spots[id.to_u64() - plan.old] = .Some(spot) }
+@inline @deterministic
+pub fn Plan.at(plan: Plan, id: u32) -> DVec3 { plan.points[id.to_u64()] }
+@deterministic
+pub fn Plan.spot(plan: Plan, id: u32) -> Option<Spot> {
+    if id < plan.old { return .Some(Spot { place: .Vertex(id), at: plan.at(id) }) }
+    plan.spots[id.to_u64() - plan.old]
+}
+@inline @deterministic
+pub fn Plan.is_spare(plan: Plan, id: u32) -> bool { id >= plan.old && plan.spare[id.to_u64() - plan.old] }
+/// A flat face of one surface is outlined afresh. Any other patch is cut.
+@inline @deterministic
+pub fn Net.is_plain(net: Net, patch: u64) -> bool { net.patches[patch].flat is .Some(_) && !net.patches[patch].mixed }
+/// A new border point on a flat patch.
+@deterministic
+pub fn Plan.border_point(mut plan: Plan, net: Net, patch: u64, at: DVec3) -> u32 fails { Trouble } {
+    if net.is_plain(patch) { return plan.free(at) }
+    if net.cast(patch, at, net.patches[patch].flat ?? DVec3.Y) is .Some((s, spot)) {
+        if std.f64.abs(s) < 1.0e-6 { return plan.point(spot) }
+    }
+    fail Trouble { at, why: "a bevel runs off its surface" }
+}
+/// Whether a spoke is beveled at full width here.
+@inline @deterministic
+pub fn Plan.active(plan: Plan, s: Spoke) -> bool { !plan.strips[s.run].is_none() && !plan.strips[s.run].fades[s.end] }
+/// The spokes of a node that are beveled at full width there.
+@deterministic
+pub fn Plan.actives(plan: Plan, net: Net, node: u64) -> Vec<Spoke> { [s for s in net.nodes[node].spokes if plan.active(s)] }
+/// Unit direction in which a spoke leaves its node.
+@inline @deterministic
+pub fn Net.heading(net: Net, s: Spoke) -> DVec3 { net.along(s.edge).normalize_or_zero() }
+
+/// Which side of its run a spoke's left or right is, seen leaving the node.
+@inline @deterministic
+pub fn outgoing_side(s: Spoke, left: bool) -> u64 { if (s.end == 0) != left { 1 } else { 0 } }

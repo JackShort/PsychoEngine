@@ -1,0 +1,215 @@
+/// Smooth patches for corners that no simple surface fits. The inner points take the shape of a thin plate
+/// that leaves every strip in the strip's own direction (Botsch and Kobbelt, "An intuitive framework for
+/// real-time freeform modeling", 2004).
+namespace kernel.bevel
+
+/// A point that a bend depends on, and its weight there. The weights of one bend add up to nothing.
+@derive(Copy)
+pub struct Knot {
+    /// The number of a point to find, or NONE for one that stays at `at`.
+    pub free: u32
+    pub at: DVec3 = DVec3.ZERO
+    pub weight: f64 = 1.0
+}
+@inline @deterministic
+priv fn weighed(k: Knot, weight: f64) -> Knot { Knot { free: k.free, at: k.at, weight } }
+/// Every point the plate bends at: its neighbours and itself.
+pub struct Bends {
+    pub knots: Vec<Knot> = []
+    /// Where the knots of each bend end.
+    pub stops: Vec<u64> = []
+}
+@inline @deterministic
+pub fn Bends.close(mut b: Bends) { b.stops.push(b.knots.len()) }
+
+/// The rings of a web. Ring 0 is the outline.
+priv struct Rings {
+    /// Steps along one side of each ring.
+    sizes: Vec<u64>
+    /// The first free point of each ring.
+    first: Vec<u64>
+    outer: Vec<u32>
+    sides: u64
+}
+@inline @deterministic
+priv fn Rings.round(r: Rings, j: u64) -> u64 { std.num.max(r.sides * r.sizes[j], 1) }
+@inline @deterministic
+priv fn Rings.place(r: Rings, plan: Plan, j: u64, i: u64) -> Knot {
+    let at = i % r.round(j)
+    if j == 0 { Knot { free: NONE, at: plan.at(r.outer[at]) } } else { Knot { free: (r.first[j] + at).to_u32() } }
+}
+@inline @deterministic
+priv fn Rings.id(r: Rings, inner: [u32], j: u64, i: u64) -> u32 {
+    let at = i % r.round(j)
+    if j == 0 { r.outer[at] } else { inner[r.first[j] + at] }
+}
+@deterministic
+priv fn mean_of(plan: Plan, ring: [u32]) -> DVec3 {
+    let sum = DVec3.ZERO
+    for i in ring { sum = sum + plan.at(i) }
+    sum / ring.len().to_f64()
+}
+
+/// `sides` go round a gap counter-clockwise from outside, each with as many steps, and share their end
+/// points. Rings of quads, each two steps shorter a side, run inwards from them. `ways` tells for each point
+/// of the outline which way the patch leaves it.
+@deterministic
+pub fn Plan.web(mut plan: Plan, sides: [Vec<u32>], ways: |Plan, [u32]| -> Vec<DVec3>) -> Vec<[u32; 3]> {
+    let (n, m) = (sides.len(), sides[0].len() - 1)
+    let outer: Vec<u32> = []
+    for s in sides { for i in 0..m { outer.push(s[i]) } }
+    let out_ways = ways(plan, outer.view_of())
+    // Points of each ring, counted from the corner where side 0 starts.
+    let rings = Rings { sizes: [m - 2 * j for j in 0..m / 2 + 1], first: [0], outer: move outer, sides: n }
+    let count = 0u64
+    for j in 1..rings.sizes.len() {
+        rings.first.push(count)
+        count += rings.round(j)
+    }
+    let middle = mean_of(plan, rings.outer.view_of())
+    let bends = Bends {}
+    for j in 0..rings.sizes.len() {
+        let size = rings.sizes[j]
+        if size == 0 {
+            for k in 0..n { bends.knots.push(weighed(rings.place(plan, j - 1, 2 * k + 1), 4.0 / n.to_f64())) }
+            bends.knots.push(weighed(rings.place(plan, j, 0), -4.0))
+            bends.close()
+            continue
+        }
+        let round = n * size
+        for i in 0..std.num.min(round, rings.outer.len()) {
+            let (k, step) = (i / size, i % size)
+            if j == 0 && step == 0 { continue }
+            bends.knots.push(rings.place(plan, j, i + 1))
+            bends.knots.push(rings.place(plan, j, i + round - 1))
+            bends.knots.push(weighed(rings.place(plan, j, i), -4.0))
+            // Each ring starts one step in from the corner of the last.
+            if j == 0 {
+                let p = plan.at(rings.outer[i])
+                bends.knots.push(Knot { free: NONE, at: p - out_ways[i] * (kernel.distance(p, middle) * 2.2 / m.to_f64()) })
+            } else {
+                bends.knots.push(rings.place(plan, j - 1, i + 2 * k + 1))
+                if step == 0 { bends.knots.push(rings.place(plan, j - 1, i + n * rings.sizes[j - 1] - 2 + 2 * k + 1)) }
+            }
+            if step > 0 {
+                bends.knots.push(if size > 2 { rings.place(plan, j + 1, i - 2 * k - 1) } else if size == 2 { rings.place(plan, j + 1, 0) } else { rings.place(plan, j, i) })
+            }
+            bends.close()
+        }
+    }
+    let inner: Vec<u32> = []
+    for p in relax(bends, count, middle) { inner.push(plan.free(p)) }
+    let out: Vec<[u32; 3]> = []
+    for j in 1..rings.sizes.len() {
+        let (big, small) = (rings.sizes[j - 1], rings.sizes[j])
+        let id = |j: u64, i: u64| -> u32 { rings.id(inner.view_of(), j, i) }
+        for k in 0..n {
+            let corner = k * big
+            plan.quad(mut out, [id(j - 1, corner + n * big - 1), id(j - 1, corner), id(j - 1, corner + 1), id(j, k * small)])
+            for i in 1..big - 1 {
+                plan.quad(mut out, [id(j - 1, corner + i), id(j - 1, corner + i + 1), id(j, k * small + i), id(j, k * small + i - 1)])
+            }
+        }
+    }
+    let last = rings.sizes.len() - 1
+    if rings.sizes[last] == 1 {
+        let ring = [rings.id(inner.view_of(), last, i) for i in 0..n]
+        if plan.level(ring.view_of(), .None) is .Some(list) { out.append_copy(list) } else { for i in 1..n - 1 { out.push([ring[0], ring[i], ring[i + 1]]) } }
+    }
+    out
+}
+
+/// The free or fixed point `i` of ring `r` of a dome. Ring `r` lies `r` steps from the top, and the outline
+/// `steps` steps.
+@inline @deterministic
+priv fn dome_place(plan: Plan, ring: [u32], steps: u64, r: u64, i: u64) -> Knot {
+    let c = ring.len()
+    if r == 0 { Knot { free: 0 } } else if r == steps { Knot { free: NONE, at: plan.at(ring[i % c]) } } else { Knot { free: (1 + (r - 1) * c + i % c).to_u32() } }
+}
+/// Rings of as many points as the outline has, around a shared top.
+@deterministic
+pub fn Plan.dome(mut plan: Plan, ring: [u32], ways: [DVec3]) -> Vec<[u32; 3]> {
+    let c = ring.len()
+    let steps = std.num.max(plan.settings.segments.to_u64() / 2 + 1, 2)
+    let middle = mean_of(plan, ring)
+    // The Laplacian in polar coordinates.
+    let bends = Bends {}
+    for i in 0..c { bends.knots.push(weighed(dome_place(plan, ring, steps, 1, i), 4.0 / c.to_f64())) }
+    bends.knots.push(weighed(dome_place(plan, ring, steps, 0, 0), -4.0))
+    bends.close()
+    for r in 1..steps + 1 {
+        let x = r.to_f64()
+        let share = c.to_f64() / kernel.TAU / x
+        let turn = kernel.min(share * share, 4.0)
+        for i in 0..c {
+            let outward = if r < steps { dome_place(plan, ring, steps, r + 1, i) } else {
+                let p = plan.at(ring[i])
+                Knot { free: NONE, at: p - ways[i] * (kernel.distance(p, middle) * 1.1 / x) }
+            }
+            bends.knots.push(weighed(outward, 1.0 + 0.5 / x))
+            bends.knots.push(weighed(dome_place(plan, ring, steps, r - 1, i), 1.0 - 0.5 / x))
+            bends.knots.push(weighed(dome_place(plan, ring, steps, r, i + 1), turn))
+            bends.knots.push(weighed(dome_place(plan, ring, steps, r, i + c - 1), turn))
+            bends.knots.push(weighed(dome_place(plan, ring, steps, r, i), -2.0 - 2.0 * turn))
+            bends.close()
+        }
+    }
+    let inner: Vec<u32> = []
+    for p in relax(bends, 1 + (steps - 1) * c, middle) { inner.push(plan.free(p)) }
+    let out: Vec<[u32; 3]> = []
+    let id = |r: u64, i: u64| -> u32 { if r == steps { ring[i % c] } else { inner[1 + (r - 1) * c + i % c] } }
+    for r in 1..steps { for i in 0..c { plan.quad(mut out, [id(r + 1, i), id(r + 1, i + 1), id(r, i + 1), id(r, i)]) } }
+    for i in 0..c { out.push([id(1, i), id(1, i + 1), inner[0]]) }
+    out
+}
+
+/// The sum over all bends of each knot's weight times the bend, where the points are at `x`. Fixed points
+/// count only when `fixed` is set.
+@deterministic
+priv fn apply(bends: Bends, x: [DVec3], fixed: bool, mut out: Vec<DVec3>) {
+    for i in 0..out.len() { out[i] = DVec3.ZERO }
+    let at = 0u64
+    for stop in bends.stops {
+        let sum = DVec3.ZERO
+        for i in at..stop {
+            let k = bends.knots[i]
+            if k.free != NONE { sum = sum + x[k.free.to_u64()] * k.weight } else if fixed { sum = sum + k.at * k.weight }
+        }
+        for i in at..stop {
+            let k = bends.knots[i]
+            if k.free != NONE { out[k.free.to_u64()] = out[k.free.to_u64()] + sum * k.weight }
+        }
+        at = stop
+    }
+}
+@deterministic
+priv fn dot_all(a: [DVec3], b: [DVec3]) -> f64 {
+    let sum = 0.0
+    for i in 0..a.len() { sum += a[i].dot(b[i]) }
+    sum
+}
+/// Free points for which the squares of all bends add up to the least, by conjugate gradients.
+@deterministic
+pub fn relax(bends: Bends, count: u64, start: DVec3) -> Vec<DVec3> {
+    let x = Vec.filled<DVec3>(count, start)
+    let r = Vec.filled<DVec3>(count, DVec3.ZERO)
+    apply(bends, x.view_of(), true, mut r)
+    for i in 0..count { r[i] = -r[i] }
+    let d = r.clone()
+    let q = Vec.filled<DVec3>(count, DVec3.ZERO)
+    let size = dot_all(r.view_of(), r.view_of())
+    let goal = size * 1.0e-20
+    for _ in 0..std.num.min(std.num.max(4 * count, 20), 4000) {
+        if size <= goal || size == 0.0 { break }
+        apply(bends, d.view_of(), false, mut q)
+        let step = size / dot_all(d.view_of(), q.view_of())
+        for i in 0..count {
+            x[i] = x[i] + d[i] * step
+            r[i] = r[i] - q[i] * step
+        }
+        let next = dot_all(r.view_of(), r.view_of())
+        for i in 0..count { d[i] = r[i] + d[i] * (next / size) }
+        size = next
+    }
+    x
+}

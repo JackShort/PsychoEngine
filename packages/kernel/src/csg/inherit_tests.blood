@@ -1,0 +1,71 @@
+/// Which material a cut lays bare.
+namespace kernel.csg
+
+/// A box whose sides are made of `side` and its top of `top`.
+priv fn painted(side: Option<u32>, top: Option<u32>) -> kernel.Solid {
+    let s = cube()
+    for i in 0..6 { s.surfaces[i].material = if s.surfaces[i].name == "top" { top } else { side } }
+    s
+}
+priv fn material(s: kernel.Solid, name: str) -> Option<u32> {
+    for f in s.surfaces { if f.name == name { return f.material } }
+    assert name == "a surface of the solid"
+    .None
+}
+priv fn any_order(all: [kernel.Solid]) -> bool {
+    let paints = kernel.inherit.Paints.of(all[0])
+    for i in 1..all.len() { paints.with(all[i]) }
+    paints.any_order()
+}
+priv fn cut_open(from: kernel.Solid, given: kernel.Solid) -> kernel.Solid {
+    let tool = given.clone()
+    kernel.inherit.open(from, mut tool)
+    let out = done(try cut([from.clone(), tool], .Some("cut")))
+    kernel.inherit.close(mut out)
+    out
+}
+
+test "a hole takes the material that it touches most" {
+    let through = at(drum(0.2, -1.0, 2.0, 16), 0.5, 0.0, 0.5)
+    assert material(cut_open(painted(.Some(3), .Some(3)), through), "cut.side") == .Some(3)
+    // A slot along a painted side touches that far more than the unpainted top.
+    let slot = cuboid(DVec3.new(0.4, 0.8, -1.0), DVec3.new(0.6, 2.0, 2.0))
+    assert material(cut_open(painted(.Some(3), .None), slot), "cut.left") == .None
+    let blind = cut_open(painted(.Some(3), .Some(5)), at(drum(0.2, 0.5, 2.0, 16), 0.5, 0.0, 0.5))
+    assert material(blind, "cut.side") == .Some(5)
+    // The floor touches only the wall of the hole.
+    assert material(blind, "cut.bottom") == .Some(5)
+}
+
+test "a tool with paint keeps it, and nothing changes without any" {
+    let tool = at(drum(0.2, -1.0, 2.0, 16), 0.5, 0.0, 0.5)
+    assert material(cut_open(cube(), tool), "cut.side") == .None
+    for i in 0..3 { tool.surfaces[i].material = .Some(7) }
+    assert material(cut_open(painted(.Some(3), .Some(3)), tool), "cut.side") == .Some(7)
+}
+
+test "a hollow that touches nothing takes what most of the outside has" {
+    let void = cuboid(splat(0.2), splat(0.8))
+    assert material(cut_open(painted(.Some(3), .Some(5)), void), "cut.top") == .Some(3)
+}
+
+test "a slice marks only the face that it adds" {
+    let from = painted(.Some(3), .None)
+    let half = done(try slice(from, splat(0.5), -DVec3.Y, .None))
+    kernel.inherit.open_new(from, mut half)
+    kernel.inherit.close(mut half)
+    assert material(half, "cut") == .Some(3)
+    let side = done(try slice(from, splat(0.5), DVec3.X, .None))
+    kernel.inherit.open_new(from, mut side)
+    kernel.inherit.close(mut side)
+    assert material(side, "top") == .None && material(side, "cut") == .Some(3)
+}
+
+test "cuts may be taken together only where no border of materials moves" {
+    let bare = drum(0.2, -1.0, 2.0, 16)
+    let one = painted(.Some(3), .Some(3))
+    let two = painted(.Some(3), .Some(5))
+    assert any_order([one, bare.clone()]) && !any_order([two.clone(), bare.clone()])
+    for i in 0..3 { bare.surfaces[i].material = .Some(7) }
+    assert any_order([two, bare])
+}

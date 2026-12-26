@@ -1,0 +1,96 @@
+/// Which edges a query finds, and what it says where it finds none.
+namespace kernel.edges
+
+/// Extrudes a counter-clockwise outline in XZ, seen from above. Its walls are flat faces of their own, or
+/// one curved face where `split` is not set.
+priv fn prism(outline: Vec<[f64; 2]>, split: bool) -> kernel.Solid {
+    let s = kernel.Solid.empty()
+    let n = outline.len().to_u32()
+    s.surface(kernel.Surface.new("top", unwrap.SurfaceKind.Flat))
+    s.surface(kernel.Surface.new("bottom", unwrap.SurfaceKind.Flat))
+    for y in [0.0f64, 1.0] { for p in outline { s.point(DVec3.new(p[0], y, -p[1])) } }
+    let ring: Vec<Vec<boolean.PolyVert>> = [[boolean.PolyVert.new(DVec2.from_array(outline[i]), i.to_i32()) for i in 0..outline.len()]]
+    for t in boolean.triangulate_idx(ring.view_of(), 1.0e-9, true) {
+        let (a, b, c) = (t[0].to_u32(), t[1].to_u32(), t[2].to_u32())
+        s.triangle([a + n, b + n, c + n], 0)
+        s.triangle([a, c, b], 1)
+    }
+    let side = 0u32
+    for i in 0..n {
+        if i == 0 || split { side = s.surface(kernel.Surface.new(if split { "side.$i" } else { "side" }, if split { unwrap.SurfaceKind.Flat } else { unwrap.SurfaceKind.Curved })) }
+        let j = (i + 1) % n
+        s.fan([i, j, j + n, i + n], side)
+    }
+    assert s.closure().is_closed() && s.volume() > 0.0
+    s
+}
+priv fn cube() -> kernel.Solid { prism([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], true) }
+priv fn round() -> kernel.Solid {
+    prism([[kernel.cos(i.to_f64() * kernel.TAU / 24.0), kernel.sin(i.to_f64() * kernel.TAU / 24.0)] for i in 0u64..24u64], false)
+}
+priv fn word(w: str) -> recipe.EdgeQuery { recipe.EdgeQuery.Word(w.clone()) }
+priv fn between(a: str, b: str, axis: Option<recipe.Axis>) -> recipe.EdgeQuery {
+    let r = recipe.EdgeRule.empty()
+    r.between = .Some([a.clone(), b.clone()])
+    r.axis = axis
+    recipe.EdgeQuery.Rule(r)
+}
+priv fn found(s: kernel.Solid, q: recipe.EdgeQuery) -> Vec<Chain> { (try select(s, q)).ok() ?? [] }
+priv fn miss(s: kernel.Solid, q: recipe.EdgeQuery) -> kernel.Fault {
+    match try select(s, q) { .Ok(_) => kernel.Fault.new("none", "It found some."), .Err(f) => f }
+}
+
+test "a_box_has_twelve_convex_chains" {
+    let s = cube()
+    let all = chains(s)
+    assert all.len() == 12
+    for c in all { assert c.convex && !c.closed && std.f64.abs(kernel.degrees(c.angle()) - 90.0) < 1.0e-9 }
+    assert found(s, word("top")).len() == 4
+    assert found(s, word("vertical")).len() == 4
+    assert found(s, word("horizontal")).len() == 8
+    assert found(s, between("side.1", "top", .None)).len() == 1
+}
+test "a_round_side_gives_two_closed_loops" {
+    let all = chains(round())
+    assert all.len() == 2
+    for c in all { assert c.closed && c.edges.len() == 24 && c.points().len() == 24 }
+}
+test "a_side_word_finds_the_rim_of_a_lying_cylinder" {
+    let s = round()
+    // A quarter turn that lays the top to the right.
+    for i in 0..s.points.len() { s.points[i] = DVec3.new(s.points[i].y, -s.points[i].x, s.points[i].z) }
+    let right = found(s, word("right"))
+    assert right.len() == 1
+    for i in right[0].points() { assert std.f64.abs(s.points[i.to_u64()].x - 1.0) < 1.0e-9 }
+    // Its own names still win, and a side with no edge on it is a miss.
+    assert found(s, word("top")) == right
+    let e = miss(s, word("front"))
+    assert e.code == "no_edges" && !e.fix.contains("front")
+}
+test "lines_beside_a_round_are_not_edges_unless_asked_for" {
+    let .Some((s, _)) = (try kernel.shapes.build(recipe.Op.Box { size: [1.0, 1.0, 1.0], round: 0.1, segments: .None })).ok() else { assert false; return }
+    assert miss(s, word("all")).code == "already_round"
+    assert !found(s, between("top", "round", .None)).is_empty()
+}
+test "a_shape_without_any_edge_says_so" {
+    let .Some((s, _)) = (try kernel.shapes.build(recipe.Op.Sphere { radius: 1.0, segments: .Some(12) })).ok() else { assert false; return }
+    let e = miss(s, word("all"))
+    assert e.code == "no_edges"
+    assert e.message.contains("no sharp edge") && !e.message.contains("has: .")
+    assert !e.fix.contains("`all`")
+}
+test "an_inner_corner_is_concave_and_misses_explain_themselves" {
+    let s = prism([[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [1.0, 1.0], [1.0, 2.0], [0.0, 2.0]], true)
+    assert found(s, word("concave")).len() == 1
+    assert chains(s).len() == 18
+    let e = miss(s, word("botom"))
+    assert e.code == "no_edges" && e.fix == "`bottom`"
+    assert e.message.contains("bottom / side.0") && e.message.contains("and 6 more")
+    // Advice never repeats the word that just failed.
+    let none = miss(cube(), word("concave"))
+    assert none.code == "no_edges" && none.fix == "Every edge here turns outward. Use `convex` or `all`."
+    assert miss(s, between("tpo", "side.1", .None)).fix == "{ between: [\"top\", \"side.1\"] }"
+    // These two never meet, so it names one that the first does meet.
+    assert miss(s, between("top", "bottom", .None)).fix.starts_with("{ between: [\"top\", \"side.")
+    assert miss(s, between("top", "side.0", .Some(recipe.Axis.Y))).fix.contains("other conditions")
+}

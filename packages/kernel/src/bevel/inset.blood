@@ -1,0 +1,119 @@
+/// Moves the sides of a flat outline inwards by their own widths. A side that shrinks to nothing on the way
+/// leaves, and its neighbours meet instead, as in the wavefront of a weighted straight skeleton (Aichholzer
+/// and others, 1995). A front that splits the outline is not followed. The caller finds that case because
+/// the new outline crosses itself.
+namespace kernel.bevel
+
+/// One side of an outline that turns counter-clockwise. The widths at its two ends differ only where a
+/// bevel fades out.
+@derive(Copy)
+pub struct Line {
+    pub start: DVec2
+    pub stop: DVec2
+    pub widths: [f64; 2]
+}
+@inline @deterministic
+priv fn way_of(l: Line) -> DVec2 { (l.stop - l.start).normalize_or_zero() }
+@deterministic
+priv fn moved(l: Line, share: f64) -> (DVec2, DVec2) {
+    let n = kernel.perp(way_of(l)) * share
+    (l.start + n * l.widths[0], l.stop + n * l.widths[1])
+}
+
+pub struct Inset {
+    /// Where the start of each side went. Equal numbers are one corner.
+    pub image: Vec<u64>
+    pub corners: Vec<DVec2>
+}
+
+@deterministic
+pub fn inset(lines: [Line]) -> Option<Inset> {
+    let n = lines.len()
+    let after: Vec<u64> = [(i + 1) % n for i in 0..n]
+    let before: Vec<u64> = [(i + n - 1) % n for i in 0..n]
+    let alive = Vec.filled<bool>(n, true)
+    let count = n
+    let when = [vanish(lines, i, before[i], after[i]) for i in 0..n]
+    while true {
+        let (first, i) = (0.0f64, n)
+        for k in 0..n {
+            if !alive[k] { continue }
+            if when[k] is .Some(w) { if i == n || total(w, first) is .Less { first = w; i = k } }
+        }
+        if i == n { break }
+        if count <= 3 { return .None }
+        let (p, q) = (before[i], after[i])
+        alive[i] = false
+        count -= 1
+        after[p] = q
+        before[q] = p
+        when[p] = vanish(lines, p, before[p], q)
+        when[q] = vanish(lines, q, p, after[q])
+    }
+    let corners: Vec<DVec2> = []
+    let starts = Vec.filled<u64>(n, n)
+    for i in 0..n {
+        if !alive[i] { continue }
+        starts[i] = corners.len()
+        corners.push(corner(lines, before[i], i, 1.0)?)
+    }
+    let image: Vec<u64> = []
+    for i in 0..n {
+        let at = i
+        while !alive[at] { at = (at + 1) % n }
+        image.push(starts[at])
+    }
+    // The two sides of an arm no wider than their moves leave together, however long it is. Only what is
+    // small beside the move may go that way.
+    let widest = 0.0
+    for l in lines { widest = kernel.max(kernel.max(widest, l.widths[0]), l.widths[1]) }
+    let most = 4.0 * widest
+    for i in 0..n {
+        if alive[i] { continue }
+        let (l, to) = (lines[i], corners[image[i]])
+        let passed = (to - l.start).dot(kernel.perp(way_of(l))) >= 0.9 * kernel.max(l.widths[0], l.widths[1]) - 1.0e-9
+        if !passed && kernel.max((to - l.start).length(), (to - l.stop).length()) > most { return .None }
+    }
+    .Some(Inset { image: move image, corners: move corners })
+}
+@deterministic
+priv fn corner(lines: [Line], a: u64, b: u64, share: f64) -> Option<DVec2> { crossing_of(lines[a], lines[b], (a + 1) % lines.len() == b, share) }
+/// The share of the full move at which the side `i` between `p` and `q` vanishes, if it does.
+@deterministic
+priv fn vanish(lines: [Line], i: u64, p: u64, q: u64) -> Option<f64> {
+    let l = lines[i]
+    let way = way_of(l)
+    let span = |share: f64| -> Option<f64> {
+        let .Some(a) = corner(lines, i, q, share) else { return .None }
+        let .Some(b) = corner(lines, p, i, share) else { return .None }
+        .Some((a - b).dot(way))
+    }
+    let (start, end) = (span(0.0) ?? 0.0, span(1.0) ?? -std.f64.MAX)
+    if !(end <= 1.0e-9 && l.start != l.stop || end < -1.0e-9) { return .None }
+    .Some(if start <= 0.0 { 0.0 } else { start / (start - end) })
+}
+
+/// Where two moved sides meet.
+@deterministic
+priv fn crossing_of(a: Line, b: Line, joined: bool, share: f64) -> Option<DVec2> {
+    let (u, v) = (way_of(a), way_of(b))
+    let turn = kernel.perp_dot(u, v)
+    if joined {
+        let (w, x) = (a.widths[1] * share, b.widths[0] * share)
+        if w == 0.0 && x == 0.0 { return .Some(b.start) }
+        if std.f64.abs(turn) < 1.0e-5 {
+            // Both sides run on in one line.
+            let mid = (kernel.perp(u) + kernel.perp(v)).normalize_or_zero()
+            return if u.dot(v) > 0.0 { .Some(b.start + mid * ((w + x) / 2.0)) } else { .None }
+        }
+        // The point at height `w` over one side and `x` over the other.
+        return .Some(b.start + (v * w - u * x) / turn)
+    }
+    let ((p, q), (r, s)) = (moved(a, share), moved(b, share))
+    let (d, e) = (kernel.normalize_or2(q - p, u), kernel.normalize_or2(s - r, v))
+    let turn = kernel.perp_dot(d, e)
+    if std.f64.abs(turn) < 1.0e-5 {
+        return if d.dot(e) > 0.0 && std.f64.abs(kernel.perp_dot(r - q, d)) < 1.0e-3 * kernel.max((r - q).length(), 1.0e-9) { .Some((q + r) / 2.0) } else { .None }
+    }
+    .Some(p + d * (kernel.perp_dot(r - p, e) / turn))
+}

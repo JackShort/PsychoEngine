@@ -1,0 +1,214 @@
+/// Cancels neighbours that lie back to back. A mesh with fine relief has a few such folds among a
+/// hundred thousand triangles, so what is known about edges is kept up to date from step to step
+/// instead of being worked out again.
+namespace kernel.csg
+
+/// When the far corner of one neighbour is inside the other, turning their shared edge leaves only the
+/// difference. Otherwise two sides cross, and all four triangles there meet at a new point.
+@deterministic
+fn unfold(mut points: Vec<DVec3>, mut triangles: Vec<[u32; 3]>, mut owner: Vec<u32>, near: f64) {
+    let .Some(sheet) = Sheet.new(points, triangles, owner) else { return }
+    let fewest = sheet.back.count_ones()
+    // On slivers a step can leave as many folds as it found, so only a mesh with fewer of them counts,
+    // and the search for one is short.
+    let patience: u64 = 8
+    while fewest > 0 && patience > 0 && sheet.step(near) {
+        if !sheet.sound { break }
+        let count = sheet.back.count_ones()
+        patience -= 1
+        if count < fewest {
+            fewest = count
+            patience = 8
+            points = sheet.points.clone()
+            triangles = sheet.triangles.clone()
+            owner = sheet.owner.clone()
+        }
+    }
+}
+
+/// Whether two neighbours lie back to back.
+@deterministic
+priv fn lie_back(a: DVec3, b: DVec3) -> bool {
+    DVec3.dot(DVec3.normalize_or_zero(a), DVec3.normalize_or_zero(b)) < -1.0 + 1.0e-10
+}
+@inline @deterministic
+fn cross_of(points: Vec<DVec3>, t: [u32; 3]) -> DVec3 {
+    let a = points[t[0].to_u64()]
+    DVec3.cross(points[t[1].to_u64()] - a, points[t[2].to_u64()] - a)
+}
+/// How many pairs of neighbours lie back to back.
+@deterministic
+fn folded(points: Vec<DVec3>, triangles: Vec<[u32; 3]>, twin: Vec<u32>) -> u64 {
+    let normal: Vec<DVec3> = [DVec3.normalize_or_zero(cross_of(points, t)) for t in triangles]
+    let out: u64 = 0
+    for h in 0..twin.len() {
+        let w = twin[h].to_u64()
+        if h < w && DVec3.dot(normal[h / 3], normal[w / 3]) < -1.0 + 1.0e-10 { out += 1 }
+    }
+    out
+}
+@deterministic
+priv fn facing(n: DVec3, m: DVec3) -> bool {
+    DVec3.dot(n, m) < (1.0e-10 - 1.0) * DVec3.length(n) * DVec3.length(m)
+}
+
+/// A triangle that changes, or one more at the end.
+@derive(Copy)
+priv struct Change {
+    at: u64
+    corners: [u32; 3]
+    owner: u32
+}
+/// The triangles that change at a fold, and the point that is added.
+priv struct Plan {
+    changed: Vec<Change>
+    spot: Option<DVec3>
+}
+
+struct Sheet {
+    points: Vec<DVec3>
+    triangles: Vec<[u32; 3]>
+    owner: Vec<u32>
+    twin: Vec<u32>
+    edges: Edges
+    /// Half edges where a step may be possible.
+    folds: std.BitSet
+    /// The lower half edge of every pair that lies back to back.
+    back: std.BitSet
+    /// Every edge still has one triangle on each side.
+    sound: bool
+}
+@deterministic
+fn Sheet.new(points: Vec<DVec3>, triangles: Vec<[u32; 3]>, owner: Vec<u32>) -> Option<Sheet> {
+    let .Some(twin) = twins(triangles) else { return .None }
+    let way: Vec<DVec3> = [cross_of(points, t) for t in triangles]
+    let folds = std.BitSet.new()
+    let back = std.BitSet.new()
+    for h in 0..twin.len() {
+        let w = twin[h].to_u64()
+        let (n, m) = (way[h / 3], way[w / 3])
+        // Few pairs turn by more than a right angle.
+        if DVec3.dot(n, m) < 0.0 {
+            if facing(n, m) { folds.set(h) }
+            if h < w && lie_back(n, m) { back.set(h) }
+        }
+    }
+    let edges = Edges.new(triangles)
+    .Some(Sheet { points: points.clone(), triangles: triangles.clone(), owner: owner.clone(), twin, edges, folds, back, sound: true })
+}
+
+/// Takes the first step that is possible.
+@deterministic
+fn Sheet.step(mut s: Sheet, near: f64) -> bool {
+    let from: u64 = 0
+    while s.folds.next_set(from) is .Some(h) {
+        if s.plan(h, near) is .Some(p) {
+            s.take(p)
+            return true
+        }
+        from = h + 1
+    }
+    false
+}
+@deterministic
+priv fn Sheet.take(mut s: Sheet, p: Plan) {
+    if p.spot is .Some(x) { s.points.push(x) }
+    // The changed triangles, and the neighbours outside, whose own triangles stay.
+    let touched: Vec<u64> = []
+    for c in p.changed {
+        if c.at >= s.triangles.len() { continue }
+        for h in 3 * c.at..3 * c.at + 3 {
+            touched.push(h)
+            touched.push(s.twin[h].to_u64())
+        }
+    }
+    for c in p.changed {
+        if c.at < s.triangles.len() {
+            s.owner[c.at] = c.owner
+        } else {
+            s.owner.push(c.owner)
+            for _ in 0..3 { s.twin.push(0) }
+        }
+        s.edges.put(mut s.triangles, c.at, c.corners)
+        for h in 3 * c.at..3 * c.at + 3 { touched.push(h) }
+    }
+    touched.sort_unstable()
+    touched.dedup()
+    for h in touched {
+        s.folds.clear(h)
+        s.back.clear(h)
+    }
+    for h in touched {
+        let (a, b) = (start(s.triangles, h), start(s.triangles, next(h)))
+        let u: u64 = match (s.edges.only(a, b), s.edges.only(b, a)) {
+            (.Some(_), .Some(u)) => u
+            _ => {
+                s.sound = false
+                return
+            }
+        }
+        let t = s.triangles[u]
+        let k: u64 = if t[0] == b && t[1] == a { 0 } else if t[1] == b && t[2] == a { 1 } else if t[2] == b && t[0] == a { 2 } else { 0 }
+        s.twin[h] = (3 * u + k).to_u32()
+    }
+    for h in touched {
+        let w = s.twin[h].to_u64()
+        let (n, m) = (cross_of(s.points, s.triangles[h / 3]), cross_of(s.points, s.triangles[w / 3]))
+        if facing(n, m) { s.folds.set(h) }
+        if lie_back(n, m) { s.back.set(if h < w { h } else { w }) }
+    }
+}
+
+/// How far `x` lies to the left of the line from `p` to `q`, seen against `up`.
+@deterministic
+priv fn Sheet.left(s: Sheet, up: DVec3, p: u32, q: u32, x: u32) -> f64 {
+    let o = s.points[p.to_u64()]
+    DVec3.dot(DVec3.cross(DVec3.normalize_or_zero(s.points[q.to_u64()] - o), s.points[x.to_u64()] - o), up)
+}
+/// Where the line from `r` to `t` passes through the one from `p` to `q`.
+@deterministic
+priv fn Sheet.meets(s: Sheet, up: DVec3, near: f64, p: u32, q: u32, r: u32, t: u32) -> Option<DVec3> {
+    let (from, to) = (s.left(up, p, q, r), s.left(up, p, q, t))
+    let (low, high) = (s.left(up, r, t, p), s.left(up, r, t, q))
+    let least = kernel.min(kernel.min(kernel.min(std.f64.abs(from), std.f64.abs(to)), std.f64.abs(low)), std.f64.abs(high))
+    if !(least > near && from * to < 0.0 && low * high < 0.0) { return .None }
+    let (a, b) = (s.points[r.to_u64()], s.points[t.to_u64()])
+    .Some(a + (b - a) * (from / (from - to)))
+}
+
+/// What to do about the fold at half edge `h`.
+@deterministic
+priv fn Sheet.plan(s: Sheet, h: u64, near: f64) -> Option<Plan> {
+    let w = s.twin[h].to_u64()
+    let (t, u) = (h / 3, w / 3)
+    let (a, b, c) = (s.triangles[t][h % 3], s.triangles[t][(h + 1) % 3], s.triangles[t][(h + 2) % 3])
+    let d = s.triangles[u][(w + 2) % 3]
+    if c == d { return .None }
+    let up = DVec3.normalize(cross_of(s.points, s.triangles[t]))
+    if s.left(up, b, c, d) >= -near && s.left(up, c, a, d) >= -near {
+        if s.edges.first(c, d) is .Some(_) || s.edges.first(d, c) is .Some(_) { return .None }
+        let owner = s.owner[t]
+        return .Some(Plan { changed: [Change { at: t, corners: [a, d, c], owner }, Change { at: u, corners: [d, b, c], owner }], spot: .None })
+    }
+    // Either `bc` crosses `ad`, or `ca` crosses `db`.
+    let first = s.meets(up, near, b, c, a, d)
+    let second = if first is .Some(_) { first } else { s.meets(up, near, c, a, d, b) }
+    let .Some(spot) = second else { return .None }
+    let turn: u64 = if first is .Some(_) { 1 } else { 2 }
+    let over = s.twin[h - h % 3 + (h + turn) % 3].to_u64()
+    let under = s.twin[w - w % 3 + (w + turn) % 3].to_u64()
+    let (e, f) = (over / 3, under / 3)
+    // The far corners of the two neighbours across the sides that cross.
+    let (g, k) = (s.triangles[e][(over + 2) % 3], s.triangles[f][(under + 2) % 3])
+    if e == f || e == t || e == u || f == t || f == u || g == k { return .None }
+    for i in [a, b, c, d] { if i == g || i == k { return .None } }
+    let (x, n) = (s.points.len().to_u32(), s.triangles.len())
+    let corners: [[u32; 3]; 6] = if first is .Some(_) {
+        [[a, x, c], [b, x, d], [c, x, g], [d, x, k], [x, b, g], [x, a, k]]
+    } else {
+        [[x, b, c], [x, a, d], [a, x, g], [b, x, k], [x, c, g], [x, d, k]]
+    }
+    let places: [u64; 6] = [t, u, e, f, n, n + 1]
+    let own: [u64; 6] = [t, u, e, f, e, f]
+    .Some(Plan { changed: [Change { at: places[i], corners: corners[i], owner: s.owner[own[i]] } for i in 0u64..6], spot: .Some(spot) })
+}

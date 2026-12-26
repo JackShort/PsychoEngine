@@ -1,0 +1,298 @@
+/// Joining, cutting, intersecting, slicing and wrapping.
+namespace kernel.csg
+
+test "a hole keeps every name and leaves a clean ring" {
+    let s = done(try cut([cuboid(DVec3.new(-1.0, 0.0, -1.0), splat(1.0)), drum(0.5, -1.0, 2.0, 24)], .Some("bore")))
+    sound(s)
+    assert close(s.volume(), 4.0 - 24.0 / 2.0 * 0.25 * pe_math.libm_sin_cos(kernel.TAU / 24.0).0)
+    assert names(s) == "back bore.side bottom front left right top"
+    // Eight corners and two rings, and nothing between them.
+    assert s.points.len() == 8 + 48
+}
+
+test "flush boxes join without a seam" {
+    let s = done(try union([cube(), cuboid(DVec3.X, DVec3.new(3.0, 1.0, 1.0))]))
+    sound(s)
+    assert s.points.len() == 8 && s.triangles.len() == 12 && close(s.volume(), 3.0)
+}
+
+test "flush shapes turned as a group still join cleanly" {
+    // Turning leaves every flush face wrong in its last digit.
+    let turn = about(DVec3.new(1.0, 2.0, 3.0), 0.7)
+    let parts = [cuboid(DVec3.ZERO, DVec3.new(1.0, 0.2, 1.0)), cuboid(DVec3.new(0.2, 0.2, 0.0), DVec3.new(0.8, 1.0, 1.0)), at(drum(0.25, 0.0, 0.3, 32), 0.5, 1.0, 0.5)]
+    let upright = done(try union(parts))
+    let s = done(try union([placed(parts[0], turn), placed(parts[1], turn), placed(parts[2], turn)]))
+    sound(s)
+    assert close(s.volume(), upright.volume())
+    assert s.points.len() == upright.points.len() && s.triangles.len() == upright.triangles.len()
+}
+
+test "a flush label of another name keeps its outline" {
+    let b = cuboid(DVec3.X, DVec3.new(2.0, 1.0, 1.0))
+    for i in 0..6 { b.surfaces[i].name = "lid.${b.surfaces[i].name}" }
+    let s = done(try union([cube(), b]))
+    sound(s)
+    assert s.points.len() == 12 && s.surfaces.len() == 10
+}
+
+test "a cutter that ends on a surface leaves no skin" {
+    let through = done(try cut([cube(), at(drum(0.2, 0.0, 1.0, 16), 0.5, 0.0, 0.5)], .Some("bore")))
+    sound(through)
+    assert through.points.len() == 8 + 32 && !says(names(through), "bore.top")
+    // The same end reached by arithmetic that rounds.
+    let slot = cuboid(DVec3.new(0.2, 0.1, 0.2), DVec3.new(0.8, 0.1 + 0.2, 0.8))
+    let s = done(try cut([cuboid(DVec3.ZERO, DVec3.new(1.0, 0.3, 1.0)), slot], .Some("slot")))
+    sound(s)
+    assert s.points.len() == 16 && says(names(s), "slot.bottom") && !says(names(s), "slot.top")
+}
+
+test "repeating a cut changes nothing" {
+    let tools = [at(drum(0.3, -1.0, 2.0, 24), 0.5, 0.0, 0.5), at(drum(0.3, 0.5, 2.0, 24), 1.0, 0.0, 1.0), cuboid(DVec3.new(0.5, 0.5, -1.0), DVec3.new(2.0, 2.0, 0.5))]
+    for tool in tools {
+        let once = done(try cut([cube(), tool.clone()], .Some("bore")))
+        let twice = done(try cut([once.clone(), tool.clone()], .Some("bore")))
+        sound(twice)
+        assert close(once.volume(), twice.volume()) && names(once) == names(twice)
+        assert once.points.len() == twice.points.len() && once.triangles.len() == twice.triangles.len()
+        // Twice in one list as well.
+        assert done(try cut([cube(), tool.clone(), tool.clone()], .Some("bore"))).triangles.len() == once.triangles.len()
+    }
+}
+
+test "misses say how far and between what" {
+    let far = at(drum(0.1, 0.0, 0.5, 16), 0.5, 1.012, 0.5)
+    let e = refused(try cut([cube(), drum(0.1, -1.0, 2.0, 16), far.clone()], .Some("bore")))
+    assert e.code == "cut_missed" && says(e.message, "Tool 2 of 2") && says(e.message, "misses the solid by 12 mm")
+    assert says(e.message, "its `bottom`") && says(e.message, "the solid's `top`") && says(e.fix, "[0, -0.112, 0]")
+    let moved = at(far, 0.0, -0.112, 0.0)
+    sound(done(try cut([cube(), moved.clone()], .None)))
+    assert says(refused(try cut([cube(), at(moved, 0.0, 9.0, 0.0)], .Some("bore"))).message, " of the cut `bore` misses")
+    let touching = refused(try cut([cube(), cuboid(DVec3.new(0.2, 1.0, 0.2), DVec3.new(0.8, 2.0, 0.8))], .None))
+    assert touching.code == "cut_missed" && says(touching.message, "only touches") && says(touching.message, "`bottom` lies on `top`")
+    let apart = refused(try intersect([cube(), at(cube(), 3.0, 0.0, 0.0)]))
+    assert apart.code == "intersect_empty" && says(apart.message, "2 m apart, between `right` and `left`")
+    assert refused(try cut([cube(), cuboid(splat(-1.0), splat(2.0))], .None)).code == "cut_removed_everything"
+    assert refused(try cut([cube(), cube()], .None)).code == "cut_removed_everything"
+}
+
+test "inside out and open input are noticed" {
+    let bore = at(drum(0.2, -1.0, 2.0, 16), 0.5, 0.0, 0.5)
+    bore.turn()
+    let hole = done(try cut([cube(), bore], .None))
+    sound(hole)
+    assert hole.volume() < 0.9
+    let other = at(cube(), 3.0, 0.0, 0.0)
+    other.turn()
+    let mixed = cube()
+    mixed.append(other)
+    assert close(done(try union([mixed])).volume(), 2.0)
+    let open = cube()
+    open.retain(|t: u64, _: [u32; 3]| -> bool { t != 0 })
+    let e = refused(try union([cube(), open]))
+    assert e.code == "open_input" && says(e.message, "Item 2") && says(e.message, "3 edges")
+    assert refused(try union([])).code == "empty_input"
+    assert refused(try cut([cube(), kernel.Solid.empty()], .None)).code == "empty_input"
+}
+
+test "a solid that overlaps itself is resolved" {
+    // Overlapping, flush, equal, crossing in the middle, and apart.
+    let others: [(kernel.Solid, f64); 5] = [
+        (cuboid(splat(0.5), splat(1.5)), 2.0 - 0.125), (cuboid(DVec3.X, DVec3.new(2.0, 1.0, 1.0)), 2.0), (cube(), 1.0)
+        (cuboid(DVec3.new(0.25, -1.0, 0.25), DVec3.new(0.75, 2.0, 0.75)), 1.5), (cuboid(splat(2.0), splat(3.0)), 2.0)
+    ]
+    for (other, volume) in others {
+        let both = cube()
+        both.append(other)
+        let s = done(try heal(both))
+        sound(s)
+        assert close(s.volume(), volume)
+    }
+}
+
+test "crossings tell which triangles meet, and where" {
+    let both = cube()
+    both.append(cuboid(DVec3.new(0.25, -1.0, 0.25), DVec3.new(0.75, 2.0, 0.75)))
+    let found = (try crossings(both, 100)).ok() ?? []
+    assert found.len() > 0
+    for c in found {
+        assert c.a / 12 != c.b / 12
+        assert std.f64.abs(c.at.y) < 1.0e-12 || std.f64.abs(c.at.y - 1.0) < 1.0e-12
+    }
+    assert ((try crossings(both, 1)).ok() ?? []).len() == 1
+    assert ((try crossings(cube(), 1)).ok() ?? found).is_empty()
+}
+
+test "contact along an edge or a point stays closed" {
+    for min in [DVec3.new(1.0, 1.0, 0.0), splat(1.0)] {
+        let b = cuboid(min, min + splat(1.0))
+        let s = done(try union([cube(), b.clone()]))
+        sound(s)
+        assert close(s.volume(), 2.0) && (try overlap_volume(cube(), b)).ok() == .Some(0.0)
+    }
+    // Two opposite quarters removed leave blocks that meet on a line.
+    let quarters = [cuboid(DVec3.ZERO, DVec3.new(2.0, 2.0, 1.0)), cuboid(DVec3.new(0.0, 0.0, -1.0), DVec3.new(1.0, 1.0, 2.0)), cuboid(DVec3.new(1.0, 1.0, -1.0), splat(2.0))]
+    let s = done(try cut(quarters, .None))
+    sound(s)
+    assert close(s.volume(), 2.0)
+}
+
+test "thin walls survive" {
+    for wall in [1.0e-3f64, 1.0e-5, 2.0e-6] {
+        let s = done(try cut([cube(), cuboid(splat(wall), DVec3.new(1.0 - wall, 2.0, 1.0 - wall))], .None))
+        sound(s)
+        assert s.points.len() == 16
+        assert std.f64.abs(s.volume() - (1.0 - (1.0 - 2.0 * wall) * (1.0 - 2.0 * wall) * (1.0 - wall))) < 1.0e-9
+    }
+}
+
+test "volumes add up for turned shapes" {
+    let a = drum(0.5, -0.4, 0.7, 20)
+    for i in 1..25 {
+        let b = placed(cuboid(DVec3.new(-0.3, -0.2, -0.6), DVec3.new(0.4, 0.5, 0.3)), about(DVec3.new(i.to_f64(), 2.0, -1.0), i.to_f64() * 0.37))
+        let both = (try overlap_volume(a, b)).ok() ?? 0.0
+        let (u, c, x) = (done(try union([a.clone(), b.clone()])), done(try cut([a.clone(), b.clone()], .None)), done(try intersect([a.clone(), b.clone()])))
+        sound(u)
+        sound(c)
+        sound(x)
+        assert close(u.volume(), a.volume() + b.volume() - both) && close(c.volume(), a.volume() - both) && close(x.volume(), both)
+    }
+}
+
+test "a slice keeps the side its normal points to" {
+    let a = drum(0.5, 0.0, 1.0, 24)
+    let top = done(try slice(a, DVec3.Y * 0.25, DVec3.Y * 3.0, .None))
+    sound(top)
+    assert close(top.volume(), a.volume() * 0.75) && names(top) == "cut side top" && top.points.len() == 48
+    let tilted = done(try slice(a, DVec3.Y * 0.5, DVec3.new(1.0, -2.0, 0.5), .Some("face")))
+    sound(tilted)
+    assert close(tilted.volume(), a.volume() * 0.5)
+    let e = refused(try slice(a, DVec3.Y * 1.5, DVec3.Y, .None))
+    assert e.code == "slice_missed" && says(e.message, "behind the plane, 500 mm away") && says(e.fix, "[0, 0.5, 0]")
+    assert refused(try slice(a, DVec3.ZERO, DVec3.ZERO, .None)).code == "slice_normal"
+}
+
+test "a hull names what it kept and what it bridged" {
+    let a = drum(0.5, 0.0, 1.0, 24)
+    let depth = match a.bounds() { .Some(b) => b.size().z, .None => 0.0 }
+    let s = done(try hull([a.clone(), at(a, 3.0, 0.0, 0.0)]))
+    sound(s)
+    assert close(s.volume(), a.volume() + 3.0 * depth) && names(s) == "bottom hull.0 hull.1 side side top" && s.points.len() == 52
+    let same = done(try hull([a.clone()]))
+    assert close(same.volume(), a.volume()) && names(same) == "bottom side top"
+}
+
+test "a closed cavity is kept when the solid is used again" {
+    let hollow = done(try cut([cube(), cuboid(splat(0.2), splat(0.8))], .Some("void")))
+    sound(hollow)
+    assert close(hollow.volume(), 1.0 - 0.216) && close(done(try union([hollow.clone()])).volume(), hollow.volume())
+    let turned = hollow.clone()
+    turned.turn()
+    assert close(done(try union([turned])).volume(), hollow.volume())
+    let drilled = done(try cut([hollow, at(drum(0.1, 0.5, 2.0, 16), 0.5, 0.0, 0.5)], .None))
+    sound(drilled)
+    assert drilled.shells().len() == 1
+}
+
+/// Many boxes in one solid, not joined, each a step further on.
+priv fn pile(count: u64, step: DVec3) -> kernel.Solid {
+    let out = cube()
+    for i in 1..count { out.append(at(cube(), step.x * i.to_f64(), step.y * i.to_f64(), step.z * i.to_f64())) }
+    out
+}
+test "a solid that crosses itself everywhere is refused at once" {
+    let corner = cuboid(splat(-0.1), splat(0.1))
+    sound(done(try cut([pile(12, DVec3.new(0.01, 0.0013, 0.0037)), corner.clone()], .None)))
+    // Exact fractions would need half a minute for this one.
+    assert refused(try cut([pile(220, DVec3.new(0.003, 0.0004, 0.0011)), corner], .None)).code == "shape_tangled"
+}
+
+priv fn skin(points: Vec<DVec3>, triangles: Vec<[u32; 3]>) -> kernel.Solid {
+    let s = kernel.Solid.empty()
+    s.points = points.clone()
+    let o = s.surface(kernel.Surface.new("skin", unwrap.SurfaceKind.Free))
+    for t in triangles { s.triangle(t, o) }
+    s
+}
+test "folds cancel without changing the volume" {
+    // A roof with two tips, whose base is folded back along its first edge. The far corner is inside the
+    // other triangle, then beyond either of its sides.
+    for far in [DVec3.new(0.4, 0.3, 0.0), DVec3.new(0.9, 0.8, 0.0), DVec3.new(-0.4, 0.8, 0.0)] {
+        let points: Vec<DVec3> = [DVec3.ZERO, DVec3.X, DVec3.new(0.2, 1.0, 0.0), far, DVec3.new(0.3, 0.6, 1.0), DVec3.new(0.7, 0.4, 1.0)]
+        let triangles: Vec<[u32; 3]> = [[1, 0, 2], [0, 1, 3], [1, 2, 4], [2, 0, 4], [0, 3, 5], [3, 1, 5], [1, 4, 5], [4, 0, 5]]
+        let owner: Vec<u32> = Vec.filled(8, 0u32)
+        let before = skin(points, triangles)
+        assert before.closure().is_closed() && folds(before) > 0
+        unfold(mut points, mut triangles, mut owner, 1.0e-9)
+        let after = skin(points, triangles)
+        assert after.closure().is_closed() && close(after.volume(), before.volume())
+        assert folds(after) < folds(before) && owner.len() == triangles.len()
+    }
+}
+
+test "a corner on a long side leaves no flat triangle, also in a large mesh" {
+    // Many pieces in one solid. Reading the whole mesh for each of them would take a minute.
+    let one = [DVec3.ZERO, DVec3.X, DVec3.new(0.4, 0.0, 0.0), DVec3.new(0.5, -1.0, 0.0), DVec3.new(0.5, 0.0, 1.0)]
+    let faces: [[u32; 3]; 6] = [[0, 1, 2], [1, 0, 3], [2, 1, 4], [0, 2, 4], [1, 3, 4], [3, 0, 4]]
+    for n in [1u32, 20_000] {
+        let points: Vec<DVec3> = []
+        let triangles: Vec<[u32; 3]> = []
+        for i in 0..n {
+            for p in one { points.push(p + DVec3.X * i.to_f64() * 2.0) }
+            for t in faces { triangles.push([t[0] + i * 5, t[1] + i * 5, t[2] + i * 5]) }
+        }
+        let owner: Vec<u32> = Vec.filled(triangles.len(), 0u32)
+        absorb(mut points, mut triangles, mut owner, 1.0e-9, false)
+        let s = skin(points, triangles)
+        assert s.closure().is_closed() && s.closure().degenerate == 0
+        for t in 0u64..6 { assert DVec3.length(s.cross(t)) > 0.1 }
+    }
+}
+
+/// What is kept up to date is what a fresh look finds.
+priv fn agrees(s: Sheet) {
+    let fresh = Sheet.new(s.points, s.triangles, s.owner)
+    assert s.sound == (fresh is .Some(_))
+    if fresh is .Some(f) { assert s.twin == f.twin && s.folds == f.folds && s.back == f.back && s.back.len() == folded(s.points, s.triangles, s.twin) }
+}
+/// From -0.5 to 0.5.
+@deterministic
+priv fn roll(mut x: u64) -> f64 {
+    x = x ^ ((x & 0x7_ffff_ffff_ffff) << 13)
+    x = x ^ (x >> 7)
+    x = x ^ ((x & 0x7fff_ffff_ffff) << 17)
+    (x >> 12).to_f64() / 4503599627370496.0 - 0.5
+}
+test "every step of unfolding leaves what a fresh look finds" {
+    // A flat pillow: two sheets of a grid with their borders joined. Corners moved within the plane fold
+    // it over in many places.
+    let (x, steps) = (5u64, 0u64)
+    for round in 0u64..60 {
+        let n = 4 + round % 5
+        let id = |i: u64, j: u64, up: bool| -> u32 { (if up && i % n != 0 && j % n != 0 { n * n + 2 * n + 1 + i * (n + 1) + j } else { i * (n + 1) + j }).to_u32() }
+        let points: Vec<DVec3> = Vec.filled(2 * (n + 1) * (n + 1), DVec3.ZERO)
+        let triangles: Vec<[u32; 3]> = []
+        for up in [false, true] {
+            for i in 0..n + 1 {
+                for j in 0..n + 1 {
+                    let along = i.to_f64() + 1.3 * roll(mut x)
+                    points[id(i, j, up).to_u64()] = DVec3.new(along, if up { 0.5 } else { 0.0 }, j.to_f64() + 1.3 * roll(mut x))
+                    if i == n || j == n { continue }
+                    let (a, b, c, d) = (id(i, j, up), id(i + 1, j, up), id(i + 1, j + 1, up), id(i, j + 1, up))
+                    // The sheets share their border, so no edge inside may join two points of it.
+                    let turned = i == n - 1 && j == 0 || i == 0 && j == n - 1
+                    let flat: [[u32; 3]; 2] = if turned { [[a, b, d], [b, c, d]] } else { [[a, b, c], [a, c, d]] }
+                    for t in flat { triangles.push(if up { [t[0], t[2], t[1]] } else { t }) }
+                }
+            }
+        }
+        let owner: Vec<u32> = [i.to_u32() for i in 0..triangles.len()]
+        let .Some(sheet) = Sheet.new(points, triangles, owner) else { assert round == 60; return }
+        for _ in 0..40 {
+            agrees(sheet)
+            if !sheet.sound || !sheet.step(1.0e-9) { break }
+            steps += 1
+        }
+        agrees(sheet)
+    }
+    assert steps > 100
+}

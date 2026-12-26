@@ -1,0 +1,153 @@
+/// Where cross sections are placed along each run, and how wide each one is.
+namespace kernel.bevel
+
+/// How a bevel tapers off at one end of a run.
+@derive(Copy)
+priv struct Fade {
+    on: bool
+    /// Distance from the end at which the bevel starts, and how much further it takes to reach full width.
+    wait: f64
+    ramp: f64
+}
+
+@deterministic
+pub fn Plan.place_stations(mut plan: Plan, net: Net) {
+    let all = fades(plan, net)
+    let chamfer = plan.settings.segments == 1
+    for i in 0..net.runs.len() {
+        let run = net.runs[i]
+        if !run.picked { plan.strips.push(Strip {}); continue }
+        let vertices = net.line(i)
+        let length = net.length(i)
+        let (one, two) = all[i]
+        let share: f64 = if one.on && two.on { 0.5 } else { 0.8 }
+        let room = kernel.max(length - one.wait - two.wait, 0.01 * length) * share
+        one.ramp = kernel.min(one.ramp, room)
+        two.ramp = kernel.min(two.ramp, room)
+        // A short edge has no room to reach full width gently.
+        let steep = std.f64.MAX
+        if one.on { steep = kernel.min(steep, one.ramp) }
+        if two.on { steep = kernel.min(steep, two.ramp) }
+        let full = kernel.min(plan.settings.width, 0.8 * steep)
+        let width = |s: f64| -> f64 {
+            let a = if one.on { eased((s - one.wait) / one.ramp, chamfer) } else { 1.0 }
+            let b = if two.on { eased((length - s - two.wait) / two.ramp, chamfer) } else { 1.0 }
+            full * kernel.min(a, b)
+        }
+        let steps: Vec<f64> = if chamfer { [1.0] } else { [0.25, 0.5, 0.75, 1.0] }
+        let stops: Vec<f64> = []
+        if one.on { for k in steps { stops.push(0.0 + 1.0 * (one.wait + one.ramp * k)) } }
+        if two.on { for k in steps { stops.push(length + -1.0 * (two.wait + two.ramp * k)) } }
+        stops.sort_by({ a, b => total(a, b) })
+        let list: Vec<Station> = []
+        let s = 0.0
+        for k in 0..vertices.len() {
+            let at = net.at(vertices[k])
+            let end = !run.closed && (k == 0 || k == vertices.len() - 1)
+            list.push(Station { spot: Spot { place: .Vertex(vertices[k]), at }, width: width(s), fixed: end })
+            if k == run.edges.len() { break }
+            let e = run.edges[k]
+            let d = net.along(e)
+            let step = d.length()
+            for x in stops {
+                if x > s + 0.02 * full && x < s + step - 0.02 * full {
+                    list.push(Station { spot: Spot { place: .Edge(e), at: at + d * ((x - s) / step) }, width: width(x), fixed: true })
+                }
+            }
+            s += step
+        }
+        thin_out(mut list, run.closed, plan.settings.width)
+        plan.strips.push(Strip { stations: move list, fades: [one.on, two.on] })
+    }
+}
+/// A chamfer fades along straight lines, a round one eases out.
+@deterministic
+priv fn eased(t: f64, chamfer: bool) -> f64 {
+    let t = kernel.clamp(t, 0.0, 1.0)
+    if chamfer { t } else { kernel.sin(t * kernel.PI / 2.0) }
+}
+/// How each run fades at its start and at its end. A bevel fades out where its edge simply stops, or runs on
+/// in a straight line that is not being beveled. It also gives way to a stronger bevel at a corner that has no
+/// room for both. Then the fade starts a little later. A scoop fades where it would leave a thin wall at its
+/// end.
+@deterministic
+priv fn fades(plan: Plan, net: Net) -> Vec<(Fade, Fade)> {
+    let width = plan.settings.width
+    let none = Fade { on: false, wait: 0.0, ramp: 3.0 * width }
+    let out = Vec.filled<(Fade, Fade)>(net.runs.len(), (none, none))
+    for at in 0..net.nodes.len() {
+        let node = net.nodes[at]
+        let n = node.spokes.len()
+        let picked = |k: u64| -> bool { net.runs[node.spokes[k % n].run].picked }
+        let angle = |k: u64| -> f64 { node.sectors[k % n].angle }
+        let straight = |other: u64, sector: u64| -> bool { !picked(other) && angle(sector) >= kernel.PI * 0.83 && angle(sector) < kernel.PI * 1.17 }
+        let fading = [picked(k) && (n <= 2 || walled(plan, net, at, k) || straight(k + 1, k) || straight(k + n - 1, k + n - 1) || net.beaten(at, k)) for k in 0..n]
+        for k in 0..n {
+            if !fading[k] { continue }
+            let s = node.spokes[k]
+            let end = if s.end == 0 { out[s.run].0 } else { out[s.run].1 }
+            end.on = true
+            for (other, sector) in [(k + 1, k), (k + n - 1, k + n - 1)] {
+                // In a narrow sector the border must not outrun the far side.
+                if angle(sector) < kernel.PI / 4.0 {
+                    end.ramp = kernel.max(end.ramp, 1.1 * kernel.PI / 2.0 * width / kernel.max(pe_math.libm_tan(angle(sector)), 0.02))
+                }
+                if picked(other) && !fading[other % n] { end.wait = kernel.max(end.wait, 1.1 * width / kernel.max(kernel.sin(angle(sector)), 0.02)) }
+            }
+            if s.end == 0 { out[s.run].0 = end } else { out[s.run].1 = end }
+        }
+    }
+    out
+}
+/// Whether a lone scoop would run up against the back of a face that lies across its end. All that would be
+/// left of the corner is a thin wall.
+@deterministic
+priv fn walled(plan: Plan, net: Net, node: u64, k: u64) -> bool {
+    let list = net.nodes[node].spokes
+    let n = list.len()
+    if plan.settings.shape >= 0.0 || n < 4 || !net.runs[list[k].run].convex { return false }
+    let picked = 0u64
+    for s in list { if net.runs[s.run].picked { picked += 1 } }
+    if picked != 1 { return false }
+    let out = -net.heading(list[k])
+    // The sectors that do not touch this edge.
+    for j in 1..n - 1 {
+        for t in net.fan(net.back(list[(k + j) % n].edge)) { if net.normal[t.to_u64()].dot(out) > 0.6 { return true } }
+    }
+    false
+}
+
+/// The bits of two neighbouring stations' places.
+@derive(Copy, Eq, Hash)
+priv struct Gap { ax: u64, ay: u64, az: u64, bx: u64, by: u64, bz: u64 }
+@deterministic
+priv fn gap_between(a: DVec3, b: DVec3) -> Gap {
+    Gap { ax: a.x.to_bits(), ay: a.y.to_bits(), az: a.z.to_bits(), bx: b.x.to_bits(), by: b.y.to_bits(), bz: b.z.to_bits() }
+}
+/// Cuts leave clusters of points along an edge. Sections much closer than the bevel is wide would only add
+/// slivers.
+@deterministic
+priv fn thin_out(mut list: Vec<Station>, closed: bool, width: f64) {
+    let limit = 0.3 * width
+    let settled: Set<Gap> = Set.new()
+    let least: u64 = if closed { 9 } else { 3 }
+    while true {
+        let n = list.len()
+        if n < least { return }
+        let at = |i: u64| -> DVec3 { list[i % n].spot.at }
+        let (nearest, i) = (0.0f64, n)
+        for k in 0..if closed { n } else { n - 1 } {
+            let gap = kernel.distance(at(k), at(k + 1))
+            // Only gaps within the limit are ever settled.
+            if (i == n || total(gap, nearest) is .Less) && (gap > limit || !settled.contains(gap_between(at(k), at(k + 1)))) { nearest = gap; i = k }
+        }
+        if i == n || nearest > limit { return }
+        let off = |j: u64| -> f64 {
+            let j = j % n
+            if list[j].fixed || (!closed && (j == 0 || j == n - 1)) { return std.f64.MAX }
+            off_line(at(j), at(j + n - 1), at(j + 1))
+        }
+        let j = if off(i) <= off(i + 1) { i } else { i + 1 }
+        if off(j) < 0.03 * width { list.try_remove(j % n) } else { settled.insert(gap_between(at(i), at(i + 1))) }
+    }
+}

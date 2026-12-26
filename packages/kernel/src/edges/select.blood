@@ -1,0 +1,222 @@
+/// Which chains a query picks, and what to say when it picks none.
+namespace kernel.edges
+
+/// Chains that answer a query. An empty selection is a fault that lists what the solid does have,
+/// because a silent miss looks like a broken bevel.
+pub fn select(solid: kernel.Solid, query: recipe.EdgeQuery) -> Vec<Chain> fails { kernel.Fault } {
+    let all = chains(solid)
+    let picked = [c.clone() for c in all if matches(solid, c, query)]
+    if picked.is_empty() { fail missing(solid, all.view_of(), query) }
+    // A word means the edges a person would see. Lines where a round already flows into its neighbour
+    // are skipped unless a rule asks for them.
+    if !by_rule(query) {
+        picked.retain({ c => !flows(solid, c) })
+        if picked.is_empty() {
+            fail kernel.Fault.new("already_round", "These edges are already rounded or beveled, so there is no sharp edge left to pick.")
+                .with_fix("Remove this bevel, or bevel first and change the earlier width.")
+        }
+    }
+    picked
+}
+@deterministic
+priv fn by_rule(query: recipe.EdgeQuery) -> bool {
+    match query {
+        .Word(_) => false
+        .Any(list) => for q in list { if by_rule(q) { break true } } else { false }
+        .Rule(r) => r.between is .Some(_) || r.angle is .Some(_)
+    }
+}
+/// The first facet of a round turns away from its neighbour by half a step, which is well below this for
+/// any round of two or more segments.
+@deterministic
+priv fn flows(solid: kernel.Solid, c: Chain) -> bool {
+    let bevel = for s in c.surfaces { if solid.surfaces[s.to_u64()].kind == unwrap.SurfaceKind.Bevel { break true } } else { false }
+    if !bevel { return false }
+    for e in c.edges { if !(e.angle < kernel.radians(30.0)) { return false } }
+    true
+}
+
+@deterministic
+priv fn matches(solid: kernel.Solid, c: Chain, query: recipe.EdgeQuery) -> bool {
+    match query {
+        .Word(word) => says(solid, c, word)
+        .Any(list) => for q in list { if matches(solid, c, q) { break true } } else { false }
+        .Rule(rule) => obeys(solid, c, rule)
+    }
+}
+@deterministic
+priv fn says(solid: kernel.Solid, c: Chain, word: str) -> bool {
+    match word {
+        "all" => true
+        "convex" | "outer" => c.convex
+        "concave" | "inner" => !c.convex
+        "vertical" => along(solid, c, DVec3.Y)
+        "horizontal" => level(solid, c)
+        _ => {
+            if named(solid, word) { return touches(solid, c, word) }
+            if side(word) is .Some(d) { on_side(solid, c, d) } else { false }
+        }
+    }
+}
+@deterministic
+priv fn named(solid: kernel.Solid, name: str) -> bool {
+    for s in solid.surfaces { if s.answers(name) { return true } }
+    false
+}
+/// Anchors read `right` as a side of the bounds, so edges do too when no surface has that name, as on a
+/// cylinder lying along X.
+@deterministic
+priv fn side(name: str) -> Option<DVec3> {
+    match name {
+        "top" => .Some(DVec3.Y)
+        "bottom" => .Some(-DVec3.Y)
+        "front" => .Some(-DVec3.Z)
+        "back" => .Some(DVec3.Z)
+        "left" => .Some(-DVec3.X)
+        "right" => .Some(DVec3.X)
+        _ => .None
+    }
+}
+@deterministic
+priv fn on_side(solid: kernel.Solid, c: Chain, out: DVec3) -> bool {
+    let limit = -std.f64.MAX
+    for p in solid.points { limit = kernel.max(limit, p.dot(out)) }
+    let reach = match solid.bounds() { .Some(b) => kernel.max_element(b.size()), .None => 1.0 }
+    inside(solid, c, { p => p.dot(out) >= limit - reach * 1.0e-6 })
+}
+@deterministic
+priv fn touches(solid: kernel.Solid, c: Chain, name: str) -> bool {
+    solid.surfaces[c.surfaces[0].to_u64()].answers(name) || solid.surfaces[c.surfaces[1].to_u64()].answers(name)
+}
+/// The direction of an edge.
+@deterministic
+priv fn way(solid: kernel.Solid, e: Edge) -> DVec3 { (solid.points[e.ends[1].to_u64()] - solid.points[e.ends[0].to_u64()]).normalize_or_zero() }
+@deterministic
+priv fn along(solid: kernel.Solid, c: Chain, axis: DVec3) -> bool {
+    for e in c.edges { if !(std.f64.abs(way(solid, e).dot(axis)) > 0.996) { return false } }
+    true
+}
+@deterministic
+priv fn level(solid: kernel.Solid, c: Chain) -> bool {
+    for e in c.edges { if !(std.f64.abs(way(solid, e).y) < 0.09) { return false } }
+    true
+}
+/// Whether the chain runs between these two, in either order.
+@deterministic
+priv fn joins(solid: kernel.Solid, c: Chain, a: str, b: str) -> bool {
+    let (one, two) = (c.surfaces[0].to_u64(), c.surfaces[1].to_u64())
+    solid.surfaces[one].answers(a) && solid.surfaces[two].answers(b) || solid.surfaces[one].answers(b) && solid.surfaces[two].answers(a)
+}
+@deterministic
+priv fn obeys(solid: kernel.Solid, c: Chain, r: recipe.EdgeRule) -> bool {
+    if r.between is .Some(pair) { if !joins(solid, c, pair[0], pair[1]) { return false } }
+    if r.of is .Some(word) { if !says(solid, c, word) { return false } }
+    if r.convex is .Some(x) { if x != c.convex { return false } }
+    if r.axis is .Some(a) { if !along(solid, c, kernel.axis_vector(a)) { return false } }
+    if r.angle is .Some(range) {
+        let turn = kernel.degrees(c.angle())
+        if !(turn >= range[0] && turn <= range[1]) { return false }
+    }
+    if r.longer is .Some(x) { if !(c.length(solid) > x) { return false } }
+    if r.min is .Some(m) {
+        let low = DVec3.from_array(m) - DVec3.splat(1.0e-6)
+        if !inside(solid, c, { p => p.x >= low.x && p.y >= low.y && p.z >= low.z }) { return false }
+    }
+    if r.max is .Some(m) {
+        let high = DVec3.from_array(m) + DVec3.splat(1.0e-6)
+        if !inside(solid, c, { p => p.x <= high.x && p.y <= high.y && p.z <= high.z }) { return false }
+    }
+    if r.not_query is .Some(other) { if matches(solid, c, other.it[0]) { return false } }
+    true
+}
+@deterministic
+priv fn inside(solid: kernel.Solid, c: Chain, holds: DVec3 -> bool) -> bool {
+    for i in c.points() { if !holds(solid.points[i.to_u64()]) { return false } }
+    true
+}
+
+priv fn missing(solid: kernel.Solid, all: [Chain], query: recipe.EdgeQuery) -> kernel.Fault {
+    if all.is_empty() {
+        return kernel.Fault.new("no_edges", "This shape has no sharp edge to pick. Its surfaces all run smoothly into each other.")
+            .with_fix("Remove this step, or put it before the one that smoothed the shape.")
+    }
+    let labels: Vec<str> = [c.label(solid) for c in all]
+    labels.sort()
+    labels.dedup()
+    let count = labels.len()
+    labels.truncate(12)
+    let list = std.text.join(labels, "; ")
+    if count > 12 { list = "$list; and ${count - 12} more" }
+    let hint = match query {
+        .Word(word) => near_word(solid, all, word)
+        _ => if rule_of(query) is .Some(r) { pair_that_meets(solid, all, r) } else { Option<str>.None }
+    }
+    kernel.Fault.new("no_edges", "No edge matches ${std.json.encode(query)}. This shape has: $list.").with_fix(hint ?? "use a surface name from the list, or `all`")
+}
+priv fn near_word(solid: kernel.Solid, all: [Chain], word: str) -> Option<str> {
+    match word {
+        "convex" | "outer" => { return .Some("Every edge here turns inward. Use `concave` or `all`.") }
+        "concave" | "inner" => { return .Some("Every edge here turns outward. Use `convex` or `all`.") }
+        _ => ()
+    }
+    let names: Vec<str> = ["all", "convex", "concave", "vertical", "horizontal"]
+    for s in solid.surfaces {
+        for part in s.name.split(".") { names.push(part.clone()) }
+        names.push(s.name.clone())
+    }
+    names.sort()
+    names.dedup()
+    // A word that is spelled right needs no other spelling.
+    if names.contains(word) || side(word) is .Some(_) { return .None }
+    let .Some(near) = kernel.nearest(word, names.view_of()) else { return .None }
+    for c in all { if says(solid, c, near) { return .Some("`$near`") } }
+    .None
+}
+
+priv fn rule_of(query: recipe.EdgeQuery) -> Option<recipe.EdgeRule> {
+    match query {
+        .Rule(r) => .Some(r.clone())
+        .Any(list) => {
+            for q in list { if rule_of(q) is .Some(r) { return .Some(r.clone()) } }
+            .None
+        }
+        .Word(_) => .None
+    }
+}
+/// Two surfaces that do share an edge, as near as possible to those asked for.
+priv fn pair_that_meets(solid: kernel.Solid, all: [Chain], rule: recipe.EdgeRule) -> Option<str> {
+    let .Some(asked) = rule.between else { return .None }
+    let known = [known_name(solid, asked[0]), known_name(solid, asked[1])]
+    if known[0] is .Some(a) {
+        if known[1] is .Some(b) {
+            for c in all {
+                if !joins(solid, c, a, b) { continue }
+                return .Some(if a == asked[0] && b == asked[1] {
+                    "These two do meet, but none of their edges fits the other conditions. Leave one of those out."
+                } else { "{ between: [\"$a\", \"$b\"] }" })
+            }
+        }
+    }
+    let one = match known[0] {
+        .Some(a) => a.clone()
+        .None => match known[1] { .Some(b) => b.clone(), .None => { return .None } }
+    }
+    for c in all {
+        if !touches(solid, c, one) { continue }
+        let (first, second) = (c.surfaces[0].to_u64(), c.surfaces[1].to_u64())
+        let other = if solid.surfaces[first].answers(one) { second } else { first }
+        return .Some("{ between: [\"$one\", \"${solid.surfaces[other].name}\"] }")
+    }
+    .None
+}
+/// The name itself if a surface has it, and otherwise the nearest one that a surface does have.
+priv fn known_name(solid: kernel.Solid, word: str) -> Option<str> {
+    if named(solid, word) { return .Some(word.clone()) }
+    let names: Vec<str> = []
+    for s in solid.surfaces {
+        let parts = s.name.split(".")
+        names.push(s.name.clone())
+        names.push(parts[parts.len() - 1].clone())
+    }
+    kernel.nearest(word, names.view_of())
+}

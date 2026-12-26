@@ -1,0 +1,158 @@
+/// Shortens the untouched runs that end at a bevel.
+namespace kernel.bevel
+
+/// Points along an untouched run measured from one of its ends.
+@deterministic
+priv fn spoke_line(net: Net, s: Spoke) -> Vec<u32> {
+    let edges = net.runs[s.run].edges
+    let list: Vec<u32> = [net.start(e) for e in edges]
+    list.push(net.stop(edges[edges.len() - 1]))
+    if s.end == 1 { list.reverse() }
+    list
+}
+pub fn Plan.trim_spokes(mut plan: Plan, net: Net) fails { Trouble } {
+    for n in 0..net.nodes.len() {
+        let node = net.nodes[n]
+        let count = node.spokes.len()
+        if plan.actives(net, n).is_empty() { continue }
+        for k in 0..count {
+            let s = node.spokes[k]
+            if plan.active(s) { continue }
+            let wishes: Vec<f64> = []
+            // The sector before this spoke, then the one after it.
+            for (sector, other, left) in [(k + count - 1, k + count - 1, false), (k, k + 1, true)] {
+                let beside = node.spokes[other % count]
+                if !plan.active(beside) { continue }
+                let Sector { patch, angle } = node.sectors[sector % count]
+                wishes.push(if net.patches[patch].flat is .Some(_) {
+                    // The border point of the beveled neighbour here.
+                    measure(net, s, plan.flat_end(beside, left) ?? net.at(node.vertex))
+                } else { reach_beside(net, s, beside, angle, plan.settings.width) })
+            }
+            if wishes.is_empty() { continue }
+            let first = wishes[0]
+            let sum = 0.0
+            let (alike, some_before, most) = (true, false, -std.f64.MAX)
+            for w in wishes {
+                sum += w
+                if !(std.f64.abs(w - first) < 1.0e-9) { alike = false }
+                if w < 0.0 { some_before = true }
+                most = kernel.max(most, w)
+            }
+            trim(mut plan, net, n, s, if alike { first } else if some_before { most } else { sum / wishes.len().to_f64() })?
+        }
+    }
+    for run in 0..net.runs.len() {
+        let one = if plan.trims[slot(run, 0)] is .Some(t) { t.far } else { 0.0 }
+        let two = if plan.trims[slot(run, 1)] is .Some(t) { t.far } else { 0.0 }
+        if one + two > net.length(run) - 4.0 * SNAP {
+            fail Trouble { at: net.at(net.start(net.runs[run].edges[0])), why: "two bevels meet along a short edge" }
+        }
+    }
+}
+/// Distance along a spoke of the point nearest to `p`, negative before it.
+@deterministic
+priv fn measure(net: Net, s: Spoke, p: DVec3) -> f64 {
+    let line = spoke_line(net, s)
+    let (least, far, length) = (std.f64.MAX, 0.0f64, 0.0f64)
+    for i in 0..line.len() - 1 {
+        let (a, b) = (net.at(line[i]), net.at(line[i + 1]))
+        let d = b - a
+        let size = d.length()
+        let t = (p - a).dot(d) / size
+        t = if i == 0 { kernel.min(t, size) } else { kernel.clamp(t, 0.0, size) }
+        let gap = kernel.distance(p, a + d * (t / size))
+        if gap < least - 1.0e-12 { least = gap; far = length + t }
+        length += size
+    }
+    far
+}
+/// How far along a spoke a curved patch is trimmed by a bevel beside it.
+@deterministic
+priv fn reach_beside(net: Net, s: Spoke, other: Spoke, angle: f64, w: f64) -> f64 {
+    if angle > kernel.PI / 4.0 { return w / kernel.sin(angle) }
+    // Walk out until the bevel's edge is a full width away.
+    let (o, d) = (net.at(net.start(s.edge)), net.heading(other))
+    let away = |p: DVec3| -> f64 { (p - o - d * (p - o).dot(d)).length() }
+    let length = 0.0
+    let line = spoke_line(net, s)
+    for i in 0..line.len() - 1 {
+        let (a, b) = (net.at(line[i]), net.at(line[i + 1]))
+        if away(b) >= w {
+            let (p, q) = (away(a), away(b))
+            return length + kernel.distance(a, b) * kernel.clamp((w - p) / (q - p), 0.0, 1.0)
+        }
+        length += kernel.distance(a, b)
+    }
+    std.f64.MAX
+}
+priv fn trim(mut plan: Plan, net: Net, node: u64, s: Spoke, want: f64) fails { Trouble } {
+    let line = spoke_line(net, s)
+    let start = net.at(line[0])
+    if want < 0.0 {
+        // The neighbour's border runs on past the corner.
+        let id = plan.free(start + net.heading(s) * want)
+        let count = net.nodes[node].spokes.len()
+        let k = net.spoke_at(node, s.run, s.end) ?? 0
+        for sector in [(k + count - 1) % count, k] {
+            let Sector { patch, angle } = net.nodes[node].sectors[sector]
+            if !(angle > kernel.PI) || net.is_plain(patch) { continue }
+            let .Some(x) = net.trace(patch, Spot { place: .Vertex(line[0]), at: start }, -net.heading(s), -want) else {
+                fail Trouble { at: start, why: "a bevel runs off its surface" }
+            }
+            plan.points[id.to_u64()] = x.spot.at
+            plan.set_spot(id, x.spot)
+            let (full, _) = plan.connect(net, patch, line[0], id)?
+            plan.lead[slot(s.run, s.end)] = move full
+        }
+        plan.trims[slot(s.run, s.end)] = .Some(Trim { far: want, id })
+        return
+    }
+    let edges = net.runs[s.run].edges
+    let left = want
+    for i in 0..line.len() - 1 {
+        let (a, b) = (net.at(line[i]), net.at(line[i + 1]))
+        let size = kernel.distance(a, b)
+        if left < size - SNAP {
+            let e = if s.end == 0 { edges[i] } else { edges[edges.len() - 1 - i] }
+            let id = if left < SNAP { line[i] } else { plan.point(Spot { place: .Edge(e), at: a + (b - a) * (left / size) }) }
+            plan.trims[slot(s.run, s.end)] = .Some(Trim { far: want, id })
+            return
+        }
+        left -= size
+    }
+    fail Trouble { at: start, why: "the bevel is wider than an edge it ends at is long" }
+}
+/// The points of an untouched run in order. `kept` ends still reach their node, for a patch that keeps its
+/// corner there.
+@deterministic
+pub fn Plan.rest(plan: Plan, net: Net, run: u64, kept: [bool; 2]) -> Vec<u32> {
+    let line = net.line(run)
+    if net.runs[run].closed { return line }
+    for end in 0u64..2u64 {
+        line.reverse()
+        // The end in question comes last here.
+        let .Some(t) = plan.trims[slot(run, end)] else { continue }
+        if t.far < 0.0 {
+            if !kept[end] {
+                line.append_copy(plan.lead[slot(run, end)])
+                line.push(t.id)
+            }
+            continue
+        }
+        let back: Vec<u32> = []
+        let length = 0.0
+        while line.len() > 1 && line[line.len() - 1] != t.id && length < t.far {
+            back.push(line[line.len() - 1])
+            line.truncate(line.len() - 1)
+            length += kernel.distance(plan.at(line[line.len() - 1]), plan.at(back[back.len() - 1]))
+        }
+        if line[line.len() - 1] != t.id { line.push(t.id) }
+        if kept[end] {
+            back.reverse()
+            line.append_copy(back)
+        }
+    }
+    // Two turns put the run back in its own order.
+    line
+}

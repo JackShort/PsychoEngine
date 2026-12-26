@@ -1,0 +1,197 @@
+/// Explains tools that miss: how far, which surfaces were closest, and the move that would make them
+/// meet.
+namespace kernel.csg
+
+/// `12.5 mm` or `1.2 m`.
+pub fn length(x: f64) -> str { if std.f64.abs(x) < 1.0 { "${trim(x * 1000.0)} mm" } else { "${trim(x)} m" } }
+priv fn trim(x: f64) -> str {
+    let s = kernel.fixed(x, 4)
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 48u8 { end -= 1 }
+    if end > 0 && s.byte(end - 1) == 46u8 { end -= 1 }
+    if end == 0 || s[0..end] == "-0" { "0" } else { "${s[0..end]}" }
+}
+fn triple(p: DVec3) -> str { "[${trim(p.x)}, ${trim(p.y)}, ${trim(p.z)}]" }
+/// A vector as it was given.
+fn listed(p: DVec3) -> str { "[${kernel.short(p.x)}, ${kernel.short(p.y)}, ${kernel.short(p.z)}]" }
+/// The size of the first solid and of all others together.
+fn sizes(all: [kernel.Solid]) -> str {
+    let tools: Option<kernel.Bounds> = .None
+    for i in 1..all.len() {
+        let .Some(own) = all[i].bounds() else { continue }
+        tools = .Some(match tools { .Some(b) => b.union(own), .None => own })
+    }
+    let size = |b: Option<kernel.Bounds>| -> DVec3 { match b { .Some(b) => b.size(), .None => DVec3.ZERO } }
+    "It measures ${triple(size(all[0].bounds()))} and the tools ${triple(size(tools))}."
+}
+
+priv struct Pair {
+    gap: f64
+    /// From the first solid to the second.
+    way: DVec3
+    /// The surfaces of the first and the second that are closest.
+    names: [str; 2]
+}
+/// A corner of one solid and the closest place on a triangle of another.
+@derive(Copy)
+priv struct Closest {
+    squared: f64
+    way: DVec3
+    corner_of: u64
+    triangle: u64
+}
+
+/// The closest corner of either solid to a face of the other.
+priv fn closest(a: kernel.Solid, b: kernel.Solid) -> Option<Pair> {
+    let name = |s: kernel.Solid, t: u64| -> str { s.surfaces[s.owner[t].to_u64()].name.clone() }
+    let best: Option<Pair> = .None
+    if closest_corner(a, b) is .Some(c) { best = .Some(Pair { gap: std.f64.sqrt(c.squared), way: c.way, names: [name(a, c.corner_of), name(b, c.triangle)] }) }
+    let .Some(c) = closest_corner(b, a) else { return best }
+    let other = Pair { gap: std.f64.sqrt(c.squared), way: -c.way, names: [name(a, c.triangle), name(b, c.corner_of)] }
+    match best { .Some(p) => if other.gap < p.gap - 1.0e-12 { .Some(other) } else { .Some(p) }, .None => .Some(other) }
+}
+@deterministic
+priv fn closest_corner(points: kernel.Solid, faces: kernel.Solid) -> Option<Closest> {
+    // Work grows with the product, so a dense pair is sampled.
+    let step = std.num.max(points.triangles.len() * faces.triangles.len() / 4_000_000, 1u64)
+    // A corner belongs to several faces. Name the ones that look across.
+    let facing = |way: DVec3, t: u64, f: u64| -> f64 {
+        let (n, m) = (points.normal(t), faces.normal(f))
+        if DVec3.length(way) < kernel.WELD { -DVec3.dot(n, m) } else { DVec3.dot(n - m, DVec3.normalize(way)) }
+    }
+    let best: Option<Closest> = .None
+    let t: u64 = 0
+    while t < points.triangles.len() {
+        for p in points.corners(t) {
+            for f in 0..faces.triangles.len() {
+                let q = on_triangle(p, faces.corners(f))
+                let own = Closest { squared: kernel.distance_squared(p, q), way: q - p, corner_of: t, triangle: f }
+                let better = match best {
+                    .None => true
+                    .Some(b) => own.squared < b.squared - 1.0e-15
+                        || own.squared < b.squared + 1.0e-15 && facing(own.way, t, f) > facing(b.way, b.corner_of, b.triangle) + 1.0e-9
+                }
+                if better { best = .Some(own) }
+            }
+        }
+        t += step
+    }
+    best
+}
+
+/// The place on a triangle that is nearest to `p`.
+@inline @deterministic
+fn on_triangle(p: DVec3, t: [DVec3; 3]) -> DVec3 { kernel.check.closest(p, t).point }
+
+/// The chosen faces that some point comes closer to than `gap`. A step lower than the wall can bring a
+/// moved corner near a face it does not belong to.
+@deterministic
+fn closer(points: Vec<DVec3>, solid: kernel.Solid, gap: f64, chosen: Vec<bool>) -> Vec<u64> {
+    // Sorted along one axis, only points in reach are measured.
+    let sorted = points.clone()
+    sorted.sort_by { a, b => unwrap.f64_total_cmp(a.x, b.x) }
+    let reach = DVec3.new(gap, gap, gap)
+    let out: Vec<u64> = []
+    for t in 0..solid.triangles.len() {
+        if !chosen[t] { continue }
+        let f = solid.corners(t)
+        let low = kernel.min3(kernel.min3(f[0], f[1]), f[2]) - reach
+        let high = kernel.max3(kernel.max3(f[0], f[1]), f[2]) + reach
+        let (from, to) = (0u64, sorted.len())
+        while from < to {
+            let middle = (from + to) / 2
+            if sorted[middle].x < low.x { from = middle + 1 } else { to = middle }
+        }
+        while from < sorted.len() && sorted[from].x <= high.x {
+            let p = sorted[from]
+            from += 1
+            if p.y < low.y || p.z < low.z || p.y > high.y || p.z > high.z { continue }
+            if kernel.distance(on_triangle(p, f), p) < gap {
+                out.push(t)
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Which solids certainly shaped a cut: those with a face left in the result that does not lie in a
+/// face of the body. The others may only touch it.
+@deterministic
+fn cutters(bench: Bench, left: boolean.Mesh) -> Vec<bool> {
+    let owner: Vec<u64> = []
+    for i in 0..bench.stage.solids.len() { for _ in bench.stage.solids[i].surfaces { owner.push(i) } }
+    let body = planes(bench.stage.solids[0])
+    let out: Vec<bool> = Vec.filled(bench.stage.solids.len(), false)
+    let raw = export(left)
+    for t in 0..raw.face.len() {
+        let i = owner[bench.pool.faces[raw.face[t].to_u64()].to_u64()]
+        if i == 0 || out[i] { continue }
+        let (n, p) = (DVec3.normalize_or_zero(raw.cross(t)), raw.points[raw.triangles[t][0].to_u64()])
+        let inside = for b in body {
+            if std.f64.abs(DVec3.dot(b.normal, n)) > 1.0 - 1.0e-9 && std.f64.abs(DVec3.dot(b.normal, p) - b.offset) < kernel.WELD { break true }
+        } else { false }
+        out[i] = !inside
+    }
+    out
+}
+
+/// Every corner of the tool that matters already lies on a surface this cut would have made, so the
+/// same cut was made before.
+@deterministic
+fn already_cut(from: kernel.Solid, tool: kernel.Solid, label: Option<str>) -> bool {
+    let named: std.Map<str, bool> = std.Map.new()
+    for s in tool.surfaces { named.insert(match label { .Some(l) => "$l.${s.name}", .None => s.name.clone() }, true) }
+    let mine: Vec<bool> = [named.contains(s.name) for s in from.surfaces]
+    let made: Vec<u64> = [t for t in 0..from.triangles.len() if mine[from.owner[t].to_u64()]]
+    if made.is_empty() { return false }
+    let step = std.num.max(made.len() * tool.triangles.len() / 4_000_000, 1u64)
+    let i: u64 = 0
+    while i < made.len() {
+        for p in from.corners(made[i]) {
+            let near = for f in 0..tool.triangles.len() {
+                if kernel.distance(p, on_triangle(p, tool.corners(f))) <= kernel.WELD { break true }
+            } else { false }
+            if !near { return false }
+        }
+        i += step
+    }
+    true
+}
+
+priv fn gap(a: kernel.Solid, b: kernel.Solid) -> Option<Pair> {
+    let .Some(pair) = closest(a, b) else { return .None }
+    // Two edges can be closer than any corner.
+    if kernel.check.Body.new(a).gap(kernel.check.Body.new(b), kernel.Affine.IDENTITY, kernel.max(pair.gap, kernel.WELD)) is .Some(g) {
+        pair.gap = g.span.distance
+    }
+    .Some(pair)
+}
+/// The move that brings a solid half its own least size into another.
+@deterministic
+priv fn move_in(way: DVec3, solid: kernel.Solid) -> DVec3 {
+    let depth = match solid.bounds() { .Some(b) => kernel.min_element(b.size()), .None => 0.0 }
+    -DVec3.normalize_or_zero(way) * (DVec3.length(way) + depth * 0.5)
+}
+
+fn missed(from: kernel.Solid, tool: kernel.Solid, role: Role, label: Option<str>) -> kernel.Fault {
+    let who = role.name(tool)
+    if label is .Some(l) { who = "$who of the cut `$l`" }
+    let .Some(p) = gap(from, tool) else { return kernel.Fault.new("cut_missed", "$who removes nothing.") }
+    if p.gap <= kernel.WELD {
+        return kernel.Fault.new("cut_missed", "$who only touches the solid: `${p.names[1]}` lies on `${p.names[0]}`, so it removes nothing.")
+            .with_fix("move the tool into the solid, or check which side of the surface it is on")
+    }
+    kernel.Fault.new("cut_missed", "$who misses the solid by ${length(p.gap)}. The closest surfaces are its `${p.names[1]}` and the solid's `${p.names[0]}`.")
+        .with_fix("move the tool by ${triple(move_in(p.way, tool))}")
+}
+
+fn apart_told(a: kernel.Solid, b: kernel.Solid, ra: Role, rb: Role) -> kernel.Fault {
+    let (x, y) = (ra.name(a), rb.name(b))
+    let .Some(p) = gap(a, b) else { return kernel.Fault.new("intersect_empty", "$x and $y share no volume.") }
+    let how = if p.gap <= kernel.WELD { "They only touch, at `${p.names[0]}` and `${p.names[1]}`." }
+        else { "They are ${length(p.gap)} apart, between `${p.names[0]}` and `${p.names[1]}`." }
+    let by = move_in(p.way, b)
+    kernel.Fault.new("intersect_empty", "$x and $y share no volume. $how")
+        .with_fix(if by == DVec3.ZERO { "move them into each other" } else { "move the second by ${triple(by)}" })
+}

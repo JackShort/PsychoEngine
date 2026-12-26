@@ -1,0 +1,607 @@
+/// Triangles as half edges: edge `3 * t + k` runs from corner `k` of triangle `t` to the next. Also
+/// fills flat loops with well-shaped triangles.
+namespace kernel.csg
+
+/// Stands for no triangle, no point or no edge.
+const NONE: u32 = 0xffff_ffff
+
+@inline @deterministic
+fn next(h: u64) -> u64 { if h % 3 == 2 { h - 2 } else { h + 1 } }
+@inline @deterministic
+fn start(triangles: Vec<[u32; 3]>, h: u64) -> u32 { triangles[h / 3][h % 3] }
+/// Both ends of an edge in one number, for maps and for sorting.
+@inline @deterministic
+fn pair_of(a: u32, b: u32) -> u64 { a.to_u64() << 32 | b.to_u64() }
+/// The same for both directions.
+@inline @deterministic
+fn edge_of(a: u32, b: u32) -> u64 { if a < b { pair_of(a, b) } else { pair_of(b, a) } }
+@inline @deterministic
+fn first_of(pair: u64) -> u32 { (pair >> 32).to_u32() }
+@inline @deterministic
+fn second_of(pair: u64) -> u32 { (pair & 0xffff_ffff).to_u32() }
+@inline @deterministic
+fn has_corner(t: [u32; 3], i: u32) -> bool { t[0] == i || t[1] == i || t[2] == i }
+
+@deterministic
+fn find(mut root: Vec<u32>, start: u32) -> u32 {
+    let i = start
+    while root[i.to_u64()] != i {
+        root[i.to_u64()] = root[root[i.to_u64()].to_u64()]
+        i = root[i.to_u64()]
+    }
+    i
+}
+@deterministic
+fn unite(mut root: Vec<u32>, a: u32, b: u32) {
+    let (a, b) = (find(mut root, a), find(mut root, b))
+    if a < b { root[b.to_u64()] = a } else { root[a.to_u64()] = b }
+}
+
+/// All half edges in the order of their lower end, their upper end and their own number.
+struct Sorted {
+    /// Where the edges with each lower end begin.
+    from: Vec<u32>
+    /// The upper end in the upper half and the half edge in the lower.
+    all: Vec<u64>
+}
+@deterministic
+fn sorted_edges(triangles: Vec<[u32; 3]>) -> Sorted {
+    let points: u64 = 0
+    for t in triangles { for i in t { if i.to_u64() >= points { points = i.to_u64() + 1 } } }
+    let from: Vec<u32> = Vec.filled(points + 1, 0u32)
+    let count = 3 * triangles.len()
+    for h in 0..count {
+        let (a, b) = (start(triangles, h), start(triangles, next(h)))
+        from[(if a < b { a } else { b }).to_u64() + 1] += 1
+    }
+    for i in 0..points { from[i + 1] += from[i] }
+    let place = from.clone()
+    let all: Vec<u64> = Vec.filled(count, 0u64)
+    for h in 0..count {
+        let (a, b) = (start(triangles, h), start(triangles, next(h)))
+        let (low, high) = if a < b { (a, b) } else { (b, a) }
+        let at = place[low.to_u64()].to_u64()
+        place[low.to_u64()] += 1
+        // Few edges share an end, so each finds its place from behind.
+        let own = high.to_u64() << 32 | h
+        let first = from[low.to_u64()].to_u64()
+        while at > first && all[at - 1] > own {
+            all[at] = all[at - 1]
+            at -= 1
+        }
+        all[at] = own
+    }
+    Sorted { from, all }
+}
+
+/// The opposite of every half edge. None unless each edge has exactly two.
+@deterministic
+fn twins(triangles: Vec<[u32; 3]>) -> Option<Vec<u32>> {
+    let s = sorted_edges(triangles)
+    let out: Vec<u32> = Vec.filled(s.all.len(), 0u32)
+    for low in 0..s.from.len() - 1 {
+        let (at, end) = (s.from[low].to_u64(), s.from[low + 1].to_u64())
+        while at < end {
+            if at + 1 == end || s.all[at] >> 32 != s.all[at + 1] >> 32 { return .None }
+            // Four in a row would pass as two pairs.
+            if at + 2 < end && s.all[at + 2] >> 32 == s.all[at] >> 32 { return .None }
+            let (h, g) = (second_of(s.all[at]), second_of(s.all[at + 1]))
+            if start(triangles, h.to_u64()) == start(triangles, g.to_u64()) { return .None }
+            out[h.to_u64()] = g
+            out[g.to_u64()] = h
+            at += 2
+        }
+    }
+    .Some(out)
+}
+
+/// Half edges whose edge is not used exactly once in each direction.
+@deterministic
+fn unpaired(triangles: Vec<[u32; 3]>) -> Vec<u64> {
+    let s = sorted_edges(triangles)
+    let out: Vec<u64> = []
+    for low in 0..s.from.len() - 1 {
+        let (at, end) = (s.from[low].to_u64(), s.from[low + 1].to_u64())
+        while at < end {
+            let to = at + 1
+            while to < end && s.all[to] >> 32 == s.all[at] >> 32 { to += 1 }
+            let corner = |k: u64| -> u32 { start(triangles, second_of(s.all[k]).to_u64()) }
+            if to - at != 2 || corner(at) == corner(at + 1) {
+                for k in at..to { out.push(second_of(s.all[k]).to_u64()) }
+            }
+            at = to
+        }
+    }
+    out
+}
+
+/// A unit vector, or none if there is no direction.
+@deterministic
+fn unit(v: DVec3) -> Option<DVec3> {
+    let by = 1.0 / DVec3.length(v)
+    if std.f64.is_finite(by) && by > 0.0 { .Some(v * by) } else { .None }
+}
+/// Two axes across `normal`, exact for planes that face along an axis.
+@deterministic
+fn plane(normal: DVec3) -> (DVec3, DVec3) {
+    let b = kernel.basis(normal)
+    (b.z_axis, b.x_axis)
+}
+
+/// Triangulates a flat region from its border loops, which run counter-clockwise around `normal`
+/// with holes the other way. None when the loops cannot be filled without folding over.
+@deterministic
+fn fill(points: Vec<DVec3>, loops: Vec<Vec<u32>>, normal: DVec3) -> Option<Vec<[u32; 3]>> {
+    let .Some(normal) = unit(normal) else { return .None }
+    for l in loops { if l.len() < 3 { return .None } }
+    // Triangles that only cover each other have no border and no area.
+    if loops.is_empty() { return .Some([]) }
+    let (u, v) = plane(normal)
+    // A point where a loop touches itself appears twice, so number visits.
+    let origin = points[loops[0][0].to_u64()]
+    let visits: Vec<u32> = []
+    let flat: Vec<DVec2> = []
+    let polygons: Vec<Vec<boolean.PolyVert>> = []
+    for l in loops {
+        let polygon: Vec<boolean.PolyVert> = Vec.with_capacity(l.len())
+        for i in l {
+            let p = points[i.to_u64()] - origin
+            let pos = DVec2.new(DVec3.dot(p, u), DVec3.dot(p, v))
+            polygon.push(boolean.PolyVert { pos, idx: visits.len().to_i32() })
+            visits.push(i)
+            flat.push(pos)
+        }
+        polygons.push(polygon)
+    }
+    let out: Vec<[u32; 3]> = [[t[0].to_u32(), t[1].to_u32(), t[2].to_u32()] for t in boolean.triangulate_idx(polygons.view_of(), -1.0, true)]
+    // Euler's count for a connected area with holes.
+    if out.len() + 4 != visits.len() + 2 * loops.len() { return .None }
+    delaunay(flat, mut out)
+    let reach: f64 = 0.0
+    for p in flat { reach = kernel.max(reach, kernel.max(std.f64.abs(p.x), std.f64.abs(p.y))) }
+    for t in out {
+        let (a, b, c) = (flat[t[0].to_u64()], flat[t[1].to_u64()], flat[t[2].to_u64()])
+        if kernel.perp_dot(b - a, c - a) < -1.0e-9 * reach { return .None }
+    }
+    .Some([[visits[t[0].to_u64()], visits[t[1].to_u64()], visits[t[2].to_u64()]] for t in out])
+}
+
+/// The corner of a triangle that is neither `a` nor `b`.
+@deterministic
+fn far_corner(t: [u32; 3], a: u32, b: u32) -> Option<u32> {
+    for i in t { if i != a && i != b { return .Some(i) } }
+    .None
+}
+
+/// Lawson's flips: turn an inner edge while the angles facing it add up to more than half a turn.
+/// Ends at the triangulation with the widest narrow angles, and gets rid of flat triangles wherever a
+/// flip can.
+@deterministic
+priv fn delaunay(flat: Vec<DVec2>, mut triangles: Vec<[u32; 3]>) {
+    if triangles.len() < 2 { return }
+    let edge: std.Map<u64, u32> = std.Map.with_capacity(triangles.len() * 3)
+    let queue: Vec<u64> = []
+    for t in 0..triangles.len() {
+        let c = triangles[t]
+        for k in 0u64..3 {
+            let (a, b) = (c[k], c[(k + 1) % 3])
+            edge.insert(pair_of(a, b), t.to_u32())
+            if a < b { queue.push(pair_of(a, b)) }
+        }
+    }
+    let budget = 40 * triangles.len() + 100
+    while (try queue.pop()).ok() is .Some(top) {
+        let (a, b) = (first_of(top), second_of(top))
+        let .Some(t) = edge.get_cloned(top) else { continue }
+        let .Some(u) = edge.get_cloned(pair_of(b, a)) else { continue }
+        let .Some(c) = far_corner(triangles[t.to_u64()], a, b) else { continue }
+        let .Some(d) = far_corner(triangles[u.to_u64()], a, b) else { continue }
+        let (pa, pb, pc, pd) = (flat[a.to_u64()], flat[b.to_u64()], flat[c.to_u64()], flat[d.to_u64()])
+        // Sine of the sum of the angles at c and d.
+        let (ca, cb, da, db) = (pa - pc, pb - pc, pa - pd, pb - pd)
+        let (cos_c, cos_d) = (DVec2.dot(ca, cb), DVec2.dot(db, da))
+        let (sin_c, sin_d) = (kernel.perp_dot(ca, cb), kernel.perp_dot(db, da))
+        let sum = sin_c * cos_d + cos_c * sin_d
+        let scale = std.f64.sqrt(DVec2.dot(ca, ca) * DVec2.dot(cb, cb) * DVec2.dot(da, da) * DVec2.dot(db, db))
+        if sum >= -1.0e-9 * scale || c == d || edge.contains(pair_of(c, d)) || edge.contains(pair_of(d, c)) { continue }
+        // Both new triangles must turn the right way.
+        let (left, right) = (kernel.perp_dot(pd - pc, pb - pc), kernel.perp_dot(pc - pd, pa - pd))
+        let thin = 1.0e-12 * DVec2.dot(pc - pd, pc - pd)
+        if left <= thin || right <= thin || budget == 0 { continue }
+        budget -= 1
+        triangles[t.to_u64()] = [c, d, b]
+        triangles[u.to_u64()] = [d, c, a]
+        edge.remove(pair_of(a, b))
+        edge.remove(pair_of(b, a))
+        for i in [t, u] {
+            let f = triangles[i.to_u64()]
+            for k in 0u64..3 { edge.insert(pair_of(f[k], f[(k + 1) % 3]), i) }
+        }
+        queue.push(edge_of(a, c))
+        queue.push(edge_of(c, b))
+        queue.push(edge_of(b, d))
+        queue.push(edge_of(d, a))
+    }
+}
+
+/// Merges the ends of edges no longer than `tolerance` where that keeps the mesh closed. The earlier
+/// point stays. `from` picks the triangles whose edges count.
+@deterministic
+fn collapse(points: Vec<DVec3>, mut triangles: Vec<[u32; 3]>, mut face: Vec<u32>, tolerance: f64, from: |[u32; 3]| -> bool) {
+    while true {
+        let short: Vec<u64> = []
+        for t in triangles {
+            let asked = false
+            for k in 0u64..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3])
+                if kernel.distance(points[a.to_u64()], points[b.to_u64()]) > tolerance { continue }
+                if !asked && !from(t) { break }
+                asked = true
+                short.push(edge_of(a, b))
+            }
+        }
+        if short.is_empty() { return }
+        short.sort_unstable()
+        short.dedup()
+        let merge = to_merge(short, points.len(), triangles)
+        if merge.is_empty() { return }
+        let n: u64 = 0
+        for t in 0..triangles.len() {
+            let c = triangles[t]
+            for k in 0u64..3 { c[k] = merge[c[k].to_u64()] }
+            if c[0] != c[1] && c[1] != c[2] && c[2] != c[0] {
+                triangles[n] = c
+                face[n] = face[t]
+                n += 1
+            }
+        }
+        triangles.truncate(n)
+        face.truncate(n)
+    }
+}
+
+/// The point that takes the place of each one, or nothing if no edge can go. One edge at a time in
+/// each neighbourhood, so the rings around the points stay true.
+@deterministic
+priv fn to_merge(short: Vec<u64>, count: u64, triangles: Vec<[u32; 3]>) -> Vec<u32> {
+    // The neighbours of every end of a short edge.
+    let slot: Vec<u32> = Vec.filled(count, NONE)
+    let rings: Vec<Vec<u32>> = []
+    for e in short {
+        for i in [first_of(e), second_of(e)] {
+            if slot[i.to_u64()] == NONE {
+                slot[i.to_u64()] = rings.len().to_u32()
+                rings.push([])
+            }
+        }
+    }
+    for t in triangles {
+        for i in t {
+            let s = slot[i.to_u64()]
+            if s != NONE { for j in t { if j != i { rings[s.to_u64()].push(j) } } }
+        }
+    }
+    for k in 0..rings.len() {
+        rings[k].sort_unstable()
+        rings[k].dedup()
+    }
+    let merge = [i.to_u32() for i in 0..count]
+    let busy = std.BitSet.with_capacity(count)
+    // Points that go, and points that take one in.
+    let changed = std.BitSet.with_capacity(count)
+    let any = false
+    for e in short {
+        let (a, b) = (first_of(e), second_of(e))
+        let ra = rings[slot[a.to_u64()].to_u64()]
+        let rb = rings[slot[b.to_u64()].to_u64()]
+        if shared_count(ra, rb) != 2 || busy.get(a.to_u64()) || busy.get(b.to_u64()) { continue }
+        if (ra.any { i => changed.get(i.to_u64()) }) || (rb.any { i => changed.get(i.to_u64()) }) { continue }
+        for i in ra { busy.set(i.to_u64()) }
+        for i in rb { busy.set(i.to_u64()) }
+        merge[b.to_u64()] = a
+        changed.set(a.to_u64())
+        changed.set(b.to_u64())
+        any = true
+    }
+    if any { merge } else { [] }
+}
+/// How many numbers two sorted lists share.
+@deterministic
+priv fn shared_count(a: Vec<u32>, b: Vec<u32>) -> u64 {
+    let (i, j, out) = (0u64, 0u64, 0u64)
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            out += 1
+            i += 1
+            j += 1
+        } else if a[i] < b[j] { i += 1 } else { j += 1 }
+    }
+    out
+}
+
+/// Where a solid touches itself, one place has several points, and a pinched face can join two of them
+/// by an edge without length. Merging them would use some other edge twice. Instead the triangles
+/// around both become closed fans with a point each, which removes the edge and keeps every triangle's
+/// shape.
+@deterministic
+fn part(mut points: Vec<DVec3>, mut triangles: Vec<[u32; 3]>, mut owner: Vec<u32>, tolerance: f64) {
+    for _ in 0..triangles.len() {
+        let short: Vec<u64> = []
+        for t in triangles {
+            for k in 0u64..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3])
+                if a < b && kernel.distance(points[a.to_u64()], points[b.to_u64()]) <= tolerance { short.push(pair_of(a, b)) }
+            }
+        }
+        if short.is_empty() { return }
+        short.sort_unstable()
+        short.dedup()
+        let around: Fans = Fans { beside: [], fans: [] }
+        let found = for e in short {
+            if fans(triangles, first_of(e), second_of(e)) is .Some(f) {
+                around = f
+                break e
+            }
+        } else { return }
+        let (a, b) = (first_of(found), second_of(found))
+        let gone = around.beside.clone()
+        for fan in around.fans {
+            // Two triangles are the two sides of one, and cancel.
+            if fan.len() == 2 {
+                for t in fan { gone.push(t) }
+                continue
+            }
+            // Something else may hang on the old points, so all get new ones.
+            let own = points.len().to_u32()
+            points.push(points[a.to_u64()])
+            for t in fan {
+                for k in 0u64..3 { if triangles[t][k] == a || triangles[t][k] == b { triangles[t][k] = own } }
+            }
+        }
+        for t in gone { triangles[t] = [NONE, NONE, NONE] }
+        let n: u64 = 0
+        for t in 0..triangles.len() {
+            if triangles[t][0] == NONE { continue }
+            triangles[n] = triangles[t]
+            owner[n] = owner[t]
+            n += 1
+        }
+        triangles.truncate(n)
+        owner.truncate(n)
+    }
+}
+
+/// Triangles around an edge without length, as fans that use no edge twice, and the two triangles
+/// beside the edge.
+priv struct Fans {
+    beside: Vec<u64>
+    fans: Vec<Vec<u64>>
+}
+/// From one neighbour of a point over a triangle to the next.
+@derive(Copy)
+priv struct Way {
+    triangle: u64
+    to: u32
+}
+/// None when the triangles do not go once around the edge from `a` to `b`.
+@deterministic
+priv fn fans(triangles: Vec<[u32; 3]>, a: u32, b: u32) -> Option<Fans> {
+    // For each neighbour of either end, the triangle after it and the next one.
+    let from: std.Map<u64, Way> = std.Map.new()
+    let beside: Vec<u64> = []
+    for t in 0..triangles.len() {
+        let c = triangles[t]
+        let one = |k: u64| -> bool { c[k] == a || c[k] == b }
+        let near = [k for k in 0u64..3 if one(k)]
+        if near.len() == 2 { beside.push(t) }
+        if near.len() == 1 {
+            let k = near[0]
+            let edge = pair_of(c[k], c[(k + 1) % 3])
+            if from.contains(edge) { return .None }
+            from.insert(edge, Way { triangle: t, to: c[(k + 2) % 3] })
+        }
+    }
+    if beside.len() != 2 { return .None }
+    // Walk around both points as if they were one, from beside the edge.
+    let hub = a
+    let .Some(at) = far_corner(triangles[beside[0]], a, b) else { return .None }
+    let path: Vec<Way> = []
+    let out: Vec<Vec<u64>> = []
+    let seen = std.BitSet.with_capacity(triangles.len())
+    while true {
+        // Past a removed triangle the walk goes on around the other point.
+        if !from.contains(pair_of(hub, at)) { hub = if hub == a { b } else { a } }
+        let .Some(way) = from.get_cloned(pair_of(hub, at)) else { return .None }
+        if seen.get(way.triangle) { break }
+        seen.set(way.triangle)
+        path.push(Way { triangle: way.triangle, to: at })
+        if path.find_index({ p => p.to == way.to }) is .Some(k) {
+            out.push([path[i].triangle for i in k..path.len()])
+            path.truncate(k)
+        }
+        at = way.to
+    }
+    if path.is_empty() { .Some(Fans { beside, fans: out }) } else { .None }
+}
+
+/// An edge from a point to `to`, and the triangle that has it.
+@derive(Copy, Eq)
+priv struct Leaving {
+    to: u32
+    triangle: u32
+}
+/// Which triangles run along each directed edge, kept up to date while triangles change. Few do, so
+/// only points where one did have a list of their own, and the others share one that is never touched.
+struct Edges {
+    /// Where the edges that leave each point begin in `all`.
+    from: Vec<u32>
+    all: Vec<Leaving>
+    /// Which of `changed` a point has, or none.
+    slot: Vec<u32>
+    changed: Vec<Vec<Leaving>>
+}
+@deterministic
+fn Edges.new(triangles: Vec<[u32; 3]>) -> Edges {
+    let points: u64 = 0
+    for t in triangles { for i in t { if i.to_u64() >= points { points = i.to_u64() + 1 } } }
+    let from: Vec<u32> = Vec.filled(points + 1, 0u32)
+    for t in triangles { for i in t { from[i.to_u64() + 1] += 1 } }
+    for i in 0..points { from[i + 1] += from[i] }
+    let place = from.clone()
+    let all: Vec<Leaving> = Vec.filled(triangles.len() * 3, Leaving { to: 0, triangle: 0 })
+    for t in 0..triangles.len() {
+        let c = triangles[t]
+        for k in 0u64..3 {
+            let a = c[k].to_u64()
+            all[place[a].to_u64()] = Leaving { to: c[(k + 1) % 3], triangle: t.to_u32() }
+            place[a] += 1
+        }
+    }
+    Edges { from, all, slot: Vec.filled(points, NONE), changed: [] }
+}
+/// The edges that leave a point.
+@deterministic
+fn Edges.leaving(e: Edges, a: u32) -> [Leaving] {
+    let i = a.to_u64()
+    if i >= e.slot.len() { return e.all[0..0] }
+    if e.slot[i] != NONE { return e.changed[e.slot[i].to_u64()].view_of() }
+    if i + 1 >= e.from.len() { return e.all[0..0] }
+    e.all[e.from[i].to_u64()..e.from[i + 1].to_u64()]
+}
+/// The first triangle that runs from `a` to `b`.
+@deterministic
+fn Edges.first(e: Edges, a: u32, b: u32) -> Option<u64> {
+    let best = NONE
+    for x in e.leaving(a) { if x.to == b && x.triangle < best { best = x.triangle } }
+    if best == NONE { .None } else { .Some(best.to_u64()) }
+}
+/// The triangle that runs from `a` to `b`, if just one does.
+@deterministic
+fn Edges.only(e: Edges, a: u32, b: u32) -> Option<u64> {
+    let found = [x.triangle for x in e.leaving(a) if x.to == b]
+    if found.len() == 1 { .Some(found[0].to_u64()) } else { .None }
+}
+/// Gives point `a` a list of its own and returns its place.
+@deterministic
+fn Edges.own(mut e: Edges, a: u32) -> u64 {
+    let i = a.to_u64()
+    if i >= e.slot.len() || e.slot[i] == NONE {
+        let own: Vec<Leaving> = [x for x in e.leaving(a)]
+        while e.slot.len() <= i { e.slot.push(NONE) }
+        e.slot[i] = e.changed.len().to_u32()
+        e.changed.push(own)
+    }
+    e.slot[i].to_u64()
+}
+/// Puts triangle `t` at place `i`, or at the end.
+@deterministic
+fn Edges.put(mut e: Edges, mut triangles: Vec<[u32; 3]>, i: u64, t: [u32; 3]) {
+    let triangle = i.to_u32()
+    if i < triangles.len() {
+        let old = triangles[i]
+        for k in 0u64..3 {
+            let gone = Leaving { to: old[(k + 1) % 3], triangle }
+            let own = e.own(old[k])
+            e.changed[own].retain { x => x != gone }
+        }
+        triangles[i] = t
+    } else { triangles.push(t) }
+    for k in 0u64..3 {
+        let own = e.own(t[k])
+        e.changed[own].push(Leaving { to: t[(k + 1) % 3], triangle })
+    }
+}
+
+/// A triangle without height: the ends of its long side, and the corner on it.
+@derive(Copy)
+priv struct Thin {
+    a: u32
+    b: u32
+    middle: u32
+}
+@deterministic
+priv fn thin_side(points: Vec<DVec3>, t: [u32; 3], height: f64) -> Option<Thin> {
+    let at = |i: u32| -> DVec3 { points[i.to_u64()] }
+    let k: u64 = 0
+    let longest = kernel.distance_squared(at(t[0]), at(t[1]))
+    for j in 1u64..3 {
+        let long = kernel.distance_squared(at(t[j]), at(t[(j + 1) % 3]))
+        if long >= longest {
+            longest = long
+            k = j
+        }
+    }
+    let (a, b, middle) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3])
+    let along = DVec3.normalize_or_zero(at(b) - at(a))
+    if DVec3.length(DVec3.cross(at(middle) - at(a), along)) <= height { .Some(Thin { a, b, middle }) } else { .None }
+}
+
+/// Removes triangles without height. The middle corner lies on the long side, so the neighbour there is
+/// divided at that corner and the shape stays. Where the dividing edge is in use already, `force` adds
+/// a point instead.
+@deterministic
+fn absorb(mut points: Vec<DVec3>, mut triangles: Vec<[u32; 3]>, mut owner: Vec<u32>, height: f64, force: bool) {
+    // Only these can take a step, always the first one that is able to. Few meshes have any.
+    let thin = std.BitSet.new()
+    for i in 0..triangles.len() { if thin_side(points, triangles[i], height) is .Some(_) { thin.set(i) } }
+    if thin.is_empty() { return }
+    let edges = Edges.new(triangles)
+    // Every step removes one, so this many are enough.
+    for _ in 0..triangles.len() {
+        let .Some(step) = next_step(points, triangles, edges, thin, height, force) else { return }
+        let n = triangles.len()
+        let (i, j, s, far) = (step.triangle, step.other, step.side, step.far)
+        let changed: Vec<Placed> = []
+        owner[i] = owner[j]
+        if step.joined {
+            // The new edge is there already, on another sheet. Four triangles around a point inside
+            // the neighbour do without it.
+            let x = points.len().to_u32()
+            points.push((DVec3.ZERO + points[s.a.to_u64()] + points[s.b.to_u64()] + points[far.to_u64()]) / 3.0)
+            owner.push(owner[j])
+            owner.push(owner[j])
+            changed = [
+                Placed { at: i, corners: [s.a, far, x] }, Placed { at: j, corners: [far, s.b, x] }
+                Placed { at: n, corners: [s.b, s.middle, x] }, Placed { at: n + 1, corners: [s.middle, s.a, x] }
+            ]
+        } else {
+            changed = [Placed { at: i, corners: [s.b, s.middle, far] }, Placed { at: j, corners: [s.middle, s.a, far] }]
+        }
+        for c in changed {
+            edges.put(mut triangles, c.at, c.corners)
+            if thin_side(points, c.corners, height) is .Some(_) { thin.set(c.at) } else { thin.clear(c.at) }
+        }
+    }
+}
+@derive(Copy)
+priv struct Placed {
+    at: u64
+    corners: [u32; 3]
+}
+/// A thin triangle, the one across its long side, and that one's far corner.
+@derive(Copy)
+priv struct Step {
+    triangle: u64
+    other: u64
+    side: Thin
+    far: u32
+    /// An edge from the middle corner to the far one is there already.
+    joined: bool
+}
+@deterministic
+priv fn next_step(points: Vec<DVec3>, triangles: Vec<[u32; 3]>, edges: Edges, thin: std.BitSet, height: f64, force: bool) -> Option<Step> {
+    let blocked: Option<Step> = .None
+    let from: u64 = 0
+    while thin.next_set(from) is .Some(i) {
+        from = i + 1
+        let .Some(side) = thin_side(points, triangles[i], height) else { continue }
+        let .Some(j) = edges.first(side.b, side.a) else { continue }
+        let .Some(far) = far_corner(triangles[j], side.a, side.b) else { continue }
+        if far == side.middle { continue }
+        let joined = edges.first(side.middle, far) is .Some(_) || edges.first(far, side.middle) is .Some(_)
+        let step = Step { triangle: i, other: j, side, far, joined }
+        if !joined { return .Some(step) }
+        if force && blocked is .None && kernel.distance(points[side.a.to_u64()], points[side.b.to_u64()]) > kernel.WELD { blocked = .Some(step) }
+    }
+    blocked
+}

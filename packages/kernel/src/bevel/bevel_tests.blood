@@ -1,0 +1,322 @@
+/// Every named shape at a chamfer, 3 and 6 steps, narrow and wide.
+namespace kernel.bevel
+
+priv fn usual(width: f64, segments: u32) -> Settings { Settings { width, segments, shape: if segments == 1 { 0.0 } else { 1.0 } } }
+/// The chains that a query finds. None at all is a mistake in the test.
+priv fn chosen(s: kernel.Solid, q: recipe.EdgeQuery) -> Vec<kernel.edges.Chain> {
+    match try kernel.edges.select(s, q) {
+        .Ok(list) => list
+        .Err(f) => { assert f.message == "edges that are found"; [] }
+    }
+}
+/// The beveled solid. A fault is a mistake in the test.
+priv fn done(s: kernel.Solid, picked: [kernel.edges.Chain], settings: Settings) -> kernel.Solid {
+    match try bevel(s, picked, settings) {
+        .Ok(b) => b
+        .Err(f) => { assert f.message == "a bevel that fits"; kernel.Solid.empty() }
+    }
+}
+priv fn refusal(s: kernel.Solid, picked: [kernel.edges.Chain], settings: Settings) -> kernel.Fault {
+    match try bevel(s, picked, settings) {
+        .Ok(_) => kernel.Fault.new("none", "It was not refused.")
+        .Err(f) => f
+    }
+}
+priv fn is_sound(b: kernel.Solid) -> bool { b.closure().is_closed() && crossings(b) == 0 }
+priv fn is_equal(a: kernel.Solid, b: kernel.Solid) -> bool { a.points == b.points && a.triangles == b.triangles && a.owner == b.owner && a.surfaces == b.surfaces }
+
+/// Area removed from a square corner by a round of `n` steps and width one: the square less the polygon
+/// inscribed in the quarter circle.
+priv fn nick(n: u32) -> f64 { 1.0 - n.to_f64() * kernel.sin(kernel.TAU / 4.0 / n.to_f64()) / 2.0 }
+priv fn exact(f: Formula, w: f64, n: u32) -> f64 {
+    let whole = 1.0 * 0.6 * 0.8
+    if f == Formula.One { return whole - w * w * nick(n) }
+    // The top loses a frame. Along a mitre the section shrinks towards the corner, so this sums the inset
+    // rectangle over slices of the height.
+    let step = kernel.TAU / 4.0 / n.to_f64()
+    let lost = 0.0
+    let area = |i: f64| -> f64 { (1.0 - 2.0 * i) * (0.8 - 2.0 * i) }
+    for k in 0..n {
+        let (a, b) = (step * k.to_f64(), step * (k + 1).to_f64())
+        let (y0, y1) = (w * kernel.sin(a), w * kernel.sin(b))
+        let (i0, i1) = (w * (1.0 - kernel.cos(a)), w * (1.0 - kernel.cos(b)))
+        // The area is quadratic in height across a slice, so Simpson's rule is exact.
+        lost += (y1 - y0) * (0.8 - (area(i0) + 4.0 * area((i0 + i1) / 2.0) + area(i1)) / 6.0)
+    }
+    whole - lost
+}
+
+test "every_shape_stays_closed_and_close_to_its_ideal" {
+    let wrong = ""
+    for s in shapes() {
+        let picked = chosen(s.solid, s.edges)
+        for segments in [1u32, 3, 6] {
+            for width in s.widths {
+                let b = done(s.solid, picked.view_of(), usual(width, segments))
+                let m = measured(s.solid, picked.view_of(), b, width, segments)
+                let expected = if s.exact == Formula.None_ { m.expected } else { exact(s.exact, width, segments) }
+                let volume = (m.volume - expected) / m.moved
+                let label = "${s.name} $segments $width"
+                if m.open + m.shared + m.degenerate + m.crossings > 0 { wrong = "$wrong$label: ${m.open} open, ${m.shared} shared, ${m.degenerate} degenerate, ${m.crossings} crossing. " }
+                if s.exact != Formula.None_ && std.f64.abs(volume) > 1.0e-6 { wrong = "$wrong$label: volume is off by $volume. " }
+                // Corners share material, so the estimate is loose when wide.
+                if width == s.widths[0] && std.f64.abs(volume) > 0.1 { wrong = "$wrong$label: volume changed by $volume of the estimate. " }
+                if m.strip_error > 0.05 { wrong = "$wrong$label: strip is off by ${m.strip_error} widths. " }
+            }
+        }
+    }
+    assert wrong == ""
+}
+
+test "a_width_that_cannot_fit_is_refused_or_still_valid" {
+    let wrong = ""
+    for s in shapes() {
+        let picked = chosen(s.solid, s.edges)
+        for segments in [1u32, 3] {
+            match try bevel(s.solid, picked.view_of(), usual(s.too_wide, segments)) {
+                .Ok(b) => { if !is_sound(b) { wrong = "$wrong${s.name}: broken at ${s.too_wide}. " } }
+                .Err(e) => { if e.code != "bevel_too_wide" || e.fix == "" { wrong = "$wrong${s.name}: ${e.message} " } }
+            }
+        }
+    }
+    assert wrong == ""
+}
+
+/// A second bevel on another edge of a shape that is beveled already.
+test "a_beveled_shape_can_be_beveled_again" {
+    let wrong = ""
+    for (name, first, then) in [
+        ("box_all", "vertical", "top"), ("box_all", "top", "bottom"), ("l_block_all", "concave", "top")
+        ("l_block_all", "vertical", "top"), ("hex_nut", "vertical", "top"), ("cylinder_rims", "top", "bottom")
+    ] {
+        let s = find(name)
+        for (a, b) in [(1u32, 1u32), (3, 3), (6, 6), (1, 3), (6, 1)] {
+            let width = kernel.max(s.widths[0], s.widths[1] * 0.4)
+            let once = done(s.solid, chosen(s.solid, word(first)).view_of(), usual(width, a))
+            let twice = done(once, chosen(once, word(then)).view_of(), usual(width * 0.5, b))
+            if !is_sound(twice) { wrong = "$wrong$name $first $a then $then $b. " }
+        }
+    }
+    assert wrong == ""
+}
+
+/// Bevels from both sides that use up a face exactly are what people ask for.
+test "a_width_of_half_the_thickness_fits" {
+    let s = find("box_all")
+    let picked = chosen(s.solid, s.edges)
+    for segments in [1u32, 3, 6] {
+        assert is_sound(done(s.solid, picked.view_of(), usual(0.3, segments)))
+        assert refusal(s.solid, picked.view_of(), usual(0.3 * 1.05, segments)).code == "bevel_too_wide"
+    }
+}
+
+/// The word for all edges means the sharp ones, not the lines beside a round.
+test "all_edges_of_a_rounded_shape_are_its_sharp_ones" {
+    let s = find("box_all")
+    let round = done(s.solid, chosen(s.solid, word("vertical")).view_of(), usual(0.05, 6))
+    let picked = chosen(round, word("all"))
+    let count = 0u64
+    for c in picked {
+        count += c.edges.len()
+        let line = c.points()
+        for i in line { assert std.f64.abs(round.points[i.to_u64()].y - round.points[line[0].to_u64()].y) < 1.0e-9 }
+    }
+    // Two flat ends with four sides and four rounds each.
+    assert count == 2 * (4 + 4 * 6)
+    let twice = done(round, picked.view_of(), usual(0.02, 3))
+    assert is_sound(twice)
+    let left = try kernel.edges.select(twice, word("all"))
+    assert match left { .Ok(_) => "", .Err(f) => f.code } == "already_round"
+}
+
+test "a_bevel_can_shrink_to_fit_down_to_a_limit" {
+    let s = find("box_all")
+    let picked = chosen(s.solid, s.edges)
+    let .Some((b, used)) = (try fitted(s.solid, picked.view_of(), usual(0.45, 3), 0.5)).ok() else { assert false; return }
+    assert is_sound(b)
+    assert used > 0.27 && used <= 0.3
+    assert is_equal(b, done(s.solid, picked.view_of(), usual(used, 3)))
+    // One that fits keeps its width, and one far too wide is still refused.
+    let .Some((_, same)) = (try fitted(s.solid, picked.view_of(), usual(0.02, 3), 0.5)).ok() else { assert false; return }
+    assert same == 0.02
+    match try fitted(s.solid, picked.view_of(), usual(1.2, 3), 0.5) {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.code == "bevel_too_wide" && e.message.contains("`fit` allows no less than") }
+    }
+}
+
+test "scoops_and_half_rounds_keep_their_order" {
+    let wrong = ""
+    for s in shapes() {
+        let picked = chosen(s.solid, s.edges)
+        let alike = for c in picked { if c.convex != picked[0].convex { break false } } else { true }
+        for segments in [2u32, 4] {
+            let before = std.f64.MAX
+            for shape in [-1.0f64, -0.5, 0.0, 0.5, 1.0] {
+                let b = done(s.solid, picked.view_of(), Settings { width: s.widths[0], segments, shape })
+                if !is_sound(b) { wrong = "$wrong${s.name} $segments $shape: broken. " }
+                // A rounder bevel stays closer to the edge, on whichever side.
+                let gone = std.f64.abs(b.volume() - s.solid.volume())
+                if alike && gone > before { wrong = "$wrong${s.name} $segments $shape: $gone after $before. " }
+                before = gone
+            }
+        }
+    }
+    assert wrong == ""
+}
+
+test "equal_input_gives_equal_output" {
+    for name in ["gear_all", "tube_rims", "l_block_all"] {
+        let s = find(name)
+        let picked = chosen(s.solid, s.edges)
+        assert is_equal(done(s.solid, picked.view_of(), usual(s.widths[0], 3)), done(s.solid, picked.view_of(), usual(s.widths[0], 3)))
+    }
+}
+
+test "new_faces_are_named_and_painted_and_old_ones_keep_theirs" {
+    let s = find("box_top")
+    for i in 0..s.solid.surfaces.len() { s.solid.surfaces[i].material = .Some(3) }
+    let b = done(s.solid, chosen(s.solid, s.edges).view_of(), usual(0.02, 3))
+    assert b.surfaces.len() == s.solid.surfaces.len() + 1
+    let new = b.surfaces[b.surfaces.len() - 1]
+    assert new.name == "bevel" && new.kind == unwrap.SurfaceKind.Bevel && new.material == Option<u32>.Some(3)
+    for i in 0..s.solid.surfaces.len() { assert b.surfaces[i] == s.solid.surfaces[i] }
+}
+
+test "settings_that_make_no_sense_are_explained" {
+    let s = find("box_all")
+    let picked = chosen(s.solid, s.edges)
+    for (width, segments, shape, code) in [
+        (0.0f64, 3u32, 1.0f64, "bevel_width"), (std.f64.NAN, 3, 1.0, "bevel_width"), (0.02, 0, 1.0, "bevel_segments")
+        (0.02, 65, 1.0, "bevel_segments"), (0.02, 3, 1.5, "bevel_shape")
+    ] {
+        let e = refusal(s.solid, picked.view_of(), Settings { width, segments, shape })
+        assert e.code == code && e.fix != ""
+    }
+    assert is_equal(done(s.solid, [], usual(0.02, 3)), s.solid)
+}
+
+/// Every chain alone, some random sets, and all chains together.
+priv fn choices(count: u64, mut dice: std.rand.Rng) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[i] for i in 0..count]
+    for _ in 0u64..2u64 { out.push([i for i in 0..count if dice.next() % 2 == 0]) }
+    out.push([i for i in 0..count])
+    out
+}
+
+/// People choose any set of edges, so every corner must cope with any subset.
+test "any_choice_of_edges_works_when_narrow" {
+    let wrong = ""
+    let dice = std.rand.seeded(7)
+    let all = shapes()
+    all.append_move(awkward())
+    for s in all {
+        let list = kernel.edges.chains(s.solid)
+        if list.len() > 60 { continue }
+        for choice in choices(list.len(), mut dice) {
+            let picked: Vec<kernel.edges.Chain> = [list[i].clone() for i in choice]
+            let (length, loose) = (0.0f64, 0.0f64)
+            for c in picked {
+                length += c.length(s.solid)
+                if !c.closed { loose += 2.0 }
+            }
+            for segments in [1u32, 3, 6] {
+                let width = kernel.min(s.widths[0], 0.01)
+                let label = "${s.name} $segments $choice"
+                match try bevel(s.solid, picked.view_of(), usual(width, segments)) {
+                    .Err(e) => { wrong = "$wrong$label: ${e.message} " }
+                    .Ok(b) => {
+                        let m = measured(s.solid, picked.view_of(), b, width, segments)
+                        let volume = (m.volume - m.expected) / kernel.max(m.moved, 1.0e-12)
+                        // A bevel may taper off over three widths at a loose end, which costs two widths of
+                        // its length.
+                        let limit = 0.25 + 2.0 * width * loose / kernel.max(length, 1.0e-9)
+                        if m.open + m.shared + m.degenerate + m.crossings > 0 || std.f64.abs(volume) > limit { wrong = "$wrong$label: ${m.crossings} crossing, off by $volume. " }
+                    }
+                }
+            }
+        }
+    }
+    assert wrong == ""
+}
+
+/// Wide bevels run out of room in many ways. Each must end in a sound shape or in a fault whose width really
+/// works.
+test "any_choice_of_edges_is_sound_or_refused_when_wide" {
+    let wrong = ""
+    let dice = std.rand.seeded(11)
+    let all = shapes()
+    all.append_move(awkward())
+    for s in all {
+        let list = kernel.edges.chains(s.solid)
+        if list.len() > 60 { continue }
+        for choice in choices(list.len(), mut dice) {
+            let picked: Vec<kernel.edges.Chain> = [list[i].clone() for i in choice]
+            for segments in [1u32, 3, 6] {
+                let width = kernel.max(s.widths[1], 0.03)
+                let label = "${s.name} $segments $choice"
+                match try bevel(s.solid, picked.view_of(), usual(width, segments)) {
+                    .Ok(b) => { if !is_sound(b) { wrong = "$wrong$label: broken. " } }
+                    .Err(e) => {
+                        let fits = if e.fix.starts_with("width: ") { (try std.num.parse_f64(e.fix[7..e.fix.len()])).ok() ?? 0.0 } else { 0.0 }
+                        if e.code != "bevel_too_wide" || fits < s.widths[0] * 0.2 { wrong = "$wrong$label: ${e.message} " } else if (try bevel(s.solid, picked.view_of(), usual(fits, segments))).ok() is .None { wrong = "$wrong$label: $fits fails too. " }
+                    }
+                }
+            }
+        }
+    }
+    assert wrong == ""
+}
+
+/// The last shape of a few steps, and the edges of it that a query finds.
+priv fn made(ops: Vec<recipe.Op>, edges: recipe.EdgeQuery) -> (kernel.Solid, Vec<kernel.edges.Chain>) {
+    let pool: Vec<kernel.Shape> = []
+    for op in ops {
+        match try kernel.run(op, pool.view_of()) {
+            .Ok(m) => pool.push(m.shape.clone())
+            .Err(f) => { assert f.message == "a step that works" }
+        }
+    }
+    let solid = pool[pool.len() - 1].solid.clone()
+    let picked = chosen(solid, edges)
+    (solid, picked)
+}
+priv fn polygon(points: Vec<[f64; 2]>) -> recipe.Profile { recipe.Profile.Polygon { points: points.clone(), holes: [] } }
+
+/// A chamfered wedge ends in a tip of 33 degrees. A border that reaches four widths past it leaves the corner
+/// as a gash.
+test "a_bevel_round_a_sharp_tip_leaves_no_gash" {
+    let (solid, picked) = made([
+        recipe.Op.Wedge { size: [0.397, 0.284, 0.443], lip: 0.0 }
+        recipe.Op.Bevel { of: 0, edges: word("convex"), width: 0.0568, segments: .Some(3), shape: .Some(1.0), fit: .Some(0.25) }
+    ], meeting("left", "bevel"))
+    for shape in [-1.0f64, 0.0, 1.0] {
+        let b = done(solid, picked.view_of(), Settings { width: 0.0258, segments: 3, shape })
+        assert astray(solid, picked.view_of(), b, 0.0258) == (0u64, 0u64, 0u64)
+    }
+}
+
+/// A bevel three times as wide as the round it runs over. No corner may stand out as a fin whose back faces
+/// into the solid.
+test "a_wide_bevel_over_a_narrow_round_leaves_no_fin" {
+    let (solid, picked) = made([
+        recipe.Op.Extrude { profile: polygon([[0.207, 0.017], [0.039, 0.455], [-0.217, 0.066], [-0.427, -0.313], [0.230, -0.108]]), height: 0.485, segments: .None }
+        recipe.Op.Transform { of: 0, scale: [1.028, 0.87, 0.865] }
+        recipe.Op.Bevel { of: 1, edges: meeting("top", "side.2"), width: 0.0119, segments: .Some(3), shape: .Some(1.0), fit: .None }
+    ], word("all"))
+    if (try bevel(solid, picked.view_of(), Settings { width: 0.035, segments: 4, shape: 0.5 })).ok() is .Some(b) {
+        let (wrong, _, _) = astray(solid, picked.view_of(), b, 0.035)
+        assert wrong == 0
+    }
+}
+
+/// One arm of this L is 0.267 wide and its corners are cut off. No round on both of its edges may be wider
+/// than half of it.
+test "a_bevel_is_no_wider_than_half_an_arm" {
+    let (solid, picked) = made([
+        recipe.Op.Extrude { profile: polygon([[0.0, 0.0], [0.644, 0.0], [0.644, 0.304], [0.267, 0.304], [0.267, 1.077], [0.0, 1.077]]), height: 0.578, segments: .None }
+        recipe.Op.Bevel { of: 0, edges: word("vertical"), width: 0.0578, segments: .Some(1), shape: .Some(0.0), fit: .None }
+    ], word("top"))
+    let .Some((_, used)) = (try fitted(solid, picked.view_of(), usual(0.17, 2), 0.25)).ok() else { assert false; return }
+    assert used >= 0.125 && used <= 0.1335
+}

@@ -1,0 +1,162 @@
+/// Walls of one thickness, and what is said when there can be none.
+namespace kernel.csg
+
+/// The least and greatest distance from the inside to the closed faces.
+priv fn walls(outside: kernel.Solid, hollow: kernel.Solid, open: str) -> (f64, f64) {
+    let shut: Vec<u64> = [t for t in 0..outside.triangles.len() if !outside.surfaces[outside.owner[t].to_u64()].answers(open)]
+    let (low, high) = (kernel.INFINITY, 0.0f64)
+    for t in 0..hollow.triangles.len() {
+        if !says(hollow.surfaces[hollow.owner[t].to_u64()].name, "inner.") { continue }
+        let c = hollow.corners(t)
+        for p in [c[0], c[1], c[2], (c[0] + c[1]) * 0.5, (c[0] + c[1] + c[2]) / 3.0] {
+            let d = kernel.INFINITY
+            for f in shut { d = kernel.min(d, kernel.distance(on_triangle(p, outside.corners(f)), p)) }
+            low = kernel.min(low, d)
+            high = kernel.max(high, d)
+        }
+    }
+    (low, high)
+}
+priv fn hollowed(s: kernel.Solid, wall: f64, open: [str]) -> std.Result<kernel.Solid, kernel.Fault> {
+    match try shell_noted(s, wall, open) { .Ok((s, _)) => .Ok(s.clone()), .Err(e) => .Err(e.clone()) }
+}
+priv fn even(outside: kernel.Solid, wall: f64, open: [str]) -> kernel.Solid {
+    let s = done(hollowed(outside, wall, open))
+    sound(s)
+    let (low, high) = walls(outside, s, if open.is_empty() { "nothing" } else { open[0] })
+    assert std.f64.abs(low - wall) < 1.0e-3 * wall && std.f64.abs(high - wall) < 1.0e-2 * wall
+    s
+}
+
+test "a box opens at the top" {
+    let s = even(cuboid(DVec3.ZERO, DVec3.new(2.0, 1.0, 1.0)), 0.1, ["top"])
+    assert std.f64.abs(s.volume() - (2.0 - 1.8 * 0.8 * 0.9)) < 1.0e-9 && s.points.len() == 16
+    assert says(names(s), "inner.bottom") && !says(names(s), "inner.top")
+    for f in s.surfaces { assert f.kind == unwrap.SurfaceKind.Flat }
+}
+
+test "a turned box keeps flat walls" {
+    let a = placed(cuboid(DVec3.ZERO, DVec3.new(2.0, 1.0, 1.0)), about(DVec3.new(1.0, 2.0, 3.0), 0.7))
+    assert even(a, 0.1, ["top"]).points.len() == 16
+    let both = done(hollowed(a, 0.1, ["top", "left"]))
+    sound(both)
+    assert both.points.len() == 16
+}
+
+test "inner corners stay sharp" {
+    let ell = done(try union([cuboid(DVec3.ZERO, DVec3.new(2.0, 1.0, 1.0)), cuboid(DVec3.ZERO, DVec3.new(1.0, 1.0, 3.0))]))
+    let s = done(hollowed(ell, 0.1, ["top"]))
+    sound(s)
+    assert s.points.len() == 24 && std.f64.abs(s.volume() - (4.0 - (1.8 * 0.8 + 0.8 * 2.0) * 0.9)) < 1.0e-9
+}
+
+test "walls thicker than a cut edge meet in a sharp corner" {
+    // A box whose upright edges are cut back by less than the wall.
+    let a = cuboid(DVec3.new(-1.0, 0.0, -1.0), splat(1.0))
+    for (x, z) in [(1.0f64, 1.0f64), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        a = done(try slice(a, DVec3.new(x, 0.0, z) * 0.98, DVec3.new(-x, 0.0, -z), .Some("chamfer")))
+    }
+    assert even(a, 0.2, ["top"]).points.len() == 16 + 8
+}
+
+test "a thin arm stays solid" {
+    let body = drum(0.5, 0.0, 1.0, 32)
+    let arm = cuboid(DVec3.new(0.3, 0.3, -0.05), DVec3.new(0.9, 0.4, 0.05))
+    for i in 0..6 { arm.surfaces[i].name = if arm.surfaces[i].name == "top" { "arm.upper" } else { "arm.${arm.surfaces[i].name}" } }
+    let both = done(try union([body.clone(), arm]))
+    let s = even(both, 0.06, ["top"])
+    let cup = done(hollowed(body, 0.06, ["top"]))
+    assert std.f64.abs(s.volume() - cup.volume() - (both.volume() - body.volume())) < 1.0e-6
+}
+
+test "faults of a shell say what would work" {
+    let bar = cuboid(DVec3.ZERO, DVec3.new(1.0, 0.1, 0.1))
+    let e = refused(hollowed(bar, 0.06, []))
+    assert e.code == "shell_too_thick" && says(e.message, "100 mm across") && e.fix == "`wall: 0.03` leaves space inside"
+    sound(done(hollowed(bar, 0.03, [])))
+    let misspelt = refused(hollowed(bar, 0.01, ["topp"]))
+    assert misspelt.code == "no_surface" && misspelt.fix == "`top`"
+    assert refused(hollowed(bar, 0.0, [])).code == "shell_wall" && refused(hollowed(bar, std.f64.NAN, [])).code == "shell_wall"
+    let named = done(try union([cube(), at(drum(0.05, 0.9, 1.5, 16), 0.5, 0.0, 0.5)]))
+    for t in 0..named.triangles.len() {
+        let c = named.corners(t)
+        if kernel.min(kernel.min(c[0].y, c[1].y), c[2].y) > 1.4 { named.surfaces[named.owner[t].to_u64()].name = "tip" }
+    }
+    let closed = refused(hollowed(named, 0.06, ["tip"]))
+    assert closed.code == "shell_opening" && says(closed.message, "`tip`")
+}
+
+test "crowded corners do not thin the wall" {
+    // Four faces and more meet where one round shape runs through another.
+    let bore = at(placed(drum(0.2, -2.0, 2.0, 24), about(DVec3.X, kernel.PI / 2.0)), 0.0, 1.0, 0.0)
+    let pipe = done(try cut([drum(0.6, 0.0, 2.0, 48), bore], .Some("bore")))
+    for wall in [0.05f64, 0.18] {
+        let s = done(hollowed(pipe, wall, ["top"]))
+        sound(s)
+        assert walls(pipe, s, "top").0 > 0.98 * wall
+    }
+}
+
+test "a bar between two boxes stays solid without a flap" {
+    let parts = [cube(), cuboid(DVec3.new(0.9, 0.45, 0.45), DVec3.new(3.0, 0.55, 0.55)), cuboid(DVec3.new(3.0, 0.0, 0.0), DVec3.new(4.0, 1.0, 1.0))]
+    let s = even(done(try union(parts)), 0.1, [])
+    assert std.f64.abs(s.volume() - (2.02 - 2.0 * 0.512)) < 1.0e-9
+}
+
+test "a dome joined to a box can be opened" {
+    // The dome meets the box in a ring of crowded corners, and thick walls run past each other there.
+    let a = done(try union([cuboid(DVec3.new(-0.4, 0.0, -0.4), DVec3.new(0.4, 0.5, 0.4)), at(ball(0.3, 32), 0.0, 0.5, 0.0)]))
+    for wall in [0.03f64, 0.06] {
+        let s = done(hollowed(a, wall, ["bottom"]))
+        sound(s)
+        assert walls(a, s, "bottom").0 > 0.95 * wall
+    }
+}
+
+test "crossing bores leave two rooms" {
+    let bore = drum(0.15, -1.0, 1.0, 48)
+    let first = done(try cut([cuboid(DVec3.new(-0.5, -0.3, -0.4), DVec3.new(0.5, 0.3, 0.4)), bore.clone()], .Some("bore")))
+    let both = done(try cut([first, placed(bore, about(DVec3.Z, kernel.PI / 2.0))], .Some("cross")))
+    let s = done(hollowed(both, 0.08, []))
+    sound(s)
+    assert s.shells().len() == 3
+}
+
+test "room is the radius of the largest ball inside" {
+    let near = |a: f64, b: f64| -> bool { std.f64.abs(a - b) < 0.02 * b }
+    let shut: Vec<bool> = Vec.filled(6, false)
+    let bar = cuboid(DVec3.ZERO, DVec3.new(1.0, 0.1, 0.1))
+    let open: Vec<bool> = [s.name == "top" for s in bar.surfaces]
+    assert near(room(bar, shut, kernel.INFINITY).depth, 0.05) && near(room(bar, open, kernel.INFINITY).depth, 0.05)
+    // Without a lid the middle of the ball may lie in the opening.
+    assert near(room(cuboid(DVec3.ZERO, DVec3.new(1.0, 0.1, 1.0)), open, kernel.INFINITY).depth, 0.1)
+    assert near(room(ball(0.5, 48), [false], kernel.INFINITY).depth, 0.499)
+}
+
+test "planes cut a box down to a ball" {
+    let block = cuboid(splat(-1.0), splat(1.0))
+    let space = Convex.new(block)
+    // Points spread evenly over a sphere, by the golden angle.
+    for i in 0..700 {
+        let y = 1.0 - (i.to_f64() + 0.5) * 2.0 / 700.0
+        let (s, c) = pe_math.libm_sin_cos(i.to_f64() * 2.399963229728653)
+        let up = DVec3.new(c * std.f64.sqrt(1.0 - y * y), y, s * std.f64.sqrt(1.0 - y * y))
+        assert space.cut(up * 0.5, up, 2) == Left.Some
+    }
+    let ball = space.solid(block) ?? kernel.Solid.empty()
+    assert ball.closure().is_closed() && ball.shells().len() == 1
+    for o in ball.owner { assert o == 2 }
+    let share = ball.volume() / (4.0 / 3.0 * kernel.PI * 0.125)
+    assert share >= 1.0 && share < 1.02
+}
+
+test "a plane through corners uses them" {
+    let block = cube()
+    let half = Convex.new(block)
+    assert half.cut(DVec3.X, DVec3.normalize(DVec3.new(1.0, 0.0, 1.0)), 0) == Left.Some
+    assert half.cut(splat(5.0), DVec3.Y, 0) == Left.Some
+    let solid = half.solid(block) ?? kernel.Solid.empty()
+    assert solid.closure().is_closed() && std.f64.abs(solid.volume() - 0.5) < 1.0e-12
+    for i in 1..half.points.len() { for k in 0..i { assert kernel.distance(half.points[k], half.points[i]) > 0.1 } }
+    assert half.cut(DVec3.ZERO, DVec3.Y, 0) == Left.Nothing
+}

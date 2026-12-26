@@ -1,0 +1,153 @@
+/// Cuts with many tools that overlap, touch and lie flush with each other, and work that would take
+/// too long.
+namespace kernel.csg
+
+/// Fixed seeds, so a failure can be repeated (Steele, Lea and Flood 2014).
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap) @deterministic
+fn Dice.next(mut d: Dice) -> u64 {
+    d.state = d.state + 0x9e37_79b9_7f4a_7c15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+@deterministic
+fn Dice.below(mut d: Dice, n: u64) -> u64 { d.next() % n }
+/// From -1 to 1.
+@deterministic
+fn Dice.swing(mut d: Dice) -> f64 { (d.next() >> 11).to_f64() / 4503599627370496.0 - 1.0 }
+@deterministic
+fn Dice.turn(mut d: Dice) -> kernel.Mat3 {
+    let x = d.swing()
+    let y = d.swing()
+    let axis = DVec3.new(x, y, d.swing() + 1.5)
+    kernel.Mat3.from_quat(kernel.Quat.from_axis_angle(DVec3.normalize(axis), d.swing() * 3.0))
+}
+
+/// The body is this many cells wide, high and deep.
+priv const CELLS: [u64; 3] = [14, 5, 12]
+priv const CELL: f64 = 0.05
+priv fn body() -> kernel.Solid { cuboid(DVec3.ZERO, DVec3.new(14.0 * CELL, 5.0 * CELL, 12.0 * CELL)) }
+
+/// Boxes on a grid, so that many faces meet exactly. All of them reach into the body. Each corner is
+/// `off` by up to that much. Also tells how many cells of the body no tool covers.
+priv fn blocks(mut dice: Dice, count: u64, off: f64) -> (Vec<kernel.Solid>, u64) {
+    let full: Vec<bool> = Vec.filled(14 * 5 * 12, true)
+    let tools: Vec<kernel.Solid> = []
+    for _ in 0..count {
+        // From one cell outside the body to one cell past it.
+        let (low, high): ([u64; 3], [u64; 3]) = ([0, 0, 0], [0, 0, 0])
+        for k in 0u64..3 {
+            low[k] = dice.below(CELLS[k] + 1)
+            high[k] = std.num.min(std.num.max(low[k] + 1 + dice.below(3), 2u64), CELLS[k] + 2)
+        }
+        for i in 0..full.len() {
+            let (x, y, z) = (i % 14 + 1, i / 14 % 5 + 1, i / 70 + 1)
+            if x >= low[0] && x < high[0] && y >= low[1] && y < high[1] && z >= low[2] && z < high[2] { full[i] = false }
+        }
+        let from = corner(mut dice, low, off)
+        tools.push(cuboid(from, corner(mut dice, high, off)))
+    }
+    let left: u64 = 0
+    for f in full { if f { left += 1 } }
+    (tools, left)
+}
+priv fn corner(mut dice: Dice, c: [u64; 3], off: f64) -> DVec3 {
+    let x = (c[0].to_f64() - 1.0) * CELL + dice.swing() * off
+    let y = (c[1].to_f64() - 1.0) * CELL + dice.swing() * off
+    DVec3.new(x, y, (c[2].to_f64() - 1.0) * CELL + dice.swing() * off)
+}
+
+/// Cuts, checks the result and gives its volume. Up to `specks` triangles may be too small to have a
+/// direction.
+priv fn checked(body: kernel.Solid, tools: Vec<kernel.Solid>, specks: u64) -> f64 {
+    let all: Vec<kernel.Solid> = [body.clone()]
+    all.append_move(tools.clone())
+    let s = done(try cut(all.view_of(), .Some("hole")))
+    let c = s.closure()
+    assert c.is_closed() && c.degenerate <= specks && (try s.validate()).ok() is .Some(_)
+    if s.bounds() is .Some(now) {
+        if body.bounds() is .Some(most) { assert kernel.min_element(now.min - most.min) >= -1.0e-6 && kernel.max_element(now.max - most.max) <= 1.0e-6 }
+    }
+    for f in s.surfaces {
+        let known = f.name.starts_with("hole.")
+        for b in body.surfaces { if b.name == f.name { known = true } }
+        assert known
+    }
+    s.volume()
+}
+
+test "many tools on a grid leave the right cells" {
+    // Flush, then off by less and by more than what counts as flush.
+    let steps: [f64; 6] = [0.0, 0.0, 1.0e-7, 1.0e-6, 1.0e-5, 1.0e-4]
+    for seed in 0u64..24 {
+        let dice = Dice { state: seed }
+        let count = 25 + dice.below(76)
+        let off = steps[dice.below(6)]
+        let (tools, left) = blocks(mut dice, count, off)
+        let whole = body()
+        if dice.below(2) == 0 {
+            let turn = dice.turn()
+            let x = dice.swing()
+            let y = dice.swing()
+            let m = kernel.Affine.new(turn, DVec3.new(x, y, dice.swing()))
+            whole.transform(m)
+            for i in 0..tools.len() { tools[i].transform(m) }
+        }
+        let volume = checked(whole, tools, if off == 0.0 { 0 } else { 4 })
+        // An offset moves each face of each tool by that much at most.
+        let area = 0.0f64
+        for t in tools { area += t.area() }
+        let slack = 1.0e-9 + if off > 0.0 { (off + 1.0e-6) * area } else { 0.0 }
+        assert std.f64.abs(volume - left.to_f64() * CELL * CELL * CELL) <= slack
+    }
+}
+
+/// Round and turned tools at round positions.
+priv fn mixed(seed: u64, specks: u64) {
+    let dice = Dice { state: seed ^ 0x5eed }
+    let count = 25 + dice.below(76)
+    let whole = body()
+    let tools: Vec<kernel.Solid> = []
+    for _ in 0..count {
+        let r = CELL * (1 + dice.below(3)).to_f64() * 0.5
+        let kind = dice.below(3)
+        let s = if kind == 0 { cuboid(splat(-r), DVec3.new(r, r * 2.0, r)) } else if kind == 1 { drum(r, -r * 4.0, r * 4.0, 8 + 4 * dice.below(5).to_u32()) } else { drum(r, -r, r, 12) }
+        let way = dice.below(4)
+        let turn = if way == 0 { dice.turn() } else if way == 1 { quarter(DVec3.X, kernel.PI / 2.0) } else if way == 2 { quarter(DVec3.Z, kernel.PI / 4.0) } else { kernel.Mat3.IDENTITY }
+        let x = dice.below(29).to_f64() * CELL * 0.5
+        let y = dice.below(11).to_f64() * CELL * 0.5
+        s.transform(kernel.Affine.new(turn, DVec3.new(x, y, dice.below(25).to_f64() * CELL * 0.5)))
+        tools.push(s)
+    }
+    let volume = checked(whole, tools, specks)
+    let gone = (try overlap_volume(whole, done(try union(tools.view_of())))).ok() ?? -1.0
+    assert gone >= 0.0 && std.f64.abs(whole.volume() - gone - volume) < 1.0e-5 * whole.volume()
+}
+priv fn quarter(axis: DVec3, angle: f64) -> kernel.Mat3 { kernel.Mat3.from_quat(kernel.Quat.from_axis_angle(axis, angle)) }
+
+test "many round and turned tools add up" { for seed in 0u64..12 { mixed(seed, 0) } }
+
+test "a heap with a sheet without thickness can be read again" { mixed(1045, 4) }
+
+test "walls that fill a shape of many curves are refused" {
+    // Three rings run through each other, thinner than twice the wall.
+    let one = ring(8.2, 1.56, 48, 24)
+    let rings: Vec<kernel.Solid> = [placed(at(one, 2.0, 0.0, 0.0), about(DVec3.Y, i.to_f64() * kernel.TAU / 3.0)) for i in 0u64..3]
+    let e = match try shell_noted(done(try union(rings.view_of())), 2.5, []) { .Ok(_) => kernel.Fault.new("none", ""), .Err(e) => e.clone() }
+    assert e.code == "shell_too_thick" && e.fix.starts_with("`wall: ")
+    let wall = (try std.num.parse_f64("${e.fix[7..e.fix.len() - 21]}")).ok() ?? 0.0
+    assert wall >= 0.5 && wall < 1.56
+}
+
+test "a miss between dense shapes is measured" {
+    // Two rings linked like a chain: their boxes overlap, so nothing is told apart by its box alone.
+    let one = ring(1.0, 0.2, 256, 128)
+    let other = at(placed(one, about(DVec3.X, kernel.PI / 2.0)), 1.0, 0.0, 0.0)
+    let e = refused(try cut([one, other], .None))
+    // The flat sides of the rings come a little closer than round ones would.
+    assert e.code == "cut_missed" && (says(e.message, "misses the solid by 600") || says(e.message, "misses the solid by 599"))
+}

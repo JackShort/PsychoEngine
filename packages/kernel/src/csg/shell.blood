@@ -1,0 +1,205 @@
+/// Hollow a solid to walls of one thickness.
+///
+/// Every face moves inward by the wall, and each corner goes to where its moved faces meet, so flat
+/// walls stay flat and inner corners stay sharp. Small faces turn inside out when the wall is thicker
+/// than they are, as on a rounded edge. A convex solid is then trimmed by its moved planes. Any other
+/// solid loses the wall under each triangle one block at a time.
+namespace kernel.csg
+
+/// Solids with more triangles take seconds for each try, so they get one go.
+priv const MANY: u64 = 1000
+/// Cosines between an opening and a neighbour. A 45 degree chamfer is not steep: the wall there comes
+/// out only a little wider at the rim.
+priv const STEEP: f64 = 0.75
+priv const LEANS: f64 = 0.1
+
+/// Open where the named surfaces were. The inside of `side` is named `inner.side`, and the rim keeps
+/// the open name. Comes with how far the wall may be off when the inside had to follow the distance to
+/// the faces instead of the moved faces.
+pub fn shell_noted(of: kernel.Solid, wall: f64, open: [str]) -> (kernel.Solid, Option<f64>) fails { kernel.Fault } {
+    if !(std.f64.is_finite(wall) && wall > 10.0 * kernel.WELD) {
+        fail kernel.Fault.new("shell_wall", "A wall of ${kernel.short(wall)} m is not a thickness.").with_fix("`wall: 0.003` is 3 mm")
+    }
+    let bench = Bench.new([of.clone()], unlabelled, |_: u64| -> Role { Role.Body })?
+    let solid = bench.finish(bench.items[0], boolean.Op.Add)
+    let opened = openings(solid, open)?
+    if room(solid, opened, wall).limit <= wall { fail too_thick(solid, wall, opened) }
+    // Steep neighbours of an opening, such as a round, would close it when their planes move in, so the
+    // opening is raised to a short neck first. Elsewhere that is only worth a try once the plain way
+    // has failed.
+    let forms: [Option<kernel.Solid>; 3] = [neck(solid, wall, opened, STEEP), .Some(solid.clone()), neck(solid, wall, opened, LEANS)]
+    let fault: Option<kernel.Fault> = .None
+    let folded = false
+    for i in 0u64..3 {
+        let .Some(form) = forms[i] else { continue }
+        // Faces that nearly meet can leave folds. A wall thicker by a hair moves them apart: controlled
+        // perturbation (Halperin and Shelton 1998).
+        for more in [1.0f64, 1.002, 1.005] {
+            if more > 1.0 && form.triangles.len() >= MANY { break }
+            match try carve(solid, form, wall * more, open, opened) {
+                .Ok(done) => {
+                    if is_whole(solid, done, wall) { return (done.clone(), .None) }
+                    folded = true
+                }
+                .Err(e) => {
+                    let again = e.code == "csg_failed"
+                    // The plain way explains best.
+                    if fault is .None || more == 1.0 && i == 1 { fault = .Some(e.clone()) }
+                    if !again { break }
+                }
+            }
+        }
+    }
+    let told = match fault { .Some(f) => f.clone(), .None => too_thick(solid, wall, opened) }
+    if !folded && told.code != "csg_failed" && told.code != "shell_uneven" && told.code != "shell_too_detailed" { fail told }
+    // Faces that cannot move inward one by one: the inside has to come from the distance to all of them
+    // at once.
+    fail not_ported("Hollowing by the distance to all faces")
+}
+
+/// No folds, no cracks and no face through another. A wall that cracked leaves crumbs. A space in
+/// several rooms is fine, and none of them is that small.
+priv fn is_whole(solid: kernel.Solid, done: kernel.Solid, wall: f64) -> bool {
+    if folds(done) != 0 { return false }
+    let shells = done.shells()
+    let crumb = kernel.powi(0.2 * wall, 3)
+    if shells.len() > 2 * solid.shells().len() {
+        for s in shells {
+            let sum = 0.0f64
+            for t in s {
+                let c = done.corners(t.to_u64())
+                sum += DVec3.dot(c[0], DVec3.cross(c[1], c[2]))
+            }
+            if !(std.f64.abs(sum) > 6.0 * crumb) { return false }
+        }
+    }
+    match try crosses(done) { .Ok(c) => !c, .Err(_) => false }
+}
+
+/// The triangle that each edge belongs to, by its ends in order.
+@deterministic
+priv fn directed(solid: kernel.Solid) -> std.Map<u64, u64> {
+    let out: std.Map<u64, u64> = std.Map.new()
+    for t in 0..solid.triangles.len() {
+        for k in 0u64..3 {
+            let key = pair_of(solid.triangles[t][k], solid.triangles[t][(k + 1) % 3])
+            if !out.contains(key) { out.insert(key, t) }
+        }
+    }
+    out
+}
+
+/// An edge around an opening, with the triangle on the other side.
+@derive(Copy)
+priv struct Border {
+    a: u32
+    b: u32
+    other: u64
+    /// Of the triangle in the opening.
+    normal: DVec3
+}
+/// Raises every opening that has a neighbour leaning over it by half a wall. The new sides belong to
+/// the neighbours, so the inside keeps its names. None when there is no such opening.
+@deterministic
+priv fn neck(solid: kernel.Solid, wall: f64, open: Vec<bool>, lean: f64) -> Option<kernel.Solid> {
+    let across = directed(solid)
+    let out = solid.clone()
+    let any = false
+    for o in 0..open.len() {
+        if !open[o] { continue }
+        let own: Vec<u64> = [t for t in 0..solid.triangles.len() if solid.owner[t].to_u64() == o]
+        let border: Vec<Border> = []
+        for t in own {
+            for k in 0u64..3 {
+                let (a, b) = (solid.triangles[t][k], solid.triangles[t][(k + 1) % 3])
+                let .Some(other) = across.get_cloned(pair_of(b, a)) else { return .None }
+                if solid.owner[other].to_u64() != o { border.push(Border { a, b, other, normal: solid.normal(t) }) }
+            }
+        }
+        let (falls, leans) = (true, false)
+        for e in border {
+            for p in solid.corners(e.other) { if !(DVec3.dot(p - solid.points[e.a.to_u64()], e.normal) <= kernel.WELD) { falls = false } }
+            if DVec3.dot(solid.normal(e.other), e.normal) > lean { leans = true }
+        }
+        if !falls || !leans { continue }
+        any = true
+        let raised = raise(solid, own, wall, mut out)
+        let up = |i: u32| -> u32 { raised.get_cloned(i) ?? i }
+        for t in own {
+            let c = solid.triangles[t]
+            out.triangles[t] = [up(c[0]), up(c[1]), up(c[2])]
+        }
+        for e in border { out.fan([e.a, e.b, up(e.b), up(e.a)], solid.owner[e.other]) }
+    }
+    if any { .Some(out) } else { .None }
+}
+/// Adds a point above each corner of an opening: straight up from a flat one, along the normals of a
+/// round one.
+@deterministic
+priv fn raise(solid: kernel.Solid, own: Vec<u64>, wall: f64, mut out: kernel.Solid) -> std.BTreeMap<u32, u32> {
+    let up: std.BTreeMap<u32, DVec3> = std.BTreeMap.new()
+    for t in own { for i in solid.triangles[t] { up.insert(i, (up.get_cloned(i) ?? DVec3.ZERO) + solid.cross(t)) } }
+    let raised: std.BTreeMap<u32, u32> = std.BTreeMap.new()
+    for (i, n) in up.entries_cloned() { raised.insert(i, out.point(solid.points[i.to_u64()] + DVec3.normalize_or_zero(n) * wall * 0.5)) }
+    raised
+}
+
+/// Takes the inside of `raised` out of the solid. Both have the same surfaces.
+priv fn carve(solid: kernel.Solid, raised: kernel.Solid, wall: f64, open: [str], opened: Vec<bool>) -> kernel.Solid fails { kernel.Fault } {
+    let .Some(cavity) = hollow(raised, wall, opened)? else { fail too_thick(solid, wall, opened) }
+    subtract(solid, move cavity, wall, open, opened)?
+}
+priv fn subtract(solid: kernel.Solid, move space: kernel.Solid, wall: f64, open: [str], opened: Vec<bool>) -> kernel.Solid fails { kernel.Fault } {
+    let cavity: kernel.Solid = space
+    let reached: Vec<bool> = Vec.filled(solid.surfaces.len(), false)
+    for o in cavity.owner { reached[o.to_u64()] = true }
+    for query in open {
+        let (asked, open_still) = (false, false)
+        for s in 0..opened.len() {
+            if !solid.surfaces[s].answers(query) { continue }
+            asked = true
+            open_still = open_still || reached[s]
+        }
+        if asked && !open_still {
+            fail kernel.Fault.new("shell_opening", "Walls of ${length(wall)} meet across `$query`, so it would stay closed.")
+                .with_fix("use a thinner wall, or open a larger surface")
+        }
+    }
+    for s in 0..opened.len() { if !opened[s] { cavity.surfaces[s].name = "inner.${cavity.surfaces[s].name}" } }
+    let bench = Bench.new([solid.clone(), cavity.clone()], unlabelled, as_item)?
+    let out = bench.combine(boolean.Op.Subtract)?
+    if out.is_empty() { fail kernel.Fault.new("shell_opening", "Every surface is open, so no wall is left.").with_fix("leave at least one surface out of `open`") }
+    bench.finish_quick(out)
+}
+
+priv fn openings(solid: kernel.Solid, open: [str]) -> Vec<bool> fails { kernel.Fault } {
+    let out: Vec<bool> = Vec.filled(solid.surfaces.len(), false)
+    for query in open {
+        let any = false
+        for s in 0..solid.surfaces.len() {
+            if solid.surfaces[s].answers(query) {
+                out[s] = true
+                any = true
+            }
+        }
+        if any { continue }
+        let names = [s.name.clone() for s in solid.surfaces]
+        let hint = match kernel.nearest(query, names.view_of()) { .Some(n) => "`$n`", .None => "use a surface name from the list" }
+        fail kernel.Fault.new("no_surface", "No surface is named `$query`. This shape has ${surfaces_told(solid)}.").with_fix(hint)
+    }
+    out
+}
+
+priv fn too_thick(solid: kernel.Solid, wall: f64, open: Vec<bool>) -> kernel.Fault {
+    let size = kernel.min_element(match solid.bounds() { .Some(b) => b.size(), .None => DVec3.ZERO })
+    let depth = room(solid, open, kernel.INFINITY).depth
+    kernel.Fault.new("shell_too_thick", "Walls of ${length(wall)} leave no space inside. The solid (${surfaces_told(solid)}) is ${length(size)} across at its narrowest side.")
+        .with_fix(if depth > 20.0 * kernel.WELD { "`wall: ${two_figures(depth * 0.6)}` leaves space inside" } else { "make the solid larger, or leave it solid" })
+}
+/// Two figures are enough for a suggestion, rounded down so that it still fits.
+priv fn two_figures(x: f64) -> str {
+    let step = pe_math.libm_pow(10.0, std.f64.floor(pe_math.libm_log10(x)) - 1.0)
+    let digits = kernel.max(std.f64.round(-pe_math.libm_log10(step)), 0.0).to_u64()
+    let text = kernel.fixed(std.f64.floor(x / step + 1.0e-9) * step, digits)
+    kernel.short((try std.num.parse_f64(text)).ok() ?? x)
+}

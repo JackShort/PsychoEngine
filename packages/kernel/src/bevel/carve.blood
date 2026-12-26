@@ -1,0 +1,301 @@
+/// Cuts a curved patch along new borders and drops what lies outside them.
+namespace kernel.bevel
+
+/// A triangle and the surface or the facet it belongs to.
+@derive(Copy, Eq)
+pub struct Owned {
+    pub corners: [u32; 3]
+    pub of: u32
+}
+/// Two points in rising order, as one number.
+@inline @deterministic
+priv fn pair(a: u32, b: u32) -> u64 { if a < b { kernel.edges.side_key(a, b) } else { kernel.edges.side_key(b, a) } }
+/// A point on a side, by its distance from the side's lower end.
+@derive(Copy)
+priv struct Stop {
+    side: u64
+    far: f64
+    id: u32
+}
+
+/// Triangles of the patch, with their surfaces, inside `borders`, which are closed rings with the patch on
+/// the left. The plan's cuts of the patch are steps of new borders between two points that share a facet.
+/// `split` lists points on patch borders that the cuts do not mention. Spare points of the plan sit on the
+/// seam between two facets of one plane, and are dropped from the result. None when the cuts cross.
+@deterministic
+pub fn carve(net: Net, plan: Plan, patch: u64, split: [(u32, Spot)], borders: [Vec<u32>]) -> Option<Vec<Owned>> {
+    let count = net.solid.triangles.len()
+    let inside = |t: u32| -> bool { net.patch[t.to_u64()] == patch }
+    let touched = Vec.filled<bool>(count, false)
+    let stops: Vec<Stop> = []
+    let mark = |mut touched: Vec<bool>, mut stops: Vec<Stop>, id: u32, spot: Spot| {
+        if spot.place is .Edge(h) {
+            let (a, b) = (net.start(h), net.stop(h))
+            stops.push(Stop { side: pair(a, b), far: kernel.distance(net.at(std.num.min(a, b)), spot.at), id })
+            for t in [h / 3, net.back(h) / 3] { if net.patch[t.to_u64()] == patch { touched[t.to_u64()] = true } }
+        }
+    }
+    let cuts: Vec<(u32, Spot, u32, Spot)> = []
+    for c in plan.cuts[patch] {
+        let .Some(from_spot) = plan.spot(c[0]) else { continue }
+        let .Some(to) = plan.spot(c[1]) else { continue }
+        cuts.push((c[0], from_spot, c[1], to))
+    }
+    for c in cuts {
+        mark(mut touched, mut stops, c.0, c.1)
+        mark(mut touched, mut stops, c.2, c.3)
+    }
+    for (id, spot) in split { mark(mut touched, mut stops, id, spot) }
+    let on_side = in_order(move stops)
+    // Chords across each facet, by facet.
+    let chords: Vec<(u32, u64)> = []
+    for (a, from_spot, b, to) in cuts {
+        if a == b { continue }
+        let there = net.facets(to)
+        let shared: Vec<u32> = [t for t in net.facets(from_spot) if inside(t) && there.contains(t)]
+        // Two shared facets mean the cut runs along the side between them.
+        if shared.is_empty() { return .None }
+        if shared.len() == 1 { chords.push((shared[0], pair(a, b))) }
+        for t in shared { touched[t.to_u64()] = true }
+    }
+    chords.sort_by({ x, y => if x.0 != y.0 { unwrap.u32_cmp(x.0, y.0) } else { compare(x.1, y.1) } })
+    let wall: Set<u64> = Set.new()
+    for ring in borders { for i in 0..ring.len() { wall.insert(pair(ring[i], ring[(i + 1) % ring.len()])) } }
+    let pieces = divide(net, plan, patch, touched.view_of(), on_side.view_of(), chords.view_of())?
+    let kept = within(pieces.view_of(), wall, borders)?
+    tidy(net, plan, kept.view_of(), touched.view_of())
+}
+@inline @deterministic
+priv fn compare(a: u64, b: u64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+/// The stops by their sides and along each side, every point once.
+@deterministic
+priv fn in_order(move stops: Vec<Stop>) -> Vec<Stop> {
+    // A point that is named twice counts where it was named first.
+    let seen: Set<(u64, u32)> = Set.new()
+    let out: Vec<Stop> = [s for s in stops if seen.insert((s.side, s.id))]
+    out.sort_by({ a, b => match compare(a.side, b.side) { .Equal => total(a.far, b.far), other => other } })
+    out
+}
+/// Splits every touched facet along its chords. Each piece names its facet.
+@deterministic
+priv fn divide(net: Net, plan: Plan, patch: u64, touched: [bool], on_side: [Stop], chords: [(u32, u64)]) -> Option<Vec<Owned>> {
+    let pieces: Vec<Owned> = []
+    for t in net.patches[patch].triangles {
+        if !touched[t.to_u64()] {
+            pieces.push(Owned { corners: net.solid.triangles[t.to_u64()], of: t })
+            continue
+        }
+        let ring: Vec<u32> = []
+        for h in t * 3..t * 3 + 3 {
+            let (a, b) = (net.start(h), net.stop(h))
+            ring.push(a)
+            let key = pair(a, b)
+            let first = std.slice.partition_point(on_side, { s => s.side < key })
+            let stop = first
+            while stop < on_side.len() && on_side[stop].side == key { stop += 1 }
+            for i in first..stop { ring.push(on_side[if a < b { i } else { first + stop - 1 - i }].id) }
+        }
+        let flat = axes(net.normal[t.to_u64()])
+        let first = std.slice.partition_point(chords, { c => c.0 < t })
+        let lines: Vec<u64> = []
+        for i in first..chords.len() {
+            if chords[i].0 != t { break }
+            if lines.is_empty() || lines[lines.len() - 1] != chords[i].1 { lines.push(chords[i].1) }
+        }
+        let own = [Corner { id: i, at: flatten(plan.at(i), flat) } for i in ring]
+        for piece in faces(own.view_of(), lines.view_of(), plan, flat)? {
+            let rings: Vec<Vec<Corner>> = [[Corner { id: i, at: flatten(plan.at(i), flat) } for i in piece]]
+            for x in triangulate(rings.view_of())? { pieces.push(Owned { corners: x, of: t }) }
+        }
+    }
+    .Some(pieces)
+}
+/// Drops everything that is reached from an old border without crossing a new one. What is left must be
+/// bounded by exactly the new borders.
+@deterministic
+priv fn within(pieces: [Owned], wall: Set<u64>, borders: [Vec<u32>]) -> Option<Vec<Owned>> {
+    let at = Map.with_capacity<u64, u32>(pieces.len() * 3)
+    for i in 0..pieces.len() { for k in 0u64..3u64 { at.insert(kernel.edges.side_key(pieces[i].corners[k], pieces[i].corners[(k + 1) % 3]), i.to_u32()) } }
+    let gone = Vec.filled<bool>(pieces.len(), false)
+    let stack: Vec<u64> = []
+    for i in 0..pieces.len() {
+        let p = pieces[i].corners
+        for k in 0u64..3u64 {
+            let (a, b) = (p[k], p[(k + 1) % 3])
+            if !at.contains(kernel.edges.side_key(b, a)) && !wall.contains(pair(a, b)) { stack.push(i); break }
+        }
+    }
+    while (try stack.pop()).ok() is .Some(i) {
+        if gone[i] { continue }
+        gone[i] = true
+        let p = pieces[i].corners
+        for k in 0u64..3u64 {
+            let (a, b) = (p[k], p[(k + 1) % 3])
+            if wall.contains(pair(a, b)) { continue }
+            if at.get_cloned(kernel.edges.side_key(b, a)) is .Some(j) { if !gone[j.to_u64()] { stack.push(j.to_u64()) } }
+        }
+    }
+    let kept: Vec<Owned> = [pieces[i] for i in 0..pieces.len() if !gone[i]]
+    let open: Set<u64> = Set.new()
+    for x in kept { toggle(mut open, x.corners) }
+    let wanted = 0u64
+    for ring in borders {
+        for i in 0..ring.len() {
+            wanted += 1
+            if !open.contains(kernel.edges.side_key(ring[i], ring[(i + 1) % ring.len()])) { return .None }
+        }
+    }
+    if wanted != open.len() { return .None }
+    .Some(kept)
+}
+/// Takes the sides of a triangle from the open ones where they close one, and adds them where not.
+@deterministic
+priv fn toggle(mut open: Set<u64>, corners: [u32; 3]) {
+    for k in 0u64..3u64 {
+        let (a, b) = (corners[k], corners[(k + 1) % 3])
+        if !open.remove(kernel.edges.side_key(b, a)) { open.insert(kernel.edges.side_key(a, b)) }
+    }
+}
+
+/// Merges touched facets that share a plane, then triangulates each afresh.
+@deterministic
+priv fn tidy(net: Net, plan: Plan, kept: [Owned], touched: [bool]) -> Option<Vec<Owned>> {
+    let owner = net.solid.owner
+    // The facet that each one is merged into.
+    let facet = Vec.filled<u32>(touched.len(), NONE)
+    for i in 0..touched.len() {
+        if !touched[i] || facet[i] != NONE { continue }
+        let seed = i.to_u32()
+        let (n, o) = (net.normal[i], net.solid.corners(i)[0])
+        facet[i] = seed
+        let stack: Vec<u32> = [seed]
+        while (try stack.pop()).ok() is .Some(t) {
+            for h in t * 3..t * 3 + 3 {
+                let other = net.back(h) / 3
+                if net.border[h.to_u64()] || owner[other.to_u64()] != owner[i] || facet[other.to_u64()] != NONE { continue }
+                let c = net.solid.corners(other.to_u64())
+                let level = std.f64.abs((c[0] - o).dot(n)) < 1.0e-8 && std.f64.abs((c[1] - o).dot(n)) < 1.0e-8 && std.f64.abs((c[2] - o).dot(n)) < 1.0e-8
+                if level && net.normal[other.to_u64()].dot(n) > 0.9 {
+                    facet[other.to_u64()] = seed
+                    stack.push(other)
+                }
+            }
+        }
+    }
+    let out: Vec<Owned> = []
+    let groups: Vec<(u32, [u32; 3])> = []
+    for x in kept {
+        let f = facet[x.of.to_u64()]
+        if f == NONE { out.push(Owned { corners: x.corners, of: owner[x.of.to_u64()] }) } else { groups.push((f, x.corners)) }
+    }
+    groups.sort_by({ x, y => unwrap.u32_cmp(x.0, y.0) })
+    let i = 0u64
+    while i < groups.len() {
+        let f = groups[i].0
+        let list: Vec<[u32; 3]> = []
+        while i < groups.len() && groups[i].0 == f { list.push(groups[i].1); i += 1 }
+        let flat = axes(net.normal[f.to_u64()])
+        let rings: Vec<Vec<Corner>> = [[Corner { id: i, at: flatten(plan.at(i), flat) } for i in r if !plan.is_spare(i)] for r in rings_of(list.view_of())?]
+        for t in triangulate(rings.view_of())? { out.push(Owned { corners: t, of: owner[f.to_u64()] }) }
+    }
+    .Some(out)
+}
+
+/// Closed walks around a set of triangles, which stay on the left. The lowest point that is left starts each
+/// walk, and the lowest next point goes on.
+@deterministic
+pub fn rings_of(list: [[u32; 3]]) -> Option<Vec<Vec<u32>>> {
+    let open: Set<u64> = Set.new()
+    for t in list { toggle(mut open, t) }
+    let sides: Vec<u64> = []
+    for t in list { for k in 0u64..3u64 { let key = kernel.edges.side_key(t[k], t[(k + 1) % 3]); if open.remove(key) { sides.push(key) } } }
+    sides.sort_unstable()
+    let used = Vec.filled<bool>(sides.len(), false)
+    let out: Vec<Vec<u32>> = []
+    for i in 0..sides.len() {
+        if used[i] { continue }
+        used[i] = true
+        let (first, at) = ((sides[i] >> 32).to_u32(), sides[i].to_u32())
+        let ring: Vec<u32> = [first]
+        while at != first {
+            ring.push(at)
+            let low = kernel.edges.side_key(at, 0)
+            let k = std.slice.partition_point(sides.view_of(), { s => s < low })
+            while k < sides.len() && used[k] { k += 1 }
+            if k == sides.len() || (sides[k] >> 32).to_u32() != at { return .None }
+            used[k] = true
+            at = sides[k].to_u32()
+        }
+        out.push(move ring)
+    }
+    .Some(out)
+}
+
+/// Pieces of a convex facet between chords that reach its outline.
+@deterministic
+priv fn faces(ring: [Corner], chords: [u64], plan: Plan, flat: Axes) -> Option<Vec<Vec<u32>>> {
+    let n = ring.len()
+    let sides: Vec<u64> = [pair(ring[i].id, ring[(i + 1) % n].id) for i in 0..n]
+    for c in chords { sides.push(c) }
+    sides.sort_unstable()
+    let kept: Vec<u64> = []
+    for s in sides { if kept.is_empty() || kept[kept.len() - 1] != s { kept.push(s) } }
+    if kept.len() == n { return .Some([[c.id for c in ring]]) }
+    let p = |i: u32| -> DVec2 { flatten(plan.at(i), flat) }
+    let turn = |a: u32, b: u32, c: u32| -> f64 { kernel.perp_dot(p(b) - p(a), p(c) - p(a)) }
+    for i in 0..chords.len() {
+        let (a, b) = ((chords[i] >> 32).to_u32(), chords[i].to_u32())
+        for j in i + 1..chords.len() {
+            let (c, d) = ((chords[j] >> 32).to_u32(), chords[j].to_u32())
+            if a == c || a == d || b == c || b == d { continue }
+            if turn(a, b, c) * turn(a, b, d) < 0.0 && turn(c, d, a) * turn(c, d, b) < 0.0 { return .None }
+        }
+    }
+    // Every side as seen from both of its ends, by that end and then by its angle there.
+    let links: Vec<Link> = []
+    for s in kept {
+        let (a, b) = ((s >> 32).to_u32(), s.to_u32())
+        for (x, y) in [(a, b), (b, a)] {
+            let d = p(y) - p(x)
+            links.push(Link { at: x, to: y, angle: pe_math.libm_atan2(d.y, d.x), used: false })
+        }
+    }
+    links.sort_by({ x, y => if x.at != y.at { unwrap.u32_cmp(x.at, y.at) } else { total(x.angle, y.angle) } })
+    let place = |links: [Link], at: u32, to: u32| -> Option<u64> {
+        let k = std.slice.partition_point(links, { l => l.at < at })
+        while k < links.len() && links[k].at == at { if links[k].to == to { return .Some(k) }; k += 1 }
+        .None
+    }
+    // The outline seen from outside is not a piece.
+    for i in 0..n { if place(links.view_of(), ring[(i + 1) % n].id, ring[i].id) is .Some(k) { links[k].used = true } }
+    let out: Vec<Vec<u32>> = []
+    for back in [false, true] {
+        for s in kept {
+            let (a, b) = if back { (s.to_u32(), (s >> 32).to_u32()) } else { ((s >> 32).to_u32(), s.to_u32()) }
+            let first = place(links.view_of(), a, b)?
+            if links[first].used { continue }
+            let at = first
+            let piece: Vec<u32> = []
+            while !links[at].used {
+                links[at].used = true
+                piece.push(links[at].at)
+                // The next side clockwise from the way back keeps the piece left.
+                let k = place(links.view_of(), links[at].to, links[at].at)?
+                at = if k > 0 && links[k - 1].at == links[k].at { k - 1 } else {
+                    while k + 1 < links.len() && links[k + 1].at == links[k].at { k += 1 }
+                    k
+                }
+            }
+            if at != first { return .None }
+            out.push(move piece)
+        }
+    }
+    .Some(out)
+}
+@derive(Copy)
+priv struct Link {
+    at: u32
+    to: u32
+    angle: f64
+    used: bool
+}

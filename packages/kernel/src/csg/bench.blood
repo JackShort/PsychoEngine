@@ -1,0 +1,318 @@
+/// The bridge to `boolean`. Solids go in with a face number on every triangle, and the number comes
+/// back on every piece that such a triangle is cut into.
+namespace kernel.csg
+
+/// A triangle mesh with a face number on every triangle. Faces stay apart through cleaning, and each
+/// belongs to one surface.
+struct Raw {
+    points: Vec<DVec3>
+    triangles: Vec<[u32; 3]>
+    face: Vec<u32>
+}
+
+/// Surfaces of every solid taking part, and the surface of each face number.
+struct Pool {
+    surfaces: Vec<kernel.Surface>
+    faces: Vec<u32>
+}
+
+/// A solid that was read before. One that runs through itself takes long to read.
+pub struct Read {
+    solid: kernel.Solid
+    item: boolean.Mesh
+}
+
+/// The solids of one operation, ready to be combined.
+struct Bench {
+    pool: Pool
+    stage: Stage
+    items: Vec<boolean.Mesh>
+}
+/// `label` gives what goes in front of the surfaces of each solid.
+fn Bench.new(solids: [kernel.Solid], label: |u64| -> Option<str>, role: |u64| -> Role) -> Bench fails { kernel.Fault } {
+    Bench.again(solids, label, role, .None)?
+}
+/// The same, for a first solid that may have been read before.
+fn Bench.again(solids: [kernel.Solid], label: |u64| -> Option<str>, role: |u64| -> Role, first: Option<Read>) -> Bench fails { kernel.Fault } {
+    accept(solids, role)?
+    let pool = Pool { surfaces: [], faces: [] }
+    let stage = Stage.new(solids)
+    let items: Vec<boolean.Mesh> = Vec.with_capacity(solids.len())
+    for i in 0..solids.len() {
+        let face = number_faces(stage.solids[i], mut pool, label(i))
+        if i == 0 && was_read(first, stage.solids[0]) {
+            if first is .Some(r) { items.push(r.item.clone()) }
+            continue
+        }
+        items.push(read(stage.solids[i], face, role(i))?)
+    }
+    Bench { pool, stage, items }
+}
+/// Keeps the first solid for another try. Its face numbers start at zero whatever comes with it.
+fn Bench.first(b: Bench) -> Read { Read { solid: b.stage.solids[0].clone(), item: b.items[0].clone() } }
+
+fn Bench.combine(b: Bench, op: boolean.Op) -> boolean.Mesh fails { kernel.Fault } {
+    let out = boolean.combine(op, b.items.view_of())
+    check_status(out)?
+    out
+}
+
+/// The finished solid for a combination made with `combine`.
+fn Bench.finish(b: Bench, m: boolean.Mesh, op: boolean.Op) -> kernel.Solid {
+    let out = clean(export(m), b.pool)
+    let count = folds(out)
+    let triangles: u64 = 0
+    for i in b.items { triangles += i.triangles() }
+    if count > 0 && b.items.len() <= 24 && triangles <= 4000 && exact_is_quick(b.items.view_of()) {
+        // Exact fractions are far slower, and a limit by size rather than time keeps results repeatable.
+        let again = boolean.combine_exactly(op, b.items.view_of())
+        if again.status == boolean.Status.NoError {
+            let other = clean(export(again), b.pool)
+            if folds(other) < count { out = other }
+        }
+    }
+    b.stage.back(mut out.points)
+    out
+}
+/// The same without a second try, for many flush pieces, which take the exact engine minutes.
+@deterministic
+fn Bench.finish_quick(b: Bench, m: boolean.Mesh) -> kernel.Solid {
+    let out = clean(export(m), b.pool)
+    b.stage.back(mut out.points)
+    out
+}
+fn not_ported(what: str) -> kernel.Fault { kernel.Fault.new("not_ported", "$what is not ported yet.") }
+
+/// How messages refer to one input.
+@derive(Copy)
+enum Role {
+    Item(u64)
+    Body
+    /// Its number and how many there are.
+    Tool(u64, u64)
+}
+fn Role.name(r: Role, solid: kernel.Solid) -> str {
+    let own = surfaces_told(solid)
+    match r {
+        .Item(i) => "Item ${i + 1} ($own)"
+        .Body => "The solid ($own)"
+        .Tool(i, n) => if n == 1 { "The tool ($own)" } else { "Tool ${i + 1} of $n ($own)" }
+    }
+}
+/// `` `top`, `side` and 3 more ``.
+fn surfaces_told(solid: kernel.Solid) -> str { names_told([s.name.clone() for s in solid.surfaces]) }
+fn names_told(all: Vec<str>) -> str {
+    let list: Vec<str> = []
+    let seen: std.Map<str, bool> = std.Map.new()
+    for n in all {
+        if seen.contains(n) { continue }
+        seen.insert(n.clone(), true)
+        list.push("`$n`")
+    }
+    if list.is_empty() { return "no surfaces" }
+    if list.len() <= 6 { return std.text.join(list, ", ") }
+    "${std.text.join([n.clone() for n in list[0..5]], ", ")} and ${list.len() - 5} more"
+}
+
+/// Refuses input that no operation can use.
+fn accept(solids: [kernel.Solid], role: |u64| -> Role) fails { kernel.Fault } {
+    for i in 0..solids.len() {
+        solids[i].validate()?
+        if solids[i].is_empty() {
+            fail kernel.Fault.new("empty_input", "${role(i).name(solids[i])} has no triangles.").with_fix("remove it, or check the operation that made it")
+        }
+    }
+}
+
+/// Whether a closed mesh passes through itself.
+fn crosses(solid: kernel.Solid) -> bool fails { kernel.Fault } { !crossings(solid, 1)?.is_empty() }
+/// Pairs of triangles of a closed mesh that pass through each other, and where. Stops after `most`.
+pub fn crossings(solid: kernel.Solid, most: u64) -> Vec<Crossing> fails { kernel.Fault } {
+    let m = boolean.Mesh.read(solid.points.view_of(), solid.triangles.view_of(), [t.to_u32() for t in 0..solid.triangles.len()].view_of())
+    check_status(m)?
+    [Crossing { a: m.refs[c.a].face.to_u64(), b: m.refs[c.b].face.to_u64(), at: c.at } for c in overlaps(m, most)]
+}
+
+@deterministic
+priv fn was_read(known: Option<Read>, b: kernel.Solid) -> bool {
+    let .Some(r) = known else { return false }
+    let a = r.solid
+    a.points == b.points && a.triangles == b.triangles && a.owner == b.owner && a.surfaces == b.surfaces
+}
+
+/// The face number of every triangle.
+@deterministic
+priv fn number_faces(solid: kernel.Solid, mut pool: Pool, label: Option<str>) -> Vec<u32> {
+    let base = pool.surfaces.len().to_u32()
+    for s in solid.surfaces {
+        let own = s.clone()
+        if label is .Some(l) { own.name = "$l.${s.name}" }
+        pool.surfaces.push(own)
+    }
+    // A flat or curved surface is one face number, so pieces of it can rejoin. Free triangles keep
+    // their own, because their density is deliberate.
+    let first = pool.faces.len().to_u32()
+    for i in 0..solid.surfaces.len() { pool.faces.push(base + i.to_u32()) }
+    let face: Vec<u32> = Vec.with_capacity(solid.triangles.len())
+    for o in solid.owner {
+        if solid.surfaces[o.to_u64()].kind == unwrap.SurfaceKind.Free {
+            face.push(pool.faces.len().to_u32())
+            pool.faces.push(base + o)
+        } else { face.push(first + o) }
+    }
+    face
+}
+
+/// Prepares a solid for combining. Inside-out solids are turned over, and ones that overlap themselves
+/// are resolved, so later steps see one clean body.
+priv fn read(solid: kernel.Solid, face: Vec<u32>, role: Role) -> boolean.Mesh fails { kernel.Fault } {
+    let volume = solid.volume()
+    let turned = volume < 0.0
+    let triangles: Vec<[u32; 3]> = [if turned { [t[0], t[2], t[1]] } else { t } for t in solid.triangles]
+    let out = boolean.Mesh.read(solid.points.view_of(), triangles.view_of(), face.view_of())
+    // Reading also tidies, and a triangle without area can mislead that into moving a whole wall.
+    let changed = |m: boolean.Mesh| -> bool { std.f64.abs(m.volume() - std.f64.abs(volume)) > SKIN * kernel.max(m.surface(), solid.area()) }
+    let (fits, open) = (boolean.Status.NoError, boolean.Status.NotManifold)
+    if out.status == open || (out.status == fits && changed(out)) {
+        let other = boolean.Mesh.read_soup(solid.points.view_of(), triangles.view_of(), face.view_of())
+        if out.status == open || (other.status == fits && !changed(other)) { out = other }
+        // Both can trip over a sheet without thickness. Exact fractions take that apart, and then the
+        // volume tells whether it is the same shape.
+        if out.status == fits && changed(out) && exact_is_quick([out.clone()]) {
+            let exact = out.untangled()
+            if exact.status == fits && !changed(exact) { out = exact }
+        }
+        if out.status == fits && changed(out) {
+            fail kernel.Fault.new("csg_failed", "${role.name(solid)} has faces folded onto each other, and reading it would change its shape.")
+                .with_fix("move one of the tools that made it by a millimetre")
+        }
+    }
+    if out.status == boolean.Status.NotClosed || out.status == open { fail open_input(solid, role) }
+    check_status(out)?
+    if inverted(solid, turned) { out = out.with_shells_turned() }
+    if out.soup || overlaps_itself(out) {
+        if !exact_is_quick([out.clone()]) { fail tangled(solid, role) }
+        out = out.untangled()
+        check_status(out)?
+    }
+    out
+}
+
+priv fn tangled(solid: kernel.Solid, role: Role) -> kernel.Fault {
+    kernel.Fault.new("shape_tangled", "${role.name(solid)} runs through itself in too many places to be taken apart for this step.")
+        .with_fix("make the detail that runs into itself coarser or shallower, or combine shapes before it is added")
+}
+
+/// Whether some shell faces inward without being a cavity in the others.
+@deterministic
+priv fn inverted(solid: kernel.Solid, turned: bool) -> bool {
+    let shells = solid.shells()
+    if shells.len() < 2 { return false }
+    let sign: f64 = if turned { -1.0 } else { 1.0 }
+    let boxes: Vec<kernel.Bounds> = [shell_bounds(solid, s) for s in shells]
+    for i in 0..shells.len() {
+        let volume: f64 = 0.0
+        for t in shells[i] {
+            let c = solid.corners(t.to_u64())
+            volume += DVec3.dot(c[0], DVec3.cross(c[1], c[2]))
+        }
+        if !(volume * sign < 0.0) { continue }
+        let large = shells[i][0]
+        for t in shells[i] {
+            if DVec3.length_squared(solid.cross(t.to_u64())) > DVec3.length_squared(solid.cross(large.to_u64())) { large = t }
+        }
+        let c = solid.corners(large.to_u64())
+        if times_around(solid, shells, boxes, (c[0] + c[1] + c[2]) / 3.0, i) * sign / (4.0 * kernel.PI) < 0.75 { return true }
+    }
+    false
+}
+@deterministic
+priv fn shell_bounds(solid: kernel.Solid, shell: Vec<u32>) -> kernel.Bounds {
+    let first = solid.corners(shell[0].to_u64())[0]
+    let out = kernel.Bounds { min: first, max: first }
+    for t in shell { for p in solid.corners(t.to_u64()) { out = kernel.Bounds { min: kernel.min3(out.min, p), max: kernel.max3(out.max, p) } } }
+    out
+}
+/// The solid angles under which all shells but one appear from `p`. Those whose box does not hold the
+/// point go around it as often as not at all.
+@deterministic
+priv fn times_around(solid: kernel.Solid, shells: Vec<Vec<u32>>, boxes: Vec<kernel.Bounds>, p: DVec3, without: u64) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..shells.len() {
+        let (min, max) = (boxes[i].min, boxes[i].max)
+        if i == without || !(min.x <= p.x && min.y <= p.y && min.z <= p.z && max.x >= p.x && max.y >= p.y && max.z >= p.z) { continue }
+        for t in shells[i] {
+            let k = solid.corners(t.to_u64())
+            let (a, b, c) = (k[0] - p, k[1] - p, k[2] - p)
+            let (x, y, z) = (DVec3.length(a), DVec3.length(b), DVec3.length(c))
+            sum += 2.0 * pe_math.libm_atan2(DVec3.dot(a, DVec3.cross(b, c)), x * y * z + DVec3.dot(a, b) * z + DVec3.dot(b, c) * x + DVec3.dot(c, a) * y)
+        }
+    }
+    sum
+}
+
+priv fn open_input(solid: kernel.Solid, role: Role) -> kernel.Fault {
+    let owner: std.Map<u64, u32> = std.Map.with_capacity(solid.triangles.len() * 3)
+    for t in 0..solid.triangles.len() {
+        for k in 0u64..3 {
+            let edge = pair_of(solid.triangles[t][k], solid.triangles[t][(k + 1) % 3])
+            if !owner.contains(edge) { owner.insert(edge, solid.owner[t]) }
+        }
+    }
+    let torn: u64 = 0
+    let at = std.BTreeMap.new<str, bool>()
+    for edge in owner.keys_view() {
+        if owner.contains(pair_of(second_of(edge), first_of(edge))) { continue }
+        torn += 1
+        if owner.get_cloned(edge) is .Some(o) { at.insert(solid.surfaces[o.to_u64()].name.clone(), true) }
+    }
+    kernel.Fault.new("open_input", "${role.name(solid)} is not closed: $torn edges have a face on one side only, around ${names_told(at.keys_cloned())}.")
+        .with_fix("close it before combining, for example by adding the missing faces to the mesh")
+}
+
+fn check_status(m: boolean.Mesh) fails { kernel.Fault } {
+    if m.status != boolean.Status.NoError {
+        fail kernel.Fault.new("csg_failed", "The solids could not be combined: ${m.status.name()}.")
+            .with_fix("simplify the shapes, or move faces that nearly touch apart by 1 mm")
+    }
+}
+
+/// Points and triangles in an order that depends only on their positions.
+@deterministic
+fn export(m: boolean.Mesh) -> Raw {
+    // Minus zero would sort apart from zero.
+    let points: Vec<DVec3> = [p + DVec3.ZERO for p in m.points]
+    let order = [i.to_u32() for i in 0..points.len()]
+    order.sort_by { a, b =>
+        let (p, q) = (points[a.to_u64()], points[b.to_u64()])
+        match unwrap.f64_total_cmp(p.x, q.x) {
+            .Equal => match unwrap.f64_total_cmp(p.y, q.y) { .Equal => unwrap.f64_total_cmp(p.z, q.z), o => o }
+            o => o
+        }
+    }
+    let place: Vec<u32> = Vec.filled(order.len(), 0u32)
+    for i in 0..order.len() { place[order[i].to_u64()] = i.to_u32() }
+    let list: Vec<Listed> = Vec.with_capacity(m.triangles())
+    for t in 0..m.triangles() {
+        let (e, f, g) = (m.edges[3 * t], m.edges[3 * t + 1], m.edges[3 * t + 2])
+        if e.pair < 0 || f.pair < 0 || g.pair < 0 { continue }
+        let (a, b, c) = (place[e.start.to_u64()], place[f.start.to_u64()], place[g.start.to_u64()])
+        let least = if a <= b && a <= c { [a, b, c] } else if b <= c { [b, c, a] } else { [c, a, b] }
+        list.push(Listed { corners: pair_of(least[0], least[1]), rest: pair_of(least[2], m.refs[t].face.to_u32()) })
+    }
+    list.sort_unstable_by { a, b =>
+        if a.corners < b.corners { .Less } else if a.corners > b.corners { .Greater }
+        else if a.rest < b.rest { .Less } else if a.rest > b.rest { .Greater } else { .Equal }
+    }
+    Raw {
+        points: [points[i.to_u64()] for i in order]
+        triangles: [[first_of(l.corners), second_of(l.corners), first_of(l.rest)] for l in list]
+        face: [second_of(l.rest) for l in list]
+    }
+}
+/// The three corners and the face of a triangle, two in each number.
+@derive(Copy)
+priv struct Listed {
+    corners: u64
+    rest: u64
+}

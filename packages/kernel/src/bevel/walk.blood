@@ -1,0 +1,255 @@
+/// Straight lines across the facets of a curved patch.
+namespace kernel.bevel
+
+/// Points closer than this to a corner or a side of a triangle move onto it. Larger than the weld
+/// distance, so that welding never joins two points.
+pub const SNAP: f64 = 2.5e-7
+
+@derive(Copy, Eq)
+pub enum Place {
+    Vertex(u32)
+    /// On a half edge, away from its ends.
+    Edge(u32)
+    Face(u32)
+}
+@derive(Copy, Eq)
+pub struct Spot {
+    pub place: Place
+    pub at: DVec3
+}
+/// Where a line ended, and the way back from there.
+@derive(Copy)
+pub struct Trace {
+    pub spot: Spot
+    pub back: DVec3
+}
+
+@inline @deterministic
+priv fn is_inside(net: Net, patch: u64, triangle: u32) -> bool { net.patch[triangle.to_u64()] == patch }
+/// The half edge of a triangle that leaves a vertex.
+@deterministic
+priv fn leaving_in(net: Net, triangle: u32, vertex: u32) -> u32 {
+    for h in triangle * 3..triangle * 3 + 3 { if net.start(h) == vertex { return h } }
+    triangle * 3
+}
+/// Triangles that touch a spot, of any patch.
+@deterministic
+pub fn Net.facets(net: Net, spot: Spot) -> Vec<u32> {
+    match spot.place {
+        .Face(t) => [t]
+        .Edge(h) => [h / 3, net.back(h) / 3]
+        .Vertex(v) => {
+            let start = net.leaving[v.to_u64()]
+            let at = start
+            let out: Vec<u32> = []
+            while true {
+                out.push(at / 3)
+                at = next(net.back(at))
+                if at == start { break }
+            }
+            out
+        }
+    }
+}
+/// Triangles of a patch that touch a spot.
+@deterministic
+pub fn Net.touching(net: Net, patch: u64, spot: Spot) -> Vec<u32> {
+    let all = net.facets(spot)
+    all.retain({ t => is_inside(net, patch, t) })
+    all
+}
+/// Names a point of a triangle by the smallest feature it lies on.
+@deterministic
+pub fn Net.snap(net: Net, triangle: u32, p: DVec3) -> Spot {
+    for h in triangle * 3..triangle * 3 + 3 {
+        let v = net.start(h)
+        if kernel.distance(net.at(v), p) < SNAP { return Spot { place: .Vertex(v), at: net.at(v) } }
+    }
+    for h in triangle * 3..triangle * 3 + 3 {
+        let (a, d) = (net.at(net.start(h)), net.along(h))
+        let q = a + d * ((p - a).dot(d) / d.length_squared())
+        if kernel.distance(q, p) < SNAP { return Spot { place: .Edge(h), at: q } }
+    }
+    Spot { place: .Face(triangle), at: p }
+}
+/// The nearest point of a patch along `direction`, looking both ways, with the distance.
+@deterministic
+pub fn Net.cast(net: Net, patch: u64, p: DVec3, direction: DVec3) -> Option<(f64, Spot)> {
+    let (nearest, triangle, hit) = (0.0f64, NONE, DVec3.ZERO)
+    for t in net.patches[patch].triangles {
+        let c = net.solid.corners(t.to_u64())
+        let n = (c[1] - c[0]).cross(c[2] - c[0])
+        let slope = n.dot(direction)
+        if std.f64.abs(slope) < 1.0e-9 * n.length() { continue }
+        let s = (c[0] - p).dot(n) / slope
+        if triangle != NONE && std.f64.abs(nearest) <= std.f64.abs(s) { continue }
+        let q = p + direction * s
+        let slack = SNAP * n.length()
+        let inside = for k in 0u64..3u64 {
+            let (u, v) = (c[k], c[(k + 1) % 3])
+            if !(n.cross(v - u).dot(q - u) >= -slack * (v - u).length()) { break false }
+        } else { true }
+        if inside { nearest = s; triangle = t; hit = q }
+    }
+    if triangle == NONE { .None } else { .Some((nearest, net.snap(triangle, hit))) }
+}
+
+/// The point `width` away from two sides of the edge on the crease that leaves a vertex towards
+/// `direction`. It lies on the facets beside both, so the border turns there and nowhere else.
+@deterministic
+pub fn Net.crease(net: Net, patch: u64, from_spot: Spot, direction: DVec3, sides: [DVec3; 2], width: f64, square: f64) -> Option<Trace> {
+    let .Vertex(v) = from_spot.place else { return .None }
+    let start = net.leaving[v.to_u64()]
+    let at = start
+    let best: Option<Trace> = .None
+    let most = square
+    while true {
+        let along = net.along(at)
+        let size = along.length()
+        let way = along / size
+        let share = way.dot(direction)
+        let away = width * 2.0 / (way.cross(sides[0]).length() + way.cross(sides[1]).length())
+        let bends = net.normal_at(at).dot(net.normal_at(net.back(at))) < 1.0 - 1.0e-10
+        if share > most && !net.border[at.to_u64()] && is_inside(net, patch, at / 3) && bends && away < size - SNAP {
+            most = share
+            best = .Some(Trace { spot: Spot { place: .Edge(at), at: from_spot.at + way * away }, back: -way })
+        }
+        at = next(net.back(at))
+        if at == start { break }
+    }
+    best
+}
+
+/// Leaves a spot in a direction and goes straight for a distance. None when the border comes first.
+@deterministic
+pub fn Net.trace(net: Net, patch: u64, from_spot: Spot, direction: DVec3, length: f64) -> Option<Trace> {
+    let (spot, way, left, last) = (from_spot, direction, length, NONE)
+    for _ in 0u64..4096u64 {
+        let .Some((t, d)) = enter(net, patch, spot, way, last) else { return .None }
+        let (exit, reach) = leave(net, t, spot, d)
+        if reach >= left - SNAP { return .Some(Trace { spot: net.snap(t, spot.at + d * left), back: -d }) }
+        left -= reach
+        // Turn the direction over the crossed side into the next facet.
+        way = d
+        if exit.place is .Edge(h) {
+            let e = net.along(h).normalize()
+            let twin = net.back(h)
+            if !is_inside(net, patch, twin / 3) { return .None }
+            let into = net.normal_at(twin).cross(-e)
+            let along = d.dot(e)
+            way = e * along + into * std.f64.sqrt(kernel.max(1.0 - along * along, 0.0))
+        }
+        last = t
+        spot = exit
+    }
+    .None
+}
+
+/// The facet that a direction leads into, and the direction within it. `last` is the facet that the line
+/// comes from.
+@deterministic
+priv fn enter(net: Net, patch: u64, spot: Spot, way: DVec3, last: u32) -> Option<(u32, DVec3)> {
+    let (deepest, facet, along) = (0.0f64, NONE, DVec3.ZERO)
+    for t in net.touching(patch, spot) {
+        if last == t && spot.place is .Edge(_) { continue }
+        let n = net.normal[t.to_u64()]
+        let d = (way - n * way.dot(n)).normalize_or_zero()
+        if d.dot(way) < 0.2 * way.length() { continue }
+        // How far inside the facet the direction points.
+        let depth = match spot.place {
+            .Face(_) => 1.0f64
+            .Edge(h) => n.cross(net.along(if h / 3 == t { h } else { net.back(h) }).normalize()).dot(d)
+            .Vertex(v) => {
+                let h = leaving_in(net, t, v)
+                let (a, b) = (net.along(h).normalize(), -net.along(previous(h)).normalize())
+                kernel.min(n.cross(a).dot(d), -n.cross(b).dot(d))
+            }
+        }
+        if facet == NONE || depth > deepest + 1.0e-12 { deepest = depth; facet = t; along = d }
+    }
+    // Facets that bulge leave a gap between their planes at a corner.
+    if facet == NONE || !(deepest > -0.05) { return .None }
+    if deepest >= 0.0 { return .Some((facet, along)) }
+    // Slide along the nearest side rather than leave the facet.
+    let n = net.normal[facet.to_u64()]
+    let (one, two) = match spot.place {
+        .Vertex(v) => {
+            let h = leaving_in(net, facet, v)
+            (net.along(h).normalize(), -net.along(previous(h)).normalize())
+        }
+        .Edge(h) => (net.along(h).normalize(), -net.along(h).normalize())
+        .Face(_) => (along, along)
+    }
+    let side = if total(one.dot(along), two.dot(along)) is .Greater { one } else { two }
+    .Some((facet, (side - n * side.dot(n)).normalize()))
+}
+
+/// Where a line through a facet leaves it, and how far that is.
+@deterministic
+priv fn leave(net: Net, t: u32, spot: Spot, d: DVec3) -> (Spot, f64) {
+    let n = net.normal[t.to_u64()]
+    let (nearest, h) = (std.f64.MAX, t * 3)
+    for k in t * 3..t * 3 + 3 {
+        let on = match spot.place {
+            .Vertex(v) => net.start(k) == v || net.stop(k) == v
+            .Edge(e) => k == e || k == net.back(e)
+            .Face(_) => false
+        }
+        let into = n.cross(net.along(k).normalize())
+        let speed = -into.dot(d)
+        if on || speed <= 1.0e-12 { continue }
+        let reach = kernel.max((spot.at - net.at(net.start(k))).dot(into) / speed, 0.0)
+        if reach < nearest { nearest = reach; h = k }
+    }
+    // Running along a side ends at its far corner.
+    if nearest == std.f64.MAX {
+        if spot.place is .Vertex(v) {
+            let k = leaving_in(net, t, v)
+            let (a, b) = (net.stop(k), net.start(previous(k)))
+            let far = if total((net.at(a) - spot.at).dot(d), (net.at(b) - spot.at).dot(d)) is .Greater { a } else { b }
+            return (Spot { place: .Vertex(far), at: net.at(far) }, kernel.distance(net.at(far), spot.at))
+        }
+    }
+    let p = spot.at + d * nearest
+    for v in [net.start(h), net.stop(h)] {
+        if kernel.distance(net.at(v), p) < SNAP { return (Spot { place: .Vertex(v), at: net.at(v) }, nearest) }
+    }
+    (Spot { place: .Edge(h), at: p }, nearest)
+}
+
+/// Spots between two others where a straight cut crosses the sides of facets.
+@deterministic
+pub fn Net.path(net: Net, patch: u64, from_spot: Spot, to: Spot) -> Option<Vec<Spot>> {
+    let goal = net.touching(patch, to)
+    let mean = |all: [u32]| -> DVec3 {
+        let sum = DVec3.ZERO
+        for t in all { sum = sum + net.normal[t.to_u64()] }
+        sum.normalize_or_zero()
+    }
+    let here = net.touching(patch, from_spot)
+    let across = (to.at - from_spot.at).cross(mean(here.view_of()) + mean(goal.view_of())).normalize_or_zero()
+    let (spot, last) = (from_spot, NONE)
+    let out: Vec<Spot> = []
+    for _ in 0u64..4096u64 {
+        for t in here { if goal.contains(t) { return .Some(out) } }
+        // The cut runs in one plane, so each facet gives its own direction.
+        let (deepest, facet, along) = (0.0f64, NONE, DVec3.ZERO)
+        for t in here {
+            if last == t && spot.place is .Edge(_) { continue }
+            let d = across.cross(net.normal[t.to_u64()]).normalize_or_zero()
+            if d.dot(to.at - spot.at) < 0.0 { d = -d }
+            let .Some((entered, way)) = enter(net, patch, spot, d, last) else { continue }
+            if entered != t { continue }
+            let depth = way.dot((to.at - spot.at).normalize_or_zero())
+            if facet == NONE || depth > deepest { deepest = depth; facet = t; along = way }
+        }
+        if facet == NONE { return .None }
+        let (exit, _) = leave(net, facet, spot, along)
+        if exit.place is .Edge(h) { if !is_inside(net, patch, net.back(h) / 3) { return .None } }
+        out.push(exit)
+        last = facet
+        spot = exit
+        here = net.touching(patch, spot)
+    }
+    .None
+}

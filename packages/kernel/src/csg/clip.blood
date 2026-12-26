@@ -1,0 +1,133 @@
+/// A convex space cut down by one plane after another.
+///
+/// Every face is a polygon that shares its corners with its neighbours. A plane shortens the polygons
+/// it passes through and closes the gap with one more, so a cut costs one look at every corner
+/// (Sutherland and Hodgman 1974, "Reentrant Polygon Clipping").
+namespace kernel.csg
+
+/// A face: its corners in turn, and the surface.
+struct Side {
+    corners: Vec<u32>
+    owner: u32
+}
+struct Convex {
+    points: Vec<DVec3>
+    /// Corners in use.
+    live: Vec<u32>
+    faces: Vec<Side>
+}
+/// What a cut leaves.
+@derive(Copy, Eq)
+enum Left {
+    Some
+    Nothing
+    /// Rounding tore the faces apart, so there is no answer.
+    Unclear
+}
+
+@deterministic
+fn Convex.new(solid: kernel.Solid) -> Convex {
+    let faces: Vec<Side> = []
+    for t in 0..solid.triangles.len() { faces.push(Side { corners: [i for i in solid.triangles[t]], owner: solid.owner[t] }) }
+    Convex { points: solid.points.clone(), live: [i.to_u32() for i in 0..solid.points.len()], faces }
+}
+
+/// Keeps what lies behind the plane through `at`. The new face gets `owner`.
+@deterministic
+fn Convex.cut(mut c: Convex, at: DVec3, normal: DVec3, owner: u32) -> Left {
+    let ahead: Vec<f64> = Vec.filled(c.points.len(), 0.0)
+    let (front, behind) = (false, false)
+    for i in c.live {
+        let d = DVec3.dot(c.points[i.to_u64()] - at, normal)
+        front = front || d > kernel.WELD
+        behind = behind || d < -kernel.WELD
+        // Corners in the plane stay as they are.
+        ahead[i.to_u64()] = if std.f64.abs(d) > kernel.WELD { d } else { 0.0 }
+    }
+    if !front || !behind { return if behind { Left.Some } else { Left.Nothing } }
+    // The corner where each edge passes through.
+    let through: std.Map<u64, u32> = std.Map.new()
+    // Edges in the plane, each beside one face that stays.
+    let rim: std.Set<u64> = std.Set.new()
+    let faces: Vec<Side> = Vec.with_capacity(c.faces.len() + 1)
+    let old = ahead.len()
+    for k in 0..c.faces.len() {
+        let corners = c.faces[k].corners.clone()
+        if corners.all({ (i: u32) -> bool => ahead[i.to_u64()] >= 0.0 }) { continue }
+        let kept = c.shorten(corners, ahead, mut through)
+        for i in 0..kept.len() {
+            let (a, b) = (kept[i], kept[(i + 1) % kept.len()])
+            let level = (a.to_u64() >= old || ahead[a.to_u64()] == 0.0) && (b.to_u64() >= old || ahead[b.to_u64()] == 0.0)
+            // An edge between two faces that stay is no part of the rim.
+            if level && !rim.remove(pair_of(a, b)) { rim.insert(pair_of(b, a)) }
+        }
+        faces.push(Side { corners: kept, owner: c.faces[k].owner })
+    }
+    let .Some(cap) = around(rim) else { return Left.Unclear }
+    faces.push(Side { corners: cap, owner })
+    c.faces = faces
+    c.live = [i for i in c.live if ahead[i.to_u64()] <= 0.0]
+    for i in old..c.points.len() { c.live.push(i.to_u32()) }
+    Left.Some
+}
+/// The part of a face behind the plane.
+@deterministic
+priv fn Convex.shorten(mut c: Convex, corners: Vec<u32>, ahead: Vec<f64>, mut through: std.Map<u64, u32>) -> Vec<u32> {
+    let kept: Vec<u32> = Vec.with_capacity(corners.len() + 1)
+    for k in 0..corners.len() {
+        let (a, b) = (corners[k], corners[(k + 1) % corners.len()])
+        let (p, q) = (ahead[a.to_u64()], ahead[b.to_u64()])
+        if p <= 0.0 { kept.push(a) }
+        if p * q >= 0.0 { continue }
+        let key = edge_of(a, b)
+        if through.get_cloned(key) is .Some(i) {
+            kept.push(i)
+            continue
+        }
+        // From the same end for both faces.
+        let (i, j) = (first_of(key).to_u64(), second_of(key).to_u64())
+        c.points.push(kernel.lerp(c.points[i], c.points[j], ahead[i] / (ahead[i] - ahead[j])))
+        through.insert(key, c.points.len().to_u32() - 1)
+        kept.push(c.points.len().to_u32() - 1)
+    }
+    kept
+}
+/// The one loop that all edges make together.
+@deterministic
+priv fn around(rim: std.Set<u64>) -> Option<Vec<u32>> {
+    let after: std.Map<u32, u32> = std.Map.new()
+    let first: u32 = 0xffff_ffff
+    for e in rim.items_view() {
+        after.insert(first_of(e), second_of(e))
+        first = std.num.min(first, first_of(e))
+    }
+    let cap: Vec<u32> = [first]
+    let at = first
+    while after.get_cloned(at) is .Some(next) {
+        if next == first || cap.len() > rim.len() { break }
+        cap.push(next)
+        at = next
+    }
+    if cap.len() != rim.len() || cap.len() < 3 { .None } else { .Some(cap) }
+}
+
+/// The same surfaces as the solid it began with. None when a face has no clear shape.
+@deterministic
+fn Convex.solid(c: Convex, like: kernel.Solid) -> Option<kernel.Solid> {
+    let out = kernel.Solid.empty()
+    out.points = c.points.clone()
+    out.surfaces = like.surfaces.clone()
+    for f in c.faces {
+        let n = f.corners.len()
+        if n == 3 {
+            out.triangle([f.corners[0], f.corners[1], f.corners[2]], f.owner)
+            continue
+        }
+        let at = |i: u64| -> DVec3 { out.points[f.corners[i % n].to_u64()] - out.points[f.corners[0].to_u64()] }
+        let normal = DVec3.ZERO
+        for i in 0..n { normal += DVec3.cross(at(i), at(i + 1)) }
+        let .Some(triangles) = fill(out.points, [f.corners.clone()], normal) else { return .None }
+        for t in triangles { out.triangle(t, f.owner) }
+    }
+    .Some(out)
+}

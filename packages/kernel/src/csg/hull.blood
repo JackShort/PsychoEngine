@@ -1,0 +1,84 @@
+/// The smallest convex solid around others. Faces that lie on an input face keep its name, and the
+/// ones that bridge between inputs are `hull`.
+namespace kernel.csg
+
+/// The convex solid around every item. Faces that lie on an input face keep its surface. The rest are
+/// `hull`, or `hull.0`, `hull.1` when there are more.
+pub fn hull(items: [kernel.Solid]) -> kernel.Solid fails { kernel.Fault } {
+    if items.is_empty() { fail kernel.Fault.new("empty_input", "A hull needs at least one solid.").with_fix("pass the shapes to wrap") }
+    accept(items, as_item)?
+    let stage = Stage.new(items)
+    let points: Vec<DVec3> = []
+    for s in stage.solids { for t in s.triangles { for i in t { points.push(s.points[i.to_u64()]) } } }
+    let raw = export(boolean.hull(points.view_of()))
+    let pool = name_areas(mut raw, stage.solids)
+    let out = clean(raw, pool)
+    stage.back(mut out.points)
+    out
+}
+
+/// A plane of an input, by its normal and a point, and its surface.
+@derive(Copy)
+priv struct Known {
+    normal: DVec3
+    at: DVec3
+    surface: u32
+}
+
+/// Gives every flat area of the hull a surface.
+@deterministic
+priv fn name_areas(mut raw: Raw, solids: Vec<kernel.Solid>) -> Pool {
+    let pool = Pool { surfaces: [], faces: [] }
+    // Largest first, so a big face wins over a sliver in the same plane.
+    let known: Vec<Known> = []
+    for s in solids {
+        let base = pool.surfaces.len().to_u32()
+        for own in s.surfaces { pool.surfaces.push(own.clone()) }
+        for p in planes(s) { known.push(Known { normal: p.normal, at: s.corners(p.triangle)[0], surface: base + s.owner[p.triangle] }) }
+    }
+    let first: Option<u32> = if pool.surfaces.is_empty() { .None } else { pool.surfaces[0].material }
+    let material: Option<u32> = if pool.surfaces.all({ s => s.material == first }) { first } else { .None }
+    for t in 0..raw.face.len() { raw.face[t] = 0 }
+    let .Some(twin) = twins(raw.triangles) else { return pool }
+    let areas = regions(raw, twin, raw.face, raw.face)
+    let normal: Vec<DVec3> = [if areas[t].to_u64() == t { DVec3.normalize_or_zero(raw.cross(t)) } else { DVec3.ZERO } for t in 0..areas.len()]
+    // The surface of every area, by the number of the triangle where it began.
+    let own: Vec<u32> = Vec.filled(areas.len(), NONE)
+    for r in 0..areas.len() {
+        if areas[r].to_u64() != r { continue }
+        let (n, p) = (normal[r], raw.points[raw.triangles[r][0].to_u64()])
+        own[r] = for k in known {
+            if DVec3.dot(k.normal, n) > 1.0 - 1.0e-7 && std.f64.abs(DVec3.dot(k.at - p, n)) < 1.0e-7 { break k.surface }
+        } else { NONE }
+    }
+    // Bridging areas that turn gently into each other are one round surface.
+    let root = [t.to_u32() for t in 0..areas.len()]
+    let (_, gentle) = pe_math.libm_sin_cos(unwrap.CREASE)
+    for h in 0..twin.len() {
+        let (r, q) = (areas[h / 3], areas[twin[h].to_u64() / 3])
+        if r == q || own[r.to_u64()] != NONE || own[q.to_u64()] != NONE { continue }
+        if DVec3.dot(normal[r.to_u64()], normal[q.to_u64()]) > gentle { unite(mut root, r, q) }
+    }
+    let count: Vec<u64> = Vec.filled(areas.len(), 0u64)
+    let groups: Vec<u64> = []
+    for r in 0..areas.len() {
+        if areas[r].to_u64() != r || own[r] != NONE { continue }
+        let g = find(mut root, r.to_u32()).to_u64()
+        if count[g] == 0 { groups.push(g) }
+        count[g] += 1
+    }
+    let surface: Vec<u32> = Vec.filled(areas.len(), 0u32)
+    for i in 0..groups.len() {
+        let kind = if count[groups[i]] == 1 { unwrap.SurfaceKind.Flat } else { unwrap.SurfaceKind.Curved }
+        let bridge = kernel.Surface.new(if groups.len() == 1 { "hull" } else { "hull.$i" }, kind)
+        bridge.material = material
+        surface[groups[i]] = pool.surfaces.len().to_u32()
+        pool.surfaces.push(bridge)
+    }
+    for t in 0..areas.len() {
+        let r = areas[t]
+        raw.face[t] = if own[r.to_u64()] != NONE { own[r.to_u64()] } else { surface[find(mut root, r).to_u64()] }
+    }
+    pool.faces = [i.to_u32() for i in 0..pool.surfaces.len()]
+    pool
+}

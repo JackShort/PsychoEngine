@@ -1,0 +1,247 @@
+/// Finds triangles that pass through each other, so that a bevel is refused rather than returned broken.
+namespace kernel.bevel
+
+/// Distances below this count as touching.
+priv const TOUCH: f64 = 2.0e-8
+/// A triangle turned a little past square to where it should face still belongs to a scoop, whose rim stands
+/// square to the faces.
+priv const BEHIND: f64 = -0.1
+/// Neighbours that meet at less than 37 degrees are folded.
+priv const FOLD: f64 = -0.8
+/// The largest fold that a corner may have, in squared widths. Where edges of both turns meet, some patches
+/// keep a dimple of a tenth of that.
+pub const FOLDED: f64 = 0.25
+/// Height of the thinnest triangle that counts, as a share of the width.
+priv const SLIVER: f64 = 2.0e-3
+
+@deterministic
+pub fn bounds_of(c: [DVec3; 3]) -> kernel.Bounds {
+    kernel.Bounds { min: kernel.min3(kernel.min3(c[0], c[1]), c[2]), max: kernel.max3(kernel.max3(c[0], c[1]), c[2]) }
+}
+
+/// The first place where a triangle with `fresh` set crosses any other.
+@deterministic
+pub fn crossing(s: kernel.Solid, fresh: [bool]) -> Option<DVec3> {
+    let count = s.triangles.len()
+    if count == 0 { return .None }
+    let boxes = [bounds_of(s.corners(t)) for t in 0..count]
+    let order: Vec<u32> = [t.to_u32() for t in 0..count]
+    let tree: Vec<Branch> = []
+    grow(boxes.view_of(), mut order, 0, count, mut tree)
+    let stack: Vec<u64> = []
+    for t in 0..count {
+        if !fresh[t] { continue }
+        let own = boxes[t]
+        stack.push(0)
+        while (try stack.pop()).ok() is .Some(i) {
+            let node = tree[i]
+            if apart(node.bounds, own) { continue }
+            if node.count == 0 {
+                stack.push(i + 1)
+                stack.push(node.first)
+                continue
+            }
+            for k in node.first..node.first + node.count {
+                let o = order[k].to_u64()
+                if o == t || (fresh[o] && o < t) || apart(boxes[o], own) { continue }
+                if meet(s, t, o) is .Some(p) { return .Some(p) }
+            }
+        }
+    }
+    .None
+}
+
+/// Whether a triangle faces away from every one of `out`, the ways that the surface may face there. Its size
+/// is `width`, below which a sliver has no direction. Gives its middle.
+@deterministic
+pub fn behind(corners: [DVec3; 3], out: [DVec3], width: f64) -> Option<DVec3> {
+    let n = facing(corners, width)?
+    if out.is_empty() { return .None }
+    for m in out { if !turns_back(n, m) { return .None } }
+    .Some(middle_of(corners))
+}
+@inline @deterministic
+pub fn turns_back(n: DVec3, m: DVec3) -> bool { n.dot(m) < BEHIND }
+@inline @deterministic
+pub fn middle_of(c: [DVec3; 3]) -> DVec3 { (c[0] + c[1] + c[2]) / 3.0 }
+
+/// The first place where two neighbours fold back onto each other. `made` marks the triangles of the bevel
+/// itself. Around the `knives` of the solid as it was, faces may meet as sharply as they like.
+@deterministic
+pub fn fold(s: kernel.Solid, made: [bool], knives: [[DVec3; 2]], width: f64) -> Option<DVec3> {
+    let near = |p: DVec3| -> bool {
+        for k in knives { if off_line(p, k[0], k[1]) < 3.0 * width { return true } }
+        false
+    }
+    // The ways that large triangles face, where they are more than a sliver.
+    let ways: Vec<Option<DVec3>> = [if s.cross(t).length() / 2.0 > FOLDED * width * width { facing(s.corners(t), width) } else { .None } for t in 0..s.triangles.len()]
+    let sides = Map.with_capacity<u64, u32>(0)
+    for t in 0..s.triangles.len() {
+        if ways[t] is .None { continue }
+        let c = s.triangles[t]
+        for k in 0u64..3u64 { sides.insert(kernel.edges.side_key(c[k], c[(k + 1) % 3]), t.to_u32()) }
+    }
+    for t in 0..s.triangles.len() {
+        if !made[t] { continue }
+        let .Some(n) = ways[t] else { continue }
+        for k in 0u64..3u64 {
+            let (a, b) = (s.triangles[t][k], s.triangles[t][(k + 1) % 3])
+            let .Some(u) = sides.get_cloned(kernel.edges.side_key(b, a)) else { continue }
+            let .Some(m) = ways[u.to_u64()] else { continue }
+            let middle = (s.points[a.to_u64()] + s.points[b.to_u64()]) / 2.0
+            if n.dot(m) < FOLD && !near(middle) { return .Some(middle) }
+        }
+    }
+    .None
+}
+/// The distance of a point from the line between two others.
+@deterministic
+pub fn off_line(p: DVec3, a: DVec3, b: DVec3) -> f64 {
+    let d = b - a
+    kernel.distance(p, a + d * kernel.clamp((p - a).dot(d) / d.length_squared(), 0.0, 1.0))
+}
+/// The normal of a triangle that is more than a sliver.
+@deterministic
+pub fn facing(c: [DVec3; 3], width: f64) -> Option<DVec3> {
+    let across = (c[1] - c[0]).cross(c[2] - c[0])
+    let longest = kernel.max(kernel.max(kernel.distance(c[0], c[1]), kernel.distance(c[1], c[2])), kernel.distance(c[2], c[0]))
+    if across.length() > SLIVER * width * longest { .Some(across.normalize()) } else { .None }
+}
+
+@derive(Copy)
+priv struct Branch {
+    bounds: kernel.Bounds
+    /// First triangle of a leaf, or the second child.
+    first: u64
+    count: u64
+}
+@deterministic
+priv fn grow(boxes: [kernel.Bounds], mut order: Vec<u32>, start: u64, stop: u64, mut tree: Vec<Branch>) {
+    let bounds = boxes[order[start].to_u64()]
+    for i in start + 1..stop { bounds = bounds.union(boxes[order[i].to_u64()]) }
+    let at = tree.len()
+    tree.push(Branch { bounds, first: start, count: stop - start })
+    if stop - start <= 6 { return }
+    let size = bounds.size()
+    // Of equal sides the last counts.
+    let axis = if total(size.x, size.y) is .Greater { if total(size.x, size.z) is .Greater { 0u64 } else { 2 } } else if total(size.y, size.z) is .Greater { 1 } else { 2 }
+    let middle = start + (stop - start) / 2
+    part_at(boxes, mut order, start, stop, middle, axis)
+    grow(boxes, mut order, start, middle, mut tree)
+    tree[at].first = tree.len()
+    tree[at].count = 0
+    grow(boxes, mut order, middle, stop, mut tree)
+}
+@inline @deterministic
+priv fn centre_on(b: kernel.Bounds, axis: u64) -> f64 { if axis == 0 { (b.min.x + b.max.x) * 0.5 } else if axis == 1 { (b.min.y + b.max.y) * 0.5 } else { (b.min.z + b.max.z) * 0.5 } }
+/// Whether the box `a` comes before the box `b` along an axis. No two are equal.
+@inline @deterministic
+priv fn precedes(boxes: [kernel.Bounds], axis: u64, a: u32, b: u32) -> bool {
+    match total(centre_on(boxes[a.to_u64()], axis), centre_on(boxes[b.to_u64()], axis)) { .Less => true, .Greater => false, .Equal => a < b }
+}
+/// Moves the numbers so that those before `middle` precede it and the others follow it. Sixteen or fewer are
+/// sorted, so that the order inside a leaf, which decides which crossing is found first, is always the same.
+@deterministic
+priv fn part_at(boxes: [kernel.Bounds], mut order: Vec<u32>, start: u64, stop: u64, middle: u64, axis: u64) {
+    let (low, high) = (start, stop)
+    while high - low > 16 {
+        // The median of three as the pivot, which goes to the front.
+        let (a, b, c) = (order[low], order[low + (high - low) / 2], order[high - 1])
+        let pivot = if precedes(boxes, axis, a, b) {
+            if precedes(boxes, axis, b, c) { low + (high - low) / 2 } else if precedes(boxes, axis, a, c) { high - 1 } else { low }
+        } else if precedes(boxes, axis, a, c) { low } else if precedes(boxes, axis, b, c) { high - 1 } else { low + (high - low) / 2 }
+        order.swap(low, pivot)
+        let own = order[low]
+        let at = low
+        for i in low + 1..high {
+            if precedes(boxes, axis, order[i], own) {
+                at += 1
+                order.swap(at, i)
+            }
+        }
+        order.swap(low, at)
+        if at == middle { return }
+        if at < middle { low = at + 1 } else { high = at }
+    }
+    for i in low + 1..high {
+        let own = order[i]
+        let at = i
+        while at > low && precedes(boxes, axis, own, order[at - 1]) {
+            order[at] = order[at - 1]
+            at -= 1
+        }
+        order[at] = own
+    }
+}
+@inline @deterministic
+priv fn apart(a: kernel.Bounds, b: kernel.Bounds) -> bool {
+    a.min.x > b.max.x || a.min.y > b.max.y || a.min.z > b.max.z || b.min.x > a.max.x || b.min.y > a.max.y || b.min.z > a.max.z
+}
+
+/// The heights of a triangle's corners over the plane through `o`.
+@inline @deterministic
+priv fn heights(p: [DVec3; 3], o: DVec3, n: DVec3) -> [f64; 3] { [(p[0] - o).dot(n), (p[1] - o).dot(n), (p[2] - o).dot(n)] }
+@inline @deterministic
+priv fn is_level(h: [f64; 3]) -> bool { std.f64.abs(h[0]) < TOUCH && std.f64.abs(h[1]) < TOUCH && std.f64.abs(h[2]) < TOUCH }
+@inline @deterministic
+priv fn is_split(h: [f64; 3]) -> bool { (h[0] > TOUCH || h[1] > TOUCH || h[2] > TOUCH) && (h[0] < -TOUCH || h[1] < -TOUCH || h[2] < -TOUCH) }
+@inline @deterministic
+priv fn has_corner(t: [u32; 3], v: u32) -> bool { t[0] == v || t[1] == v || t[2] == v }
+
+@deterministic
+priv fn meet(s: kernel.Solid, a: u64, b: u64) -> Option<DVec3> {
+    let (ia, ib) = (s.triangles[a], s.triangles[b])
+    let (pa, pb) = (s.corners(a), s.corners(b))
+    let (na, nb) = (s.normal(a), s.normal(b))
+    let (hb, ha) = (heights(pb, pa[0], na), heights(pa, pb[0], nb))
+    // Two faces in one plane. Neighbours are fine unless one folds back.
+    if is_level(hb) { return stacked(pa, pb, na) }
+    if is_level(ha) { return stacked(pa, pb, nb) }
+    let shared = 0u64
+    for i in ia { if has_corner(ib, i) { shared += 1 } }
+    if shared == 2 || !is_split(hb) && !is_split(ha) { return .None }
+    if pierce(pa, ia, ha, pb, ib, nb) is .Some(x) { return .Some(x) }
+    pierce(pb, ib, hb, pa, ia, na)
+}
+/// Where a side of the triangle `p` passes through the triangle `q`.
+@deterministic
+priv fn pierce(p: [DVec3; 3], ip: [u32; 3], h: [f64; 3], q: [DVec3; 3], iq: [u32; 3], n: DVec3) -> Option<DVec3> {
+    for k in 0u64..3u64 {
+        let l = (k + 1) % 3
+        if has_corner(iq, ip[k]) || has_corner(iq, ip[l]) || std.f64.abs(h[k]) < TOUCH || std.f64.abs(h[l]) < TOUCH || h[k] * h[l] > 0.0 { continue }
+        let x = p[k] + (p[l] - p[k]) * (h[k] / (h[k] - h[l]))
+        let within = for j in 0u64..3u64 {
+            let (u, v) = (q[j], q[(j + 1) % 3])
+            if !(n.cross((v - u).normalize_or_zero()).dot(x - u) > TOUCH) { break false }
+        } else { true }
+        if within { return .Some(x) }
+    }
+    .None
+}
+/// The middle of the area that two triangles in one plane share.
+@deterministic
+priv fn stacked(a: [DVec3; 3], b: [DVec3; 3], n: DVec3) -> Option<DVec3> {
+    let turn = kernel.signum((a[1] - a[0]).cross(a[2] - a[0]).dot(n))
+    let poly: Vec<DVec3> = [b[0], b[1], b[2]]
+    for k in 0u64..3u64 {
+        let (u, v) = (a[k], a[(k + 1) % 3])
+        let into = n.cross((v - u).normalize_or_zero()) * turn
+        // Shrink by the touching distance, so that shared sides do not count.
+        let height = |p: DVec3| -> f64 { into.dot(p - u) - TOUCH }
+        let rest: Vec<DVec3> = []
+        for i in 0..poly.len() {
+            let (p, q) = (poly[i], poly[(i + 1) % poly.len()])
+            let (dp, dq) = (height(p), height(q))
+            if dp >= 0.0 { rest.push(p) }
+            if dp * dq < 0.0 { rest.push(p + (q - p) * (dp / (dp - dq))) }
+        }
+        poly = move rest
+    }
+    if poly.is_empty() { return .None }
+    let (sum, middle) = (DVec3.ZERO, DVec3.ZERO)
+    for i in 1..std.num.max(poly.len(), 2) - 1 { sum = sum + (poly[i] - poly[0]).cross(poly[i + 1] - poly[0]) }
+    let longest = kernel.max(kernel.max(kernel.distance(a[0], a[1]), kernel.distance(a[1], a[2])), kernel.distance(a[2], a[0]))
+    if !(sum.length() > 4.0 * TOUCH * longest) { return .None }
+    for p in poly { middle = middle + p }
+    .Some(middle / poly.len().to_f64())
+}

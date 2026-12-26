@@ -1,0 +1,167 @@
+/// Finds the edges that a query means. A feature edge separates two surfaces, or two faces of one free
+/// surface that meet sharply. Edges between the same two surfaces join into chains, so a selection is
+/// "where the bore meets the top" and never a list of indices.
+namespace kernel.edges
+
+/// Faces that meet flatter than this, 3 degrees, have no visible edge to bevel.
+pub const FLAT: f64 = 0.0524
+
+@derive(Copy, Eq, Show)
+pub struct Edge {
+    /// Directed as `left` winds it.
+    pub ends: [u32; 2]
+    /// The triangles on either side. `left` contains `ends` in order.
+    pub left: u32
+    pub right: u32
+    /// Angle between the outward normals. Zero is flat.
+    pub angle: f64
+    /// True where the solid sticks out, as on a box. False in an inner corner.
+    pub convex: bool
+}
+
+/// Consecutive edges between one pair of surfaces.
+@derive(Eq, Show)
+pub struct Chain {
+    /// The surfaces on the left and right of every edge of the chain.
+    pub surfaces: [u32; 2]
+    pub edges: Vec<Edge>
+    pub closed: bool
+    /// All edges agree. A mixed chain is split, so this always has a meaning.
+    pub convex: bool
+}
+
+/// Points in order. A closed chain does not repeat its first point.
+@deterministic
+pub fn Chain.points(c: Chain) -> Vec<u32> {
+    let out: Vec<u32> = [e.ends[0] for e in c.edges]
+    if !c.closed && !c.edges.is_empty() { out.push(c.edges[c.edges.len() - 1].ends[1]) }
+    out
+}
+@deterministic
+pub fn Chain.length(c: Chain, solid: kernel.Solid) -> f64 {
+    let sum = 0.0
+    for e in c.edges { sum += kernel.distance(solid.points[e.ends[0].to_u64()], solid.points[e.ends[1].to_u64()]) }
+    sum
+}
+/// The angle halfway along by count.
+@deterministic
+pub fn Chain.angle(c: Chain) -> f64 { if c.edges.is_empty() { 0.0 } else { c.edges[c.edges.len() / 2].angle } }
+/// `top / bore.side`, for messages and reports.
+pub fn Chain.label(c: Chain, solid: kernel.Solid) -> str {
+    "${solid.surfaces[c.surfaces[0].to_u64()].name} / ${solid.surfaces[c.surfaces[1].to_u64()].name}"
+}
+
+/// A directed side as one number, which sorts by its start and then by its end.
+@inline @deterministic
+pub fn side_key(a: u32, b: u32) -> u64 { a.to_u64() << 32 | b.to_u64() }
+
+/// The triangle that owns every directed edge, by `side_key`. Later duplicates of an edge that is
+/// used more than once are left out.
+@deterministic
+pub fn directed(solid: kernel.Solid) -> Map<u64, u32> {
+    let out = Map.with_capacity<u64, u32>(solid.triangles.len() * 3)
+    for i in 0..solid.triangles.len() {
+        let t = solid.triangles[i]
+        for k in 0u64..3u64 {
+            let key = side_key(t[k], t[(k + 1) % 3])
+            if !out.contains(key) { out.insert(key, i.to_u32()) }
+        }
+    }
+    out
+}
+
+/// Every feature edge, in a stable order.
+@deterministic
+pub fn features(solid: kernel.Solid) -> Vec<Edge> {
+    let sides = directed(solid)
+    let normal = [solid.normal(t) for t in 0..solid.triangles.len()]
+    let free = [s.kind == unwrap.SurfaceKind.Free for s in solid.surfaces]
+    let out: Vec<Edge> = []
+    for left in 0..solid.triangles.len() {
+        let t = solid.triangles[left]
+        for k in 0u64..3u64 {
+            let (a, b) = (t[k], t[(k + 1) % 3])
+            if a > b { continue }
+            let .Some(right) = sides.get_cloned(side_key(b, a)) else { continue }
+            let (sl, sr) = (solid.owner[left].to_u64(), solid.owner[right.to_u64()].to_u64())
+            let (nl, nr) = (normal[left], normal[right.to_u64()])
+            let across = nl.cross(nr)
+            let angle = kernel.angle_of(across.length(), nl.dot(nr))
+            let both = free[sl] && free[sr]
+            if sl == sr && !both || angle < (if both { unwrap.CREASE } else { FLAT }) { continue }
+            let along = solid.points[b.to_u64()] - solid.points[a.to_u64()]
+            out.push(Edge { ends: [a, b], left: left.to_u32(), right, angle, convex: across.dot(along) > 0.0 })
+        }
+    }
+    out
+}
+
+/// The first two feature edges at a point, and how many there are.
+@derive(Copy)
+priv struct Meeting {
+    count: u32
+    first: u32
+    second: u32
+}
+
+/// Joins feature edges. A chain ends where it branches, where the pair of surfaces changes, or where it
+/// turns from convex to concave.
+@deterministic
+pub fn chains(solid: kernel.Solid) -> Vec<Chain> {
+    let edges = features(solid)
+    // Lead with the lower surface on the left so that a chain has one orientation.
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if solid.owner[e.left.to_u64()] > solid.owner[e.right.to_u64()] {
+            edges[i] = Edge { ends: [e.ends[1], e.ends[0]], left: e.right, right: e.left, ..e }
+        }
+    }
+    let at = Vec.filled<Meeting>(solid.points.len(), Meeting { count: 0, first: 0, second: 0 })
+    for i in 0..edges.len() {
+        for v in edges[i].ends {
+            let m = at[v.to_u64()]
+            if m.count == 0 { m.first = i.to_u32() } else if m.count == 1 { m.second = i.to_u32() }
+            m.count += 1
+            at[v.to_u64()] = m
+        }
+    }
+    let alike = |i: u64, j: u64| -> bool {
+        solid.owner[edges[i].left.to_u64()] == solid.owner[edges[j].left.to_u64()]
+            && solid.owner[edges[i].right.to_u64()] == solid.owner[edges[j].right.to_u64()]
+            && edges[i].convex == edges[j].convex
+    }
+    // The edge that leads on from the point `v` of the edge `i`: the point has one edge like this one
+    // that arrives, one that leaves, and no other.
+    let onward = |i: u64, v: u32| -> Option<u64> {
+        let m = at[v.to_u64()]
+        let (a, b) = (m.first.to_u64(), m.second.to_u64())
+        if m.count != 2 || !alike(a, i) || !alike(b, i) { return .None }
+        if edges[a].ends[0] == v && edges[b].ends[1] == v { .Some(a) }
+        else if edges[b].ends[0] == v && edges[a].ends[1] == v { .Some(b) }
+        else { .None }
+    }
+    let used = Vec.filled<bool>(edges.len(), false)
+    let out: Vec<Chain> = []
+    // Open chains first, from their true start. What is left forms loops.
+    for loops in [false, true] {
+        for i in 0..edges.len() {
+            let start = edges[i].ends[0]
+            if used[i] || (!loops && onward(i, start) is .Some(_)) { continue }
+            let list: Vec<Edge> = []
+            let at = i
+            let closed = false
+            while true {
+                used[at] = true
+                list.push(edges[at])
+                let end = edges[at].ends[1]
+                if end == start && loops { closed = true; break }
+                let .Some(next) = onward(i, end) else { break }
+                if used[next] { break }
+                at = next
+            }
+            let e = edges[i]
+            out.push(Chain { surfaces: [solid.owner[e.left.to_u64()], solid.owner[e.right.to_u64()]], edges: move list, closed, convex: e.convex })
+        }
+    }
+    out
+}
