@@ -2,8 +2,9 @@
 /// (`crates/world/src/plugin.rs` in Rust).
 ///
 /// **A package with a plugin has two types with fixed names.** `SimState` is its state: plain data
-/// that can be cloned, with `pe_plugin.PluginState` for its bytes. `Sim<O>` is the plugin, with no
-/// fields, and implements `WorldPlugin<SimState, O>` for every `O: PluginServices`. The build that
+/// that can be cloned, with `pe_plugin.PluginState` for its bytes and `PluginServices` for what it
+/// tells other plugins, even if that is nothing. `Sim<O>` is the plugin, with no fields, and
+/// implements `WorldPlugin<SimState, O>` for every `O: PluginServices`. The build that
 /// links a package knows its name and nothing else, so these names are how it finds the plugin. A
 /// package whose name is `my-units` has the namespace `my_units`.
 ///
@@ -25,8 +26,9 @@ pub fn PluginTick.at(tick: u32, seed: u32, water_y: f32) -> PluginTick {
     PluginTick { tick, dt: 1.0f32 / 60.0f32, seed, water_y }
 }
 
-/// What the plugins of a game tell each other. Of several that know the same, the first in their
-/// order answers. A set asks its plugins, and a plugin that knows nothing says nothing.
+/// What the plugins of a game tell each other. The state of a plugin answers for itself, and one that
+/// knows nothing says nothing. A set asks the states of its plugins in their order: the first that
+/// knows something answers, and all of them give their lights.
 pub trait PluginServices {
     /// Whether any plugin has water. Without one the physics uses the ground's own.
     fn has_water(_s: Self) -> bool { false }
@@ -222,6 +224,45 @@ pub fn run_plugin<S, O, W: WorldPlugin<S, O>>(
     match done {
         .Ok(_) => .Ok(())
         .Err(e) => .Err("plugin ${WorldPlugin.id(plugin)}.${phase.name()} at tick ${at.tick}: ${e}")
+    }
+}
+
+/// The answer of one plugin to a question of a script, with its name in front of what went wrong
+pub fn ask_plugin<S, O, W: WorldPlugin<S, O>>(
+    plugin: W, state: S, method: str, args_json: str, at: PluginTick, terrain: Terrain, others: O,
+    physics: Physics, poses: pe_codec.SortedMap<ActorPose>,
+) -> Result<str, str> {
+    match try WorldPlugin.query(plugin, state, method, args_json, at, terrain, others, physics, poses) {
+        .Ok(answer) => .Ok(answer)
+        .Err(e) => .Err("${WorldPlugin.id(plugin)}.${method}: ${e}")
+    }
+}
+
+/// The same for what a script asks a plugin to do. Its state is out of the set, as in `run_plugin`.
+pub fn tell_plugin<S, O, W: WorldPlugin<S, O>>(
+    plugin: W, mut state: S, method: str, args_json: str, at: PluginTick, terrain: Terrain, others: O,
+    mut physics: Physics, mut poses: pe_codec.SortedMap<ActorPose>,
+) -> Result<str, str> {
+    match try WorldPlugin.command(plugin, mut state, method, args_json, at, terrain, others, mut physics, mut poses) {
+        .Ok(answer) => .Ok(answer)
+        .Err(e) => .Err("${WorldPlugin.id(plugin)}.${method}: ${e}")
+    }
+}
+
+/// Starts the plugins of a project and nothing else. Answers with the bytes of their states by ID, or
+/// with everything that keeps the game from starting. What this version cannot read counts too.
+pub fn check_plugins<P: PluginSet>(empty: P, reading: Reading) -> Result<pe_plugin.PluginStateStore, Vec<Issue>> {
+    if !reading.issues.is_empty() {
+        let issues = Vec.new<Issue>()
+        for i in 0u64..reading.issues.len() {
+            issues.push(Issue { path: reading.issues[i].path.clone(), message: reading.issues[i].message.clone() })
+        }
+        return .Err(move issues)
+    }
+    let game = reading.project.game
+    match PluginSet.start(empty, reading.project, game.seed, game.terrain_or_default()) {
+        .Ok(set) => .Ok(PluginSet.states(set))
+        .Err(issues) => .Err(move issues)
     }
 }
 
