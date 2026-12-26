@@ -194,55 +194,14 @@ pub fn Rigid.stop_edge(mut r: Rigid) {
 }
 
 @deterministic
-pub fn Rigid.check_state(mut r: Rigid) -> Result<(), str> {
-    r.stop_edge()
-    let v = r.v
-    let w = r.w
-    check_body_state(r.id, r.origin(), r.q, mut v, mut w)?;
-    r.v = v
-    r.w = w
-    .Ok(())
+@inline
+priv fn braked(v: pe_math.DVec3, damping: f64, dt: f64) -> pe_math.DVec3 {
+    let by = 1.0 + dt * damping
+    pe_math.DVec3 { x: v.x / by, y: v.y / by, z: v.z / by }
 }
 
 @deterministic
-pub fn Rigid.check_solver_body(r: Rigid, mut sb: SolverBody) -> Result<(), str> {
-    let v = sb.v
-    let w = sb.w
-    let orig = sb.origin()
-    r.stop_at_edge(orig, mut v, mut w)
-    check_body_state(r.id, orig, sb.q, mut v, mut w)?;
-    sb.v = v
-    sb.w = w
-    .Ok(())
-}
-
-@deterministic
-pub fn Rigid.kick_solver_body(r: Rigid, mut sb: SolverBody, gravity: pe_math.DVec3, terrain: Terrain, water_y: f64, dt: f64) -> Result<(), str> {
-    if !r.enabled || !sb.dynamic || (sb.sleeping && !sb.woken) { return .Ok(()) }
-    let frac = if r.buoyancy > 0.0f32 {
-        surface_immersion(r.shape, r.mesh_tree, sb.origin(), sb.q, terrain, water_y)
-    } else {
-        0.0
-    }
-    let lift = frac * r.buoyancy.to_f64()
-    let accel = gravity.scale(r.gravity_scale.to_f64() * (1.0 - lift)).add(r.force.scale(sb.mass_inv))
-    let lin_d = 1.0 + dt * (r.linear_damping.to_f64() + frac * 2.5)
-    let ang_d = 1.0 + dt * (r.angular_damping.to_f64() + frac * 1.5)
-    let nv = sb.v.add(accel.scale(dt))
-    sb.v = pe_math.DVec3 { x: nv.x / lin_d, y: nv.y / lin_d, z: nv.z / lin_d }
-    let nw = sb.w.add(sb.inv_inertia.mul_vec3(r.torque).scale(dt))
-    sb.w = pe_math.DVec3 { x: nw.x / ang_d, y: nw.y / ang_d, z: nw.z / ang_d }
-    r.check_solver_body(mut sb)
-}
-
-@derive(Copy)
-priv struct FrameMotionStep {
-    pub p0: pe_math.DVec3, pub q0: pe_math.DQuat, pub v0: pe_math.DVec3, pub w0: pe_math.DVec3
-    pub p1: pe_math.DVec3, pub q1: pe_math.DQuat, pub v1: pe_math.DVec3, pub w1: pe_math.DVec3
-}
-
-@deterministic
-pub fn Rigid.drift_solver_body(r: Rigid, mut sb: SolverBody, frame: Option<FrameMotionStep>, dt: f64) -> Result<(), str> {
+pub fn Rigid.drift_solver_body(r: Rigid, entries: [BodyEntry], mut sb: SolverBody, frame: Option<FrameStep>, dt: f64) -> Result<(), str> {
     if !r.enabled || !sb.dynamic { return .Ok(()) }
     let sv = sb.v
     let sw = sb.w
@@ -250,36 +209,36 @@ pub fn Rigid.drift_solver_body(r: Rigid, mut sb: SolverBody, frame: Option<Frame
     sb.v = sv
     sb.w = sw
     if frame is .Some(fm) {
-        let dq = fm.q1.mul_quat(fm.q0.conjugate()).normalize()
-        sb.up = fm.q1.mul_vec3(pe_math.DVec3.unit_y()).normalize()
+        let dq = fm.to.q.mul_quat(fm.from.q.conjugate()).normalize()
+        sb.up = fm.to.up()
         let p_cur = sb.com_pos()
         if sb.sleeping && !sb.woken {
-            let p_new = fm.p1.add(dq.mul_vec3(p_cur.sub(fm.p0)))
+            let p_new = fm.to.p.add(dq.mul_vec3(p_cur.sub(fm.from.p)))
             sb.dp = p_new.sub(sb.p0)
             sb.q = dq.mul_quat(sb.q).normalize()
-            sb.v = fm.v1.add(fm.w1.cross(p_new.sub(fm.p1)))
-            sb.w = fm.w1
+            sb.v = fm.to.v.add(fm.to.w.cross(p_new.sub(fm.to.p)))
+            sb.w = fm.to.w
             sb.inv_inertia = inv_inertia_world(sb.q, r.moments, r.inertia_orientation)
-            return r.check_solver_body(mut sb)
+            return r.check_solver_body_in(entries, mut sb)
         }
-        let p_loc = fm.q0.conjugate().mul_vec3(p_cur.sub(fm.p0))
-        let q_loc = fm.q0.conjugate().mul_quat(sb.q).normalize()
-        let v_f0 = fm.v0.add(fm.w0.cross(p_cur.sub(fm.p0)))
-        let v_loc = fm.q0.conjugate().mul_vec3(sb.v.sub(v_f0))
-        let w_loc = fm.q0.conjugate().mul_vec3(sb.w.sub(fm.w0))
+        let p_loc = fm.from.q.conjugate().mul_vec3(p_cur.sub(fm.from.p))
+        let q_loc = fm.from.q.conjugate().mul_quat(sb.q).normalize()
+        let v_f0 = fm.from.v.add(fm.from.w.cross(p_cur.sub(fm.from.p)))
+        let v_loc = fm.from.q.conjugate().mul_vec3(sb.v.sub(v_f0))
+        let w_loc = fm.from.q.conjugate().mul_vec3(sb.w.sub(fm.from.w))
         let p_loc_next = p_loc.add(v_loc.scale(dt))
         let (q_loc_next, w_loc_next) = if !dvec3_is_zero(w_loc) {
             drift_body_rotation(q_loc, w_loc, r.moments, r.inertia_orientation, dt)
         } else {
             (q_loc, pe_math.DVec3.zero())
         }
-        let p_new = fm.p1.add(fm.q1.mul_vec3(p_loc_next))
+        let p_new = fm.to.p.add(fm.to.q.mul_vec3(p_loc_next))
         sb.dp = p_new.sub(sb.p0)
-        sb.q = fm.q1.mul_quat(q_loc_next).normalize()
+        sb.q = fm.to.q.mul_quat(q_loc_next).normalize()
         sb.inv_inertia = inv_inertia_world(sb.q, r.moments, r.inertia_orientation)
-        sb.v = fm.v1.add(fm.w1.cross(p_new.sub(fm.p1))).add(fm.q1.mul_vec3(v_loc))
-        sb.w = fm.w1.add(fm.q1.mul_vec3(w_loc_next))
-        return r.check_solver_body(mut sb)
+        sb.v = fm.to.v.add(fm.to.w.cross(p_new.sub(fm.to.p))).add(fm.to.q.mul_vec3(v_loc))
+        sb.w = fm.to.w.add(fm.to.q.mul_vec3(w_loc_next))
+        return r.check_solver_body_in(entries, mut sb)
     }
     if sb.sleeping && !sb.woken { return .Ok(()) }
     let hv = sb.v
@@ -292,27 +251,11 @@ pub fn Rigid.drift_solver_body(r: Rigid, mut sb: SolverBody, frame: Option<Frame
         sb.w = nw
         sb.inv_inertia = inv_inertia_world(sb.q, r.moments, r.inertia_orientation)
     }
-    r.check_solver_body(mut sb)
+    r.check_solver_body_in(entries, mut sb)
 }
 
 @deterministic
-pub fn Rigid.kick_free(mut r: Rigid, gravity: pe_math.DVec3, terrain: Terrain, water_y: f64, dt: f64) -> Result<(), str> {
-    let floats = r.buoyancy > 0.0f32
-    if !r.enabled || !r.is_dynamic() || (r.sleeping && !floats) { return .Ok(()) }
-    let frac = if floats { surface_immersion(r.shape, r.mesh_tree, r.origin(), r.q, terrain, water_y) } else { 0.0 }
-    let lift = frac * r.buoyancy.to_f64()
-    let accel = gravity.scale(r.gravity_scale.to_f64() * (1.0 - lift)).add(r.force.scale(r.mass_inv))
-    let lin_d = 1.0 + dt * (r.linear_damping.to_f64() + frac * 2.5)
-    let ang_d = 1.0 + dt * (r.angular_damping.to_f64() + frac * 1.5)
-    let nv = r.v.add(accel.scale(dt))
-    r.v = pe_math.DVec3 { x: nv.x / lin_d, y: nv.y / lin_d, z: nv.z / lin_d }
-    let nw = r.w.add(r.inverse.mul_vec3(r.torque).scale(dt))
-    r.w = pe_math.DVec3 { x: nw.x / ang_d, y: nw.y / ang_d, z: nw.z / ang_d }
-    r.check_state()
-}
-
-@deterministic
-pub fn Rigid.drift_free(mut r: Rigid, dt: f64) -> Result<(), str> {
+pub fn Rigid.drift_free(mut r: Rigid, entries: [BodyEntry], dt: f64) -> Result<(), str> {
     if !r.enabled || r.sleeping || r.kind is .Static { return .Ok(()) }
     r.stop_edge()
     r.p = r.p.add(r.v.scale(dt))
@@ -324,69 +267,43 @@ pub fn Rigid.drift_free(mut r: Rigid, dt: f64) -> Result<(), str> {
             r.inverse = inv_inertia_world(r.q, r.moments, r.inertia_orientation)
         }
     }
-    r.check_state()
+    r.check_state_in(entries)
 }
 
 @deterministic
-priv fn Rigid.drift_in_frame(mut r: Rigid, fm: FrameMotionStep, dt: f64) -> Result<(), str> {
+priv fn Rigid.drift_in_frame(mut r: Rigid, entries: [BodyEntry], fm: FrameStep, dt: f64) -> Result<(), str> {
     if !r.enabled || !r.is_dynamic() { return .Ok(()) }
-    r.stop_edge()
-    let dq = fm.q1.mul_quat(fm.q0.conjugate()).normalize()
-    r.up = fm.q1.mul_vec3(pe_math.DVec3.unit_y()).normalize()
+    let dq = fm.to.q.mul_quat(fm.from.q.conjugate()).normalize()
+    r.up = fm.to.up()
     if r.sleeping {
-        r.p = fm.p1.add(dq.mul_vec3(r.p.sub(fm.p0)))
+        r.p = fm.to.p.add(dq.mul_vec3(r.p.sub(fm.from.p)))
         r.q = dq.mul_quat(r.q).normalize()
-        r.v = fm.v1.add(fm.w1.cross(r.p.sub(fm.p1)))
-        r.w = fm.w1
+        r.v = fm.to.v.add(fm.to.w.cross(r.p.sub(fm.to.p)))
+        r.w = fm.to.w
         if !dvec3_is_zero(r.moments) {
             r.inverse = inv_inertia_world(r.q, r.moments, r.inertia_orientation)
         }
-        return r.check_state()
+        return r.check_state_in(entries)
     }
-    let p_loc = fm.q0.conjugate().mul_vec3(r.p.sub(fm.p0))
-    let q_loc = fm.q0.conjugate().mul_quat(r.q).normalize()
-    let v_f0 = fm.v0.add(fm.w0.cross(r.p.sub(fm.p0)))
-    let v_loc = fm.q0.conjugate().mul_vec3(r.v.sub(v_f0))
-    let w_loc = fm.q0.conjugate().mul_vec3(r.w.sub(fm.w0))
+    let p_loc = fm.from.q.conjugate().mul_vec3(r.p.sub(fm.from.p))
+    let q_loc = fm.from.q.conjugate().mul_quat(r.q).normalize()
+    let v_f0 = fm.from.v.add(fm.from.w.cross(r.p.sub(fm.from.p)))
+    let v_loc = fm.from.q.conjugate().mul_vec3(r.v.sub(v_f0))
+    let w_loc = fm.from.q.conjugate().mul_vec3(r.w.sub(fm.from.w))
     let p_loc_next = p_loc.add(v_loc.scale(dt))
     let (q_loc_next, w_loc_next) = if !dvec3_is_zero(w_loc) {
         drift_body_rotation(q_loc, w_loc, r.moments, r.inertia_orientation, dt)
     } else {
         (q_loc, pe_math.DVec3.zero())
     }
-    r.p = fm.p1.add(fm.q1.mul_vec3(p_loc_next))
-    r.q = fm.q1.mul_quat(q_loc_next).normalize()
+    r.p = fm.to.p.add(fm.to.q.mul_vec3(p_loc_next))
+    r.q = fm.to.q.mul_quat(q_loc_next).normalize()
     if !dvec3_is_zero(r.moments) {
         r.inverse = inv_inertia_world(r.q, r.moments, r.inertia_orientation)
     }
-    r.v = fm.v1.add(fm.w1.cross(r.p.sub(fm.p1))).add(fm.q1.mul_vec3(v_loc))
-    r.w = fm.w1.add(fm.q1.mul_vec3(w_loc_next))
-    r.check_state()
-}
-
-@deterministic
-pub fn Rigid.quiet_ticks(r: Rigid, bodies: [Rigid], gravity: pe_math.DVec3, held: bool) -> u16 {
-    let under_gravity = !dvec3_is_zero(gravity) && r.gravity_scale != 0.0f32
-    let (v_check, w_check) = match r.frame {
-        .Some(fi) => {
-            let f = bodies[fi]
-            (r.v.sub(f.v.add(f.w.cross(r.p.sub(f.p)))), r.w.sub(f.w))
-        }
-        .None => (r.v, r.w)
-    }
-    let spin = w_check.length_squared()
-    let reach = r.reach()
-    let turning = spin < 0.0016 || spin * reach * reach < 0.000625
-    let low_motion = v_check.length_squared() < 0.000625 && turning
-    if r.enabled && r.can_sleep && r.is_dynamic() && low_motion
-        && (!under_gravity || r.has_support || r.supported_up || held || r.pulled_out(gravity))
-        && dvec3_is_zero(r.force) && dvec3_is_zero(r.torque)
-    {
-        let next = r.quiet.to_u32() + 1u32
-        if next > SLEEP_TICKS.to_u32() { SLEEP_TICKS } else { next.to_u16() }
-    } else {
-        0u16
-    }
+    r.v = fm.to.v.add(fm.to.w.cross(r.p.sub(fm.to.p))).add(fm.to.q.mul_vec3(v_loc))
+    r.w = fm.to.w.add(fm.to.q.mul_vec3(w_loc_next))
+    r.check_state_in(entries)
 }
 
 // ---------------------------------------------------------------------------
@@ -483,9 +400,10 @@ priv fn find_cached_manifold(cached: [CachedManifold], a_id: str, b_id: str) -> 
 }
 
 @deterministic
-priv fn estimated_accel(r: Rigid, gravity: pe_math.DVec3) -> pe_math.DVec3 {
+priv fn estimated_accel(bodies: [Rigid], r: Rigid, gravity: pe_math.DVec3) -> pe_math.DVec3 {
     if !r.is_dynamic() || r.sleeping { return pe_math.DVec3.zero() }
-    gravity.scale(r.gravity_scale.to_f64()).add(r.force.scale(r.mass_inv))
+    let g = match r.frame { .Some(fi) => bodies[fi].q.mul_vec3(gravity), .None => gravity }
+    g.scale(r.gravity_scale.to_f64()).add(r.force.scale(r.mass_inv))
 }
 
 @deterministic
@@ -553,38 +471,9 @@ pub fn Rigid.check_solver_body_in(r: Rigid, entries: [BodyEntry], mut sb: Solver
     .Ok(())
 }
 
+/// The same for a body outside of a group.
 @deterministic
-pub fn Rigid.kick_solver_body_in(r: Rigid, entries: [BodyEntry], mut sb: SolverBody, gravity: pe_math.DVec3, terrain: Terrain, water_y: f64, dt: f64) -> Result<(), str> {
-    if !r.enabled || !sb.dynamic || (sb.sleeping && !sb.woken) { return .Ok(()) }
-    let frac = if r.buoyancy > 0.0f32 {
-        rigid_surface_immersion(entries, r, sb.origin(), sb.q, terrain, water_y)
-    } else {
-        0.0
-    }
-    let lift = frac * r.buoyancy.to_f64()
-    let accel = gravity.scale(r.gravity_scale.to_f64() * (1.0 - lift)).add(r.force.scale(sb.mass_inv))
-    let lin_d = 1.0 + dt * (r.linear_damping.to_f64() + frac * 2.5)
-    let ang_d = 1.0 + dt * (r.angular_damping.to_f64() + frac * 1.5)
-    let nv = sb.v.add(accel.scale(dt))
-    sb.v = pe_math.DVec3 { x: nv.x / lin_d, y: nv.y / lin_d, z: nv.z / lin_d }
-    let nw = sb.w.add(sb.inv_inertia.mul_vec3(r.torque).scale(dt))
-    sb.w = pe_math.DVec3 { x: nw.x / ang_d, y: nw.y / ang_d, z: nw.z / ang_d }
-    r.check_solver_body_in(entries, mut sb)
-}
-
-@deterministic
-pub fn Rigid.kick_free_in(mut r: Rigid, entries: [BodyEntry], gravity: pe_math.DVec3, terrain: Terrain, water_y: f64, dt: f64) -> Result<(), str> {
-    let floats = r.buoyancy > 0.0f32
-    if !r.enabled || !r.is_dynamic() || (r.sleeping && !floats) { return .Ok(()) }
-    let frac = if floats { rigid_surface_immersion(entries, r, r.origin(), r.q, terrain, water_y) } else { 0.0 }
-    let lift = frac * r.buoyancy.to_f64()
-    let accel = gravity.scale(r.gravity_scale.to_f64() * (1.0 - lift)).add(r.force.scale(r.mass_inv))
-    let lin_d = 1.0 + dt * (r.linear_damping.to_f64() + frac * 2.5)
-    let ang_d = 1.0 + dt * (r.angular_damping.to_f64() + frac * 1.5)
-    let nv = r.v.add(accel.scale(dt))
-    r.v = pe_math.DVec3 { x: nv.x / lin_d, y: nv.y / lin_d, z: nv.z / lin_d }
-    let nw = r.w.add(r.inverse.mul_vec3(r.torque).scale(dt))
-    r.w = pe_math.DVec3 { x: nw.x / ang_d, y: nw.y / ang_d, z: nw.z / ang_d }
+priv fn Rigid.check_state_in(mut r: Rigid, entries: [BodyEntry]) -> Result<(), str> {
     r.stop_edge()
     let v = r.v
     let w = r.w
@@ -596,6 +485,64 @@ pub fn Rigid.kick_free_in(mut r: Rigid, entries: [BodyEntry], gravity: pe_math.D
     r.v = v
     r.w = w
     .Ok(())
+}
+
+@deterministic
+pub fn Rigid.kick_solver_body_in(
+    r: Rigid, entries: [BodyEntry], mut sb: SolverBody, gravity: pe_math.DVec3, terrain: Terrain, water_y: f64,
+    frame: Option<FrameState>, dt: f64,
+) -> Result<(), str> {
+    if !r.enabled || !sb.dynamic || (sb.sleeping && !sb.woken) { return .Ok(()) }
+    let pulled = r.force.scale(sb.mass_inv)
+    let twisted = sb.inv_inertia.mul_vec3(r.torque).scale(dt)
+    if frame is .Some(f) {
+        // Gravity leans with the frame, and what moves with it is not braked
+        let v_f = f.v.add(f.w.cross(sb.com_pos().sub(f.p)))
+        let accel = f.q.mul_vec3(gravity).scale(r.gravity_scale.to_f64()).add(pulled)
+        let v_rel = sb.v.sub(v_f).add(accel.scale(dt))
+        let w_rel = sb.w.sub(f.w).add(twisted)
+        sb.v = v_f.add(braked(v_rel, r.linear_damping.to_f64(), dt))
+        sb.w = f.w.add(braked(w_rel, r.angular_damping.to_f64(), dt))
+        sb.up = f.up()
+        return r.check_solver_body_in(entries, mut sb)
+    }
+    let frac = if r.buoyancy > 0.0f32 {
+        rigid_surface_immersion(entries, r, sb.origin(), sb.q, terrain, water_y)
+    } else {
+        0.0
+    }
+    let lift = frac * r.buoyancy.to_f64()
+    // One factor after the other: the last bit of the product depends on it
+    let accel = gravity.scale(r.gravity_scale.to_f64()).scale(1.0 - lift).add(pulled)
+    sb.v = braked(sb.v.add(accel.scale(dt)), r.linear_damping.to_f64() + frac * 2.5, dt)
+    sb.w = braked(sb.w.add(twisted), r.angular_damping.to_f64() + frac * 1.5, dt)
+    r.check_solver_body_in(entries, mut sb)
+}
+
+@deterministic
+pub fn Rigid.kick_free_in(mut r: Rigid, entries: [BodyEntry], gravity: pe_math.DVec3, terrain: Terrain, water_y: f64, dt: f64) -> Result<(), str> {
+    let floats = r.buoyancy > 0.0f32
+    if !r.enabled || !r.is_dynamic() || (r.sleeping && !floats) { return .Ok(()) }
+    let frac = if floats { rigid_surface_immersion(entries, r, r.origin(), r.q, terrain, water_y) } else { 0.0 }
+    let lift = frac * r.buoyancy.to_f64()
+    let accel = gravity.scale(r.gravity_scale.to_f64()).scale(1.0 - lift).add(r.force.scale(r.mass_inv))
+    r.v = braked(r.v.add(accel.scale(dt)), r.linear_damping.to_f64() + frac * 2.5, dt)
+    r.w = braked(r.w.add(r.inverse.mul_vec3(r.torque).scale(dt)), r.angular_damping.to_f64() + frac * 1.5, dt)
+    r.check_state_in(entries)
+}
+
+/// The same for a body that rides and touches nothing. Water does not lift it.
+@deterministic
+priv fn Rigid.kick_in_frame(mut r: Rigid, entries: [BodyEntry], f: FrameState, gravity: pe_math.DVec3, dt: f64) -> Result<(), str> {
+    if !r.enabled || !r.is_dynamic() || r.sleeping { return .Ok(()) }
+    let v_f = f.v.add(f.w.cross(r.p.sub(f.p)))
+    let accel = f.q.mul_vec3(gravity).scale(r.gravity_scale.to_f64()).add(r.force.scale(r.mass_inv))
+    let v_rel = r.v.sub(v_f).add(accel.scale(dt))
+    let w_rel = r.w.sub(f.w).add(r.inverse.mul_vec3(r.torque).scale(dt))
+    r.v = v_f.add(braked(v_rel, r.linear_damping.to_f64(), dt))
+    r.w = f.w.add(braked(w_rel, r.angular_damping.to_f64(), dt))
+    r.up = f.up()
+    r.check_state_in(entries)
 }
 
 @deterministic
@@ -649,8 +596,8 @@ priv fn patch_tick_pair(entries: [BodyEntry], bodies: [Rigid], terrain: Terrain,
     if patch.count > 0u64 || spec_cfg <= 0.0 { return patch }
     let end = bodies.len() - 1u64
     let is_terrain = j == end
-    let va = a.v.add(estimated_accel(a, gravity).scale(tick_dt))
-    let vb = b.v.add(estimated_accel(b, gravity).scale(tick_dt))
+    let va = a.v.add(estimated_accel(bodies, a, gravity).scale(tick_dt))
+    let vb = b.v.add(estimated_accel(bodies, b, gravity).scale(tick_dt))
     let dv = pe_math.f64_max(va.sub(vb).length(), a.v.sub(b.v).length())
     let spin = a.w.length() * rigid_reach(entries, a) + if is_terrain { 0.0 } else { b.w.length() * rigid_reach(entries, b) }
     let close = (dv + spin) * tick_dt
@@ -773,7 +720,6 @@ priv fn assembly_push_bodies(a: JointAssembly, mut moving: [SolverBody]) {
 
 priv struct SmallIslandScratch {
     pub moving: Vec<SolverBody>
-    pub frame_local: Vec<u32>
     pub contacts: Vec<ContactConstraint>
     pub joint_states: Vec<JointState>
 }
@@ -781,7 +727,6 @@ priv struct SmallIslandScratch {
 priv fn SmallIslandScratch.new() -> SmallIslandScratch {
     SmallIslandScratch {
         moving: Vec.with_capacity<SolverBody>(16u64)
-        frame_local: Vec.new<u32>()
         contacts: Vec.with_capacity<ContactConstraint>(16u64)
         joint_states: Vec.new<JointState>()
     }
@@ -946,7 +891,7 @@ priv fn prepare_and_solve_small_island(
     island_links: [u32],
     impulses_push: [pe_math.DVec3],
     impulses_twist: [pe_math.DVec3],
-    any_framed: bool,
+    frames: FramePaths,
     hertz: f64,
     damping_ratio: f64,
     contact_speed: f64,
@@ -960,7 +905,6 @@ priv fn prepare_and_solve_small_island(
     terrain: Terrain,
 ) -> Result<(), str> {
     sc.moving.clear()
-    sc.frame_local.clear()
     sc.contacts.clear()
     sc.joint_states.clear()
 
@@ -968,22 +912,6 @@ priv fn prepare_and_solve_small_island(
     for bi_k in isl.b_lo..isl.b_hi {
         let bi = island_bodies[bi_k].to_u64()
         sc.moving.push(bodies[bi].to_solver_body(bi))
-    }
-    if any_framed {
-        let isl_framed = false
-        for i in 0u64..dc {
-            if bodies[sc.moving[i].global.to_u64()].frame is .Some(_) { isl_framed = true; break }
-        }
-        if isl_framed {
-            for i in 0u64..dc {
-                let g = sc.moving[i].global.to_u64()
-                let fl = match bodies[g].frame {
-                    .Some(fi) => small_local_of(bodies, slot, dc, fi, mut sc.moving)
-                    .None => NONE_U32
-                }
-                sc.frame_local.push(fl)
-            }
-        }
     }
     let empty_pts: [CachedPoint; 0] = []
     for ti_k in isl.t_lo..isl.t_hi {
@@ -1033,14 +961,13 @@ priv fn prepare_and_solve_small_island(
         }
     }
     let na = assemblies.len()
-    let has_frames = !sc.frame_local.is_empty()
 
     for s in 0u64..substeps {
         // 1. Velocity kick
         for i in 0u64..dc {
             if sc.moving[i].sleeping && !sc.moving[i].woken { continue }
             let g = sc.moving[i].global.to_u64()
-            bodies[g].kick_solver_body_in(entries, mut sc.moving[i], gravity, terrain, water_y, h)?
+            bodies[g].kick_solver_body_in(entries, mut sc.moving[i], gravity, terrain, water_y, frames.at(bodies[g].frame, s), h)?
         }
         // 2. Refresh contact Jacobians after prior substep rotations
         if s > 0u64 && nc > 0u64 {
@@ -1163,52 +1090,17 @@ priv fn prepare_and_solve_small_island(
         }
 
         // 5. Integrate positions & orientations
-        if has_frames {
-            let pre_p = Vec.with_capacity<pe_math.DVec3>(nm)
-            let pre_q = Vec.with_capacity<pe_math.DQuat>(nm)
-            let pre_v = Vec.with_capacity<pe_math.DVec3>(nm)
-            let pre_w = Vec.with_capacity<pe_math.DVec3>(nm)
-            for i in 0u64..nm {
-                pre_p.push(sc.moving[i].com_pos())
-                pre_q.push(sc.moving[i].q)
-                pre_v.push(sc.moving[i].v)
-                pre_w.push(sc.moving[i].w)
-            }
-            for i in dc..nm {
-                if !dvec3_is_zero(sc.moving[i].v) || !dvec3_is_zero(sc.moving[i].w) {
-                    sc.moving[i].dp = sc.moving[i].dp.add(sc.moving[i].v.scale(h))
-                    if !dvec3_is_zero(sc.moving[i].w) {
-                        sc.moving[i].q = dquat_from_scaled_axis(sc.moving[i].w.scale(h)).mul_quat(sc.moving[i].q).normalize()
-                    }
+        for i in dc..nm {
+            if !dvec3_is_zero(sc.moving[i].v) || !dvec3_is_zero(sc.moving[i].w) {
+                sc.moving[i].dp = sc.moving[i].dp.add(sc.moving[i].v.scale(h))
+                if !dvec3_is_zero(sc.moving[i].w) {
+                    sc.moving[i].q = dquat_from_scaled_axis(sc.moving[i].w.scale(h)).mul_quat(sc.moving[i].q).normalize()
                 }
             }
-            for i in 0u64..dc {
-                let fl = sc.frame_local[i]
-                let fm: Option<FrameMotionStep> = if fl != NONE_U32 && fl.to_u64() >= dc && fl.to_u64() < nm {
-                    let fi = fl.to_u64()
-                    .Some(FrameMotionStep {
-                        p0: pre_p[fi], q0: pre_q[fi], v0: pre_v[fi], w0: pre_w[fi],
-                        p1: sc.moving[fi].com_pos(), q1: sc.moving[fi].q, v1: sc.moving[fi].v, w1: sc.moving[fi].w,
-                    })
-                } else {
-                    .None
-                }
-                let g = sc.moving[i].global.to_u64()
-                bodies[g].drift_solver_body(mut sc.moving[i], fm, h)?
-            }
-        } else {
-            for i in dc..nm {
-                if !dvec3_is_zero(sc.moving[i].v) || !dvec3_is_zero(sc.moving[i].w) {
-                    sc.moving[i].dp = sc.moving[i].dp.add(sc.moving[i].v.scale(h))
-                    if !dvec3_is_zero(sc.moving[i].w) {
-                        sc.moving[i].q = dquat_from_scaled_axis(sc.moving[i].w.scale(h)).mul_quat(sc.moving[i].q).normalize()
-                    }
-                }
-            }
-            for i in 0u64..dc {
-                let g = sc.moving[i].global.to_u64()
-                bodies[g].drift_solver_body(mut sc.moving[i], .None, h)?
-            }
+        }
+        for i in 0u64..dc {
+            let g = sc.moving[i].global.to_u64()
+            bodies[g].drift_solver_body(entries, mut sc.moving[i], frames.step(bodies[g].frame, s), h)?
         }
 
         // 6. Refresh rotating contact Jacobians
@@ -1298,7 +1190,7 @@ priv fn export_small_island_batch(
     for i in 0u64..dc {
         let sb = sc.moving[i]
         let g = sb.global.to_u64()
-        let has_lift = bodies[g].buoyancy > 0.0f32
+        let has_lift = bodies[g].buoyancy > 0.0f32 && bodies[g].frame is .None
         let lift_v: Option<f32> = if has_lift {
             let orig = sb.origin()
             let frac = rigid_surface_immersion(entries, bodies[g], orig, sb.q, terrain, water_y)
@@ -1483,6 +1375,7 @@ priv fn solve_large_island(
     tick_dt: f64,
     links: [LinkItem],
     mut bodies: [Rigid],
+    frames: FramePaths,
     mut impulses_push: [pe_math.DVec3],
     mut impulses_twist: [pe_math.DVec3],
     mut peak_push: [f64],
@@ -1608,11 +1501,18 @@ priv fn solve_large_island(
     let (ov_j_lo, ov_j_hi) = cg.joints.bucket_range(OVERFLOW_COLOR)
     let colored_ws = JointWorkspace.new()
 
+    // A rider also turns when it has no spin of its own, so all touching points are renewed
+    let has_frame = false
+    for i in 0u64..dc {
+        if bodies[moving[i].global.to_u64()].frame is .Some(_) { has_frame = true; break }
+    }
+
     for s in 0u64..substeps {
         // 1. Kick dynamic bodies
         for i in 0u64..dc {
             if moving[i].sleeping && !moving[i].woken { continue }
-            bodies[moving[i].global.to_u64()].kick_solver_body_in(entries, mut moving[i], gravity, terrain, water_y, h)?
+            let g = moving[i].global.to_u64()
+            bodies[g].kick_solver_body_in(entries, mut moving[i], gravity, terrain, water_y, frames.at(bodies[g].frame, s), h)?
         }
 
         // 2. Build joint rows & warm-start
@@ -1785,7 +1685,8 @@ priv fn solve_large_island(
 
         // 4. Integrate positions & orientations
         for i in 0u64..dc {
-            bodies[moving[i].global.to_u64()].drift_solver_body(mut moving[i], .None, h)?
+            let g = moving[i].global.to_u64()
+            bodies[g].drift_solver_body(entries, mut moving[i], frames.step(bodies[g].frame, s), h)?
         }
         for i in dc..nm {
             if !dvec3_is_zero(moving[i].v) || !dvec3_is_zero(moving[i].w) {
@@ -1798,14 +1699,14 @@ priv fn solve_large_island(
 
         // Refresh contact Jacobians
         for c in 0u64..active_c_colors {
-            wide_batches[c].refresh_rotating_jacobians(mut contacts.slice_mut(0u64, tc), moving.view_of(), false)
+            wide_batches[c].refresh_rotating_jacobians(mut contacts.slice_mut(0u64, tc), moving.view_of(), has_frame)
         }
         for oi in ov_c_lo..ov_c_hi {
             let idx = cg.contacts.order[oi].to_u64()
             let p = contacts[idx].pair
             let ai = p.a.to_u64()
             let bi = p.b.to_u64()
-            if !dvec3_is_zero(moving[ai].w) || !dvec3_is_zero(moving[bi].w) {
+            if has_frame || !dvec3_is_zero(moving[ai].w) || !dvec3_is_zero(moving[bi].w) {
                 contacts[idx].refresh_jacobians_at(moving.view_of(), ai, bi)
             }
         }
@@ -1900,7 +1801,7 @@ priv fn solve_large_island(
         bodies[g].inverse = sb.inv_inertia
         bodies[g].up = sb.up
         if sb.woken { bodies[g].wake() }
-        if bodies[g].buoyancy > 0.0f32 {
+        if bodies[g].buoyancy > 0.0f32 && bodies[g].frame is .None {
             let frac = rigid_surface_immersion(entries, bodies[g], bodies[g].origin(), bodies[g].q, terrain, water_y)
             bodies[g].lift = .Some(zero_f32((frac * bodies[g].buoyancy.to_f64()).to_f32()))
         }
@@ -2280,7 +2181,7 @@ priv fn step_subset(
         let frame_idx: Option<u64> = match e.pose.frame {
             .Some(fid) => {
                 let (ff, fi_g) = w.find_body(fid)
-                if !ff {
+                if !ff || !w.entries[fi_g].pose.enabled {
                     .None
                 } else if !is_partial {
                     .Some(fi_g)
@@ -2381,6 +2282,8 @@ priv fn step_subset(
         }
     }
 
+    let frames = FramePaths.plan(bodies.view_of(), substeps, h)
+
     // 3. Resolve enabled active joints & contact exclusions (using cached global body indices)
     if !w.joint_body_cache_valid && !w.config.joints.is_empty() {
         w.joint_body_cache.clear()
@@ -2461,7 +2364,7 @@ priv fn step_subset(
                 fixed_ivs.push(BroadInterval { index: i, bounds: b })
             }
         } else {
-            let accel = estimated_accel(r, gravity)
+            let accel = estimated_accel(bodies.view_of(), r, gravity)
             let d = r.v.scale(tick_dt).add(accel.scale(0.5 * tick_dt * tick_dt))
             let b = rigid_swept_bounds(ev_broad, r, d, r.w.scale(tick_dt)).grow(spec)
             if r.terrain_on && !(terrain.form is .Void) && (w.config.terrain_layer & r.mask) != 0u32 {
@@ -2601,10 +2504,11 @@ priv fn step_subset(
             find_cached_manifold_subset(w.contact_impulses.view_of(), w.sleep_groups.active_manifolds.view_of(), is_partial, ev_np[bodies[i].entry_idx.to_u64()].id, ev_np[bodies[j].entry_idx.to_u64()].id)
         }
         if c.gap <= PHYS_MARGIN {
-            if bodies[j].kind is .Kinematic && (!dvec3_is_zero(bodies[j].v) || !dvec3_is_zero(bodies[j].w)) {
+            // The deck that a sleeper rides on does not wake it
+            if bodies[j].kind is .Kinematic && (!dvec3_is_zero(bodies[j].v) || !dvec3_is_zero(bodies[j].w)) && bodies[i].frame != .Some(j) {
                 bodies[i].wake()
             }
-            if bodies[i].kind is .Kinematic && (!dvec3_is_zero(bodies[i].v) || !dvec3_is_zero(bodies[i].w)) {
+            if bodies[i].kind is .Kinematic && (!dvec3_is_zero(bodies[i].v) || !dvec3_is_zero(bodies[i].w)) && bodies[j].frame != .Some(i) {
                 bodies[j].wake()
             }
             if c.gap < -PHYS_MARGIN && (bodies[i].sleeping || bodies[j].sleeping) {
@@ -2698,12 +2602,12 @@ priv fn step_subset(
         let .Some(c) = wp.patch.deepest() else { continue }
         let i = wp.pair.a
         let j = wp.pair.b
-        if bodies[i].is_dynamic() && !bodies[j].is_dynamic() && bodies[i].sleeping {
+        if bodies[i].is_dynamic() && !bodies[j].is_dynamic() && bodies[i].sleeping && bodies[i].frame != .Some(j) {
             if !dvec3_is_zero(bodies[j].v) || !dvec3_is_zero(bodies[j].w) {
                 let vb = bodies[j].v.add(bodies[j].w.cross(c.p.sub(bodies[j].p)))
                 if c.gap <= PHYS_MARGIN || vb.dot(c.n) * tick_dt >= c.gap - PHYS_MARGIN { bodies[i].wake() }
             }
-        } else if bodies[j].is_dynamic() && !bodies[i].is_dynamic() && bodies[j].sleeping {
+        } else if bodies[j].is_dynamic() && !bodies[i].is_dynamic() && bodies[j].sleeping && bodies[j].frame != .Some(i) {
             if !dvec3_is_zero(bodies[i].v) || !dvec3_is_zero(bodies[i].w) {
                 let va = bodies[i].v.add(bodies[i].w.cross(c.p.sub(bodies[i].p)))
                 if c.gap <= PHYS_MARGIN || va.dot(c.n.neg()) * tick_dt >= c.gap - PHYS_MARGIN { bodies[j].wake() }
@@ -2735,7 +2639,8 @@ priv fn step_subset(
             if !will_hit { continue }
             let reach = rigid_reach(ev_np, aw)
             let fast = aw.v.length_squared() > wake_speed_sq || aw.w.length_squared() * reach * reach > wake_speed_sq || closing > wake_closing
-            let wake_it = fast || (touching && (n_to_s.dot(sl.up) > 0.05 || aw.mass_inv < 0.5 * sl.mass_inv))
+            let framed = aw.frame is .Some(_) || sl.frame is .Some(_)
+            let wake_it = fast || (touching && (n_to_s.dot(sl.up) > 0.05 || aw.mass_inv < 0.5 * sl.mass_inv || framed))
             if wake_it { bodies[sleep_i].wake(); changed = true }
         }
         if !changed { break }
@@ -3001,7 +2906,7 @@ priv fn step_subset(
                 let isl = isl_ro[si_ro[si]]
                 match prepare_and_solve_small_island(
                     mut sc, isl, ev_solve, b_ro, j_ro, l_ro, p_ro, t_ro, cm_ro,
-                    sl_ro, ib_ro, it_ro, il_ro, ip_ro, itw_ro, any_framed,
+                    sl_ro, ib_ro, it_ro, il_ro, ip_ro, itw_ro, frames,
                     hertz, damping_ratio, contact_speed,
                     substeps, bias_iters, joint_passes, h, tick_dt, gravity, water_y_d, terrain,
                 ) {
@@ -3069,7 +2974,7 @@ priv fn step_subset(
             let isl = islands[small_indices[si]]
             prepare_and_solve_small_island(
                 mut sc, isl, ev_solve, bodies.view_of(), j_ro, l_ro, p_ro, t_ro, cm_ro,
-                sl_ro, ib_ro, it_ro, il_ro, impulses_push.view_of(), impulses_twist.view_of(), any_framed,
+                sl_ro, ib_ro, it_ro, il_ro, impulses_push.view_of(), impulses_twist.view_of(), frames,
                 hertz, damping_ratio, contact_speed,
                 substeps, bias_iters, joint_passes, h, tick_dt, gravity, water_y_d, terrain,
             )?
@@ -3084,7 +2989,7 @@ priv fn step_subset(
                 bodies[g].inverse = sb.inv_inertia
                 bodies[g].up = sb.up
                 if sb.woken { bodies[g].wake() }
-                if bodies[g].buoyancy > 0.0f32 {
+                if bodies[g].buoyancy > 0.0f32 && bodies[g].frame is .None {
                     let frac = rigid_surface_immersion(ev_solve, bodies[g], bodies[g].origin(), bodies[g].q, terrain, water_y_d)
                     bodies[g].lift = .Some(zero_f32((frac * bodies[g].buoyancy.to_f64()).to_f32()))
                 }
@@ -3154,7 +3059,7 @@ priv fn step_subset(
         let k = large_indices[li]
         solve_large_island(
             w.config, ev_solve, terrain, gravity, water_y_d, substeps, bias_iters, joint_passes, h, tick_dt,
-            links.view_of(), mut bodies.slice_mut(0u64, nb_all),
+            links.view_of(), mut bodies.slice_mut(0u64, nb_all), frames,
             mut impulses_push.slice_mut(0u64, n_links), mut impulses_twist.slice_mut(0u64, n_links),
             mut peak_push.slice_mut(0u64, n_links), mut peak_twist.slice_mut(0u64, n_links),
             patches.view_of(), touches.view_of(), w.contact_impulses.view_of(),
@@ -3172,61 +3077,29 @@ priv fn step_subset(
     }
 
     // 10. Step free-flying dynamic bodies and kinematic bodies
-    let any_free_frame = false
+    let half_h = 0.5 * h
     for i in 0u64..nb_all {
-        if bodies[i].enabled && bodies[i].is_dynamic() && slot[i] == NONE_U32 && bodies[i].frame is .Some(_) {
-            any_free_frame = true; break
-        }
-    }
-    if any_free_frame {
-        // Substep kinematic frames and free-flying framed bodies together
-        for _ in 0u64..substeps {
-            let f_p0 = Vec.with_capacity<pe_math.DVec3>(nb_all)
-            let f_q0 = Vec.with_capacity<pe_math.DQuat>(nb_all)
-            let f_v0 = Vec.with_capacity<pe_math.DVec3>(nb_all)
-            let f_w0 = Vec.with_capacity<pe_math.DVec3>(nb_all)
-            for i in 0u64..nb_all {
-                f_p0.push(bodies[i].p); f_q0.push(bodies[i].q); f_v0.push(bodies[i].v); f_w0.push(bodies[i].w)
+        if !bodies[i].enabled { continue }
+        if bodies[i].is_dynamic() {
+            if slot[i] != NONE_U32 { continue }
+            if bodies[i].frame is .Some(_) {
+                for s in 0u64..substeps {
+                    let .Some(fm) = frames.step(bodies[i].frame, s) else { break }
+                    bodies[i].kick_in_frame(ev_solve, fm.from, gravity, half_h)?
+                    bodies[i].drift_in_frame(ev_solve, fm, h)?
+                    bodies[i].kick_in_frame(ev_solve, fm.to, gravity, half_h)?
+                }
+                continue
             }
-            for i in 0u64..nb_all {
-                if bodies[i].enabled && bodies[i].kind is .Kinematic {
-                    bodies[i].drift_free(h)?
-                }
+            if bodies[i].sleeping { continue }
+            for _ in 0u64..substeps {
+                bodies[i].kick_free_in(ev_solve, gravity, terrain, water_y_d, half_h)?
+                bodies[i].drift_free(ev_solve, h)?
+                bodies[i].kick_free_in(ev_solve, gravity, terrain, water_y_d, half_h)?
             }
-            for i in 0u64..nb_all {
-                if !bodies[i].enabled || !bodies[i].is_dynamic() || slot[i] != NONE_U32 { continue }
-                if bodies[i].frame is .Some(fi) {
-                    let fm = FrameMotionStep {
-                        p0: f_p0[fi], q0: f_q0[fi], v0: f_v0[fi], w0: f_w0[fi],
-                        p1: bodies[fi].p, q1: bodies[fi].q, v1: bodies[fi].v, w1: bodies[fi].w,
-                    }
-                    let half_h = 0.5 * h
-                    bodies[i].kick_free_in(ev_solve, gravity, terrain, water_y_d, half_h)?
-                    bodies[i].drift_in_frame(fm, h)?
-                    bodies[i].kick_free_in(ev_solve, gravity, terrain, water_y_d, half_h)?
-                } else if !bodies[i].sleeping {
-                    let half_h = 0.5 * h
-                    bodies[i].kick_free_in(ev_solve, gravity, terrain, water_y_d, half_h)?
-                    bodies[i].drift_free(h)?
-                    bodies[i].kick_free_in(ev_solve, gravity, terrain, water_y_d, half_h)?
-                }
-            }
-        }
-    } else {
-        for i in 0u64..nb_all {
-            if !bodies[i].enabled { continue }
-            if bodies[i].is_dynamic() {
-                if slot[i] != NONE_U32 || bodies[i].sleeping { continue }
-                for _ in 0u64..substeps {
-                    let half_h = 0.5 * h
-                    bodies[i].kick_free_in(ev_solve, gravity, terrain, water_y_d, half_h)?
-                    bodies[i].drift_free(h)?
-                    bodies[i].kick_free_in(ev_solve, gravity, terrain, water_y_d, half_h)?
-                }
-            } else if bodies[i].kind is .Kinematic {
-                for _ in 0u64..substeps {
-                    bodies[i].drift_free(h)?
-                }
+        } else if bodies[i].kind is .Kinematic {
+            for _ in 0u64..substeps {
+                bodies[i].drift_free(ev_solve, h)?
             }
         }
     }
@@ -3454,7 +3327,8 @@ priv fn step_subset(
             out_lifts.push(if sleeping { r.lift } else { .None })
             out_frame_motions.push(match r.frame {
                 .Some(fi) => {
-                    if r.enabled && r.is_dynamic() && !sleeping {
+                    // Also in the tick in which it falls asleep, as in `main`
+                    if r.enabled && r.is_dynamic() && !r.sleeping {
                         let f = bodies[fi]
                         let v_f = f.v.add(f.w.cross(r.p.sub(f.p)))
                         .Some((vector_snap(v_f), vector_snap(f.w)))

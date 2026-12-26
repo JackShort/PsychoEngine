@@ -162,6 +162,51 @@ test "no result shows which bodies a tick leaves out" {
     }
 }
 
+/// Whether a world and its copy that visits all bodies are the same after some more ticks.
+priv fn stays_equal(mut w: Physics, ground: Terrain, from: u32, ticks: u32) -> bool {
+    for tick in from..from + ticks {
+        let all = w.clone_physics()
+        if !(w.step_at(ground, 0.0f32, tick) is .Ok(_)) || !(all.step_at(ground, 0.0f32, tick) is .Ok(_)) { return false }
+        if w.digest_u64() != all.digest_u64() { return false }
+    }
+    true
+}
+
+test "who sleeps on a moving deck moves with it while others are left out" {
+    let ground = Terrain.default()
+    let w = Physics.default()
+    let deck = box_of(14.0f32, 0.1f32, 1.0f32)
+    deck.kind = .Kinematic
+    deck.velocity = [1.0f32, 0.0f32, 0.5f32]
+    deck.angular_velocity = [0.0f32, 0.1f32, 0.0f32]
+    assert w.insert("deck", deck, [0.0f32, 3.0f32, 0.0f32], NO_TURN) is .Ok(_)
+    let load = box_of(0.25f32, 0.25f32, 0.25f32)
+    let rider = box_of(0.25f32, 0.25f32, 0.25f32)
+    rider.frame = .Some("deck")
+    for i in 0u64..20u64 {
+        let x = i.to_f32() * 1.1f32 - 11.0f32
+        assert w.insert("crate${i}", load, [x, 0.25f32, 0.0f32], NO_TURN) is .Ok(_)
+        assert w.insert("rider${i}", rider, [x, 3.35f32, 0.0f32], NO_TURN) is .Ok(_)
+    }
+    assert stays_equal(mut w, ground, 1u32, 90u32)
+    assert w.has_sleep_groups
+    for i in 0u64..20u64 {
+        let (a, crate_at) = w.find_body("crate${i}")
+        let (b, rider_at) = w.find_body("rider${i}")
+        assert a && b && w.entries[crate_at].pose.sleeping && w.entries[rider_at].pose.sleeping
+        assert !w.sleep_groups.within[crate_at] && w.sleep_groups.within[rider_at]
+    }
+    let (_, middle) = w.find_body("rider10")
+    let before = w.entries[middle].pose.translation[0u64]
+    assert stays_equal(mut w, ground, 91u32, 60u32)
+    assert w.entries[middle].pose.sleeping
+    assert w.entries[middle].pose.translation[0u64] > before + 0.5f32
+    // Without its deck a rider falls
+    assert w.apply("deck", .Enabled { enabled: false }) is .Ok(_)
+    assert stays_equal(mut w, ground, 151u32, 20u32)
+    assert !w.entries[middle].pose.sleeping && w.entries[middle].pose.velocity[1u64] < -1.0f32
+}
+
 /// Twenty balls that float side by side without gravity, asleep and left out.
 priv fn balls_at_rest(ground: Terrain) -> Physics needs { std.test.Asserts } {
     let still = PhysicsConfig.default()
