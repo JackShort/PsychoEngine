@@ -1,0 +1,284 @@
+/// Games of a service over real connections and with real processes. The process is a small script that
+/// ends when the test wants it to, and the test itself speaks for the player. So nothing here needs a
+/// player that is built, or depends on how fast one is.
+namespace pe
+
+const LIVE_HOST_DIR: str = "/tmp/pe-test-live-host"
+
+/// A program that stays until there is a file `go` in this folder. Then it says why and ends with 3.
+priv fn stand_in(name: str) -> JobWorker needs { std.sys.Env, std.sys.Fs } {
+    let root = "${LIVE_HOST_DIR}/${name}"
+    let _ = try std.sys.Fs.remove_tree(root)
+    let _ = try std.sys.Fs.make_dir_all(root)
+    if std.os.target() is .Windows {
+        let there = root.replace("/", "\\")
+        let _ = try std.sys.Fs.write("${root}/player.cmd", std.bytes.of_str(
+            "@echo off\r\n:again\r\nif exist ${there}\\go goto end\r\nping -n 2 127.0.0.1 >nul\r\ngoto again\r\n:end\r\necho the disk is full 1>&2\r\nexit 3\r\n",
+        ))
+        return JobWorker { program: std.sys.shell_command("").program, args: ["/d", "/c", "${there}\\player.cmd"] }
+    }
+    JobWorker {
+        program: "/bin/sh"
+        args: ["-c", "while [ ! -f ${root}/go ]; do sleep 0.02; done; echo 'the disk is full' >&2; exit 3"]
+    }
+}
+
+/// Ends the programs of `stand_in` with this name.
+priv fn let_it_end(name: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.write("${LIVE_HOST_DIR}/${name}/go", std.bytes.of_str("go"))
+}
+
+/// Calls the service as a player does, with this as its first line.
+priv fn call_as_player(port: u16, line: str) -> i32 needs { std.sys.Net } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None) catch { _ => return -1i32 }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let raw = std.os.into_raw(move fd)
+    say_as_player(raw, line)
+    raw
+}
+
+priv fn say_as_player(raw: i32, line: str) needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.with_capacity(256u64)
+    tx.push_str(line)
+    tx.push_byte(10u8)
+    let _ = raw_fd_send_from(raw, tx, 0u64)
+}
+
+/// Looks after the games until a whole line has come to the player, for five seconds at most.
+priv fn heard_by_player(mut h: LiveHost, mut r: WaitingRoom, raw: i32) -> str
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let got = std.bytes.Bytes.with_capacity(4096u64)
+    for _ in 0u64..1000u64 {
+        let now = std.perf.now_ns()
+        h.turn(mut r.svc, mut r.poller, now)
+        let _ = raw_fd_recv(raw, mut got, 65536u64)
+        if !got.is_empty() && got.view_of()[got.len() - 1u64] == 10u8 { break }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    std.text.from_utf8_lossy(got.view_of()).trim()
+}
+
+/// Looks after the games until this caller has its answer, for twenty seconds at most.
+priv fn answered(mut h: LiveHost, mut r: WaitingRoom, mut v: Visitor) -> str
+needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    for _ in 0u64..4000u64 {
+        let now = std.perf.now_ns()
+        h.turn(mut r.svc, mut r.poller, now)
+        if v.c.may_go_on(r.svc, now) {
+            let _ = attend(mut r, mut v, true)
+            return heard(v)
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    "no answer"
+}
+
+/// A command about games. `more` is what its arguments have beside the session.
+priv fn asks_game(r: WaitingRoom, mut v: Visitor, op: str, more: str) {
+    says_line(mut v, engine.encode_daemon_request_envelope("g", r.svc.actor, op, "{\"session\":\"${r.session}\"${more}}"))
+}
+
+/// A text from the `result` of an answer.
+priv fn game_text(answer: str, key: str) -> str {
+    let .Ok(all) = engine.parse_json_obj(answer) else { return "" }
+    let .Some(result) = all.get_view("result") else { return "" }
+    match engine.j_opt_str(result, key) { .Some(t) => t, .None => "" }
+}
+
+/// Opens a game for this caller and plays its player up to the moment when it runs. Gives the end of
+/// the connection that the player has.
+priv fn opened(mut h: LiveHost, mut r: WaitingRoom, mut v: Visitor, key: str) -> i32
+needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.test.Asserts, pe.ffi.sqlite.SqliteRaw } {
+    asks_game(r, mut v, "runtime.open", ",\"requestKey\":\"${key}\"")
+    assert attend(mut r, mut v, false) == 0u64 && v.c.is_waiting()
+    let now = std.perf.now_ns()
+    h.turn(mut r.svc, mut r.poller, now)
+    assert !h.players.is_empty()
+    let token = h.players[h.players.len() - 1u64].token.clone()
+    let raw = call_as_player(h.port, "{\"token\":\"${token}\"}")
+    let start = heard_by_player(mut h, mut r, raw)
+    assert start.starts_with("{\"id\":\"start\",\"op\":\"start\",\"files\":{")
+    say_as_player(raw, "{\"id\":\"start\",\"ok\":true,\"result\":{\"state\":\"running\",\"tick\":0,\"digest\":\"${key}\"}}")
+    raw
+}
+
+/// The `id` of the question that has come to a player.
+priv fn question_id(line: str) -> str {
+    let .Ok(v) = engine.parse_json_obj(line) else { return "" }
+    match engine.j_opt_str(v, "id") { .Some(t) => t, .None => "" }
+}
+
+/// The end of a test: all players stop, and nothing stays open.
+priv fn close_games(move h: LiveHost, mut r: WaitingRoom, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.test.Asserts } {
+    h.stop(mut r.svc, mut r.poller)
+    assert has_no_players(h)
+    h.end(mut r.poller)
+    let _ = try std.sys.Poll.close(mut r.poller)
+    let _ = try std.sys.Fs.remove_tree("${LIVE_HOST_DIR}/${name}")
+}
+
+priv fn has_no_players(h: LiveHost) -> bool { h.players.is_empty() && h.strangers.is_empty() && h.door < 0i32 }
+
+test "two games run at once, and nobody waits for the game of another" {
+    provide { engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, pe.ffi.sqlite.SqliteRaw } {
+        let .Some(r) = waiting_room() else { assert false; return }
+        let .Some(a) = visitor(mut r, .Unix, 101u64) else { assert false; return }
+        let .Some(b) = visitor(mut r, .Unix, 102u64) else { assert false; return }
+        r.opts.live_player = .Some(stand_in("two"))
+        let h = LiveHost.new(mut r.svc, r.opts)
+        assert h.door < 0i32
+
+        // While the first one starts, another request is answered
+        asks_game(r, mut a, "runtime.open", ",\"requestKey\":\"a\"")
+        assert attend(mut r, mut a, false) == 0u64
+        asks_game(r, mut b, "job.list", "")
+        assert attend(mut r, mut b, false) == 1u64 && heard(b).contains("\"result\":")
+
+        // A caller without the right token is hung up on
+        let began = std.perf.now_ns()
+        h.turn(mut r.svc, mut r.poller, began)
+        let foreign = call_as_player(h.port, "{\"token\":\"0000\"}")
+        let token = h.players[0u64].token.clone()
+        let pa = call_as_player(h.port, "{\"token\":\"${token}\"}")
+        assert heard_by_player(mut h, mut r, pa).contains("\"op\":\"start\"")
+        let nothing = std.bytes.Bytes.new()
+        let left = raw_fd_recv(foreign, mut nothing, 16u64)
+        assert (left is .Ok(0u64)) || h.strangers.is_empty()
+        say_as_player(pa, "{\"id\":\"start\",\"ok\":true,\"result\":{\"state\":\"running\",\"tick\":0,\"digest\":\"a\"}}")
+        let first = answered(mut h, mut r, mut a)
+        assert game_text(first, "state") == "running" && first.contains("\"digest\":\"a\"")
+
+        let pb = opened(mut h, mut r, mut b, "b")
+        let second = answered(mut h, mut r, mut b)
+        assert game_text(second, "instance") != game_text(first, "instance") && h.players.len() == 2u64
+
+        // Both ask. The second game answers first, and only who asked it goes on
+        let ga = game_text(first, "instance")
+        let gb = game_text(second, "instance")
+        asks_game(r, mut a, "runtime.attach", ",\"instance\":\"${ga}\",\"requestKey\":\"wa\"")
+        asks_game(r, mut b, "runtime.attach", ",\"instance\":\"${gb}\",\"requestKey\":\"wb\"")
+        assert attend(mut r, mut a, false) == 1u64 && attend(mut r, mut b, false) == 1u64
+        let wa = game_text(heard(a), "attachment")
+        let wb = game_text(heard(b), "attachment")
+        asks_game(r, mut a, "runtime.query", ",\"attachment\":\"${wa}\"")
+        asks_game(r, mut b, "runtime.query", ",\"attachment\":\"${wb}\"")
+        assert attend(mut r, mut a, false) == 0u64 && attend(mut r, mut b, false) == 0u64
+        let qa = question_id(heard_by_player(mut h, mut r, pa))
+        let qb = question_id(heard_by_player(mut h, mut r, pb))
+        assert !qa.is_empty() && qa != qb
+        say_as_player(pb, "{\"id\":\"${qb}\",\"ok\":true,\"result\":{\"state\":\"running\",\"tick\":9}}")
+        assert answered(mut h, mut r, mut b).contains("\"stamp\":{\"tick\":9}")
+        assert a.c.is_waiting() && !a.c.may_go_on(r.svc, std.perf.now_ns())
+        say_as_player(pa, "{\"id\":\"${qa}\",\"ok\":true,\"result\":{\"state\":\"running\",\"tick\":4}}")
+        assert answered(mut h, mut r, mut a).contains("\"stamp\":{\"tick\":4}")
+
+        raw_fd_close_quiet(foreign)
+        raw_fd_close_quiet(pa)
+        raw_fd_close_quiet(pb)
+        leave(mut r, mut a)
+        leave(mut r, mut b)
+        close_games(move h, mut r, "two")
+    }
+}
+
+test "a player that ends in the middle of a question gives its last words" {
+    provide { engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, pe.ffi.sqlite.SqliteRaw } {
+        let .Some(r) = waiting_room() else { assert false; return }
+        let .Some(a) = visitor(mut r, .Unix, 101u64) else { assert false; return }
+        r.opts.live_player = .Some(stand_in("dies"))
+        let h = LiveHost.new(mut r.svc, r.opts)
+        let raw = opened(mut h, mut r, mut a, "a")
+        let game = game_text(answered(mut h, mut r, mut a), "instance")
+        asks_game(r, mut a, "runtime.attach", ",\"instance\":\"${game}\",\"requestKey\":\"b\"")
+        assert attend(mut r, mut a, false) == 1u64
+        let watch = game_text(heard(a), "attachment")
+        asks_game(r, mut a, "runtime.query", ",\"attachment\":\"${watch}\"")
+        assert attend(mut r, mut a, false) == 0u64
+        assert heard_by_player(mut h, mut r, raw).contains("\"op\":\"look\"")
+
+        let_it_end("dies")
+        let told = answered(mut h, mut r, mut a)
+        assert told.contains("\"code\":\"live_ended\"") && told.contains("The player of this game ended with exit code 3")
+        assert told.contains("the disk is full") && h.players.is_empty()
+        // Whoever asks later hears the same
+        asks_game(r, mut a, "runtime.query", ",\"attachment\":\"${watch}\"")
+        assert attend(mut r, mut a, false) == 1u64 && heard(a).contains("the disk is full")
+
+        raw_fd_close_quiet(raw)
+        leave(mut r, mut a)
+        close_games(move h, mut r, "dies")
+    }
+}
+
+test "a player that never calls is stopped, and one that hangs up too" {
+    provide { engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, pe.ffi.sqlite.SqliteRaw } {
+        let .Some(r) = waiting_room() else { assert false; return }
+        let .Some(a) = visitor(mut r, .Unix, 101u64) else { assert false; return }
+        r.opts.live_player = .Some(stand_in("silent"))
+        let h = LiveHost.new(mut r.svc, r.opts)
+        asks_game(r, mut a, "runtime.open", ",\"requestKey\":\"a\"")
+        assert attend(mut r, mut a, false) == 0u64
+        // Asked for, so it must begin without a pause
+        assert h.may_sleep_ns(r.svc, std.perf.now_ns(), IDLE_WAIT_NS) == 0u64
+        let now = std.perf.now_ns()
+        h.turn(mut r.svc, mut r.poller, now)
+        assert h.players.len() == 1u64 && h.may_sleep_ns(r.svc, now, IDLE_WAIT_NS) <= LIVE_BUSY_NS
+        assert !a.c.may_go_on(r.svc, now)
+        h.turn(mut r.svc, mut r.poller, now + (engine.LIVE_START_S + 1u64) * 1_000_000_000u64)
+        assert h.players.is_empty() && a.c.may_go_on(r.svc, now)
+        assert attend(mut r, mut a, true) == 1u64
+        assert heard(a).contains("The game was not ready after 120 seconds, so its player was stopped")
+
+        // The same request may try again
+        let raw = opened(mut h, mut r, mut a, "a")
+        assert game_text(answered(mut h, mut r, mut a), "state") == "running"
+        assert h.may_sleep_ns(r.svc, std.perf.now_ns(), IDLE_WAIT_NS) == IDLE_WAIT_NS
+        raw_fd_close_quiet(raw)
+        for _ in 0u64..1000u64 {
+            if h.players[0u64].raw < 0i32 { break }
+            let then = std.perf.now_ns()
+            h.turn(mut r.svc, mut r.poller, then)
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+        assert h.players.len() == 1u64
+        h.turn(mut r.svc, mut r.poller, std.perf.now_ns() + LIVE_GOODBYE_NS)
+        assert h.players.is_empty()
+        asks_game(r, mut a, "runtime.open", ",\"requestKey\":\"a\"")
+        assert attend(mut r, mut a, false) == 1u64
+        assert heard(a).contains("The player of this game closed its connection and was stopped")
+
+        leave(mut r, mut a)
+        close_games(move h, mut r, "silent")
+    }
+}
+
+test "a service that ends tells whoever waits for a game" {
+    provide { engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, pe.ffi.sqlite.SqliteRaw } {
+        let .Some(r) = waiting_room() else { assert false; return }
+        let .Some(a) = visitor(mut r, .Unix, 101u64) else { assert false; return }
+        let .Some(b) = visitor(mut r, .Unix, 102u64) else { assert false; return }
+        r.opts.live_player = .Some(stand_in("ends"))
+        let h = LiveHost.new(mut r.svc, r.opts)
+        let raw = opened(mut h, mut r, mut a, "a")
+        let _ = answered(mut h, mut r, mut a)
+        asks_game(r, mut b, "runtime.open", ",\"requestKey\":\"b\"")
+        assert attend(mut r, mut b, false) == 0u64
+        let now = std.perf.now_ns()
+        h.turn(mut r.svc, mut r.poller, now)
+        assert h.players.len() == 2u64
+
+        h.stop(mut r.svc, mut r.poller)
+        assert has_no_players(h)
+        assert b.c.may_go_on(r.svc, now) && attend(mut r, mut b, true) == 1u64
+        assert heard(b).contains("The service has ended, and with it the games that it ran")
+        // The player hears that nobody is there any more, so a real one ends
+        let rest = std.bytes.Bytes.new()
+        let end = raw_fd_recv(raw, mut rest, 65536u64)
+        assert !(end is .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }))
+
+        raw_fd_close_quiet(raw)
+        leave(mut r, mut a)
+        leave(mut r, mut b)
+        close_games(move h, mut r, "ends")
+    }
+}
