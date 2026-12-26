@@ -60,8 +60,34 @@ pub enum Image {
 
 #[derive(Default)]
 pub struct Errors {
-    pub last: String,
-    pub count: u32,
+    /// The first one since the last stream began: whatever follows is often only its consequence.
+    first: String,
+    last: String,
+    more: u32,
+}
+
+impl Errors {
+    /// A new stream begins.
+    pub fn start(&mut self) {
+        self.first.clear();
+        self.more = 0;
+    }
+
+    pub fn add(&mut self, text: String) {
+        if self.first.is_empty() {
+            self.first.clone_from(&text);
+        } else {
+            self.more += 1;
+        }
+        self.last = text;
+    }
+
+    pub fn text(&self) -> String {
+        match self.more {
+            0 => self.last.clone(),
+            n => format!("{}\n\nand {n} more, the last of them:\n{}", self.first, self.last),
+        }
+    }
 }
 
 pub struct Context {
@@ -284,7 +310,7 @@ impl Context {
         if made.is_none()
             && let Some(why) = why
         {
-            self.errors.lock().unwrap().last = why.message.trim().to_owned();
+            self.errors.lock().unwrap().add(why.message.trim().to_owned());
         }
         made
     }
@@ -452,7 +478,5 @@ impl Context {
 }
 
 pub fn note(errors: &Mutex<Errors>, e: &w::Error) {
-    let mut errors = errors.lock().unwrap();
-    errors.count += 1;
-    errors.last = e.to_string();
+    errors.lock().unwrap().add(e.to_string());
 }

@@ -154,6 +154,7 @@ struct Run<'a> {
 
 /// Read a stream on the thread that owns the card.
 pub fn execute(c: &Context, commands: &[u32], payload: &[u8], report: &mut Report) -> Step<u64> {
+    c.errors.lock().unwrap().start();
     let mut run = Run { c, report, list: Recorder::default(), waiting: vec![], recording: false, last_submission: 0 };
     run.all(commands, payload)?;
     Ok(run.last_submission)
@@ -221,7 +222,7 @@ impl Run<'_> {
             return;
         }
         if !known {
-            self.c.errors.lock().unwrap().last = format!("an upload goes to number {id}, which is nothing that can take it");
+            self.c.errors.lock().unwrap().add(format!("an upload goes to number {id}, which is nothing that can take it"));
         }
         self.refuse();
     }

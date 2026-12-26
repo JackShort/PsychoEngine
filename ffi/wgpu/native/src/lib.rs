@@ -327,11 +327,12 @@ pub extern "C" fn pe_wgpu_context_is_device_lost(id: u64) -> u32 {
     context(id).map_or(1, |c| u32::from(c.is_lost()))
 }
 
-/// The last error of a context, or why none opened for context 0. Answers its
+/// The first error of the last stream of a context and the last one after it, or
+/// why none opened for context 0. Answers its
 /// whole length without room for it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pe_wgpu_context_last_error(id: u64, out: *mut u8, cap: usize) -> u64 {
-    let text = if id == 0 { REFUSED.lock().unwrap().clone() } else { context(id).map(|c| c.errors.lock().unwrap().last.clone()).unwrap_or_default() };
+    let text = if id == 0 { REFUSED.lock().unwrap().clone() } else { context(id).map(|c| c.errors.lock().unwrap().text()).unwrap_or_default() };
     // SAFETY: the caller's promise.
     let room = unsafe { room(out, cap) };
     // The drawing of a refused shader has signs of several bytes.
