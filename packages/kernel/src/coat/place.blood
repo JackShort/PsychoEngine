@@ -1,0 +1,343 @@
+/// Where the pieces of a coat grow.
+namespace kernel.coat
+
+/// SplitMix64, by Steele, Lea and Flood (2014).
+priv struct Dice { state: u64 }
+@overflow(wrap) @deterministic
+priv fn dice_of(seed: u64) -> Dice {
+    let out = Dice { state: seed * 0xD134_2543_DE82_EF95u64 }
+    let _ = next_roll(mut out)
+    out
+}
+@overflow(wrap) @deterministic
+priv fn next_roll(mut d: Dice) -> u64 {
+    d.state = d.state + 0x9E37_79B9_7F4A_7C15u64
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31)
+}
+/// From 0 to 1.
+@inline @deterministic
+priv fn chance(mut d: Dice) -> f64 { (next_roll(mut d) >> 11).to_f64() / 9007199254740992.0 }
+@inline @deterministic
+priv fn roll_between(mut d: Dice, a: f32, b: f32) -> f32 { a + (b - a) * chance(mut d).to_f32() }
+
+/// Places tried for each one that is kept.
+priv const TRIED: u64 = 4
+/// Places that measure how much of the body a region holds.
+priv const PROBES: u64 = 40_000
+priv const MOST_TRIES: u64 = 4_000_000
+/// Places that one thread draws before it asks for more.
+priv const BATCH: u64 = 2048
+
+/// The part of the body that the coat covers.
+priv struct Field {
+    ground: Ground
+    on: Vec<Area>
+    bare: Vec<Area>
+    /// The area of the triangles so far.
+    until: Vec<f64>
+    /// Nothing grows where the surface faces this way.
+    under: Option<DVec3>
+    /// Square metres that are covered.
+    area: f64
+}
+priv fn field_of(ground: Ground, move on: Vec<Area>, move bare: Vec<Area>, under: Option<DVec3>) -> Field {
+    let sum: f64 = 0.0
+    let until: Vec<f64> = Vec.with_capacity(ground.solid.triangles.len())
+    for t in 0..ground.solid.triangles.len() {
+        sum += DVec3.length(ground.solid.cross(t)) / 2.0
+        until.push(sum)
+    }
+    let out = Field { ground: ground.clone(), on: move on, bare: move bare, until: move until, under, area: sum }
+    if !(out.on.is_empty() && out.bare.is_empty() && under is .None) { out.area = sum * spots_in(out, PROBES, 0).len().to_f64() / PROBES.to_f64() }
+    out
+}
+/// The area of the body, covered or not.
+priv fn whole_area(f: Field) -> f64 { if f.until.is_empty() { 0.0 } else { f.until[f.until.len() - 1] } }
+priv fn holds(f: Field, r: Root, p: DVec3) -> bool {
+    if f.under is .Some(w) { if !(DVec3.dot(f.ground.solid.normal(r.triangle.to_u64()), w) < 0.9) { return false } }
+    let inside = f.on.is_empty() || (for a in f.on { if area_holds(a, f.ground.solid, r, p) { break true } } else { false })
+    inside && !(for a in f.bare { if area_holds(a, f.ground.solid, r, p) { break true } } else { false })
+}
+/// One place in each of `count` pieces of equal area, without those that stay bare.
+priv fn spots_in(f: Field, count: u64, seed: u64) -> Vec<Root> {
+    let all = whole_area(f)
+    if all <= 0.0 || count == 0 { return [] }
+    let parts: Vec<Vec<Root>> = [[] for _ in 0..(count + BATCH - 1) / BATCH]
+    std.sync.SimPool.par_chunks_mut(mut parts.slice_mut(0, parts.len()), 1, |k: u64, mut slot: [Vec<Root>]| {
+        let own: Vec<Root> = Vec.with_capacity(BATCH)
+        for i in k * BATCH..std.num.min((k + 1) * BATCH, count) {
+            let dice = dice_of(seed ^ (i << 20))
+            let at = (i.to_f64() + chance(mut dice)) / count.to_f64() * all
+            let t = std.num.min(std.slice.partition_point(f.until, |u: f64| -> bool { u < at }), f.until.len() - 1)
+            let (r, v) = (std.f64.sqrt(chance(mut dice)), chance(mut dice))
+            let root = Root { triangle: t.to_u32(), weights: [1.0 - r, r * (1.0 - v), r * v] }
+            if holds(f, root, f.ground.point(root)) { own.push(root) }
+        }
+        slot[0] = move own
+    })
+    let out: Vec<Root> = []
+    for p in parts { for r in p { out.push(r) } }
+    out
+}
+/// `count` places as evenly spread as can be.
+priv fn even_spots(f: Field, count: u64, seed: u64) -> Vec<Root> {
+    let all = whole_area(f)
+    let tries = whole(std.f64.ceil(count.to_f64() * TRIED.to_f64() * all / kernel.max(f.area, all * 1.0e-4)))
+    let found = spots_in(f, std.num.min(tries, MOST_TRIES), seed + 1)
+    let points = [f.ground.point(r) for r in found]
+    let normals = [f.ground.solid.normal(r.triangle.to_u64()) for r in found]
+    [found[i.to_u64()] for i in thin(points, normals, f.area, count)]
+}
+
+/// A level plane across a direction, and which of the turns of ever finer planes it belongs to.
+@derive(Copy)
+priv struct Level {
+    at: f64
+    number: u64
+    finer: u32
+}
+/// Staggered rows across a direction, about `row` apart along the surface and `step` within each. Level
+/// planes cut them from the body. They lie further apart where the surface turns away from the direction, so
+/// more come between there.
+priv fn rows_in(f: Field, way: DVec3, row: f64, step: f64) -> Vec<Root> {
+    let .Some(b) = f.ground.solid.bounds() else { return [] }
+    let (low, high) = (kernel.INFINITY, -kernel.INFINITY)
+    for k in 0u32..8u32 {
+        let h = DVec3.dot(DVec3.new(if k & 1 == 0 { b.min.x } else { b.max.x }, if k >> 1 & 1 == 0 { b.min.y } else { b.max.y }, if k >> 2 & 1 == 0 { b.min.z } else { b.max.z }), way)
+        low = kernel.min(low, h)
+        high = kernel.max(high, h)
+    }
+    let planes: Vec<Level> = []
+    for finer in 0u32..4u32 {
+        let gap = 0.85 * row / (1u64 << finer.to_u64()).to_f64()
+        let count = whole(kernel.min(std.f64.ceil((high - low) / gap), 100_000.0))
+        for k in 0..count + 1 { if finer == 0 || k % 2 == 1 { planes.push(Level { at: high - 0.02 * row - k.to_f64() * gap, number: k, finer }) } }
+    }
+    let found: Vec<Vec<Root>> = [[] for _ in planes]
+    std.sync.SimPool.par_chunks_mut(mut found.slice_mut(0, planes.len()), 1, |i: u64, mut slot: [Vec<Root>]| { slot[0] = on_level(f, way, step, planes[i]) })
+    let out: Vec<Root> = []
+    for l in found { for r in l { out.push(r) } }
+    out
+}
+priv fn on_level(f: Field, way: DVec3, step: f64, plane: Level) -> Vec<Root> {
+    let steep = if plane.finer == 0 { kernel.INFINITY } else { 1.4 / (1u64 << plane.finer.to_u64()).to_f64() }
+    let half = if plane.number % 2 == 0 { 0.0 } else { 0.5 }
+    let out: Vec<Root> = []
+    for line in contour(f.ground.solid, way, plane.at) {
+        let until = lengths(line)
+        let long = until[until.len() - 1]
+        // Rows count from the same side of the body, or from their middle, so that each lies half a piece
+        // beside the next.
+        let places: Vec<f64> = []
+        if kernel.distance(line[0].at, line[line.len() - 1].at) < 1.0e-9 {
+            let count = kernel.max(kernel.round(long / step), 1.0)
+            let side = kernel.any_orthonormal_vector(way)
+            // Of several as far out, the last.
+            let far = 0u64
+            for i in 1..line.len() { if unwrap.f64_total_cmp(DVec3.dot(line[i].at, side), DVec3.dot(line[far].at, side)) != Ordering.Less { far = i } }
+            for i in 0..whole(count) { places.push(kernel.rem_euclid(until[far] + (i.to_f64() + half) * long / count, long)) }
+        } else {
+            let each = whole(std.f64.ceil(long / 2.0 / step)).to_i64() + 1
+            for i in -each..each + 1 {
+                let x = long / 2.0 + (i.to_f64() + half) * step
+                if x >= 0.0 && x <= long { places.push(x) }
+            }
+        }
+        for x in places {
+            let (triangle, p) = along_line(line, until, x)
+            let root = f.ground.root(triangle, p)
+            let n = f.ground.normal(root)
+            if DVec3.length(way - n * DVec3.dot(way, n)) < steep && holds(f, root, p) { out.push(root) }
+        }
+    }
+    out
+}
+
+/// A step along a line on a body, and the triangle that the way to the next one runs over.
+@derive(Copy)
+priv struct Step {
+    triangle: u32
+    at: DVec3
+}
+/// How long a line is up to each of its points.
+priv fn lengths(line: [Step]) -> Vec<f64> {
+    let until: Vec<f64> = [0.0]
+    for i in 1..line.len() { until.push(until[i - 1] + kernel.distance(line[i - 1].at, line[i].at)) }
+    until
+}
+/// The place `x` metres along a line, and its triangle.
+priv fn along_line(line: [Step], until: [f64], x: f64) -> (u32, DVec3) {
+    let i = std.num.clamp(std.slice.partition_point(until, |u: f64| -> bool { u <= x }), 1u64, line.len() - 1)
+    let part = until[i] - until[i - 1]
+    (line[i - 1].triangle, kernel.lerp(line[i - 1].at, line[i].at, if part > 0.0 { (x - until[i - 1]) / part } else { 0.0 }))
+}
+priv fn edge_name(a: u32, b: u32) -> u64 { std.num.min(a, b).to_u64() << 32 | std.num.max(a, b).to_u64() }
+
+/// Where a line enters a triangle, and the edge by which it leaves.
+@derive(Copy)
+priv struct Passage {
+    triangle: u32
+    to: u64
+    at: DVec3
+}
+/// The lines in which a level plane meets a body.
+priv fn contour(solid: kernel.Solid, way: DVec3, at: f64) -> Vec<Vec<Step>> {
+    let high = [DVec3.dot(p, way) - at for p in solid.points]
+    let above = |v: u32| -> bool { DVec3.dot(solid.points[v.to_u64()], way) > at }
+    let meet = |edge: u64| -> DVec3 {
+        let (a, b) = (edge >> 32, edge & 0xffff_ffff)
+        kernel.lerp(solid.points[a], solid.points[b], high[a] / (high[a] - high[b]))
+    }
+    let next = Map.new<u64, Passage>()
+    let ends = Map.new<u64, bool>()
+    let starts: Vec<u64> = []
+    for t in 0..solid.triangles.len() {
+        let c = solid.triangles[t]
+        let sides: [bool; 3] = [above(c[0]), above(c[1]), above(c[2])]
+        if sides[0] == sides[1] && sides[1] == sides[2] { continue }
+        let (from, to) = (0u64, 0u64)
+        for k in 0u64..3u64 {
+            let j = (k + 1) % 3
+            if sides[k] && !sides[j] { from = edge_name(c[k], c[j]) }
+            if !sides[k] && sides[j] { to = edge_name(c[k], c[j]) }
+        }
+        next.insert(from, Passage { triangle: t.to_u32(), to, at: meet(from) })
+        starts.push(from)
+    }
+    for e in starts { if next.get_cloned(e) is .Some(p) { ends.insert(p.to, true) } }
+    // Open lines first, from where nothing leads to them.
+    let open = [e for e in starts if !ends.contains(e)]
+    let closed = [e for e in starts if ends.contains(e)]
+    open.sort()
+    closed.sort()
+    let out: Vec<Vec<Step>> = []
+    for list in [open, closed] {
+        for start in list {
+            let line: Vec<Step> = []
+            let e = start
+            while next.get_cloned(e) is .Some(p) {
+                next.remove(e)
+                line.push(Step { triangle: p.triangle, at: p.at })
+                e = p.to
+            }
+            if line.is_empty() { continue }
+            line.push(Step { triangle: line[line.len() - 1].triangle, at: meet(e) })
+            out.push(move line)
+        }
+    }
+    out
+}
+
+/// A cube of space.
+@derive(Copy, Eq, Hash)
+priv struct Cell {
+    x: i64
+    y: i64
+    z: i64
+}
+priv fn cell_of(p: DVec3, size: f64) -> Cell { Cell { x: floor_of(p.x / size), y: floor_of(p.y / size), z: floor_of(p.z / size) } }
+priv fn floor_of(x: f64) -> i64 { std.f64.floor(x).to_i64() }
+priv fn cell_order(a: Cell, b: Cell) -> Ordering {
+    if a.x != b.x { return if a.x < b.x { .Less } else { .Greater } }
+    if a.y != b.y { return if a.y < b.y { .Less } else { .Greater } }
+    if a.z < b.z { .Less } else if a.z > b.z { .Greater } else { .Equal }
+}
+/// Things by the cubes that they lie in, each cube's in the order they came.
+priv struct Grid {
+    spans: Map<Cell, (u64, u64)>
+    list: Vec<u32>
+}
+priv fn grid_of(move entries: Vec<(Cell, u32)>) -> Grid {
+    let entries = move entries
+    entries.sort_by { a, b => cell_order(a.0, b.0) }
+    let out = Grid { spans: Map.new(), list: [e.1 for e in entries] }
+    let start = 0u64
+    while start < entries.len() {
+        let end = start + 1
+        while end < entries.len() && entries[end].0 == entries[start].0 { end += 1 }
+        out.spans.insert(entries[start].0, (start, end))
+        start = end
+    }
+    out
+}
+
+/// A place in a crowd. The most crowded comes first, and of two as crowded the earlier.
+@derive(Copy)
+priv struct Crowd {
+    weight: f64
+    place: u32
+}
+impl Ord for Crowd {
+    fn cmp(a: Crowd, b: Crowd) -> Ordering {
+        let o = unwrap.f64_total_cmp(a.weight, b.weight)
+        if o == .Equal { unwrap.u32_cmp(b.place, a.place) } else { o }
+    }
+    fn unordered(_v: Crowd) -> bool { false }
+}
+@derive(Copy)
+priv struct Neighbour {
+    place: u32
+    weight: f64
+}
+
+/// Which `keep` of many places on a surface of this area lie most evenly, in their old order: the most
+/// crowded one goes first, again and again (Yuksel, 2015). Places on two sides of something thin do not see
+/// each other.
+pub fn thin(points: [DVec3], normals: [DVec3], area: f64, keep: u64) -> Vec<u32> {
+    let n = points.len()
+    if keep >= n { return [i.to_u32() for i in 0..n] }
+    if keep == 0 { return [] }
+    // The widest that so many could stand apart, and twice that is in sight.
+    let most = kernel.max(std.f64.sqrt(area / (2.0 * std.f64.sqrt(3.0) * keep.to_f64())), 1.0e-12)
+    let sight = 2.0 * most
+    let grid = grid_of([(cell_of(points[i], sight), i.to_u32()) for i in 0..n])
+    let near: Vec<Vec<Neighbour>> = [[] for _ in 0..n]
+    std.sync.SimPool.par_chunks_mut(mut near.slice_mut(0, n), 256, |k: u64, mut slots: [Vec<Neighbour>]| {
+        for s in 0..slots.len() { slots[s] = in_sight(points, normals, grid, sight, k * 256 + s) }
+    })
+    let crowd: Vec<f64> = Vec.with_capacity(n)
+    for list in near {
+        // An empty sum is a negative zero, which goes after a positive one.
+        let sum = std.f64.from_bits(0x8000_0000_0000_0000)
+        for x in list { sum += x.weight }
+        crowd.push(sum)
+    }
+    let gone: Vec<bool> = Vec.filled(n, false)
+    let heap = std.BinaryHeap.from_vec([Crowd { weight: crowd[i], place: i.to_u32() } for i in 0..n])
+    let left = n
+    while left > keep {
+        let .Some(top) = heap.pop() else { break }
+        let i = top.place.to_u64()
+        if gone[i] || top.weight != crowd[i] { continue }
+        gone[i] = true
+        left -= 1
+        for x in near[i] {
+            let j = x.place.to_u64()
+            if gone[j] { continue }
+            crowd[j] -= x.weight
+            heap.push(Crowd { weight: crowd[j], place: x.place })
+        }
+    }
+    [i.to_u32() for i in 0..n if !gone[i]]
+}
+priv fn in_sight(points: [DVec3], normals: [DVec3], grid: Grid, sight: f64, i: u64) -> Vec<Neighbour> {
+    let c = cell_of(points[i], sight)
+    let out: Vec<Neighbour> = []
+    for x in -1i64..2i64 { for y in -1i64..2i64 { for z in -1i64..2i64 {
+        let .Some((from, to)) = grid.spans.get_cloned(Cell { x: c.x + x, y: c.y + y, z: c.z + z }) else { continue }
+        for k in from..to {
+            let j = grid.list[k].to_u64()
+            if j == i { continue }
+            let d = kernel.distance(points[i], points[j])
+            if d >= sight || DVec3.dot(normals[i], normals[j]) <= 0.0 { continue }
+            let near = 1.0 - d / sight
+            let x = near * near
+            let weight = x * x * x * x
+            if weight > 0.0 { out.push(Neighbour { place: j.to_u32(), weight }) }
+        }
+    } } }
+    out
+}

@@ -146,7 +146,6 @@ priv fn one_part(doc: recipe.Doc, p: recipe.DocPart, places: [u64], hashes: [[u8
         decals.push(kernel.Decal { frame, look: d.clone() })
     }
     let colliders = [kernel.Collider { kind: c.kind, solid: if c.node is .Some(n) { .Some(moved_solid(cache.shapes[places[n.to_u64()]].solid, origin)) } else { .None } } for c in p.colliders]
-    if !p.coats.is_empty() { fail kernel.Fault.new("not_ported", "Coats are not part of this version yet.") }
     let part = kernel.Part {
         name: p.name.clone()
         parent: .None
@@ -157,11 +156,13 @@ priv fn one_part(doc: recipe.Doc, p: recipe.DocPart, places: [u64], hashes: [[u8
         reach: .None
         sockets
         decals
+        pelts: []
         colliders
         touches: p.touches.clone()
         mass: p.mass
         digest: ""
     }
+    for c in p.coats { part.pelts.push(pelt_of(c, p, part, places, hashes, mut cache, origin)?) }
     part.digest = part_digest(doc, p, part, places, hashes, mut cache, origin)
     (part, origin)
 }
@@ -173,6 +174,54 @@ priv fn moved_solid(s: kernel.Solid, origin: DVec3) -> kernel.Solid {
     out
 }
 priv fn geometry(places: [u64], hashes: [[u8; 32]], mut cache: Cache, node: u32) -> [u8; 32] { cache.digest(hashes[node.to_u64()], places[node.to_u64()]) }
+
+/// Everything about a coat that its shapes and numbers say. The numbers of steps change with the recipe, what
+/// they made does not.
+priv fn coat_ink(mut ink: Ink, c: recipe.DocCoat, places: [u64], hashes: [[u8; 32]], mut cache: Cache) {
+    ink.json(c.unnumbered())
+    for r in c.shapes() { ink.bytes(geometry(places, hashes, mut cache, r)) }
+}
+priv fn pelt_of(c: recipe.DocCoat, p: recipe.DocPart, part: kernel.Part, places: [u64], hashes: [[u8; 32]], mut cache: Cache, origin: DVec3) -> kernel.coat.Pelt fails { kernel.Fault } {
+    let ink = Ink.new("modeler coat")
+    ink.bytes(geometry(places, hashes, mut cache, p.node))
+    ink.point(origin)
+    // The colours move no piece.
+    let form = c.clone()
+    form.color = .None
+    form.tip = .None
+    form.roughness = .None
+    coat_ink(mut ink, form, places, hashes, mut cache)
+    // The materials of a piece are the document's.
+    if c.piece is .Some(r) { for s in cache.shapes[places[r.to_u64()]].solid.surfaces { ink.count((s.material ?? unwrap.NONE_U32).to_u64()) } }
+    let key = ink.finish()
+    if cache.pelt(key) is .Some(grown) {
+        grown.coat = c.clone()
+        return grown
+    }
+    let shapes = kernel.coat.Shapes { piece: if c.piece is .Some(r) { .Some(cache.shapes[places[r.to_u64()]].solid.clone()) } else { .None }, on: [], bare: [] }
+    for r in c.on { shapes.on.push(area_of(r, part, places, cache, origin)?) }
+    for r in c.bare { shapes.bare.push(area_of(r, part, places, cache, origin)?) }
+    let grown = kernel.coat.grow(c, part.solid, move shapes)?
+    cache.keep_pelt(key, grown)
+    grown
+}
+priv fn area_of(r: recipe.CoatRegion, part: kernel.Part, places: [u64], cache: Cache, origin: DVec3) -> kernel.coat.Area fails { kernel.Fault } {
+    match r {
+        .Inside(n) => kernel.coat.Area.Inside(kernel.check.Body.new(moved_solid(cache.shapes[places[n.to_u64()]].solid, origin)))
+        .Named(name) => {
+            let list = [i.to_u32() for i in 0..part.solid.surfaces.len() if part.solid.surfaces[i].answers(name)]
+            if list.is_empty() {
+                let known = [s.name.clone() for s in part.solid.surfaces]
+                known.sort()
+                known.dedup()
+                known.truncate(12)
+                fail kernel.Fault.new("unknown_surface", "The coat names the surface `$name`, and the part has ${std.text.join(known, ", ")}.")
+                    .with_fix("Name one of them, or lay a shape around the place: `bare: sphere(0.05).at([0, 1, 0])`")
+            }
+            kernel.coat.Area.Surfaces(list)
+        }
+    }
+}
 
 /// Covers the part's shape, origin, materials, joint, sockets and colliders in model space. The
 /// parent, the name and the numbers of materials are left out, so a part keeps its digest when only
@@ -216,6 +265,10 @@ priv fn part_digest(doc: recipe.Doc, p: recipe.DocPart, part: kernel.Part, place
         let look = d.look.clone()
         look.anchor = recipe.Anchor.at_face(.None, "")
         ink.json(look)
+    }
+    for c in p.coats {
+        ink.text("coat")
+        coat_ink(mut ink, c, places, hashes, mut cache)
     }
     if part.mass is .Some(m) {
         ink.text("mass")

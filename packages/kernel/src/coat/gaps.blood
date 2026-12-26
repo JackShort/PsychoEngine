@@ -1,0 +1,117 @@
+/// Bald spots of a coat, and what covers them. Directions on a closed body part somewhere, as on the crown of
+/// a head, whatever the recipe says. There the tips run apart and show the skin, so some pieces are combed
+/// over it.
+namespace kernel.coat
+
+/// Tried places for each piece.
+priv const LOOKS: f64 = 5.0
+/// Of a piece, how far its picture is solid to the sides and toward its ends.
+priv const SIDE: f64 = 0.4
+priv const ENDS: [f64; 2] = [0.12, 0.88]
+
+/// A place that needs a piece, and the piece's direction.
+@derive(Copy)
+priv struct Need {
+    root: Root
+    way: DVec3
+}
+
+/// Places to look at.
+priv fn bald_spots(field: Field, pieces: u64) -> Vec<Root> {
+    let tries = pieces.to_f64() * LOOKS * (whole_area(field) / kernel.max(field.area, 1.0e-12))
+    spots_in(field, whole(kernel.min(tries, 1.0e6)), 0x6A05)
+}
+/// Places for more pieces. Not more than `most` in all. `spots` keeps those that are still bald.
+priv fn fill(ground: Ground, field: Field, flow: Flow, blade: Blade, laid: [Laid], size: [f64; 2], cover: f64, most: u64, mut spots: Vec<Root>) -> Vec<Need> {
+    let (length, width) = (size[0], size[1])
+    if most <= laid.len() || spots.is_empty() || laid.is_empty() || cover < 1.0 { return [] }
+    let room = most - laid.len()
+    let need = kernel.clamp(cover / 4.0, 1.0, 2.0)
+    let wide = kernel.max(length, width)
+    let entries: Vec<(Cell, u32)> = []
+    for i in 0..laid.len() {
+        let before: Option<Cell> = .None
+        for s in laid[i].spine {
+            let c = cell_of(s.at, wide)
+            if before != .Some(c) { entries.push((c, i.to_u32())) }
+            before = .Some(c)
+        }
+    }
+    let grid = grid_of(move entries)
+    let hidden: Vec<bool> = Vec.filled(spots.len(), false)
+    let places = [ground.point(r) for r in spots]
+    std.sync.SimPool.par_chunks_mut(mut hidden.slice_mut(0, places.len()), 128, |k: u64, mut slots: [bool]| {
+        for s in 0..slots.len() { slots[s] = hides(grid, blade, laid, wide, width, places[k * 128 + s]).to_f64() >= need }
+    })
+    let bare = [i for i in 0..places.len() if !hidden[i]]
+    let left = [spots[i] for i in bare]
+    // Some that lie apart. The next turn sees what they hide.
+    let chosen: Vec<u64> = []
+    let apart = 0.5 * kernel.min(width, length)
+    let latest = Map.new<Cell, u64>()
+    // For each that was chosen, the one before it in the same cube.
+    let earlier: Vec<Option<u64>> = []
+    for i in bare {
+        if chosen.len() >= room { break }
+        let c = cell_of(places[i], apart)
+        let near = false
+        for k in 0i64..27i64 {
+            let at = latest.get_cloned(Cell { x: c.x + k % 3 - 1, y: c.y + k / 3 % 3 - 1, z: c.z + k / 9 - 1 })
+            while at is .Some(j) {
+                if kernel.distance(places[chosen[j]], places[i]) < apart { near = true }
+                at = earlier[j]
+            }
+        }
+        if !near {
+            earlier.push(latest.get_cloned(c))
+            latest.insert(c, chosen.len())
+            chosen.push(i)
+        }
+    }
+    let out: Vec<Need> = []
+    for i in chosen {
+        let way = comb(ground, flow, spots[i], places[i], ground.normal(spots[i]), length)
+        // Its middle comes to lie on the bald spot.
+        let .Some(seen) = ground.nearest(places[i] - way * length * 0.45) else { continue }
+        if holds(field, seen.root, seen.at) { out.push(Need { root: seen.root, way }) }
+    }
+    spots = move left
+    out
+}
+/// How many pieces lie over a place.
+priv fn hides(grid: Grid, blade: Blade, laid: [Laid], wide: f64, width: f64, p: DVec3) -> u64 {
+    let c = cell_of(p, wide)
+    let near: Vec<u32> = []
+    for k in 0i64..27i64 {
+        let .Some((from, to)) = grid.spans.get_cloned(Cell { x: c.x + k % 3 - 1, y: c.y + k / 3 % 3 - 1, z: c.z + k / 9 - 1 }) else { continue }
+        for i in from..to { near.push(grid.list[i]) }
+    }
+    near.sort()
+    near.dedup()
+    let count = 0u64
+    for i in near {
+        let spine = laid[i.to_u64()].spine
+        for s in 1..spine.len() {
+            let (way, d) = (spine[s].at - spine[s - 1].at, p - spine[s - 1].at)
+            let t = DVec3.dot(d, way) / kernel.max(DVec3.length_squared(way), 1.0e-18)
+            if !(t >= 0.0 && t <= 1.0) { continue }
+            let along = blade.rows[s - 1] + (blade.rows[s] - blade.rows[s - 1]) * t
+            if along >= ENDS[0] && along <= ENDS[1] && std.f64.abs(DVec3.dot(d, spine[s - 1].right)) < SIDE * width && DVec3.length(d - way * t) < width {
+                count += 1
+                break
+            }
+        }
+    }
+    count
+}
+
+/// The direction of the coat, or one for all around where it goes every way.
+priv fn comb(ground: Ground, flow: Flow, r: Root, p: DVec3, n: DVec3, length: f64) -> DVec3 {
+    let u = kernel.any_orthonormal_vector(n)
+    let v = DVec3.cross(n, u)
+    let sum = DVec3.ZERO
+    for d in [u, v, -u, -v] { if ground.nearest(p + d * length * 0.6) is .Some(seen) { sum = sum + flow_at(flow, ground, seen.root, ground.normal(seen.root)) } }
+    if DVec3.length(kernel.over(sum, 4.0)) > 0.75 { return flow_at(flow, ground, r, n) }
+    let up = if std.f64.abs(n.y) > 0.9 { DVec3.Z } else { DVec3.Y }
+    kernel.normalize_or(up - n * DVec3.dot(up, n), u)
+}

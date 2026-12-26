@@ -1,0 +1,433 @@
+/// Lay the pieces of a coat on a body.
+namespace kernel.coat
+
+/// How often bald spots are looked for and covered.
+priv const TURNS: u64 = 5
+/// Drawings along one side of the picture of a kind.
+pub const ACROSS: u64 = 2
+
+/// What a kind does unless the recipe says otherwise. `length` is a share of the root of the covered area, so
+/// that a mouse and a bear both look right.
+@derive(Copy)
+priv struct Habit {
+    length: f64
+    /// Width against length.
+    width: f64
+    cover: f64
+    lift: f64
+    bend: f64
+    /// Whether a piece follows a round body.
+    hugs: bool
+    /// Whether pieces lie in rows.
+    rows: bool
+    /// How far a piece hangs over an eave, in lengths, for what covers a roof: it ends at hard edges, and a row
+    /// of it lies over each ridge.
+    roof: Option<f64>
+    /// How much the normals lean toward those of the body.
+    lean: f64
+    /// Where tips point.
+    way: [f64; 3]
+    vary: f64
+}
+priv const BACK: [f64; 3] = [0.0, -0.4, 1.0]
+priv const DOWN: [f64; 3] = [0.0, -1.0, 0.0]
+priv fn soft(length: f64, width: f64, cover: f64, lift: f64, bend: f64) -> Habit {
+    Habit { length, width, cover, lift, bend, hugs: true, rows: false, roof: .None, lean: 1.6, way: BACK, vary: 0.5 }
+}
+priv fn habit_of(kind: Option<recipe.CoatKind>) -> Habit {
+    let .Some(k) = kind else { return Habit { length: 0.06, width: 1.0, cover: 3.0, lift: 15.0, bend: 0.0, hugs: false, rows: false, roof: .None, lean: 0.3, way: BACK, vary: 0.4 } }
+    match k {
+        .Fur => soft(0.05, 0.5, 9.0, 26.0, 31.0)
+        .Down => soft(0.062, 0.78, 14.0, 26.0, 31.0)
+        .Feathers => soft(0.08, 0.66, 9.0, 20.0, 23.0)
+        .Scales => Habit { length: 0.06, width: 0.9, cover: 2.2, lift: 7.0, bend: 7.0, hugs: true, rows: true, roof: .None, lean: 0.35, way: BACK, vary: 0.25 }
+        .Shingles => Habit { length: 0.09, width: 0.5, cover: 2.6, lift: 3.0, bend: 0.0, hugs: false, rows: true, roof: .Some(0.1), lean: 0.0, way: DOWN, vary: 0.35 }
+        .Leaves => Habit { length: 0.07, width: 0.55, cover: 6.0, lift: 32.0, bend: 40.0, hugs: false, rows: false, roof: .None, lean: 0.8, way: DOWN, vary: 1.0 }
+        .Straw => Habit { length: 0.14, width: 0.3, cover: 12.0, lift: 9.0, bend: 8.0, hugs: true, rows: false, roof: .Some(0.2), lean: 1.0, way: DOWN, vary: 0.5 }
+    }
+}
+
+priv struct Plan {
+    coat: recipe.DocCoat
+    habit: Habit
+    blade: Blade
+    /// The length and width of a shape of the recipe.
+    own: Option<[f64; 2]>
+    ways: Vec<recipe.CoatWay>
+    paints: Vec<u32>
+}
+priv fn plan_of(coat: recipe.DocCoat, piece: Option<kernel.Solid>) -> Plan fails { kernel.Fault } {
+    let kind: Option<recipe.CoatKind> = if coat.piece is .None { coat.kind } else { .None }
+    let habit = habit_of(kind)
+    let (blade, own) = piece_of(kind, piece)?
+    for w in coat.flow {
+        if kernel.unit_or_zero(DVec3.from_array(w.way)) == DVec3.ZERO { fail kernel.Fault.new("no_direction", "The coat's direction ${kernel.shown(w.way)} has none.").with_fix("flow: \"back\"") }
+    }
+    let ways: Vec<recipe.CoatWay> = if coat.along ?? false { [] } else if coat.flow.is_empty() { [recipe.CoatWay { at: .None, way: habit.way }] } else { coat.flow.clone() }
+    let paints: Vec<u32> = []
+    if piece is .Some(s) { for f in s.surfaces { paints.push(f.material ?? unwrap.NONE_U32) } }
+    Plan { coat: coat.clone(), habit, blade, own, ways: move ways, paints: move paints }
+}
+priv fn piece_of(kind: Option<recipe.CoatKind>, piece: Option<kernel.Solid>) -> (Blade, Option<[f64; 2]>) fails { kernel.Fault } {
+    if piece is .Some(s) {
+        let .Some((b, size)) = Blade.from_solid(s) else { fail kernel.Fault.new("coat_piece", "A piece of a coat needs a length and a width.").with_fix("Lay the shape flat, with its front as the tip.") }
+        return (b, .Some(size))
+    }
+    let .Some(k) = kind else { fail kernel.Fault.new("coat_kind", "A coat needs a kind or a piece.").with_fix("coat: \"fur\"") }
+    (Blade.of(k), .None)
+}
+/// The one direction of the whole coat, if it has only one.
+priv fn Plan.one(p: Plan) -> Option<DVec3> { if p.ways.len() == 1 && p.ways[0].at is .None { .Some(kernel.unit_or_zero(DVec3.from_array(p.ways[0].way))) } else { .None } }
+/// Where a roof has its underside, which stays bare unless the recipe names the places.
+priv fn under_of(p: Plan) -> Option<DVec3> { if p.habit.roof is .Some(_) && p.coat.on.is_empty() { p.one() } else { .None } }
+
+/// Two digits are enough for a size that nobody asked for.
+priv fn two_digits(x: f64) -> f64 {
+    let digit = pe_math.libm_pow(10.0, std.f64.floor(pe_math.libm_log10(kernel.max(x, 1.0e-9))) - 1.0)
+    kernel.round(x / digit) * digit
+}
+
+priv fn lay(coat: recipe.DocCoat, ground: Ground, field: Field, flow: Flow, plan: Plan) -> Pelt fails { kernel.Fault } {
+    let habit = plan.habit
+    let blade = plan.blade
+    let each = blade.triangles.len()
+    let length = coat.length ?? (if plan.own is .Some(o) { o[0] } else { two_digits(habit.length * std.f64.sqrt(field.area)) })
+    let width = coat.width ?? (if plan.own is .Some(o) { o[1] / o[0] } else { habit.width }) * length
+    let cover = coat.cover ?? habit.cover
+    let most = coat.triangles ?? BUDGET
+    let wanted = cover * field.area / (length * width)
+    // A few are left for the gaps.
+    let fits = (most / each).to_f64() * 0.95
+    if fits < 1.0 { fail kernel.Fault.new("coat_budget", "One piece has $each triangles, and the coat may have $most.").with_fix("Make the piece simpler with `.reduce(60)`.") }
+    // Somewhat wider pieces cover as much. Much wider ones are no longer what the recipe asked for.
+    if wanted > fits * (if coat.triangles is .Some(_) { 3.0 } else { 1.5 }) {
+        let all = whole(std.f64.ceil(wanted * each.to_f64() / 950.0)) * 1000
+        let longer = "length: ${kernel.short(two_digits(length * std.f64.sqrt(wanted / fits) * 1.1))}"
+        fail kernel.Fault.new("coat_budget", "The ${name_of(coat)} would take ${kernel.fixed(wanted, 0)} pieces of $each triangles, and the coat may have $most triangles.")
+            .with_fix(if all <= MOST { "triangles: $all, or $longer" } else { longer })
+    }
+    // Fewer pieces are wider, so that they still cover the body.
+    let grown = kernel.max(wanted / fits, 1.0)
+    width = width * grown
+    let count = whole(kernel.max(kernel.round(wanted / grown), 1.0))
+    let seed = (coat.seed ?? 1).to_u64()
+    let one = plan.one()
+    let hang = (habit.roof ?? 0.0) * length
+    let roof: Option<Roof> = .None
+    if habit.roof is .Some(_) { if one is .Some(way) { roof = .Some(roof_of(ground, way)) } }
+    let size: [f64; 2] = [length, width]
+    // They come last, so that every other piece keeps its place in the dice.
+    let caps: Vec<Cap> = if roof is .Some(r) { caps_of(ground, field, plan, r, size, length / cover, seed) } else { [] }
+    fits = kernel.max(fits - caps.len().to_f64(), 1.0)
+    let seats: Vec<Seat> = []
+    let rows_way: Option<DVec3> = if habit.rows { one } else { .None }
+    if rows_way is .Some(way) {
+        // As a roof is covered: each row leaves its share of the one below in sight.
+        let list = in_rows(ground, field, roof, way, length, length / cover, width * 0.97, hang)
+        if list.len() > std.num.max(whole(fits), 1u64) {
+            let more = std.f64.sqrt(list.len().to_f64() / fits) * 1.02
+            list = in_rows(ground, field, roof, way, length, length / cover * more, width * 0.97 * more, hang)
+            if list.len() > whole(fits) { list.truncate(whole(fits)) }
+        }
+        seats = move list
+    } else { seats = [Seat.on(ground, r) for r in even_spots(field, std.num.max(std.num.min(count, whole(fits)), 1u64), seed)] }
+    if seats.is_empty() { seats = [Seat.on(ground, r) for r in even_spots(field, std.num.max(count, 1u64), seed)] }
+    let kept: Vec<Seat> = []
+    for s in seats { if roof is .Some(r) { if trimmed(r, s, length, hang) is .Some(t) { kept.push(t) } } else { kept.push(s) } }
+    let laid = lay_all(ground, flow, plan, roof, size, seed, 0, kept)
+    let roots = [s.root for s in kept]
+    for c in caps { roots.push(c.root) }
+    for c in caps { laid.push(c.laid.clone()) }
+    // Where tips part, as on a crown, they leave a bald spot.
+    let spots = bald_spots(field, laid.len())
+    // Rows that were counted from the eave leave none.
+    if habit.rows { if roof is .Some(r) { spots = [s for s in spots if !falls_evenly(r, s.triangle)] } }
+    for _ in 0..TURNS {
+        let more: Vec<Seat> = []
+        for need in fill(ground, field, flow, blade, laid, size, cover, most / each, mut spots) {
+            let s = Seat.on(ground, need.root)
+            s.way = .Some(need.way)
+            if roof is .Some(r) { if trimmed(r, s, length, hang) is .Some(t) { more.push(t) } } else { more.push(s) }
+        }
+        for s in more { roots.push(s.root) }
+        for l in lay_all(ground, flow, plan, roof, size, seed, laid.len(), more) { laid.push(l.clone()) }
+    }
+    let out = Pelt { coat: coat.clone(), size, blade: blade.clone(), roots: move roots, paints: plan.paints.clone(), looks: [], under: [], bright: [], points: Vec.with_capacity(laid.len() * blade.points.len()), normals: Vec.with_capacity(laid.len() * blade.points.len()) }
+    for l in laid {
+        out.looks.push(l.look)
+        out.bright.push(l.bright)
+        for r in l.under { out.under.push(r) }
+        for p in l.points { out.points.push(p) }
+        for n in l.normals { out.normals.push(n) }
+    }
+    out
+}
+/// Seats in rows `row` apart, each `wide` for one piece.
+priv fn in_rows(ground: Ground, field: Field, roof: Option<Roof>, way: DVec3, length: f64, row: f64, wide: f64, hang: f64) -> Vec<Seat> {
+    let out: Vec<Seat> = []
+    for r in rows_in(field, way, row, wide) {
+        let even = if roof is .Some(f) { falls_evenly(f, r.triangle) } else { false }
+        if !even { out.push(Seat.on(ground, r)) }
+    }
+    if roof is .Some(f) { for s in courses(f, ground, field, [length, wide], row, hang) { out.push(s) } }
+    out
+}
+/// Lays a piece on each seat. `from` pieces lie there already.
+priv fn lay_all(ground: Ground, flow: Flow, plan: Plan, roof: Option<Roof>, size: [f64; 2], seed: u64, from: u64, seats: [Seat]) -> Vec<Laid> {
+    let out: Vec<Laid> = [Laid.empty() for _ in seats]
+    std.sync.SimPool.par_chunks_mut(mut out.slice_mut(0, seats.len()), 32, |k: u64, mut slots: [Laid]| {
+        for s in 0..slots.len() { slots[s] = piece_on(ground, flow, plan, seats[k * 32 + s], roof, size, dice_of(seed << 32 ^ (from + k * 32 + s))) }
+    })
+    out
+}
+
+/// The middle of a piece at one of its rows, and what is to its right.
+@derive(Copy)
+priv struct Joint {
+    at: DVec3
+    right: DVec3
+}
+priv struct Laid {
+    look: u8
+    bright: f32
+    under: Vec<Root>
+    /// Where the middle of the piece runs over the body.
+    spine: Vec<Joint>
+    points: Vec<DVec3>
+    normals: Vec<DVec3>
+}
+priv fn Laid.empty() -> Laid { Laid { look: 0, bright: 0.0, under: [], spine: [], points: [], normals: [] } }
+/// Where a piece begins, and how much of it there is.
+@derive(Copy)
+priv struct Seat {
+    root: Root
+    start: DVec3
+    normal: DVec3
+    /// Goes before the flow.
+    way: Option<DVec3>
+    /// Of its length and width.
+    share: [f64; 2]
+    /// The face of a roof that it ends with, and how far that goes on.
+    face: Option<(u32, f64)>
+}
+priv fn Seat.on(ground: Ground, root: Root) -> Seat { Seat { root, start: ground.point(root), normal: ground.normal(root), way: .None, share: [1.0, 1.0], face: .None } }
+/// The middle of a piece at one of its rows.
+@derive(Copy)
+priv struct Rib {
+    at: DVec3
+    /// To the right, out and toward the tip.
+    frame: kernel.Mat3
+    /// The surface's own normal.
+    out: DVec3
+    /// How the body rises to the sides: height is `a u + b u²` at `u` widths.
+    side: [f64; 2]
+    /// How far it may go to the left and right.
+    room: [f64; 2]
+}
+/// What the dice say about one piece as a whole.
+priv struct Skin {
+    look: u8
+    bright: f32
+    under: Vec<Root>
+}
+/// Up to `by` either way, less where pieces differ little.
+priv fn swing(mut d: Dice, by: f64, vary: f64) -> f64 { roll_between(mut d, -1.0, 1.0).to_f64() * by * vary }
+priv fn turned_by(d: DVec3, n: DVec3, by: f64) -> DVec3 { d * kernel.cos(by) + DVec3.cross(d, n) * kernel.sin(by) }
+
+priv fn piece_on(ground: Ground, flow: Flow, plan: Plan, seat: Seat, roof: Option<Roof>, size: [f64; 2], dice: Dice) -> Laid {
+    let habit = plan.habit
+    let rows = plan.blade.rows
+    let dice = Dice { state: dice.state }
+    let vary = plan.coat.vary ?? habit.vary
+    let calm = if habit.rows { 0.25 } else { 1.0 }
+    let scale = 1.0 + swing(mut dice, 0.25, vary) * calm
+    let length = kernel.min(size[0] * scale, if seat.share[0] < 1.0 { size[0] * seat.share[0] } else { kernel.INFINITY })
+    let width = size[1] * seat.share[1] * (1.0 + swing(mut dice, 0.2, vary) * calm)
+    let yaw = swing(mut dice, 0.6, vary) * calm
+    let roll = swing(mut dice, 0.22, vary) * calm
+    let lift = kernel.radians(plan.coat.lift ?? habit.lift) * (1.0 + swing(mut dice, 0.5, vary) * calm)
+    lift += swing(mut dice, 0.015, vary)
+    let bend = kernel.radians(plan.coat.bend ?? habit.bend) * (1.0 + swing(mut dice, 0.3, vary))
+    let bright = (1.0 + swing(mut dice, 0.22, vary)).to_f32()
+    let look = (next_roll(mut dice) % (2 * ACROSS * ACROSS)).to_u8()
+
+    let n = seat.normal
+    let d = if seat.way is .Some(w) { w } else { flow_at(flow, ground, seat.root, n) }
+    // Before it is turned: a line that is not level could pass over a gable.
+    let (first_right, first_out, first_way) = (DVec3.cross(d, n), n, d)
+    d = turned_by(d, n, yaw)
+    // Walk over the body from row to row, and rise from it by the angle there.
+    let ribs: Vec<Rib> = Vec.with_capacity(rows.len())
+    // The root sits a little below the surface, so no gap shows under it.
+    let (at, high, off) = (seat.start, -0.03 * length, false)
+    for k in 0..rows.len() {
+        let t = rows[k]
+        if k > 0 {
+            let step = (t - rows[k - 1]) * length
+            let angle = lift - bend * (t + rows[k - 1]) / 2.0
+            let next = at + d * step * kernel.cos(angle)
+            high += step * kernel.sin(angle)
+            let near: Option<Seen> = if habit.hugs && !off { ground.nearest(next) } else { .None }
+            // Beyond an edge there is nothing to follow, so it goes straight on.
+            if near is .Some(s) { if !(kernel.distance(s.at, next) < 0.6 * step && on_face(roof, seat.face, s.root.triangle)) { near = .None } }
+            if near is .Some(s) {
+                at = s.at
+                n = ground.normal(s.root)
+                d = kernel.normalize_or(d - n * DVec3.dot(d, n), d)
+            } else {
+                if habit.hugs { off = true }
+                at = next
+            }
+        }
+        let angle = lift - bend * t
+        let (s, c) = (kernel.sin(angle), kernel.cos(angle))
+        let along = d * c + n * s
+        let right = kernel.normalize_or(DVec3.cross(d, n) + n * roll, DVec3.cross(d, n))
+        let side: [f64; 2] = [0.0, 0.0]
+        if habit.hugs && !off && plan.blade.picture is .Some(_) {
+            let (l, r) = (rise(ground, at, n, right, -0.5, width), rise(ground, at, n, right, 0.5, width))
+            side = [r - l, 2.0 * (l + r)]
+        }
+        let room: [f64; 2] = [-kernel.INFINITY, kernel.INFINITY]
+        if roof is .Some(r) { if seat.face is .Some((face, far)) {
+            // Just inside the face, where its sides can be seen.
+            let least = 1.0e-3 * length
+            let p = seat.start + first_way * kernel.max(kernel.min(t * length, far - least), least)
+            // From where the turned piece runs, and along its own side.
+            let (aside, lean) = (DVec3.dot(at - p, first_right), kernel.max(DVec3.dot(right, first_right), 0.3))
+            let free = span(r, face, p, first_right, first_out, 0.06 * size[0])
+            room = [(free[0] - aside) / lean, (free[1] - aside) / lean]
+        } }
+        ribs.push(Rib { at: at + n * high, frame: kernel.Mat3.from_cols(right, kernel.normalize_or(DVec3.cross(along, -right), n), along), out: n, side, room })
+    }
+    let columns = plan.blade.columns
+    let under: Vec<Root> = []
+    // Hair has the colour of its own root, and a feather mostly one.
+    let share = if plan.coat.kind == .Some(recipe.CoatKind.Fur) { 1.0 } else { 0.6 }
+    for c in 0..columns {
+        if columns == 1 { under.push(seat.root); continue }
+        let u = (c.to_f64() / (columns - 1).to_f64() - 0.5) * share
+        under.push(if ground.nearest(seat.start + first_right * u * width) is .Some(s) { s.root } else { seat.root })
+    }
+    finished(plan.blade, habit, ribs, [length, width], Skin { look, bright, under: move under })
+}
+priv fn on_face(roof: Option<Roof>, face: Option<(u32, f64)>, triangle: u32) -> bool {
+    let .Some(r) = roof else { return true }
+    let .Some(f) = face else { return true }
+    face_at(r, triangle) == f.0
+}
+/// How high the body lies `u` widths to the right of a place.
+priv fn rise(ground: Ground, at: DVec3, n: DVec3, right: DVec3, u: f64, width: f64) -> f64 {
+    let p = at + right * u * width
+    kernel.clamp(if ground.nearest(p) is .Some(s) { DVec3.dot(s.at - p, n) } else { 0.0 }, -0.4 * width, 0.4 * width)
+}
+/// The points of a piece between its ribs.
+priv fn finished(blade: Blade, habit: Habit, ribs: [Rib], size: [f64; 2], move skin: Skin) -> Laid {
+    let skin = move skin
+    let (length, width) = (size[0], size[1])
+    let out = Laid { look: skin.look, bright: skin.bright, under: skin.under.clone(), spine: [Joint { at: r.at, right: r.frame.x_axis } for r in ribs], points: Vec.with_capacity(blade.points.len()), normals: Vec.with_capacity(blade.points.len()) }
+    for p in blade.points {
+        let i = std.num.clamp(std.slice.partition_point(blade.rows, |r: f64| -> bool { r <= p.along }), 1u64, ribs.len() - 1)
+        let (a, b) = (ribs[i - 1], ribs[i])
+        let f = kernel.clamp((p.along - blade.rows[i - 1]) / (blade.rows[i] - blade.rows[i - 1]), 0.0, 1.0)
+        out.points.push(kernel.lerp(rib_point(a, p, length, width), rib_point(b, p, length, width), f))
+        let (own, body) = (kernel.lerp(rib_normal(a, p, width), rib_normal(b, p, width), f), kernel.lerp(a.out, b.out, f))
+        // Only what faces outward takes light as the body does.
+        let lean = habit.lean * kernel.max(DVec3.dot(own, body), 0.0)
+        out.normals.push(kernel.normalize_or(own + body * lean, body))
+    }
+    out
+}
+priv fn rib_point(r: Rib, p: Point, length: f64, width: f64) -> DVec3 {
+    let aside = kernel.clamp(p.across * width, r.room[0], r.room[1])
+    let u = aside / width
+    r.at + r.frame.vec(DVec3.new(aside, p.up * length, 0.0)) + r.out * (r.side[0] * u + r.side[1] * u * u)
+}
+priv fn rib_normal(r: Rib, p: Point, width: f64) -> DVec3 {
+    let slope = (r.side[0] + 2.0 * r.side[1] * p.across) / width
+    kernel.normalize_or(r.frame.vec(p.normal) - r.frame.x_axis * slope * p.normal.y, r.out)
+}
+
+/// How high the pieces lie that a ridge piece has to cover, in lengths.
+priv const PILE: [f64; 2] = [0.03, 0.1]
+
+/// A piece over a ridge.
+priv struct Cap {
+    root: Root
+    laid: Laid
+}
+/// The place on a ridge from the end where the pieces begin.
+priv fn on_ridge(line: [Ridge], turned: bool, long: f64, s: f64) -> Perch {
+    let p = along_ridge(line, kernel.clamp(if turned { long - s } else { s }, 0.0, long))
+    if turned { p.way = -p.way }
+    p
+}
+priv fn cap_rib(at: DVec3, along: DVec3, n: DVec3) -> Rib {
+    let right = kernel.normalize_or(DVec3.cross(along, n), kernel.any_orthonormal_vector(n))
+    Rib { at, frame: kernel.Mat3.from_cols(right, kernel.normalize_or(DVec3.cross(along, -right), n), along), out: n, side: [0.0, 0.0], room: [-kernel.INFINITY, kernel.INFINITY] }
+}
+/// The pieces over the ridges. Stiff ones run along the ridge in pairs, one on each side, and what bends goes
+/// over it, from one side and from the other.
+priv fn caps_of(ground: Ground, field: Field, plan: Plan, roof: Roof, size: [f64; 2], row: f64, seed: u64) -> Vec<Cap> {
+    let habit = plan.habit
+    let blade = plan.blade
+    let (length, width) = (size[0], size[1])
+    let vary = plan.coat.vary ?? habit.vary
+    let out: Vec<Cap> = []
+    for line in roof.ridges {
+        let long = ridge_length(line)
+        // Pieces overlap down a hip as they do on the roof.
+        let turned = DVec3.dot(line[line.len() - 1].ends[1] - line[0].ends[0], roof.way) < 0.0
+        let step = if habit.hugs { width * 0.3 } else { row }
+        let one = kernel.min(length, long)
+        let run = if habit.hugs { kernel.max(long - width, 0.0) } else { long - one }
+        let count = whole(std.f64.ceil(run / step))
+        for k in 0..count + 1 {
+            let from = if count == 0 { 0.0 } else { run * k.to_f64() / count.to_f64() }
+            for j in 0u64..2u64 {
+                if habit.hugs && k % 2 != j { continue }
+                let dice = dice_of(seed << 32 ^ ((1u64 << 31) + out.len()))
+                let bright = (1.0 + swing(mut dice, 0.22, vary)).to_f32()
+                let jitter = swing(mut dice, 0.2, vary)
+                let look = (next_roll(mut dice) % (2 * ACROSS * ACROSS)).to_u8()
+                let perch = on_ridge(line, turned, long, from + (if habit.hugs { kernel.min(width, long) / 2.0 } else { one / 2.0 }))
+                let p = perch.at
+                let side = perch.sides[j]
+                let other = perch.sides[1 - j]
+                let near = if ground.nearest(p + side.into * 0.2 * width) is .Some(s) { s.at } else { p }
+                let root = ground.root(side.triangle, near)
+                let clear = for s in perch.sides { if !holds(field, ground.root(s.triangle, p), p + s.into * 0.02 * width) { break false } } else { true }
+                if !clear { continue }
+                let up = kernel.normalize_or(perch.sides[0].normal + perch.sides[1].normal, side.normal)
+                // Where both sides meet that lie so high over the faces.
+                let above_both = |at: DVec3, high: f64| -> DVec3 { at + kernel.over(up * high, kernel.max(DVec3.dot(up, side.normal), 0.2)) }
+                let ribs: Vec<Rib> = []
+                let own: [f64; 2] = [one, kernel.max(width, 1.4 * row)]
+                if habit.hugs {
+                    let reach = length * (1.0 + jitter)
+                    let (a, b) = (0.38 * reach, 0.5 * reach)
+                    let high = PILE[1] * length
+                    ribs.push(cap_rib(p + side.into * a + side.normal * high * 0.8, -side.into, side.normal))
+                    ribs.push(cap_rib(above_both(p, high * 1.2), kernel.normalize_or(other.into - side.into, other.into), up))
+                    ribs.push(cap_rib(p + other.into * b + other.normal * high * 1.1, other.into, other.normal))
+                    own = [reach, width]
+                } else {
+                    let lift = kernel.sin(kernel.radians(plan.coat.lift ?? habit.lift))
+                    let rim: f64 = 0.0
+                    for q in blade.points { rim = kernel.max(rim, q.up) }
+                    for t in blade.rows {
+                        let here = on_ridge(line, turned, long, from + t * one)
+                        let (n, into) = (here.sides[j].normal, here.sides[j].into)
+                        let high = (PILE[0] + t * lift) * length
+                        // Its upper edge ends where the two tops meet.
+                        let top = above_both(here.at, high + rim * one) - here.at
+                        ribs.push(cap_rib(here.at + n * high + into * (DVec3.dot(top, into) + own[1] / 2.0), here.way, n))
+                    }
+                }
+                let laid = finished(blade, habit, ribs, own, Skin { look, bright, under: Vec.filled(blade.columns, root) })
+                out.push(Cap { root, laid: move laid })
+            }
+        }
+    }
+    out
+}

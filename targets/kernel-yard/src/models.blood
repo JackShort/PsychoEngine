@@ -34,6 +34,7 @@ priv fn facts(model: kernel.Model) -> Vec<str> {
         for s in p.sockets { out.push("part $i socket ${s.name} ${matrix(s.frame)} accepts ${words(s.accepts)}") }
         for d in p.decals { out.push("part $i decal ${point(d.frame.point)} ${point(d.frame.normal)} ${point(d.frame.u)} ${point(d.frame.v)}") }
         for c in p.colliders { out.push("part $i collider ${last_name("${c.kind}")} ${if c.solid is .Some(s) { std.enc.hex_32(kernel.eval.solid_digest(s)) } else { "-" }}") }
+        for k in 0..p.pelts.len() { coat_facts(p.pelts[k], "part $i coat $k", mut out) }
         out.push("part $i digest ${p.digest}")
     }
     let rest = model.rest()
@@ -62,6 +63,57 @@ priv fn facts(model: kernel.Model) -> Vec<str> {
     }
     out
 }
+/// Mixes numbers into a digest, bit by bit, with one zero for both.
+priv fn ink_f64(mut h: std.hash.Blake3, x: f64) {
+    let bits = std.f64.to_bits(x + 0.0)
+    ink_u32(mut h, (bits & 0xffff_ffff).to_u32())
+    ink_u32(mut h, (bits >> 32).to_u32())
+}
+priv fn ink_u32(mut h: std.hash.Blake3, x: u32) { h.update([(x & 255).to_u8(), (x >> 8 & 255).to_u8(), (x >> 16 & 255).to_u8(), (x >> 24).to_u8()]) }
+priv fn ink_point(mut h: std.hash.Blake3, p: DVec3) { for x in p.to_array() { ink_f64(mut h, x) } }
+
+priv fn ink_roots(mut h: std.hash.Blake3, list: [kernel.coat.Root]) { for r in list { ink_u32(mut h, r.triangle); for x in r.weights { ink_f64(mut h, x) } } }
+priv fn coat_facts(c: kernel.coat.Pelt, from: str, mut out: Vec<str>) {
+    out.push("$from ${c.words()} size ${numbers(c.size)} paints [${std.text.join(["$m" for m in c.paints], ", ")}]")
+    let form = std.hash.Blake3.new()
+    for p in c.blade.points {
+        for x in [p.across, p.along, p.up, p.normal.x, p.normal.y, p.normal.z] { ink_f64(mut form, x) }
+        ink_u32(mut form, p.column.to_u32())
+        ink_u32(mut form, 0)
+    }
+    for t in c.blade.triangles { for v in t { ink_u32(mut form, v) } }
+    for v in c.blade.surfaces { ink_u32(mut form, v) }
+    out.push("$from blade ${c.blade.points.len()} ${c.blade.triangles.len()} ${c.blade.columns} rows ${numbers(c.blade.rows)} surfaces ${c.blade.surfaces.len()} ${std.enc.hex_32(form.finish())}")
+    let (roots, looks, under, bright, points, normals) = (std.hash.Blake3.new(), std.hash.Blake3.new(), std.hash.Blake3.new(), std.hash.Blake3.new(), std.hash.Blake3.new(), std.hash.Blake3.new())
+    ink_roots(mut roots, c.roots)
+    looks.update(c.looks.view_of())
+    ink_roots(mut under, c.under)
+    for x in c.bright { ink_u32(mut bright, std.f32.to_bits(x)) }
+    for p in c.points { ink_point(mut points, p) }
+    for n in c.normals { ink_point(mut normals, n) }
+    out.push("$from roots ${std.enc.hex_32(roots.finish())}")
+    out.push("$from looks ${std.enc.hex_32(looks.finish())}")
+    out.push("$from under ${std.enc.hex_32(under.finish())}")
+    out.push("$from bright ${std.enc.hex_32(bright.finish())}")
+    out.push("$from points ${std.enc.hex_32(points.finish())}")
+    out.push("$from normals ${std.enc.hex_32(normals.finish())}")
+}
+
+/// The normals of every part, one part on a line.
+priv fn normal_facts(model: kernel.Model) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..model.parts.len() {
+        let s = kernel.shade.shade(model.parts[i].solid)
+        let h = std.hash.Blake3.new()
+        for n in s.normals { ink_point(mut h, n) }
+        for v in s.surface { ink_u32(mut h, v) }
+        for v in s.point { ink_u32(mut h, v) }
+        for t in s.triangles { for v in t { ink_u32(mut h, v) } }
+        out.push("part $i ${s.positions.len()} ${s.triangles.len()} ${std.enc.hex_32(h.finish())}")
+    }
+    out
+}
+
 priv fn told_fault(f: kernel.Fault) -> Vec<str> {
     let part = if f.part is .Some(p) { "Some(\"$p\")" } else { "None" }
     let line = if f.line is .Some(l) { "Some($l)" } else { "None" }
@@ -91,6 +143,7 @@ pub fn model_digest(doc: recipe.Doc) -> Option<str> {
         .Ok(done) => {
             let all = facts(done.0)
             all.push("stats ${done.1.nodes} ${done.1.built} ${done.1.reused}")
+            for l in normal_facts(done.0) { all.push(l.clone()) }
             all
         }
         .Err(e) => {
@@ -114,6 +167,7 @@ pub fn compare_models(folder: str, only: str, most: u64, own: bool, digests: boo
     let farthest: f64 = 0.0
     let why = std.BTreeMap.new<str, u64>()
     let shown_ones = 0u64
+    let (lit, dark, shading) = (0u64, 0u64, 0u64)
     for name in names {
         if only != "" && only != name { continue }
         let dir = "$folder/$name"
@@ -139,6 +193,19 @@ pub fn compare_models(folder: str, only: str, most: u64, own: bool, digests: boo
             .Err(e) => {
                 if e.code == "not_ported" { missing += 1; why.insert(e.message.clone(), (why.get_cloned(e.message) ?? 0) + 1); continue }
                 told_fault(e)
+            }
+        }
+        if made is .Ok(done) {
+            let told = (try std.bytes.to_str(((try std.sys.Fs.read("$dir/shade.txt")).ok() ?? []).view_of())).ok() ?? ""
+            let start = std.sys.Clock.now()
+            let own = if told == "" { [] } else { normal_facts(done.0) }
+            let wanted = told.split("\n")
+            let odd = ["${own[i]}\n      ${if i < wanted.len() { wanted[i].clone() } else { "-" }}" for i in 0..own.len() if i >= wanted.len() || own[i] != wanted[i]]
+            shading += std.sys.Clock.now() - start
+            lit += own.len() - odd.len()
+            for o in odd {
+                dark += 1
+                if dark <= most { std.sys.Stdio.eprintln("$name normals: $o") }
             }
         }
         let wanted = [l.clone() for l in original.split("\n") if l != "" && !l.starts_with("stats ") && !l.starts_with("note ") && !l.starts_with("narrowed ") && !l.starts_with("painted ")]
@@ -168,5 +235,6 @@ pub fn compare_models(folder: str, only: str, most: u64, own: bool, digests: boo
         }
     }
     std.sys.Stdio.eprintln("same $same ($refused of them refused in the same words)  close $close (up to $farthest)  other $other  missing $missing  unread $unread  ${time / 1000000} ms")
+    if lit + dark > 0 { std.sys.Stdio.eprintln("normals: $lit parts the same, $dark other, ${shading / 1000000} ms") }
     why.for_each { k, v => std.sys.Stdio.eprintln("  $v  $k") }
 }

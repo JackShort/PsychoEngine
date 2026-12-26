@@ -1,0 +1,126 @@
+/// Which way the pieces of a coat point.
+namespace kernel.coat
+
+/// How often a direction is passed on to its neighbours.
+priv const ROUNDS: u64 = 24
+/// How far around a point a limb is looked for, as shares of the body's size.
+priv const REACH: [f64; 4] = [0.06, 0.12, 0.22, 0.4]
+
+/// Which way the limbs of a body run at each of its points. The normals around a limb turn and along it they
+/// stay, so it runs where they vary least: the normal tensor of Medioni, Tang and Lee, "Tensor Voting: Theory
+/// and Applications" (2000). `places` lie evenly on the body. Of several distances the one counts that sees a
+/// limb most clearly.
+priv fn limbs_of(ground: Ground, places: [Root]) -> Vec<DVec3> {
+    let .Some(b) = ground.solid.bounds() else { return [] }
+    let (size, center) = (DVec3.length(b.size()), b.center())
+    let at = [ground.point(r) for r in places]
+    let votes = [kernel.organic.square(ground.normal(r), 1.0) for r in places]
+    let n = ground.solid.points.len()
+    let out: Vec<DVec3> = Vec.filled(n, DVec3.ZERO)
+    std.sync.SimPool.par_chunks_mut(mut out.slice_mut(0, n), 64, |k: u64, mut slots: [DVec3]| {
+        for s in 0..slots.len() { slots[s] = limb_at(ground.solid.points[k * 64 + s], size, center, at, votes) }
+    })
+    out
+}
+priv fn limb_at(p: DVec3, size: f64, center: DVec3, at: [DVec3], votes: [kernel.organic.Tensor]) -> DVec3 {
+    let sums: [[f64; 6]; 4] = [[0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]
+    for i in 0..at.len() {
+        let far = kernel.distance(p, at[i]) / size
+        for r in 0u64..4u64 { if far < REACH[r] { for k in 0u64..6u64 { sums[r][k] += votes[i].parts[k] } } }
+    }
+    let (sure, way) = (0.0f64, DVec3.ZERO)
+    for r in 0u64..4u64 {
+        let e = kernel.organic.sorted(kernel.organic.Tensor { parts: sums[r] })
+        // Something flat has two directions without a turn.
+        let clear = (e.values.y - e.values.x) / kernel.max(e.values.z, 1.0e-12)
+        if clear > sure {
+            sure = clear
+            way = e.axes[0]
+        }
+    }
+    // Hair falls. Where it cannot, it runs to the back, or out to the side.
+    let along = DVec3.dot(way, DVec3.new(if p.x < center.x { -0.5 } else { 0.5 }, -1.0, 0.6))
+    way * (if along < 0.0 { -sure } else { sure })
+}
+
+/// A direction for each point of the body, not longer than one.
+priv struct Flow {
+    ways: Vec<DVec3>
+    normals: Vec<DVec3>
+}
+/// Near a place that has its own, a direction holds the more, by the inverse square of the distance (Shepard,
+/// 1968). Laid into the surface it says little where it points out of it, as on a nose, so there the
+/// surroundings decide.
+///
+/// `limbs` has a direction for every point and goes before all of that.
+priv fn flow_of(ground: Ground, ways: [recipe.CoatWay], limbs: Option<Vec<DVec3>>) -> Flow {
+    let solid = ground.solid
+    let n = solid.points.len()
+    let normals: Vec<DVec3> = Vec.filled(n, DVec3.ZERO)
+    // Every corner tells the other two of its triangle.
+    let from: Vec<u64> = Vec.filled(n + 1, 0u64)
+    for t in 0..solid.triangles.len() {
+        for v in solid.triangles[t] {
+            normals[v.to_u64()] = normals[v.to_u64()] + solid.cross(t)
+            from[v.to_u64() + 1] += 1
+        }
+    }
+    for i in 0..n {
+        normals[i] = kernel.normalize_or(normals[i], DVec3.Y)
+        from[i + 1] += from[i]
+    }
+    let filled = from.clone()
+    let near: Vec<u32> = Vec.filled(solid.triangles.len() * 3, 0u32)
+    for t in solid.triangles {
+        for k in 0u64..3u64 {
+            let v = t[k].to_u64()
+            near[filled[v]] = t[(k + 1) % 3]
+            filled[v] += 1
+        }
+    }
+    let size = kernel.max(if solid.bounds() is .Some(b) { DVec3.length(b.size()) } else { 1.0 }, 1.0e-9)
+    let given = |p: DVec3| -> DVec3 {
+        let sum = DVec3.ZERO
+        let all: f64 = 0.0
+        for w in ways {
+            let weight = if w.at is .Some(at) { 1.0 / (kernel.distance_squared(DVec3.from_array(at), p) / (size * size) + 1.0e-6) } else { 1.0 }
+            sum = sum + kernel.unit_or_zero(DVec3.from_array(w.way)) * weight
+            all += weight
+        }
+        kernel.over(sum, kernel.max(all, 1.0e-300))
+    }
+    let first: Vec<DVec3> = Vec.with_capacity(n)
+    for i in 0..n {
+        let w = if limbs is .Some(l) { l[i] } else { given(solid.points[i]) }
+        first.push(w - normals[i] * DVec3.dot(w, normals[i]))
+    }
+    let now = first.clone()
+    for _ in 0..ROUNDS {
+        let next: Vec<DVec3> = Vec.filled(n, DVec3.ZERO)
+        std.sync.SimPool.par_chunks_mut(mut next.slice_mut(0, n), 512, |k: u64, mut slots: [DVec3]| {
+            for s in 0..slots.len() {
+                let v = k * 512 + s
+                let own = first[v]
+                let sure = DVec3.length_squared(own)
+                let others = DVec3.ZERO
+                for i in from[v]..from[v + 1] { others = others + now[near[i].to_u64()] }
+                others = kernel.over(others, std.num.max(from[v + 1] - from[v], 1u64).to_f64())
+                let mixed = own * std.f64.sqrt(sure) + others * kernel.max(1.0 - sure, 0.0)
+                let flat = mixed - normals[v] * DVec3.dot(mixed, normals[v])
+                let long = DVec3.length_squared(flat)
+                slots[s] = if long > 1.0 { kernel.over(flat, std.f64.sqrt(long)) } else { flat }
+            }
+        })
+        now = move next
+    }
+    Flow { ways: move now, normals: move normals }
+}
+/// A unit direction in the surface.
+priv fn flow_at(f: Flow, ground: Ground, r: Root, normal: DVec3) -> DVec3 {
+    let c = ground.solid.triangles[r.triangle.to_u64()]
+    let way = r.mix([f.ways[c[0].to_u64()], f.ways[c[1].to_u64()], f.ways[c[2].to_u64()]])
+    let flat = kernel.unit_or_zero(way - normal * DVec3.dot(way, normal))
+    if flat != DVec3.ZERO { return flat }
+    let side = DVec3.cross(f.normals[c[0].to_u64()], DVec3.X)
+    kernel.normalize_or(side - normal * DVec3.dot(side, normal), kernel.any_orthonormal_vector(normal))
+}

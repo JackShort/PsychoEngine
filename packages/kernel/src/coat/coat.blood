@@ -1,0 +1,186 @@
+/// Feathers, fur, scales, shingles, leaves and straw: many small pieces that lie on a finished part and
+/// overlap.
+///
+/// # Loose pieces
+///
+/// A coat belongs to a part, like its decals, and grows once the part's shape, its paint and its bones are
+/// done. It is no solid. So no boolean, bevel or unwrap ever meets a piece, and the colliders, the weight
+/// and every check read the body alone, without a rule for each of them. What does see the pieces: the
+/// pictures, the export, the count of triangles and the levels.
+///
+/// # What a piece is
+///
+/// Three forms were laid on one body of 0.2 m², 34 cm long, and compared in the game's own look at 0.3, 1
+/// and 5 m:
+///
+/// | Form | Pieces | Triangles | File | What it looks like |
+/// | --- | --- | --- | --- | --- |
+/// | Curved shells of 20 triangles | 5,000 | 100,000 | 17.1 MB | Cut paper at every distance, with a hard rim round each |
+/// | Cards of 4 to 8 triangles with a cut-out picture | 5,000 to 8,000 | 32,000 to 40,000 | 3.6 MB | Down, feathers and fur, down to single barbs and hairs |
+/// | 12 copies of the body with a pattern of hairs | | 47,600 | 2.2 MB | Short fur, even softer, but combed flat views show the layers |
+///
+/// On the graphics processor (Apple M-series, 1690 x 950, 16 to 20 ms a picture with shadows) the three
+/// differ no more than one measurement does from the next, so triangles and bytes decide. Cards win for
+/// feathers, fur, leaves and straw. Copies of the body need their own seamless coordinates, a cutout for
+/// each layer and as many triangles again for every detail of the body, so short fur takes small cards
+/// instead. Scales and shingles are hard and have a real rim, so they get one.
+///
+/// What took the look of cut paper away, in this order: a picture with single hairs or barbs; normals that
+/// lean toward the body's own, so that light goes over the coat and not over each card; a darker root; and
+/// colours that vary by 10%, not 30%.
+///
+/// # Where they lie
+///
+/// Places are drawn evenly over the area and thinned out by sample elimination (Yuksel, "Sample Elimination
+/// for Generating Poisson Disk Sample Sets", 2015), so there are neither clumps nor rows. Scales and
+/// shingles do lie in rows, where the surface runs with the direction. Directions come from the recipe, are
+/// laid into the surface and spread to where they say nothing, as in Turk, "Texture Synthesis on Surfaces"
+/// (2001). A piece follows the body from its root to its tip, so it neither floats nor sinks in.
+///
+/// Shingles and straw cover roofs, which have hard edges. There each face is covered by itself: shingles in
+/// rows that are counted from the eave up, as a roofer lays them, and cut to the width of the face. No piece
+/// goes past the side of a face, and past the eave only by a tenth or a fifth of its length. Where two faces
+/// fall away from each other a row of pieces lies over the edge, and the underside stays bare.
+///
+/// The forms of a feather follow Chen, Xu, Guo and Shum, "Modeling and Rendering of Realistic Feathers"
+/// (2002) and Streit and Heidrich, "A Biologically-Parameterized Feather Model" (2002): a shaft with barbs
+/// on both sides that leave it at an angle and bend toward the tip.
+namespace kernel.coat
+
+/// Triangles that one coat may have.
+pub const MOST: u64 = 400_000
+/// Unless the recipe says otherwise.
+pub const BUDGET: u64 = 40_000
+/// Enough places to feel how the limbs of a body run.
+priv const PLACES: u64 = 3000
+
+/// What a coat is called in messages and materials.
+pub fn name_of(c: recipe.DocCoat) -> str {
+    if c.piece is .Some(_) { return "pieces" }
+    let .Some(kind) = c.kind else { return "pieces" }
+    match kind {
+        .Feathers => "feathers"
+        .Down => "down"
+        .Fur => "fur"
+        .Scales => "scales"
+        .Shingles => "shingles"
+        .Leaves => "leaves"
+        .Straw => "straw"
+    }
+}
+
+/// A place on a body: a triangle and the shares of its corners.
+@derive(Copy, Eq)
+pub struct Root {
+    pub triangle: u32
+    pub weights: [f64; 3]
+}
+@inline @deterministic
+pub fn Root.mix(r: Root, corners: [DVec3; 3]) -> DVec3 { corners[0] * r.weights[0] + corners[1] * r.weights[1] + corners[2] * r.weights[2] }
+
+/// A coat that has grown, in the space of its part.
+pub struct Pelt {
+    pub coat: recipe.DocCoat
+    /// Metres from root to tip and across.
+    pub size: [f64; 2]
+    pub blade: Blade
+    /// Where each piece hangs on the body.
+    pub roots: Vec<Root>
+    /// For a shape of the recipe, the material of each of its surfaces.
+    pub paints: Vec<u32>
+    /// Which of the pictures each piece shows, and whether mirrored.
+    pub looks: Vec<u8>
+    /// Where each column of each piece finds its colour.
+    pub under: Vec<Root>
+    pub bright: Vec<f32>
+    /// The blade's points, piece after piece, with unit normals.
+    pub points: Vec<DVec3>
+    pub normals: Vec<DVec3>
+}
+pub fn Pelt.pieces(p: Pelt) -> u64 { p.roots.len() }
+pub fn Pelt.triangles(p: Pelt) -> u64 { p.roots.len() * p.blade.triangles.len() }
+pub fn Pelt.bytes(p: Pelt) -> u64 { p.points.len() * 48 + (p.roots.len() + p.under.len()) * 32 }
+/// For the part table: how many, how large, and what they cost.
+pub fn Pelt.words(p: Pelt) -> str {
+    let mm = |x: f64| -> str { kernel.short(kernel.round(x * 1.0e4) / 10.0) }
+    let colors: Vec<str> = []
+    if p.coat.color is .Some(c) { colors.push(c.clone()) }
+    if p.coat.tip is .Some(c) { colors.push(c.clone()) }
+    "${p.pieces()} ${name_of(p.coat)} of ${mm(p.size[0])} x ${mm(p.size[1])} mm${if colors.is_empty() { "" } else { ", ${std.text.join(colors, " to ")}" }}, ${p.triangles()} triangles"
+}
+
+/// A body as the coat needs it: to measure from, and with smooth normals.
+pub struct Ground {
+    pub solid: kernel.Solid
+    pub body: kernel.check.Body
+    pub shaded: kernel.shade.Shaded
+}
+pub fn Ground.new(solid: kernel.Solid) -> Ground { Ground { solid: solid.clone(), body: kernel.check.Body.new(solid), shaded: kernel.shade.shade(solid) } }
+@deterministic
+pub fn Ground.point(g: Ground, r: Root) -> DVec3 { r.mix(g.solid.corners(r.triangle.to_u64())) }
+@deterministic
+pub fn Ground.normal(g: Ground, r: Root) -> DVec3 {
+    let c = g.shaded.triangles[r.triangle.to_u64()]
+    let n = g.shaded.normals
+    kernel.normalize_or(r.mix([n[c[0].to_u64()], n[c[1].to_u64()], n[c[2].to_u64()]]), g.solid.normal(r.triangle.to_u64()))
+}
+/// The place on a triangle that is nearest to a point beside it.
+@deterministic
+pub fn Ground.root(g: Ground, triangle: u32, p: DVec3) -> Root { share_of(g.solid, triangle, p) }
+/// The nearest place on the surface.
+@deterministic
+pub fn Ground.nearest(g: Ground, p: DVec3) -> Option<Seen> {
+    let .Some(near) = g.body.nearest(p, kernel.INFINITY) else { return .None }
+    .Some(Seen { root: g.root(near.triangle, near.point), at: near.point })
+}
+/// A place on a body and where it is.
+@derive(Copy)
+pub struct Seen {
+    pub root: Root
+    pub at: DVec3
+}
+@deterministic
+priv fn share_of(solid: kernel.Solid, triangle: u32, p: DVec3) -> Root {
+    let c = solid.corners(triangle.to_u64())
+    let n = DVec3.cross(c[1] - c[0], c[2] - c[0])
+    let all = kernel.max(DVec3.length_squared(n), 1.0e-300)
+    let own = |x: DVec3, y: DVec3| -> f64 { kernel.clamp(DVec3.dot(DVec3.cross(x - p, y - p), n) / all, 0.0, 1.0) }
+    let u = own(c[1], c[2])
+    let v = kernel.min(own(c[2], c[0]), 1.0 - u)
+    Root { triangle, weights: [u, v, 1.0 - u - v] }
+}
+
+/// The shapes a coat names, in the space of the part.
+pub struct Shapes {
+    pub piece: Option<kernel.Solid>
+    pub on: Vec<Area>
+    pub bare: Vec<Area>
+}
+pub enum Area {
+    /// Surfaces of the body by their number.
+    Surfaces(Vec<u32>)
+    Inside(kernel.check.Body)
+}
+priv fn area_holds(a: Area, solid: kernel.Solid, r: Root, p: DVec3) -> bool {
+    match a {
+        .Surfaces(list) => list.contains(solid.owner[r.triangle.to_u64()])
+        .Inside(body) => if body.nearest(p, kernel.INFINITY) is .Some(n) { n.signed <= 0.0 } else { false }
+    }
+}
+/// A count from a number that may be too large for one, or none at all.
+priv fn whole(x: f64) -> u64 { if x >= 9.0e18 { 9_000_000_000_000_000_000 } else if x > 0.0 { x.to_u64() } else { 0 } }
+
+/// Grow a coat on a body.
+pub fn grow(coat: recipe.DocCoat, solid: kernel.Solid, move shapes: Shapes) -> Pelt fails { kernel.Fault } {
+    let shapes = move shapes
+    let ground = Ground.new(solid)
+    let plan = plan_of(coat, shapes.piece)?
+    let field = field_of(ground, shapes.on.clone(), shapes.bare.clone(), under_of(plan))
+    if field.area <= 0.0 {
+        fail kernel.Fault.new("coat_nowhere", "The ${name_of(coat)} find no place on the part.")
+            .with_fix("Look at `on` and `bare`: a shape there has to lie around some of the body's surface.")
+    }
+    let limbs: Option<Vec<DVec3>> = if coat.along ?? false { .Some(limbs_of(ground, even_spots(field, PLACES, 1))) } else { .None }
+    let flow = flow_of(ground, plan.ways, limbs)
+    lay(coat, ground, field, flow, plan)?
+}

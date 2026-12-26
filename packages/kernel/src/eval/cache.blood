@@ -26,14 +26,23 @@ pub struct Cache {
     priv digests: Map<(u64, u64), [u8; 32]>
     /// How the last few models with bones were bound.
     priv skins: Vec<((u64, u64), Vec<kernel.skin.Bound>)>
+    /// Coats that have grown.
+    priv pelts: Vec<Grown>
     /// What some steps did differently from what was asked, with the last evaluation that had them.
     /// Kept apart from the shapes, since a finished shape answers for every step before it.
     priv remarks: Map<(u64, u64), (kernel.Remark, u64)>
 }
+priv struct Grown {
+    key: (u64, u64)
+    pelt: kernel.coat.Pelt
+    size: u64
+    /// The last evaluation that used it.
+    turn: u64
+}
 pub fn Cache.new() -> Cache { Cache.with_limit(LIMIT) }
 /// Hold at most about this many bytes between evaluations.
 pub fn Cache.with_limit(bytes: u64) -> Cache {
-    Cache { shapes: [], keys: [], sizes: [], used: [], free: [], places: Map.new(), bytes: 0, limit: bytes, turn: 0, count: 0, digests: Map.new(), skins: [], remarks: Map.new() }
+    Cache { shapes: [], keys: [], sizes: [], used: [], free: [], places: Map.new(), bytes: 0, limit: bytes, turn: 0, count: 0, digests: Map.new(), skins: [], pelts: [], remarks: Map.new() }
 }
 pub fn Cache.bytes(c: Cache) -> u64 { c.bytes }
 pub fn Cache.len(c: Cache) -> u64 { c.places.len() }
@@ -108,6 +117,21 @@ pub fn Cache.keep_skin(mut c: Cache, key: [u8; 32], bound: Vec<kernel.skin.Bound
     c.skins.push((name_of(key), bound.clone()))
 }
 
+/// The coat with this key, if it has grown before.
+pub fn Cache.pelt(mut c: Cache, key: [u8; 32]) -> Option<kernel.coat.Pelt> {
+    for i in 0..c.pelts.len() {
+        if c.pelts[i].key == name_of(key) {
+            c.pelts[i].turn = c.turn
+            return .Some(c.pelts[i].pelt.clone())
+        }
+    }
+    .None
+}
+pub fn Cache.keep_pelt(mut c: Cache, key: [u8; 32], pelt: kernel.coat.Pelt) {
+    c.bytes += pelt.bytes()
+    c.pelts.push(Grown { key: name_of(key), pelt: pelt.clone(), size: pelt.bytes(), turn: c.turn })
+}
+
 pub fn Cache.note(mut c: Cache, key: [u8; 32], what: kernel.Remark) { c.remarks.insert(name_of(key), (what.clone(), c.turn)) }
 /// These steps are part of the evaluation that runs now.
 pub fn Cache.heed(mut c: Cache, keys: [[u8; 32]]) {
@@ -122,10 +146,14 @@ pub fn Cache.trim(mut c: Cache) {
         // A shape must not outlive what was said about the steps before it, so the shapes of other
         // evaluations go along.
         let turn = c.turn
-        c.remarks.retain { k, r => r.1 == turn }
+        c.remarks.retain { _k, r => r.1 == turn }
         for at in 0..c.shapes.len() { if c.held(at) && c.used[at].0 != c.turn { c.drop_at(at) } }
     }
     if c.digests.len() > 65_536 { c.digests = Map.new() }
+    if c.bytes <= c.limit { return }
+    let kept: Vec<Grown> = []
+    for g in c.pelts { if g.turn == c.turn { kept.push(g.clone()) } else { c.bytes -= g.size } }
+    c.pelts = move kept
     if c.bytes <= c.limit { return }
     let oldest = [at for at in 0..c.shapes.len() if c.held(at)]
     let used = c.used.clone()

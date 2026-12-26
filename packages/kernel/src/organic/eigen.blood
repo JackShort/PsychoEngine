@@ -1,0 +1,72 @@
+/// The axes of a symmetric matrix.
+namespace kernel.organic
+
+@derive(Copy)
+pub struct Eigen {
+    pub values: DVec3
+    /// A vector for each value.
+    pub axes: [DVec3; 3]
+}
+@inline @deterministic
+priv fn columns(m: kernel.Mat3) -> [[f64; 3]; 3] { [m.x_axis.to_array(), m.y_axis.to_array(), m.z_axis.to_array()] }
+
+/// Eigenvalues and vectors of a symmetric matrix by Jacobi rotations.
+@deterministic
+pub fn eigen(m: kernel.Mat3) -> Eigen {
+    let m = m
+    let axes = kernel.Mat3.IDENTITY
+    let abs = |x: f64| -> f64 { std.f64.abs(x) }
+    for _ in 0u64..12u64 {
+        let off = abs(m.y_axis.x) + abs(m.z_axis.x) + abs(m.z_axis.y)
+        if off <= 1.0e-17 * (abs(m.x_axis.x) + abs(m.y_axis.y) + abs(m.z_axis.z)) { break }
+        for (p, q) in [(0u64, 1u64), (0u64, 2u64), (1u64, 2u64)] {
+            let c = columns(m)
+            let off = c[q][p]
+            if abs(off) < 1.0e-300 { continue }
+            let theta = (c[q][q] - c[p][p]) / (2.0 * off)
+            let t = kernel.signum(theta) / (abs(theta) + std.f64.sqrt(theta * theta + 1.0))
+            let cosine = 1.0 / std.f64.sqrt(t * t + 1.0)
+            let sine = t * cosine
+            let w = columns(kernel.Mat3.IDENTITY)
+            w[p][p] = cosine
+            w[q][q] = cosine
+            w[q][p] = sine
+            w[p][q] = -sine
+            let turn = kernel.Mat3.from_cols(DVec3.from_array(w[0]), DVec3.from_array(w[1]), DVec3.from_array(w[2]))
+            m = turn.transpose().mul(m).mul(turn)
+            axes = axes.mul(turn)
+        }
+    }
+    Eigen { values: DVec3.new(m.x_axis.x, m.y_axis.y, m.z_axis.z), axes: [axes.x_axis, axes.y_axis, axes.z_axis] }
+}
+
+/// A symmetric matrix: xx, yy, zz, xy, xz, yz.
+@derive(Copy)
+pub struct Tensor {
+    pub parts: [f64; 6]
+}
+/// A vector with itself, so that its sign has no say.
+@inline @deterministic
+pub fn square(v: DVec3, w: f64) -> Tensor {
+    Tensor { parts: [v.x * v.x * w, v.y * v.y * w, v.z * v.z * w, v.x * v.y * w, v.x * v.z * w, v.y * v.z * w] }
+}
+/// Eigenvalues from small to large, with their vectors.
+@deterministic
+pub fn sorted(t: Tensor) -> Eigen {
+    let p = t.parts
+    let e = eigen(kernel.Mat3.from_cols(DVec3.new(p[0], p[3], p[4]), DVec3.new(p[3], p[1], p[5]), DVec3.new(p[4], p[5], p[2])))
+    let values = e.values.to_array()
+    let axes = e.axes
+    for i in 1u64..3u64 {
+        let j = i
+        while j > 0 && unwrap.f64_total_cmp(values[j], values[j - 1]) == Ordering.Less {
+            let (value, axis) = (values[j], axes[j])
+            values[j] = values[j - 1]
+            axes[j] = axes[j - 1]
+            values[j - 1] = value
+            axes[j - 1] = axis
+            j -= 1
+        }
+    }
+    Eigen { values: DVec3.from_array(values), axes }
+}

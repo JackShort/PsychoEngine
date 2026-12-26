@@ -1,0 +1,371 @@
+/// What a coat does at hard edges. A roof is covered face by face, from the eave up. Its pieces end at the
+/// edges, and a row of them lies over each ridge.
+namespace kernel.coat
+
+/// Normals that differ by more than about 20 degrees make an edge hard.
+priv const HARD: f64 = 0.94
+/// A face that lies flatter than this across the direction has no eave.
+priv const FLAT: f64 = 0.15
+/// How far the slope may differ over one face, for rows that lie evenly.
+priv const EVEN: f64 = 0.08
+
+@derive(Copy)
+priv struct Edge {
+    ends: [DVec3; 2]
+    /// Whether the coat runs beside it, and not toward or away from it.
+    beside: bool
+}
+/// The triangles that no hard edge parts.
+priv struct Face {
+    edges: Vec<Edge>
+    /// How steeply it falls along the direction, if it does so evenly.
+    slope: Option<f64>
+    /// Its first and last level along the direction.
+    levels: [f64; 2]
+}
+/// Where two faces fall away from each other.
+@derive(Copy)
+priv struct Ridge {
+    ends: [DVec3; 2]
+    sides: [Side; 2]
+}
+@derive(Copy)
+priv struct Side {
+    triangle: u32
+    normal: DVec3
+    /// From the ridge into the face.
+    into: DVec3
+}
+priv struct Roof {
+    way: DVec3
+    face_of: Vec<u32>
+    faces: Vec<Face>
+    /// Lines of ridge edges.
+    ridges: Vec<Vec<Ridge>>
+}
+
+priv fn top_of(mut up: Vec<u32>, i: u32) -> u32 {
+    let i = i
+    while up[i.to_u64()] != i {
+        up[i.to_u64()] = up[up[i.to_u64()].to_u64()]
+        i = up[i.to_u64()]
+    }
+    i
+}
+/// The part of a direction that lies in a triangle.
+priv fn fall_of(solid: kernel.Solid, way: DVec3, t: u64) -> DVec3 {
+    let n = solid.normal(t)
+    way - n * DVec3.dot(way, n)
+}
+/// The normal of a triangle's corner at a point of the solid.
+priv fn lit(ground: Ground, t: u64, v: u32) -> DVec3 {
+    let c = ground.solid.triangles[t]
+    let k = if c[0] == v { 0u64 } else if c[1] == v { 1u64 } else if c[2] == v { 2u64 } else { 0u64 }
+    ground.shaded.normals[ground.shaded.triangles[t][k].to_u64()]
+}
+
+priv fn roof_of(ground: Ground, way: DVec3) -> Roof {
+    let solid = ground.solid
+    let n = solid.triangles.len()
+    let sides: Vec<(u64, u32)> = Vec.with_capacity(n * 3)
+    for t in 0..n { for k in 0u64..3u64 { sides.push((edge_name(solid.triangles[t][k], solid.triangles[t][(k + 1) % 3]), t.to_u32())) } }
+    sides.sort_by { a, b => unwrap.u64_cmp(a.0, b.0) }
+    // Where the sides of each edge begin in the list, and whether it is hard.
+    let edges: Vec<(u64, u64, bool)> = []
+    let start = 0u64
+    while start < sides.len() {
+        let end = start + 1
+        while end < sides.len() && sides[end].0 == sides[start].0 { end += 1 }
+        let hard = end - start != 2
+        if !hard {
+            for v in [(sides[start].0 >> 32).to_u32(), (sides[start].0 & 0xffff_ffff).to_u32()] {
+                if DVec3.dot(lit(ground, sides[start].1.to_u64(), v), lit(ground, sides[start + 1].1.to_u64(), v)) < HARD { hard = true }
+            }
+        }
+        edges.push((start, end, hard))
+        start = end
+    }
+    let up = [t.to_u32() for t in 0..n]
+    for (start, _, hard) in edges {
+        if hard { continue }
+        let (a, b) = (top_of(mut up, sides[start].1), top_of(mut up, sides[start + 1].1))
+        up[std.num.max(a, b).to_u64()] = std.num.min(a, b)
+    }
+    let number: Vec<u32> = Vec.filled(n, unwrap.NONE_U32)
+    let count = 0u32
+    let face_of: Vec<u32> = []
+    for t in 0..n {
+        let r = top_of(mut up, t.to_u32()).to_u64()
+        if number[r] == unwrap.NONE_U32 { number[r] = count; count += 1 }
+        face_of.push(number[r])
+    }
+    let faces: Vec<Face> = [Face { edges: [], slope: .None, levels: [kernel.INFINITY, -kernel.INFINITY] } for _ in 0..count.to_u64()]
+    // Of each face its area, that times its slope, and the least and greatest slope.
+    let slopes: Vec<[f64; 4]> = [[0.0, 0.0, kernel.INFINITY, -kernel.INFINITY] for _ in faces]
+    for t in 0..n {
+        let (f, area) = (face_of[t].to_u64(), DVec3.length(solid.cross(t)))
+        let s = DVec3.length(fall_of(solid, way, t))
+        slopes[f] = [slopes[f][0] + area, slopes[f][1] + area * s, kernel.min(slopes[f][2], s), kernel.max(slopes[f][3], s)]
+        for p in solid.corners(t) { faces[f].levels = [kernel.min(faces[f].levels[0], DVec3.dot(p, way)), kernel.max(faces[f].levels[1], DVec3.dot(p, way))] }
+    }
+    for f in 0..faces.len() { if slopes[f][3] - slopes[f][2] < EVEN && slopes[f][2] > FLAT { faces[f].slope = .Some(slopes[f][1] / slopes[f][0]) } }
+    let found: Vec<(u64, Ridge)> = []
+    for (start, end, hard) in edges {
+        if !hard { continue }
+        let name = sides[start].0
+        let ends: [DVec3; 2] = [solid.points[name >> 32], solid.points[name & 0xffff_ffff]]
+        let along = kernel.unit_or_zero(ends[1] - ends[0])
+        if along == DVec3.ZERO { continue }
+        for i in start..end {
+            let t = sides[i].1
+            let s = side_of(solid, t, ends[0], along)
+            let steep = DVec3.length(fall_of(solid, way, t.to_u64())) > FLAT
+            faces[face_of[t.to_u64()].to_u64()].edges.push(Edge { ends, beside: steep && std.f64.abs(falls(solid, way, s)) < 0.25 })
+        }
+        if end - start == 2 {
+            let (a, b) = (side_of(solid, sides[start].1, ends[0], along), side_of(solid, sides[start + 1].1, ends[0], along))
+            if falls(solid, way, a) > 0.25 && falls(solid, way, b) > 0.25 && DVec3.dot(a.normal, b.into) < 0.0 { found.push((name, Ridge { ends, sides: [a, b] })) }
+        }
+    }
+    Roof { way, face_of: move face_of, faces: move faces, ridges: chains(found) }
+}
+priv fn side_of(solid: kernel.Solid, t: u32, from: DVec3, along: DVec3) -> Side {
+    let normal = solid.normal(t.to_u64())
+    let into = DVec3.cross(normal, along)
+    let c = solid.corners(t.to_u64())
+    let middle = kernel.over(DVec3.ZERO + c[0] + c[1] + c[2], 3.0)
+    Side { triangle: t, normal, into: if DVec3.dot(into, middle - from) < 0.0 { -into } else { into } }
+}
+/// How much a face falls away from an edge.
+priv fn falls(solid: kernel.Solid, way: DVec3, s: Side) -> f64 {
+    let f = fall_of(solid, way, s.triangle.to_u64())
+    if DVec3.length(f) > FLAT { DVec3.dot(DVec3.normalize(f), s.into) } else { 0.0 }
+}
+
+priv fn face_at(r: Roof, triangle: u32) -> u32 { r.face_of[triangle.to_u64()] }
+/// Whether this face gets rows of its own.
+priv fn falls_evenly(r: Roof, triangle: u32) -> bool { r.faces[face_at(r, triangle).to_u64()].slope is .Some(_) }
+/// How far a face goes from a point on it, back and forth along `d`. `past` is added where the coat runs
+/// beside the edge, so that a corner closes.
+priv fn span(r: Roof, face: u32, p: DVec3, d: DVec3, n: DVec3, past: f64) -> [f64; 2] {
+    let side = DVec3.cross(n, d)
+    let hits: Vec<(f64, f64)> = []
+    for e in r.faces[face.to_u64()].edges {
+        let (a, b) = (e.ends[0] - p, e.ends[1] - p)
+        let (u, v) = (DVec3.dot(a, side), DVec3.dot(b, side))
+        if (u > 0.0) == (v > 0.0) { continue }
+        let q = kernel.lerp(a, b, u / (u - v))
+        let x = DVec3.dot(q, d)
+        // On a round face the edges of its far side do not count.
+        if std.f64.abs(DVec3.dot(q, n)) <= 0.3 * std.f64.abs(x) + 1.0e-6 { hits.push((x, if e.beside { past } else { 0.0 })) }
+    }
+    hits.sort_by { a, b => unwrap.f64_total_cmp(a.0, b.0) }
+    let after = std.slice.partition_point(hits, |h: (f64, f64)| -> bool { h.0 <= 0.0 })
+    // An even number ahead: the point lies beside the face, so the stretch next to it counts.
+    if hits.len() >= 2 && hits.len() % 2 == 0 && after % 2 == 0 {
+        let (best, far) = (0u64, 0.0f64)
+        for i in 0..hits.len() / 2 {
+            let own = kernel.max(hits[i * 2].0, -hits[i * 2 + 1].0)
+            if i == 0 || unwrap.f64_total_cmp(own, far) == Ordering.Less { best = i; far = own }
+        }
+        return [hits[best * 2].0 - hits[best * 2].1, hits[best * 2 + 1].0 + hits[best * 2 + 1].1]
+    }
+    [if after > 0 { hits[after - 1].0 - hits[after - 1].1 } else { -kernel.INFINITY }, if after < hits.len() { hits[after].0 + hits[after].1 } else { kernel.INFINITY }]
+}
+/// End a piece with its face, `past` its lower edge. None if too little of it is left.
+priv fn trimmed(r: Roof, s: Seat, length: f64, past: f64) -> Option<Seat> {
+    let s = s
+    let fall = r.way - s.normal * DVec3.dot(r.way, s.normal)
+    if s.face is .None && DVec3.length(fall) > FLAT {
+        // Hair that is combed over a crown keeps its direction.
+        let way = DVec3.normalize(fall)
+        if s.way is .Some(own) { if !falls_evenly(r, s.root.triangle) { way = own } }
+        let face = face_at(r, s.root.triangle)
+        s.way = .Some(way)
+        s.face = .Some((face, span(r, face, s.start, way, s.normal, 0.0)[1]))
+    }
+    let far = if s.face is .Some(f) { f.1 } else { kernel.INFINITY }
+    s.share[0] = kernel.min(s.share[0], (far + past) / length)
+    if s.share[0] > 0.25 { .Some(s) } else { .None }
+}
+/// Rows from the eave up. Each lies half a piece beside the next, fills its face from side to side and leaves
+/// `row` of the one below in sight.
+priv fn courses(r: Roof, ground: Ground, field: Field, size: [f64; 2], row: f64, past: f64) -> Vec<Seat> {
+    let (length, width) = (size[0], size[1])
+    let out: Vec<Seat> = []
+    for f in 0..r.faces.len() {
+        let .Some(slope) = r.faces[f].slope else { continue }
+        let (top, low) = (r.faces[f].levels[0], r.faces[f].levels[1])
+        let levels: Vec<f64> = []
+        let next = low - (length - past) * slope
+        while next > top + 0.15 * row * slope {
+            levels.push(next)
+            next -= row * slope
+        }
+        // The last one hangs from the upper edge.
+        levels.push(top)
+        for k in 0..levels.len() {
+            let at = levels[k]
+            // Measured near the tips, where a face that widens is widest.
+            let look = kernel.min(at + 0.9 * length * slope, low - 1.0e-3 * (low - top))
+            let back = (look - at) / slope
+            for line in contour(ground.solid, r.way, look) {
+                for run in runs_on(line, r.face_of, f.to_u32()) {
+                    for c in cells_in(run.steps, run.closed, width, k % 2 == 1) {
+                        let root = ground.root(c.triangle, c.at)
+                        if !holds(field, root, c.at) { continue }
+                        let n = ground.normal(root)
+                        let way = kernel.normalize_or(r.way - n * DVec3.dot(r.way, n), r.way)
+                        out.push(Seat { root, start: c.at - way * back, normal: n, way: .Some(way), share: [1.0, c.share], face: .Some((f.to_u32(), back + span(r, f.to_u32(), c.at, way, n, 0.0)[1])) })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Ridge edges in lines, each from one end to the other.
+priv fn chains(found: [(u64, Ridge)]) -> Vec<Vec<Ridge>> {
+    let at = Map.new<u32, Vec<u64>>()
+    let ends_of = |i: u64| -> [u32; 2] { [(found[i].0 >> 32).to_u32(), (found[i].0 & 0xffff_ffff).to_u32()] }
+    for i in 0..found.len() {
+        for v in ends_of(i) {
+            let list = at.get_cloned(v) ?? []
+            list.push(i)
+            at.insert(v, move list)
+        }
+    }
+    let gone: Vec<bool> = Vec.filled(found.len(), false)
+    let out: Vec<Vec<Ridge>> = []
+    for i in 0..found.len() {
+        if gone[i] { continue }
+        gone[i] = true
+        // What comes before the first edge, last first, and what comes after it.
+        let ways: [Vec<(u64, bool)>; 2] = [[], []]
+        for back in [false, true] {
+            let (j, v) = (i, ends_of(i)[if back { 0u64 } else { 1u64 }])
+            while next_ridge(found, at.get_cloned(v) ?? [], j, gone) is .Some(k) {
+                gone[k] = true
+                let e = ends_of(k)
+                ways[if back { 0u64 } else { 1u64 }].push((k, (e[0] == v) == back))
+                v = if e[0] == v { e[1] } else { e[0] }
+                j = k
+            }
+        }
+        let line: Vec<Ridge> = []
+        let add = |k: u64, turned: bool| -> Ridge {
+            let r = found[k].1
+            if turned { r.ends = [r.ends[1], r.ends[0]] }
+            r
+        }
+        for b in 0..ways[0].len() {
+            let (k, turned) = ways[0][ways[0].len() - 1 - b]
+            line.push(add(k, turned))
+        }
+        line.push(found[i].1)
+        for (k, turned) in ways[1] { line.push(add(k, turned)) }
+        out.push(move line)
+    }
+    out
+}
+/// The ridge that goes on from another. At a hip three ridges meet, and none goes on into another.
+priv fn next_ridge(found: [(u64, Ridge)], here: Vec<u64>, i: u64, gone: [bool]) -> Option<u64> {
+    if here.len() != 2 { return .None }
+    let way = |r: Ridge| -> DVec3 { kernel.unit_or_zero(r.ends[1] - r.ends[0]) }
+    for j in here { if j != i && !gone[j] && std.f64.abs(DVec3.dot(way(found[i].1), way(found[j].1))) > 0.8 { return .Some(j) } }
+    .None
+}
+
+/// A stretch of a line that lies on one face, and whether it goes round.
+priv struct Run {
+    steps: Vec<Step>
+    closed: bool
+}
+priv fn runs_on(line: [Step], face_of: [u32], face: u32) -> Vec<Run> {
+    let steps = line.len() - 1
+    let closed = kernel.distance(line[0].at, line[steps].at) < 1.0e-9
+    let on = [face_of[line[i].triangle.to_u64()] == face for i in 0..steps]
+    if !on.contains(false) { return [Run { steps: [s for s in line], closed }] }
+    // A round one starts where the face changes.
+    let first = if closed { on.find_index({ x => !x }) ?? 0 } else { 0 }
+    let out: Vec<Run> = []
+    let open = false
+    for k in 0..steps {
+        let i = (first + k) % steps
+        if on[i] {
+            if !open { out.push(Run { steps: [line[i]], closed: false }) }
+            let last = out.len() - 1
+            let end = out[last].steps.len() - 1
+            out[last].steps[end].triangle = line[i].triangle
+            out[last].steps.push(Step { triangle: line[i].triangle, at: line[i + 1].at })
+        }
+        open = on[i]
+    }
+    out
+}
+
+/// A place in a line for a piece, with its share of the width.
+@derive(Copy)
+priv struct Berth {
+    triangle: u32
+    at: DVec3
+    share: f64
+}
+/// Places in a line for pieces side by side. The outer ones are cut, and what is left of a narrow one goes to
+/// the next.
+priv fn cells_in(line: [Step], closed: bool, width: f64, odd: bool) -> Vec<Berth> {
+    let until = lengths(line)
+    let long = until[until.len() - 1]
+    if long < 1.0e-9 { return [] }
+    let half = if odd { 0.5 } else { 0.0 }
+    let cuts: Vec<f64> = []
+    if closed {
+        let count = kernel.max(kernel.round(long / width), 1.0)
+        for i in 0..whole(count) + 1 { cuts.push((i.to_f64() + half) * long / count) }
+    } else {
+        let each = whole(std.f64.ceil(long / 2.0 / width)).to_i64() + 1
+        cuts.push(0.0)
+        for i in -each..each + 1 {
+            let x = long / 2.0 + (i.to_f64() + half) * width
+            if x >= 1.0e-9 && x < long - 1.0e-9 { cuts.push(x) }
+        }
+        cuts.push(long)
+        if cuts.len() > 2 && cuts[1] - cuts[0] < 0.35 * width { let _ = try cuts.remove(1) }
+        let n = cuts.len()
+        if n > 2 && cuts[n - 1] - cuts[n - 2] < 0.35 * width { let _ = try cuts.remove(n - 2) }
+    }
+    let out: Vec<Berth> = []
+    for i in 1..cuts.len() {
+        let (triangle, at) = along_line(line, until, kernel.rem_euclid((cuts[i - 1] + cuts[i]) / 2.0, long))
+        out.push(Berth { triangle, at, share: (cuts[i] - cuts[i - 1]) / width })
+    }
+    out
+}
+
+/// A place on a line of ridge edges.
+@derive(Copy)
+priv struct Perch {
+    at: DVec3
+    way: DVec3
+    sides: [Side; 2]
+}
+/// The place `s` metres from the start of a line of ridge edges.
+priv fn along_ridge(line: [Ridge], s: f64) -> Perch {
+    let (i, s) = (0u64, s)
+    while i + 1 < line.len() && !(s <= kernel.distance(line[i].ends[0], line[i].ends[1])) {
+        s -= kernel.distance(line[i].ends[0], line[i].ends[1])
+        i += 1
+    }
+    let r = line[i]
+    let way = kernel.over(r.ends[1] - r.ends[0], kernel.max(kernel.distance(r.ends[0], r.ends[1]), 1.0e-12))
+    // The same side stays the first all along.
+    let first = line[0].sides[0].into
+    let sides: [Side; 2] = if DVec3.dot(r.sides[0].into, first) >= DVec3.dot(r.sides[1].into, first) { r.sides } else { [r.sides[1], r.sides[0]] }
+    Perch { at: r.ends[0] + way * s, way, sides }
+}
+priv fn ridge_length(line: [Ridge]) -> f64 {
+    let sum: f64 = 0.0
+    for r in line { sum += kernel.distance(r.ends[0], r.ends[1]) }
+    sum
+}

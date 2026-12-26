@@ -1,0 +1,266 @@
+/// What a bevel blends, and the normals of round surfaces where a cut or a corner leaves the facets a
+/// poor guide.
+namespace kernel.shade
+
+/// An edge between facets of one bevel, listed for the group at each end.
+priv struct Fold {
+    group: u32
+    edge: DVec3
+    /// Both facets were cut, so the edge may have been longer.
+    short: bool
+}
+priv fn folds(s: Skin, group: [u32], cut: [bool]) -> Vec<Fold> {
+    let touched: Vec<bool> = Vec.filled(s.facets.len(), false)
+    for c in 0..cut.len() { if cut[c] { touched[facet_at(s, c).to_u64()] = true } }
+    let out: Vec<Fold> = []
+    for h in 0..s.mates.len() {
+        if s.mates[h] == NONE || s.mates[h].to_u64() < h { continue }
+        let (f, g) = (facet_at(s, h).to_u64(), facet_at(s, s.mates[h].to_u64()).to_u64())
+        if f != g && s.facets[f].surface == s.facets[g].surface && kind_of(s, facet_at(s, h)) == .Bevel {
+            let (c, k) = (s.solid.corners(h / 3), h % 3)
+            let (edge, short) = (c[(k + 1) % 3] - c[k], touched[f] && touched[g])
+            for x in [h, after(h)] { out.push(Fold { group: group[x], edge, short }) }
+        }
+    }
+    out.sort_by_key { x => x.group }
+    out
+}
+/// Where a long straight strip of a bevel runs into a corner, the small facets of the corner pull the
+/// normal along the strip. The surface is straight that way, so the normal must stay square to it.
+priv fn square(n: DVec3, folds: [Fold], group: u32) -> DVec3 {
+    let from = std.slice.partition_point(folds, |x: Fold| -> bool { x.group < group })
+    let to = from
+    let long = DVec3.ZERO
+    while to < folds.len() && folds[to].group == group {
+        if DVec3.length_squared(folds[to].edge) > DVec3.length_squared(long) { long = folds[to].edge }
+        to += 1
+    }
+    let near = |e: DVec3| -> bool { std.f64.abs(DVec3.dot(e, long)) >= 0.9 * DVec3.length(e) * DVec3.length(long) }
+    let other: f64 = 0.0
+    let sum = DVec3.ZERO
+    for i in from..to {
+        let e = folds[i].edge
+        if near(e) {
+            // A ring has a long edge on either side, and runs along their middle.
+            sum = sum + e * DVec3.dot(e, long)
+        } else {
+            if folds[i].short { return n }
+            other = kernel.max(other, DVec3.length(e))
+        }
+    }
+    if other == 0.0 { return n }
+    let along = kernel.unit_or_zero(sum)
+    n - along * DVec3.dot(n, along) * kernel.clamp((DVec3.length(long) / other - 1.2) / 0.8, 0.0, 1.0)
+}
+
+/// A side of a facet of a bevel that folds: what lies beyond, which way it runs, how long it is, and
+/// whether the solid bends outward there.
+@derive(Copy)
+priv struct Rim {
+    facet: u32
+    beyond: u32
+    way: DVec3
+    outward: bool
+}
+/// How long the border of two surfaces is, its notches, what of it is too sharp, and what folds the
+/// wrong way.
+@derive(Copy)
+priv struct Border {
+    all: f64
+    notched: f64
+    sharp: f64
+    sunk: f64
+}
+
+/// Which bevel, listed first, runs smoothly into which surface, as sorted pairs. A bevel blends what it was
+/// built between. Whatever passes through it later can lean just as much in places, so look at the whole
+/// border: a cut leaves notches in the facets, and round things turn away further along.
+priv fn blends(s: Skin) -> Vec<u64> {
+    let bevels = [t for t in 0..s.facet_of.len() if kind_of(s, s.facet_of[t]) == .Bevel]
+    let rim: Vec<u64> = Vec.with_capacity(bevels.len() * 3)
+    for t in bevels { for p in s.solid.triangles[t] { rim.push(pair(s.facet_of[t], p)) } }
+    rim.sort()
+    rim.dedup()
+    let sides: Vec<Rim> = []
+    for t in bevels {
+        let f = s.facet_of[t]
+        let c = s.solid.corners(t)
+        for k in 0u64..3u64 {
+            let mate = s.mates[t * 3 + k]
+            if mate == NONE { continue }
+            let g = facet_at(s, mate.to_u64())
+            if g == f { continue }
+            let way = c[(k + 1) % 3] - c[k]
+            let turn = DVec3.cross(normal_of(s, f), normal_of(s, g))
+            if DVec3.length(turn) > 0.02 { sides.push(Rim { facet: f, beyond: s.facets[g.to_u64()].surface, way, outward: DVec3.dot(turn, way) > 0.0 }) }
+        }
+    }
+    sides.sort_by_key { x => x.facet }
+    let borders = std.BTreeMap.new<u64, Border>()
+    for t in bevels {
+        let f = s.facet_of[t]
+        let c = s.solid.corners(t)
+        for k in 0u64..3u64 {
+            let mate = s.mates[t * 3 + k]
+            if mate == NONE { continue }
+            let g = facet_at(s, mate.to_u64())
+            let (own, other) = (s.facets[f.to_u64()].surface, s.facets[g.to_u64()].surface)
+            if own == other { continue }
+            let (a, b) = (c[k], c[(k + 1) % 3])
+            let long = kernel.distance(a, b)
+            let outward = DVec3.dot(DVec3.cross(normal_of(s, f), normal_of(s, g)), b - a) > 0.0
+            let sum = borders.get_cloned(pair(own, other)) ?? Border { all: 0.0, notched: 0.0, sharp: 0.0, sunk: 0.0 }
+            sum.all += long
+            if notch(s, rim, f, a, b) { sum.notched += long }
+            if kind_of(s, g) == .Curved && between(normal_of(s, f), normal_of(s, g)) >= BEVEL { sum.sharp += long }
+            if sunk_in(sides, f, other, b - a, outward) { sum.sunk += long }
+            borders.insert(pair(own, other), sum)
+        }
+    }
+    [k for (k, b) in borders.entries_cloned() if b.notched <= b.all * 0.05 && b.sharp <= b.all * 0.25 && b.sunk <= b.all * 0.5]
+}
+/// Whether part of a facet lies beyond one of its own edges. `rim` has the points of every facet.
+priv fn notch(s: Skin, rim: [u64], f: u32, a: DVec3, b: DVec3) -> bool {
+    let along = kernel.unit_or_zero(b - a)
+    let out = DVec3.cross(along, normal_of(s, f))
+    let (over, within, low, high): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    let i = std.slice.partition_point(rim, |x: u64| -> bool { x >> 32 < f.to_u64() })
+    while i < rim.len() && rim[i] >> 32 == f.to_u64() {
+        let p = s.solid.points[rim[i] & 0xffff_ffff] - a
+        let (x, y) = (DVec3.dot(p, along), DVec3.dot(p, out))
+        low = kernel.min(low, x)
+        high = kernel.max(high, x)
+        over = kernel.max(over, y)
+        within = kernel.max(within, -y)
+        i += 1
+    }
+    // A facet may follow a gentle curve, so its side bows a little.
+    over > within * 0.01 + (high - low) * 0.002
+}
+/// A bevel meets both its faces the same way. Something that was sunk into another shape up to its bevel
+/// meets that one the other way.
+priv fn sunk_in(sides: [Rim], f: u32, g: u32, way: DVec3, outward: bool) -> bool {
+    let i = std.slice.partition_point(sides, |x: Rim| -> bool { x.facet < f })
+    let (same, other): (f64, f64) = (0.0, 0.0)
+    while i < sides.len() && sides[i].facet == f {
+        let x = sides[i]
+        i += 1
+        if x.beyond == g || !(std.f64.abs(DVec3.dot(x.way, way)) > 0.8 * DVec3.length(x.way) * DVec3.length(way)) { continue }
+        if x.outward == outward { same += DVec3.length(x.way) } else { other += DVec3.length(x.way) }
+    }
+    other > same
+}
+
+/// The next facets of the same bevel, for each facet, as sorted pairs.
+priv fn beside(s: Skin) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for h in 0..s.mates.len() {
+        if s.mates[h] == NONE { continue }
+        let (f, g) = (facet_at(s, h), facet_at(s, s.mates[h].to_u64()))
+        if f != g && s.facets[f.to_u64()].surface == s.facets[g.to_u64()].surface && kind_of(s, f) == .Bevel { out.push(pair(f, g)) }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// A normal that is certain, and a facet it belongs to.
+@derive(Copy)
+priv struct Known {
+    facet: u32
+    at: DVec3
+    normal: DVec3
+}
+/// A normal and how much it counts.
+@derive(Copy)
+priv struct Sample {
+    at: DVec3
+    normal: DVec3
+    weight: f64
+}
+/// Certain normals, sorted by their facets.
+priv struct Field {
+    known: Vec<Known>
+    beside: Vec<u64>
+}
+/// Certain normals on a facet. A cut can leave too few to tell how the normal turns, so then its neighbours
+/// count too, each further ring for less. The small facets of a corner say nothing about the long strip
+/// beside it.
+priv fn around_facet(field: Field, s: Skin, f: u32) -> Vec<Sample> {
+    let out: Vec<Sample> = []
+    let seen: Vec<u32> = [f]
+    let ring: Vec<u32> = [f]
+    let small = 0.3 * s.facets[f.to_u64()].radius
+    for depth in 0u32..5u32 {
+        let weight = kernel.powi(0.2, depth)
+        for g in ring {
+            let i = std.slice.partition_point(field.known, |k: Known| -> bool { k.facet < g })
+            while i < field.known.len() && field.known[i].facet == g {
+                out.push(Sample { at: field.known[i].at, normal: field.known[i].normal, weight })
+                i += 1
+            }
+        }
+        if depth == 0 && wide(out) { break }
+        let next: Vec<u32> = []
+        for g in ring {
+            let i = std.slice.partition_point(field.beside, |b: u64| -> bool { b >> 32 < g.to_u64() })
+            while i < field.beside.len() && field.beside[i] >> 32 == g.to_u64() {
+                let x = (field.beside[i] & 0xffff_ffff).to_u32()
+                i += 1
+                if s.facets[x.to_u64()].radius > small && !seen.contains(x) {
+                    seen.push(x)
+                    next.push(x)
+                }
+            }
+        }
+        ring = move next
+    }
+    out.push(Sample { at: s.facets[f.to_u64()].center, normal: normal_of(s, f), weight: 1.0e-7 })
+    out
+}
+/// Whether points spread both ways, not only along one line.
+priv fn wide(list: [Sample]) -> bool {
+    if list.is_empty() { return false }
+    let a = list[0].at
+    let far = DVec3.ZERO
+    for k in list { if DVec3.length(k.at - a) > DVec3.length(far) { far = k.at - a } }
+    for k in list { if DVec3.length(DVec3.cross(k.at - a, far)) > 0.01 * DVec3.length_squared(far) { return true } }
+    false
+}
+
+/// The normal at a point that a cut left inside or on the rim of one round facet. Normals vary about
+/// linearly over it and its neighbours, so fit the certain ones. The facet's own normal at its middle
+/// decides only what they leave open.
+priv fn across(facet: unwrap.Facet, known: [Sample], at: DVec3) -> DVec3 {
+    let mean = DVec3.ZERO
+    for k in known { mean = mean + k.at }
+    mean = kernel.over(mean, known.len().to_f64())
+    let size: f64 = 0.0
+    for k in known { size = kernel.max(size, kernel.distance(k.at, mean)) }
+    size = kernel.max(size, kernel.distance(at, mean))
+    if size < 1.0e-9 { return facet.normal }
+    // Weighted least squares for n(p) = base + slope (p - mean).
+    let count: f64 = 0.0
+    let (middle, base) = (DVec3.ZERO, DVec3.ZERO)
+    for k in known {
+        count += k.weight
+        middle = middle + kernel.over(k.at - mean, size) * k.weight
+        base = base + k.normal * k.weight
+    }
+    middle = kernel.over(middle, count)
+    base = kernel.over(base, count)
+    let spread = kernel.Mat3.from_diagonal(DVec3.new(1.0e-11, 1.0e-11, 1.0e-11))
+    let slope = kernel.Mat3.ZERO
+    for k in known {
+        let (p, n) = (kernel.over(k.at - mean, size) - middle, k.normal - base)
+        spread.x_axis = spread.x_axis + p * p.x * k.weight
+        spread.y_axis = spread.y_axis + p * p.y * k.weight
+        spread.z_axis = spread.z_axis + p * p.z * k.weight
+        slope.x_axis = slope.x_axis + n * p.x * k.weight
+        slope.y_axis = slope.y_axis + n * p.y * k.weight
+        slope.z_axis = slope.z_axis + n * p.z * k.weight
+    }
+    let n = kernel.normalize_or(base + slope.mul(spread.inverse()).vec(kernel.over(at - mean, size) - middle), facet.normal)
+    // A wild fit is worse than a flat facet.
+    if DVec3.dot(n, facet.normal) > 0.5 { n } else { facet.normal }
+}

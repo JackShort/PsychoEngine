@@ -1,0 +1,344 @@
+/// Render-ready corners for a solid. Corners at one point share a normal when the surface runs smoothly
+/// between them. The result follows how hard-surface game models are shaded: large flat faces stay flat
+/// and the bevels between them carry the whole gradient. Drawing and export both use this.
+///
+/// The usual recipe weights face normals by area and corner angle (Thürmer and Wüthrich 1998 for the
+/// angle). Here the surface kinds say more than areas do: a flat face that touches a bevel is tangent to
+/// it, so its own normal is the exact one, however small the face is.
+namespace kernel.shade
+
+/// A bevel joins its neighbour smoothly up to this angle between facets. One segment over a right angle
+/// needs 45 degrees and over a wedge about 60. This is 62.5 degrees.
+priv const BEVEL: f64 = 1.09
+/// Facets of one curved surface that meet more sharply than this are corners: 80 degrees.
+priv const FOLD: f64 = 1.40
+/// A facet that leans further than this from a shared normal does not share it: 69 degrees.
+priv const APART: f64 = 1.2
+/// Nor does a facet of a bevel at a right angle or more to the shared normal of its own bevel. Light
+/// would reach it from behind.
+priv const BEHIND: f64 = 1.5707963267948966
+/// Free forms are smooth unless they turn a real corner of 55 degrees. At a lower angle the facets of a
+/// rough rock shade as short hard cracks.
+priv const CORNER: f64 = 0.96
+priv const NONE: u32 = 0xffff_ffff
+
+pub struct Shaded {
+    pub positions: Vec<DVec3>
+    /// Unit length.
+    pub normals: Vec<DVec3>
+    /// The solid surface each vertex belongs to. No vertex spans two.
+    pub surface: Vec<u32>
+    /// The solid point each vertex came from.
+    pub point: Vec<u32>
+    /// One for each triangle of the solid, in the same order.
+    pub triangles: Vec<[u32; 3]>
+}
+
+/// A solid cut into facets, and which triangles and facets lie side by side.
+priv struct Skin {
+    solid: kernel.Solid
+    /// The half edge on the other side of each half edge.
+    mates: Vec<u32>
+    /// The facet of each triangle.
+    facet_of: Vec<u32>
+    facets: Vec<unwrap.Facet>
+}
+@inline
+priv fn kind_of(s: Skin, f: u32) -> unwrap.SurfaceKind { s.solid.surfaces[s.facets[f.to_u64()].surface.to_u64()].kind }
+@inline
+priv fn normal_of(s: Skin, f: u32) -> DVec3 { s.facets[f.to_u64()].normal }
+/// The facet of a half edge, or of a corner.
+@inline
+priv fn facet_at(s: Skin, h: u64) -> u32 { s.facet_of[h / 3] }
+@inline
+priv fn Skin.point(s: Skin, c: u64) -> u32 { s.solid.triangles[c / 3][c % 3] }
+
+/// The angle of a corner of the solid, in radians.
+priv fn corner_angle(solid: kernel.Solid, c: u64) -> f64 {
+    let (p, k) = (solid.corners(c / 3), c % 3)
+    between(p[(k + 1) % 3] - p[k], p[(k + 2) % 3] - p[k])
+}
+@inline
+priv fn between(a: DVec3, b: DVec3) -> f64 { pe_math.libm_atan2(DVec3.length(DVec3.cross(a, b)), DVec3.dot(a, b)) }
+
+/// Which normal is the exact one where surfaces run into each other.
+@inline
+priv fn rank(kind: unwrap.SurfaceKind) -> u8 { match kind { .Bevel => 0, .Curved => 1, .Free => 2, .Flat => 3 } }
+priv const ROUND_BEVEL: u8 = 0
+priv const ROUND: u8 = 1
+
+/// A facet at a point, and the angle that its corners take there.
+@derive(Copy)
+priv struct Share {
+    facet: u32
+    angle: f64
+}
+/// Corners whose normal the ones around them decide, and the round facets they lie on.
+priv struct Unsure {
+    round: Vec<u32>
+    run: Vec<u32>
+}
+
+pub fn shade(solid: kernel.Solid) -> Shaded {
+    let shape = unwrap.Shape.new(solid.points.clone(), solid.triangles.clone(), solid.owner.clone(), [s.kind for s in solid.surfaces])
+    let mates = unwrap.mates(shape)
+    let (facet_of, facets) = unwrap.facets(shape, mates)
+    let skin = Skin { solid: solid.clone(), mates: move mates, facet_of: move facet_of, facets: move facets }
+    let (group, cut) = skin.groups()
+    let corners = solid.triangles.len() * 3
+    let edges = folds(skin, group, cut)
+
+    // Corners in group order, and within a group in triangle order.
+    let keys = [group[c].to_u64() << 32 | c for c in 0..corners]
+    keys.sort()
+    let normals: Vec<DVec3> = Vec.filled(corners, DVec3.ZERO)
+    let unsure: Vec<Unsure> = []
+    let known: Vec<Known> = []
+    let start = 0u64
+    while start < corners {
+        let end = start + 1
+        while end < corners && keys[end] >> 32 == keys[start] >> 32 { end += 1 }
+        let runs: Vec<Vec<u32>> = [[(keys[i] & 0xffff_ffff).to_u32() for i in start..end]]
+        while (try runs.pop()).ok() is .Some(run) { skin.settle(move run, group, cut, edges, mut runs, mut normals, mut unsure, mut known) }
+        start = end
+    }
+    known.sort_by_key { k => k.facet }
+    let field = Field { known: move known, beside: beside(skin) }
+    let near = Map.new<u32, Vec<Sample>>()
+    for u in unsure {
+        let p = solid.points[skin.point(u.run[0].to_u64()).to_u64()]
+        let sum = DVec3.ZERO
+        for f in u.round {
+            if !near.contains(f) { near.insert(f, around_facet(field, skin, f)) }
+            if near.get_view(f) is .Some(list) { sum = sum + across(skin.facets[f.to_u64()], list.view_of(), p) }
+        }
+        let n = kernel.normalize_or(sum, normal_of(skin, u.round[0]))
+        for c in u.run {
+            let f = facet_at(skin, c.to_u64())
+            let own = normal_of(skin, f)
+            normals[c.to_u64()] = if kind_of(skin, f) == .Flat || between(own, n) >= BEHIND { own } else { n }
+        }
+    }
+    numbered(skin, keys, normals)
+}
+
+/// Gives the corners of a run their shared normal. Those that it does not suit go back to `runs`.
+priv fn Skin.settle(s: Skin, move run: Vec<u32>, group: [u32], cut: [bool], edges: [Fold], mut runs: Vec<Vec<u32>>, mut normals: Vec<DVec3>, mut unsure: Vec<Unsure>, mut known: Vec<Known>) {
+    let run = move run
+    let around: Vec<Share> = Vec.with_capacity(8)
+    for c in run {
+        let (f, angle) = (facet_at(s, c.to_u64()), corner_angle(s.solid, c.to_u64()))
+        if around.find_index({ a => a.facet == f }) is .Some(i) { around[i].angle += angle } else { around.push(Share { facet: f, angle }) }
+    }
+    let top = 0u8
+    for a in around { top = std.num.max(top, rank(kind_of(s, a.facet))) }
+    let sum = DVec3.ZERO
+    let winners = 0u64
+    for a in around {
+        let kind = kind_of(s, a.facet)
+        if rank(kind) != top { continue }
+        let facet = s.facets[a.facet.to_u64()]
+        winners += 1
+        let by: f64 = match kind {
+            .Flat => facet.area * a.angle
+            .Free => facet.area * a.angle
+            // Every facet samples the same smooth surface, so a cut that trims one facet must not tilt the
+            // normal.
+            .Curved => 1.0
+            // A cut may leave two facets of a strip any angle.
+            .Bevel => if around.len() == 2 { 1.0 } else { a.angle }
+        }
+        sum = sum + facet.normal * by
+    }
+    if top == ROUND_BEVEL && winners > 2 { sum = square(sum, edges, group[run[0].to_u64()]) }
+    let mean = kernel.normalize_or(sum, normal_of(s, around[0].facet))
+    // A bevel that blends into two faces can join them where it ends, though they meet at a hard edge.
+    // Whatever the normal does not suit goes alone. So does a steep facet of the bevel itself, as where
+    // hollows meet.
+    let suits: Vec<bool> = []
+    for a in around {
+        let kind = kind_of(s, a.facet)
+        suits.push(match kind {
+            .Free => true
+            _ => if kind == .Bevel && top == ROUND_BEVEL { between(normal_of(s, a.facet), mean) < BEHIND } else { rank(kind) == top || between(normal_of(s, a.facet), mean) < APART }
+        })
+    }
+    if suits.contains(false) {
+        // Where it suits none of them, the first stays alone.
+        if !suits.contains(true) { suits[0] = true }
+        let (with, apart): (Vec<u32>, Vec<u32>) = ([], [])
+        for c in run {
+            let f = facet_at(s, c.to_u64())
+            let i = around.find_index { a => a.facet == f } ?? 0
+            if suits[i] { with.push(c) } else { apart.push(c) }
+        }
+        runs.push(move apart)
+        // Without one of the facets that made it, the normal is another.
+        let lost = for i in 0..around.len() { if rank(kind_of(s, around[i].facet)) == top && !suits[i] { break true } } else { false }
+        if lost {
+            runs.push(move with)
+            return
+        }
+        around = [around[i] for i in 0..around.len() if suits[i]]
+        run = move with
+    }
+    let made = top == ROUND_BEVEL && (for c in run { if cut[c.to_u64()] { break true } } else { false })
+    if made || (winners == 1 && top <= ROUND) {
+        unsure.push(Unsure { round: [a.facet for a in around if rank(kind_of(s, a.facet)) == top], run: move run })
+        return
+    }
+    // The tip of a cone has no single normal.
+    let tip = top == ROUND && (for a in around { if kind_of(s, a.facet) == .Curved && DVec3.dot(normal_of(s, a.facet), mean) < 0.65 { break true } } else { false })
+    for c in run {
+        let f = facet_at(s, c.to_u64())
+        let kind = kind_of(s, f)
+        normals[c.to_u64()] = if kind == .Flat || (tip && kind == .Curved) { normal_of(s, f) } else { mean }
+    }
+    if !tip {
+        let at = s.solid.points[s.point(run[0].to_u64()).to_u64()]
+        for a in around { if kind_of(s, a.facet) != .Flat { known.push(Known { facet: a.facet, at, normal: mean }) } }
+    }
+}
+
+/// One vertex for each group, surface and normal, in order of first use. `keys` has the group and the
+/// number of every corner.
+priv fn numbered(s: Skin, keys: [u64], normals: [DVec3]) -> Shaded {
+    let corners = keys.len()
+    let owner = |c: u64| -> u32 { s.solid.owner[c / 3] }
+    let first: Vec<u32> = Vec.filled(corners, 0u32)
+    let start = 0u64
+    while start < corners {
+        let i = start
+        while i < corners && keys[i] >> 32 == keys[start] >> 32 {
+            let c = keys[i] & 0xffff_ffff
+            first[c] = for j in start..i {
+                let d = keys[j] & 0xffff_ffff
+                if owner(d) == owner(c) && normals[d] == normals[c] { break d.to_u32() }
+            } else { c.to_u32() }
+            i += 1
+        }
+        start = i
+    }
+    let out = Shaded { positions: [], normals: [], surface: [], point: [], triangles: Vec.filled(corners / 3, [0u32, 0, 0]) }
+    let number: Vec<u32> = Vec.filled(corners, NONE)
+    for c in 0..corners {
+        let lead = first[c].to_u64()
+        if number[lead] == NONE {
+            number[lead] = out.positions.len().to_u32()
+            let p = s.point(lead)
+            out.positions.push(s.solid.points[p.to_u64()])
+            out.normals.push(normals[lead])
+            out.surface.push(owner(lead))
+            out.point.push(p)
+        }
+        out.triangles[c / 3][c % 3] = number[lead]
+    }
+    out
+}
+
+/// A fold inside a curved surface: its facet, the way it runs, and by how much it bends.
+@derive(Copy)
+priv struct Bend {
+    facet: u32
+    along: DVec3
+    angle: f64
+}
+@inline
+priv fn after(h: u64) -> u64 { h - h % 3 + (h % 3 + 1) % 3 }
+priv fn root_of(mut root: Vec<u32>, i: u32) -> u32 {
+    let i = i
+    while root[i.to_u64()] != i {
+        root[i.to_u64()] = root[root[i.to_u64()].to_u64()]
+        i = root[i.to_u64()]
+    }
+    i
+}
+
+/// The smooth group of every corner, named by one of its corners, and whether the corner lies on a bevel's
+/// border with something it does not blend.
+priv fn Skin.groups(s: Skin) -> (Vec<u32>, Vec<bool>) {
+    // Bends inside each curved surface, to recognise a tangent neighbour.
+    let bends: Vec<Bend> = []
+    for h in 0..s.mates.len() {
+        if s.mates[h] == NONE { continue }
+        let (f, g) = (facet_at(s, h), facet_at(s, s.mates[h].to_u64()))
+        if f != g && s.facets[f.to_u64()].surface == s.facets[g.to_u64()].surface && kind_of(s, f) == .Curved {
+            bends.push(Bend { facet: f, along: s.way(h), angle: between(normal_of(s, f), normal_of(s, g)) })
+        }
+    }
+    bends.sort_by_key { b => b.facet }
+    let blended = blends(s)
+    let cut: Vec<bool> = Vec.filled(s.mates.len(), false)
+    let root = [c.to_u32() for c in 0..s.mates.len()]
+    for h in 0..s.mates.len() {
+        if s.mates[h] == NONE || s.mates[h].to_u64() < h { continue }
+        let m = s.mates[h].to_u64()
+        if !s.smooth(h, m, bends, blended) {
+            for x in [h, m] {
+                if kind_of(s, facet_at(s, x)) == .Bevel {
+                    cut[x] = true
+                    cut[after(x)] = true
+                }
+            }
+            continue
+        }
+        for (a, b) in [(h, after(m)), (after(h), m)] {
+            let (p, q) = (root_of(mut root, a.to_u32()), root_of(mut root, b.to_u32()))
+            root[std.num.max(p, q).to_u64()] = std.num.min(p, q)
+        }
+    }
+    ([root_of(mut root, c.to_u32()) for c in 0..root.len()], cut)
+}
+/// The unit direction of a half edge.
+priv fn Skin.way(s: Skin, h: u64) -> DVec3 {
+    let c = s.solid.corners(h / 3)
+    kernel.unit_or_zero(c[(h % 3 + 1) % 3] - c[h % 3])
+}
+/// The strongest bend of a facet along a direction.
+priv fn strongest(bends: [Bend], f: u32, along: DVec3) -> f64 {
+    let i = std.slice.partition_point(bends, |b: Bend| -> bool { b.facet < f })
+    let most: f64 = 0.0
+    while i < bends.len() && bends[i].facet == f {
+        if std.f64.abs(DVec3.dot(bends[i].along, along)) > 0.9 { most = kernel.max(most, bends[i].angle) }
+        i += 1
+    }
+    most
+}
+/// The sharper of two says where a hard edge begins.
+priv fn Skin.corner(s: Skin, f: u32, g: u32) -> f64 {
+    let least: Option<f64> = .None
+    for x in [f, g] {
+        if s.solid.surfaces[s.facets[x.to_u64()].surface.to_u64()].crease is .Some(c) {
+            let own = kernel.radians(c) + 1.0e-6
+            least = .Some(if least is .Some(l) { kernel.min(l, own) } else { own })
+        }
+    }
+    least ?? CORNER
+}
+priv fn Skin.smooth(s: Skin, h: u64, m: u64, bends: [Bend], blended: [u64]) -> bool {
+    let (f, g) = (facet_at(s, h), facet_at(s, m))
+    if f == g { return true }
+    let angle = between(normal_of(s, f), normal_of(s, g))
+    let (a, b) = (kind_of(s, f), kind_of(s, g))
+    let (x, y) = (s.facets[f.to_u64()].surface, s.facets[g.to_u64()].surface)
+    if x == y {
+        return angle < match a {
+            .Flat => unwrap.COPLANAR * 2.0
+            .Curved => FOLD
+            .Bevel => FOLD
+            .Free => s.corner(f, g)
+        }
+    }
+    if a == .Free && b == .Free { return angle < s.corner(f, g) }
+    if a == .Bevel || b == .Bevel {
+        return angle < BEVEL && (unwrap.binary_search_u64(blended, pair(x, y)) || unwrap.binary_search_u64(blended, pair(y, x)))
+    }
+    if a == .Curved || b == .Curved {
+        // Two tangent surfaces meet at half of each one's own step.
+        let along = s.way(h)
+        return angle < unwrap.COPLANAR || angle < (strongest(bends, f, along) + strongest(bends, g, along)) * 0.625
+    }
+    false
+}
+@inline
+priv fn pair(a: u32, b: u32) -> u64 { a.to_u64() << 32 | b.to_u64() }
