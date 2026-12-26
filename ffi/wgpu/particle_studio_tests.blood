@@ -1,0 +1,299 @@
+/// Small pictures of a few particles, whose colours say what was drawn where. The cases are those of
+/// the tests in `plugins/vfx/src/particles/mod.rs` at `01d63e8e`.
+namespace pe.ffi.wgpu
+
+const EDGE: u32 = 64u32
+
+/// A lens, and a film that every emitter plays.
+struct Studio {
+    ctx: u64
+    k: pe_render.Keeper
+    programs: pe_render.ParticlePrograms
+    reads: pe_render.FlightReads
+    groups_of: pe_render.SpriteReads
+    layers: pe_gpu_abi.Buffer
+    veil: pe_gpu_abi.Image
+    eye: pe_math.Vec3
+    clip: pe_math.Mat4
+    frame: pe_render.FrameBlock
+}
+
+/// A view of 90 degrees from `eye` toward the origin, and four flat frames, two across: red, green,
+/// blue, white.
+fn Studio.new(ctx: u64, eye: pe_math.Vec3, up: pe_math.Vec3) -> Studio fails { pe_render.KeepError, pe_gpu_abi.AbiError, pe_render.ShaderError } {
+    let k = pe_render.Keeper.new(64u32, 64u32, 512u64 << 20u64)
+    let programs = pe_render.ParticlePrograms.new(mut k)?
+    programs.prepare(mut k, pe_render.SpriteLook { films: true })?
+    let reads = flight_reads(mut k)?
+    let inputs = plain_reads(mut k, reads.frame, reads.boxes, false)?
+    let layers = k.buffer(.Rest, "film sizes", 65536u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+    inputs.surfaces[2u64] = whole(12u32, layers)
+    let (veil, veil_view) = k.seen(
+        .Rest, "smoke in front", pe_gpu_abi.ImageDesc { width: EDGE, height: EDGE, format: pe_gpu_abi.FMT_RG16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST }
+        pe_gpu_abi.VIEW_2D
+    )?
+    inputs.scene[4u64] = image_at(6u32, veil_view)
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(pe_math.PI_F32 * 0.5f32, 1.0f32, 0.1f32).mul_mat4(pe_math.Mat4.look_at_rh(eye, pe_math.Vec3.zero(), up))
+    let frame = pe_render.FrameBlock.new()
+    frame.matrix(pe_render.OFF_FRAME_CLIP, clip)
+    frame.row(pe_render.OFF_FRAME_EYE, eye.extend(1.0f32))
+    let side = EDGE.to_f32()
+    frame.row(pe_render.OFF_FRAME_SCREEN, pe_math.vec4(side, side, side, side))
+    frame.row(pe_render.OFF_FRAME_LENS, pe_math.vec4(side * 0.5f32, 0.0f32, 0.0f32, 1.0f32))
+    frame.row(pe_render.OFF_FRAME_CLIP_PLANES, pe_math.vec4(0.1f32, 500.0f32, 2.0f32, 1.0f32 / 500.0f32))
+    let s = Studio { ctx, k: move k, programs: move programs, reads, groups_of: move inputs, layers, veil, eye, clip, frame: move frame }
+    let frames: [[u8; 4]; 4] = [[255u8, 0u8, 0u8, 255u8], [0u8, 255u8, 0u8, 255u8], [0u8, 0u8, 255u8, 255u8], [255u8, 255u8, 255u8, 255u8]]
+    s.film(8u32, { i: u64 => frames[i / 32u64 * 2u64 + i % 8u64 / 4u64] }, { _: u64 => [0u8, 0u8, 0u8, 0u8] })?
+    s
+}
+
+/// Another film: its colours and its response, `edge` texels wide, in the second layer.
+fn Studio.film(mut s: Studio, edge: u32, color: |u64| -> [u8; 4], response: |u64| -> [u8; 4]) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let desc = pe_gpu_abi.ImageDesc { width: edge, height: edge, layers: 2u32, format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST }
+    for map in 0u32..2u32 {
+        let texels: Vec<u8> = []
+        for i in 0u64..(edge * edge).to_u64() {
+            let t = if map == 0u32 { color(i) } else { response(i) }
+            for c in 0u64..4u64 { texels.push(t[c]) }
+        }
+        let (image, view) = s.k.seen(.Rest, "film", desc, pe_gpu_abi.VIEW_2D_ARRAY)?
+        s.k.dev.write_image(image, 0u32, [0u32, 0u32, 1u32], [edge, edge, 1u32], edge * 4u32, edge, texels.view_of())?
+        s.groups_of.surfaces[map.to_u64()] = image_at(10u32 + map, view)
+    }
+    s.k.dev.queue_write_buffer(s.layers, 16u32, float_bytes([edge.to_f32(), 0.0f32, 0.0f32, edge.to_f32()]).view_of())?
+}
+
+/// What the lens sees 0.6 seconds after the start, when at least `cards` particles with a film live.
+fn Studio.shoot(mut s: Studio, cast: [pe_render.StagedEmitter], cards: u32) -> Vec<f32> needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError, pe_render.ShaderError } {
+    let stage = pe_render.EmitterStage.new(cast)
+    let limits = pe_render.wide_limits()
+    let f = stage.flights()
+    f.place_films({ _: str => .Some(1u32) })
+    let empty = pe_render.ParticleShow.new(false)
+    let air = pe_render.Air.new(empty.project, [], pe_render.FlightLimits { slots: 0u32, ..limits }, 0u32, false)
+    let card = pe_render.ParticleCard.new(mut s.k, f, air, limits.binding)?
+    card.read_from(mut s.k, s.programs, s.reads)?
+    let look = pe_render.SpriteLook { films: true }
+    let groups = card.sprite_groups(mut s.k, s.programs, look, s.groups_of)?
+    let target = pe_gpu_abi.ImageDesc { width: EDGE, height: EDGE, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC }
+    let (picture, seen) = s.k.seen(.Rest, "picture", target, pe_gpu_abi.VIEW_2D)?
+    let size = EDGE * EDGE * 8u32
+    s.k.dev.queue_write_buffer(s.reads.frame, 0u32, s.frame.bytes.view_of())?
+    for step in 0u32..12u32 {
+        stage.advance((step + 1u32) * 3u32, { _: u32, _: u64 => world.EmitterPose { translation: [0.0f32; 3] } })
+        f.prepare(stage.book, stage.poses, pe_render.FlightMoment { tick: stage.tick, alpha: 1.0f32, seconds: 0.05f32 * (step + 1u32).to_f32(), depth_valid: false })
+        assert f.places >= cards
+        card.send(mut s.k, f, air)?
+        let e = pe_gpu_abi.CommandEncoder.new()
+        card.move_on(mut e, s.programs, mut f, true)
+        card.sort(mut e, s.programs)
+        e.begin_wide_pass("cards", [pe_gpu_abi.PassColor { view: seen.id, clear: [0.0f32, 0.0f32, 0.0f32, 0.0f32] }], .None, pe_gpu_abi.PassExtra {})
+        card.draw(mut e, s.programs, groups, false)
+        e.end_render_pass()
+        if step == 11u32 {
+            let copy = s.k.buffer(.Rest, "picture", size.to_u64(), gpu.BUF_MAP_READ)?
+            e.copy_image(
+                .Image { image: picture.id, mip: 0u32, origin: [0u32, 0u32, 0u32] }, .Texels { buffer: copy.id, offset: 0u32, row_bytes: EDGE * 8u32, rows: EDGE }
+                [EDGE, EDGE, 1u32]
+            )
+            e.read_later(1u32, copy, 0u32, size)
+            s.k.release_buffer(.Rest, copy)
+        }
+        let sent = s.k.submit(e)?
+        send(s.ctx, mut s.k.dev)
+        if step == 11u32 { let _ = WgpuRaw.context_poll_timeout(s.ctx, 0u64, 2000u32) }
+        assert s.k.dev.complete_fence(sent)
+    }
+    card.leave(mut s.k)
+    halves(s.ctx, 1u32, size.to_u64() / 4u64)
+}
+
+/// The colour at a pixel.
+fn color_at(picture: [f32], x: u32, y: u32) -> [f32; 3] {
+    let i = (y * EDGE + x).to_u64() * 4u64
+    [picture[i], picture[i + 1u64], picture[i + 2u64]]
+}
+
+fn all_near(a: [f32; 3], b: [f32; 3], off: f32) -> bool {
+    for c in 0u64..3u64 { if std.f32.abs(a[c] - b[c]) >= off { return false } }
+    true
+}
+
+/// Cards that hold still and do not fade, `count` of them born at the start.
+fn still_cards(count: u32, seconds: f32) -> world.EmitterConfig {
+    world.EmitterConfig {
+        capacity: count, burst: count, lifetime: 8.0f32, velocity: [0.0f32; 3], spread: [0.0f32; 3], wind: 0.0f32, radius: [4.0f32, 4.0f32], opacity: 1.0f32, spin: 0.0f32
+        sheet: .Some(world.FilmSheet { surface: "film", columns: 2u32, rows: 2u32, seconds, blend: false, fade: [0.0f32, 0.0f32] })
+    }
+}
+
+/// An emitter with a colour that leaves the film's as it is.
+fn white_emitter(id: str, at: [f32; 3], move config: world.EmitterConfig, gpu_sim: bool) -> pe_render.StagedEmitter {
+    config.gpu_sim = gpu_sim
+    let e = pe_render.staged_emitter(id, at, false, 1.0f32, move config)
+    e.emitter.kind = "embers"
+    e.emitter.color = "#ffffff"
+    e
+}
+
+/// Two opaque cards, one behind the other and off to the side. Whatever the order of their emitters,
+/// the near one covers the far one, and each shows the frame that its age has reached.
+test "particles play a film and cover one another by distance" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let studio = Studio.new(ctx, pe_math.vec3(0.0f32, 0.0f32, 10.0f32), pe_math.Vec3.unit_y())?
+        for gpu_sim in [false, true] {
+            for far_first in [true, false] {
+                // At 0.6 s the near film is at its second frame of four and the far one at its first.
+                let far = white_emitter("far", [-3.0f32, 0.0f32, -2.0f32], still_cards(1u32, 4.0f32), gpu_sim)
+                let near = white_emitter("near", [3.0f32, 0.0f32, 0.0f32], still_cards(1u32, 2.0f32), gpu_sim)
+                let picture = if far_first { studio.shoot([move far, move near], 2u32)? } else { studio.shoot([move near, move far], 2u32)? }
+                let middle = EDGE / 2u32
+                assert all_near(color_at(picture, 16u32, middle), [1.0f32, 0.0f32, 0.0f32], 0.02f32)
+                assert all_near(color_at(picture, 31u32, middle), [0.0f32, 1.0f32, 0.0f32], 0.02f32)
+                assert all_near(color_at(picture, 48u32, middle), [0.0f32, 1.0f32, 0.0f32], 0.02f32)
+                assert all_near(color_at(picture, 1u32, middle), [0.0f32, 0.0f32, 0.0f32], 0.02f32)
+            }
+        }
+    }
+}
+
+/// Numbers across the middle of a card that is 8 m wide, 10 m away, on a picture 20 m wide there.
+fn across_card(picture: [f32], shares: [f32]) -> Vec<f32> {
+    [color_at(picture, ((0.5f32 + (x - 0.5f32) * 0.4f32) * EDGE.to_f32()).to_u32(), EDGE / 2u32)[0u64] for x in shares]
+}
+
+/// Half way between two frames, a bar that moves by half of the frame shows twice and faint. With its
+/// motion it shows once, whole and half way there.
+test "particles move a frame on toward the next" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let studio = Studio.new(ctx, pe_math.vec3(0.0f32, 0.0f32, 10.0f32), pe_math.Vec3.unit_y())?
+        // Two frames of 32 by 64 texels: a bar around a quarter, then around three quarters. The motion
+        // is half of the frame to the right, as a full texel stands for half of it.
+        let bar = { i: u64 =>
+            let middle = if i % 64u64 >= 32u64 { 24u64 } else { 8u64 }
+            let x = i % 32u64
+            if x + 4u64 >= middle && x < middle + 4u64 { [255u8, 255u8, 255u8, 255u8] } else { [0u8, 0u8, 0u8, 255u8] }
+        }
+        studio.film(64u32, bar, { _: u64 => [255u8, 128u8, 0u8, 0u8] })?
+        for gpu_sim in [false, true] {
+            for motion in [0.0f32, 0.5f32] {
+                // Two frames in 2.4 s: at 0.6 s it is half way from the first frame to the second.
+                let config = still_cards(1u32, 2.4f32)
+                config.sheet = .Some(world.FilmSheet { surface: "film", columns: 2u32, rows: 1u32, seconds: 2.4f32, blend: true, motion, fade: [0.0f32, 0.0f32] })
+                let picture = studio.shoot([white_emitter("card", [0.0f32; 3], move config, gpu_sim)], 1u32)?
+                let seen = across_card(picture, [0.25f32, 0.5f32, 0.75f32])
+                let want = if motion == 0.0f32 { [0.5f32, 0.0f32, 0.5f32] } else { [0.0f32, 1.0f32, 0.0f32] }
+                assert all_near([seen[0u64], seen[1u64], seen[2u64]], want, 0.05f32)
+            }
+        }
+    }
+}
+
+/// Fire whose brightness lies in the surface's roughness: a quarter of it at 129.5, and none at 4,
+/// which is as much as compressed blocks may add to air. Other films do not read it.
+test "particles read how bright the fire is where the film says it" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let studio = Studio.new(ctx, pe_math.vec3(0.0f32, 0.0f32, 10.0f32), pe_math.Vec3.unit_y())?
+        let steps = [4u8, 129u8, 255u8]
+        studio.film(64u32, { _: u64 => [0u8, 0u8, 0u8, 0u8] }, { i: u64 => [128u8, 128u8, steps[i % 64u64 * 3u64 / 64u64], 255u8] })?
+        for gpu_sim in [false, true] {
+            let rows: Vec<Vec<f32>> = []
+            for (fire_map, sun_right, one_sided) in [(false, false, false), (true, false, false), (true, true, false), (true, true, true)] {
+                let config = still_cards(1u32, 2.4f32)
+                config.sheet = .Some(world.FilmSheet {
+                    surface: "film", columns: 1u32, rows: 1u32, seconds: 2.4f32, blend: false, fade: [0.0f32, 0.0f32], gas: true, fire: 0.4f32, fire_map, sun_right, one_sided
+                })
+                let picture = studio.shoot([white_emitter("card", [0.0f32; 3], move config, gpu_sim)], 1u32)?
+                rows.push(across_card(picture, [0.2f32, 0.5f32, 0.8f32]))
+            }
+            let (a, all) = (rows[0u64][0u64], rows[1u64][2u64])
+            assert a > 0.2f32
+            for x in [rows[0u64][1u64], rows[0u64][2u64], all] { assert std.f32.abs(x - a) < 0.02f32 * a }
+            assert rows[1u64][0u64] < 0.002f32 && std.f32.abs(rows[1u64][1u64] / all - 0.25f32) < 0.01f32
+            // A film whose sun stood on the other side is mirrored, unless it fits one side only.
+            assert std.f32.abs(rows[2u64][0u64] - all) < 0.02f32 * all && rows[2u64][2u64] < 0.002f32
+            assert rows[3u64][0u64] < 0.002f32 && std.f32.abs(rows[3u64][2u64] - all) < 0.02f32 * all
+        }
+    }
+}
+
+/// The last of many emitters plays its film like the first, and covers all those behind it.
+test "particles play the film of the last of many emitters" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let studio = Studio.new(ctx, pe_math.vec3(0.0f32, 0.0f32, 10.0f32), pe_math.Vec3.unit_y())?
+        for gpu_sim in [false, true] {
+            let cast: Vec<pe_render.StagedEmitter> = []
+            for i in 0u32..300u32 {
+                let slow = still_cards(20u32, 4.0f32)
+                slow.capacity = 32u32
+                cast.push(white_emitter("far-$i", [0.0f32, 0.0f32, -2.0f32 - i.to_f32() * 0.01f32], move slow, gpu_sim))
+            }
+            cast.push(white_emitter("near", [0.0f32; 3], still_cards(1u32, 2.0f32), gpu_sim))
+            let picture = studio.shoot(cast, 6001u32)?
+            assert all_near(color_at(picture, EDGE / 2u32, EDGE / 2u32), [0.0f32, 1.0f32, 0.0f32], 0.02f32)
+        }
+    }
+}
+
+/// A red card 10 m from the eye, with glass or smoke over the whole picture. What hangs before the
+/// card hides it by its opacity, and what hangs behind it does not.
+test "particles stay behind the smoke in front of them" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let studio = Studio.new(ctx, pe_math.vec3(0.0f32, 0.0f32, 10.0f32), pe_math.Vec3.unit_y())?
+        // Metres times opacity, and opacity, as half floats: nothing, dense at 5 m, half at 5 m, dense
+        // at 20 m and dense at 10 m, with what is left of the card
+        for (far, dense, left) in [
+            (0u32, 0u32, 1.0f32), (0x4500u32, 0x3c00u32, 0.0f32), (0x4100u32, 0x3800u32, 0.5f32), (0x4d00u32, 0x3c00u32, 1.0f32), (0x4900u32, 0x3c00u32, 0.5f32)
+        ] {
+            let texels: Vec<u8> = []
+            for _ in 0u32..EDGE * EDGE { for b in [far & 255u32, far >> 8u32, dense & 255u32, dense >> 8u32] { texels.push(b.to_u8()) } }
+            studio.k.dev.write_image(studio.veil, 0u32, [0u32, 0u32, 0u32], [EDGE, EDGE, 1u32], EDGE * 4u32, EDGE, texels.view_of())?
+            for gpu_sim in [false, true] {
+                let picture = studio.shoot([white_emitter("card", [0.0f32; 3], still_cards(1u32, 4.0f32), gpu_sim)], 1u32)?
+                assert std.f32.abs(color_at(picture, EDGE / 2u32, EDGE / 2u32)[0u64] - left) < 0.03f32
+            }
+        }
+    }
+}
+
+/// Something bright lies `r` metres out, `turn` 24ths of the way around, at 3.2 pixels a metre.
+fn ring_lit(picture: [f32], r: f32, turn: u32) -> bool {
+    let (sin, cos) = std.f32.sin_cos(turn.to_f32() / 24.0f32 * pe_math.TAU_F32)
+    let half = EDGE.to_f32() * 0.5f32
+    color_at(picture, (half + cos * r * 3.2f32).to_u32(), (half + sin * r * 3.2f32).to_u32())[0u64] > 0.5f32
+}
+
+/// Seen from above, a burst with `outward` has left as a closed ring with nothing inside, at the same
+/// place in both ways of moving.
+test "particles leave outward as a ring" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let studio = Studio.new(ctx, pe_math.vec3(0.0f32, 10.0f32, 0.0f32), pe_math.vec3(0.0f32, 0.0f32, -1.0f32))?
+        for space in [world.EmitterSpace.Local, world.EmitterSpace.World] {
+            for gpu_sim in [false, true] {
+                let config = still_cards(96u32, 0.0f32)
+                config.space = space
+                config.capacity = 128u32
+                config.outward = 10.0f32
+                config.volume = [0.5f32, 0.0f32, 0.5f32]
+                config.radius = [1.0f32, 1.0f32]
+                let picture = studio.shoot([white_emitter("ring", [0.0f32; 3], move config, gpu_sim)], 96u32)?
+                let gaps = 0u32
+                for t in 0u32..24u32 { if !ring_lit(picture, 5.5f32, t) && !ring_lit(picture, 6.0f32, t) { gaps += 1u32 } }
+                assert gaps <= 1u32
+                for r in [0.0f32, 2.0f32, 4.0f32, 8.0f32] { for t in 0u32..24u32 { assert !ring_lit(picture, r, t) } }
+            }
+        }
+    }
+}

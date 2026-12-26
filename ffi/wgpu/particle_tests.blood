@@ -1,0 +1,443 @@
+/// Particles on the real card, against the numbers that Rust gave at `01d63e8e` for the same game.
+namespace pe.ffi.wgpu
+
+/// Copies a part of a buffer to where the computer can read it, as the answer to `request`.
+fn ask_words(mut k: pe_render.Keeper, mut e: pe_gpu_abi.CommandEncoder, request: u32, from: pe_gpu_abi.Buffer, words: u64) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let size = (words * 4u64).to_u32()
+    let copy = k.buffer(.Rest, "answer", words * 4u64, gpu.BUF_MAP_READ)?
+    e.copy_buffer_to_buffer(from, 0u32, copy, 0u32, size)
+    e.read_later(request, copy, 0u32, size)
+    k.release_buffer(.Rest, copy)
+}
+
+fn no_words() -> [u8; 4096] { [0u8; 4096] }
+
+/// What the flying particles of the game read: a wall from the first cell of the trees on, no water
+/// and no depth.
+fn flight_reads(mut k: pe_render.Keeper) -> pe_render.FlightReads fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let wall = float_bytes([1.5f32, -2.0f32, -6.0f32, 1.0f32, 2.5f32, 6.0f32, 6.0f32, 1.0f32, 0.6f32, 0.6f32, 0.6f32, 0.0f32])
+    let (_, depth) = k.seen(.Rest, "depth", pe_gpu_abi.ImageDesc { width: 16u32, height: 16u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: DEPTH_USE }, pe_gpu_abi.VIEW_2D)?
+    pe_render.FlightReads {
+        frame: k.buffer(.Rest, "frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+        water: k.filled(.Rest, "water", gpu.BUF_STORAGE, no_words())?, boxes: k.filled(.Rest, "wall", gpu.BUF_STORAGE, wall.view_of())?, depth
+    }
+}
+
+fn show_frame(seconds: f32, origin: [f32; 3]) -> pe_render.FrameBlock {
+    let eye = pe_math.vec3(0.0f32, 4.0f32, 16.0f32)
+    let sight = pe_math.Mat4.look_at_rh(eye, pe_math.vec3(0.0f32, 1.5f32, 0.0f32), pe_math.Vec3.unit_y())
+    let f = pe_render.FrameBlock.new()
+    f.matrix(pe_render.OFF_FRAME_CLIP, pe_math.Mat4.perspective_infinite_reverse_rh(1.0f32, 1.0f32, 0.25f32).mul_mat4(sight))
+    f.row(pe_render.OFF_FRAME_EYE, eye.extend(seconds))
+    f.row(pe_render.OFF_FRAME_SCREEN, pe_math.vec4(1024.0f32, 1024.0f32, 1024.0f32, 1024.0f32))
+    f.row(pe_render.OFF_FRAME_LENS, pe_math.vec4(512.0f32, 0.0f32, 0.0f32, 1.0f32))
+    f.word(pe_render.OFF_FRAME_COUNTS + 4u64, 1u32)
+    f.row(pe_render.OFF_FRAME_CLIP_PLANES, pe_math.vec4(0.25f32, 200.0f32, 4.0f32, 0.005f32))
+    f.row(pe_render.OFF_FRAME_ORIGIN, pe_math.vec4(origin[0u64], origin[1u64], origin[2u64], 0.0f32))
+    f
+}
+
+/// What Rust's card held after a picture: particles alive among those with a state, the sums of their
+/// places and ages, all counters so far, and the places and digest of the sprites. The shaders are the
+/// same text, so on the card that gave these numbers (an M3 Max) the sprites agree to the bit.
+struct CardSums { n: u32, live: u64, sums: [f64; 4], hits: [u32; 6], places: u32, sprites: u64 }
+
+fn card_sums() -> [CardSums; 5] {
+    [
+        CardSums {
+            n: 59u32, live: 146u64, sums: [217.87754061818123, 427.66119354218245, -382.18524790368974, 134.62102977139875]
+            hits: [25552u32, 289u32, 0u32, 22935u32, 168u32, 616u32], places: 1051u32, sprites: 0x0cd5bd84aa4ac2a9u64
+        }
+        CardSums {
+            n: 99u32, live: 111u64, sums: [762.9557078033686, 145.10296115279198, 157.69460747390985, 75.00120099820197]
+            hits: [50712u32, 1930u32, 0u32, 44907u32, 282u32, 1056u32], places: 742u32, sprites: 0x3e5272ca2dd7dff9u64
+        }
+        CardSums {
+            n: 139u32, live: 163u64, sums: [588.8028839342296, 476.28437741845846, -270.3644218314439, 131.58923625969328]
+            hits: [72416u32, 2676u32, 0u32, 61006u32, 318u32, 1184u32], places: 857u32, sprites: 0x6532f94120e8f07bu64
+        }
+        CardSums {
+            n: 189u32, live: 166u64, sums: [-229.27131823077798, 511.213075697422, -446.72058472782373, 139.10823780298233]
+            hits: [95906u32, 4537u32, 0u32, 81425u32, 409u32, 1544u32], places: 800u32, sprites: 0xa8a6b24a42a0447du64
+        }
+        CardSums {
+            n: 219u32, live: 135u64, sums: [-5.702133879065514, 382.3471466600895, -397.69994762539864, 97.0596847627312]
+            hits: [110387u32, 5553u32, 0u32, 93615u32, 503u32, 1896u32], places: 859u32, sprites: 0x18374dc71cede5d8u64
+        }
+    ]
+}
+
+test "particles that keep a state move on the card as those of Rust" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let k = pe_render.Keeper.new(64u32, 64u32, 256u64 << 20u64)
+        let show = pe_render.ParticleShow.new(false)
+        let limits = pe_render.FlightLimits { slots: 0xffff_ffffu32, per_emitter: 0xffff_ffffu32, binding: 134217728u64 }
+        let f = pe_render.Flights.new(show.sources, limits)
+        f.follow(show.sources, show.book)
+        let air = pe_render.Air.new(show.project, show.emitters, limits, f.capacity, false)
+        let programs = pe_render.ParticlePrograms.new(mut k)?
+        programs.prepare(mut k, pe_render.SpriteLook { films: true, lamps: true })?
+        let reads = flight_reads(mut k)?
+        let card = pe_render.ParticleCard.new(mut k, f, air, limits.binding)?
+        card.read_from(mut k, programs, reads)?
+        let held: Option<(pe_render.FlightsHeld, pe_render.ParticlesHeld)> = .None
+        let hits = [0u32; 6]
+        let (known, passed) = (card_sums(), 0u64)
+        for n in 0u32..220u32 {
+            let now = show.turn(n)
+            if n == 180u32 {
+                let e = pe_gpu_abi.CommandEncoder.new()
+                held = .Some((f.hold(), card.hold(mut k, mut e)?))
+                let _ = k.submit(e)?
+            }
+            if n == 190u32 && held is .Some(h) {
+                card.leave(mut k)
+                f = pe_render.Flights.new(show.sources, limits)
+                f.follow(show.sources, show.book)
+                f.go_on(3u32, h.0)
+                card = pe_render.ParticleCard.new(mut k, f, air, limits.binding)?
+                card.read_from(mut k, programs, reads)?
+                let e = pe_gpu_abi.CommandEncoder.new()
+                card.go_on(mut e, h.1)
+                let _ = k.submit(e)?
+            }
+            let _ = f.enter(now.world, now.fresh, now.origin)
+            f.prepare(show.book, show.poses, now.flight)
+            k.dev.queue_write_buffer(reads.frame, 0u32, show_frame(now.flight.seconds, now.origin).bytes.view_of())?
+            card.send(mut k, f, air)?
+            let look = passed < known.len() && known[passed].n == n
+            // Some pictures are prepared and never drawn.
+            let shown = n % 11u32 != 7u32
+            if !shown && !look { continue }
+            let e = pe_gpu_abi.CommandEncoder.new()
+            if shown {
+                card.move_on(mut e, programs, mut f, true)
+                card.sort(mut e, programs)
+            }
+            ask_words(mut k, mut e, 1u32, card.counters, 8u64)?
+            if look {
+                ask_words(mut k, mut e, 2u32, card.states[card.now], f.primary_slots.to_u64() * 20u64)?
+                ask_words(mut k, mut e, 3u32, card.sprites, f.places.to_u64() * 12u64)?
+            }
+            let sent = k.submit(e)?
+            send(ctx, mut k.dev)
+            let counts = answer(ctx, 1u32, 8u64)
+            // Once its answer is here, the card is done with all that came before.
+            assert k.dev.complete_fence(sent)
+            if shown { for i in 0u64..6u64 { hits[i] += counts[i] } }
+            if !look { continue }
+            let words = answer(ctx, 2u32, f.primary_slots.to_u64() * 20u64)
+            let (live, sums) = (0u64, [0.0f64; 4])
+            for i in 0u64..f.primary_slots.to_u64() {
+                let at = |c: u64| std.f32.from_bits(words[i * 20u64 + c])
+                if at(3u64) < 0.0f32 || at(7u64) <= 0.0f32 { continue }
+                live += 1u64
+                for c in 0u64..4u64 { sums[c] += at(c).to_f64() }
+            }
+            let sprites = answer(ctx, 3u32, f.places.to_u64() * 12u64)
+            let drawn = pe_render.WordSum {}
+            for i in 0u64..sprites.len() { drawn.n(sprites[i]) }
+            let want = known[passed]
+            passed += 1u64
+            assert live == want.live && f.places == want.places
+            for c in 0u64..4u64 { assert std.f64.abs(sums[c] - want.sums[c]) < 0.001 }
+            assert hits == want.hits
+            assert drawn.sum == want.sprites
+        }
+        assert passed == known.len()
+    }
+}
+
+fn sprite_far(s: [f32; 3], eye: pe_math.Vec3) -> f32 { pe_math.vec3(s[0u64], s[1u64], s[2u64]).distance(eye) }
+
+/// Films stand from the farthest to the nearest whatever their number, and all others after them in the
+/// order of their places. Rust's test of the same name has the same cases.
+test "films are sorted for any number of particles over any number of emitters" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let k = pe_render.Keeper.new(64u32, 64u32, 256u64 << 20u64)
+        let programs = pe_render.ParticlePrograms.new(mut k)?
+        programs.prepare(mut k, pe_render.SpriteLook { films: true })?
+        let reads = flight_reads(mut k)?
+        let eye = pe_math.vec3(3.0f32, -2.0f32, 5.0f32)
+        let frame = pe_render.FrameBlock.new()
+        frame.row(pe_render.OFF_FRAME_EYE, eye.extend(1.0f32))
+        k.dev.queue_write_buffer(reads.frame, 0u32, frame.bytes.view_of())?
+        let binding = 134217728u64
+        let limits = pe_render.FlightLimits { slots: 0xffff_ffffu32, per_emitter: 0xffff_ffffu32, binding }
+        let empty = pe_render.ParticleShow.new(false)
+        let air = pe_render.Air.new(empty.project, [], pe_render.FlightLimits { slots: 0u32, ..limits }, 0u32, true)
+        for (count, emitters) in [
+            (1u32, 1u32), (2u32, 1u32), (3u32, 2u32), (300u32, 7u32), (2047u32, 1u32), (2048u32, 5u32), (2049u32, 5u32), (4097u32, 129u32),
+            (10000u32, 700u32), (70001u32, 3u32),
+        ] {
+            let share = (count + emitters - 1u32) / emitters
+            let left = |n: u32| if n * share < count { count - n * share } else { 0u32 }
+            let sources: Vec<pe_render.FlightSource> = []
+            for n in 0u32..emitters {
+                // One more place than particles: a sprite without a film stands between those of any two emitters.
+                let config = world.EmitterConfig { capacity: std.num.min(share, left(n)), sheet: .Some(world.FilmSheet {}) }
+                sources.push(pe_render.FlightSource {
+                    id: "e$n", root: "e$n", direct: true, local: pe_math.Mat4.identity(), position: [0.0f32; 3], moves: false
+                    emitter: world.Emitter { kind: "smoke", rate: 0.0f32, color: "#ffffff", simulation: .Some(move config) }
+                })
+            }
+            let f = pe_render.Flights.new(sources, limits)
+            assert f.film_capacity == count
+            f.places = count + emitters
+            f.capacity = f.places
+            f.film_count = count
+            let sprites = Vec.filled<pe_render.AirSprite>(f.places.to_u64(), pe_render.AirSprite { place: [0.0f32; 4], color: [9.0f32; 4], shape: [0.0f32; 4] })
+            let (live, others) = (Vec.new<u32>(), Vec.new<u64>())
+            for n in 0u32..emitters {
+                let (start, len) = (std.num.min(n * share, count), std.num.min(share, left(n)))
+                if len > 0u32 { f.film_runs.push(pe_render.FilmRun { first: start + n, count: len, before: start, pad: 0u32 }) }
+                for place in start..start + len {
+                    let roll = |c: u32| (pe_math.mix(place * 4u32 + c) % 4001u32).to_f32() * 0.05f32 - 100.0f32
+                    let radius = if pe_math.mix(place ^ 77u32) % 9u32 == 0u32 { 0.0f32 } else { 1.0f32 }
+                    sprites[(place + n).to_u64()] = pe_render.AirSprite { place: [roll(0u32), roll(1u32), roll(2u32), radius], color: [1.0f32; 4], shape: [16.0f32, place.to_f32(), 0.0f32, 0.0f32] }
+                    if radius > 0.0f32 { live.push(place) }
+                }
+                if n % 3u32 == 0u32 {
+                    let at = (start + len + n).to_u64()
+                    sprites[at] = pe_render.AirSprite { place: [1.0f32; 4], color: [n.to_f32() + 1.0f32; 4], shape: [7.0f32, 0.0f32, 0.0f32, 0.0f32] }
+                    others.push(at)
+                }
+            }
+            let card = pe_render.ParticleCard.new(mut k, f, air, binding)?
+            card.read_from(mut k, programs, reads)?
+            card.send(mut k, f, air)?
+            k.dev.queue_write_buffer(card.sprites, 0u32, std.pod.vec_as_bytes<pe_render.AirSprite>(sprites))?
+            let e = pe_gpu_abi.CommandEncoder.new()
+            card.sort(mut e, programs)
+            ask_words(mut k, mut e, 1u32, card.arguments, 4u64)?
+            ask_words(mut k, mut e, 2u32, card.drawn, sprites.len() * 12u64)?
+            let sent = k.submit(e)?
+            send(ctx, mut k.dev)
+            let arguments = answer(ctx, 1u32, 4u64)
+            let sorted = answer(ctx, 2u32, sprites.len() * 12u64)
+            assert k.dev.complete_fence(sent)
+            assert arguments[0u64] == 6u32 && arguments[1u64].to_u64() == live.len() + others.len() && arguments[2u64] == 0u32 && arguments[3u64] == 0u32
+            let at = |i: u64, c: u64| std.f32.from_bits(sorted[i * 12u64 + c])
+            let far = |i: u64| sprite_far([at(i, 0u64), at(i, 1u64), at(i, 2u64)], eye)
+            let found: Vec<u32> = []
+            for i in 0u64..live.len() {
+                found.push(at(i, 9u64).to_u32())
+                assert i == 0u64 || far(i - 1u64) >= far(i) - 1e-3f32
+            }
+            found.sort()
+            assert found == live
+            for i in 0u64..others.len() {
+                let want = std.pod.to_bytes<pe_render.AirSprite>(sprites[others[i]])
+                for c in 0u64..12u64 { assert sorted[(live.len() + i) * 12u64 + c] == read_u32_le(want.view_of(), c * 4u64) }
+            }
+            card.leave(mut k)
+        }
+    }
+}
+
+/// The half floats of a row of a picture in `HDR`.
+fn half(bits: u32) -> f32 {
+    let (sign, e, m) = (if bits & 0x8000u32 != 0u32 { -1.0f32 } else { 1.0f32 }, (bits >> 10u32) & 31u32, (bits & 1023u32).to_f32())
+    if e == 0u32 { return sign * m / 16777216.0f32 }
+    sign * (1.0f32 + m / 1024.0f32) * std.f32.from_bits((e + 112u32) << 23u32)
+}
+
+/// The half floats of an answer.
+fn halves(ctx: u64, request: u32, count: u64) -> Vec<f32> needs { WgpuRaw, std.test.Asserts } {
+    let words = answer(ctx, request, count)
+    let out: Vec<f32> = []
+    for i in 0u64..words.len() {
+        out.push(half(words[i] & 0xffffu32))
+        out.push(half(words[i] >> 16u32))
+    }
+    out
+}
+
+const PICTURE: u32 = 128u32
+
+fn image_at(binding: u32, view: pe_gpu_abi.ImageView) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry { binding, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: view.id, offset: 0u32, size: 0u32 }
+}
+
+fn sampler_at(binding: u32, sampler: pe_gpu_abi.Sampler) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry { binding, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: sampler.id, offset: 0u32, size: 0u32 }
+}
+
+/// A grey image of four by four texels, or some of them in an array.
+fn shade(mut k: pe_render.Keeper, binding: u32, layers: u32) -> pe_gpu_abi.BindGroupEntry fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let desc = pe_gpu_abi.ImageDesc { width: 4u32, height: 4u32, layers, format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST }
+    let (image, seen) = k.seen(.Rest, "grey", desc, if layers > 1u32 { pe_gpu_abi.VIEW_2D_ARRAY } else { pe_gpu_abi.VIEW_2D })?
+    let grey = Vec.filled<u8>(4u64 * 4u64 * 4u64, 160u8)
+    for i in 0u32..layers { k.dev.write_image(image, 0u32, [0u32, 0u32, i], [4u32, 4u32, 1u32], 16u32, 4u32, grey.view_of())? }
+    pe_gpu_abi.BindGroupEntry { binding, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: seen.id, offset: 0u32, size: 0u32 }
+}
+
+/// Images and buffers with nothing in them for all that a draw reads of a scene. Only the noise and
+/// the films have a colour.
+fn plain_reads(mut k: pe_render.Keeper, frame: pe_gpu_abi.Buffer, boxes: pe_gpu_abi.Buffer, detail: bool) -> pe_render.SpriteReads fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let tile = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide { wrap: [pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT], mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, mip: pe_gpu_abi.LINEAR })?
+    let compares = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, compare: pe_gpu_abi.CMP_LESS_EQUAL })?
+    let deep = pe_gpu_abi.ImageDesc { width: PICTURE, height: PICTURE, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: DEPTH_USE }
+    let (_, depth) = k.seen(.Rest, "depth of the scene", deep, pe_gpu_abi.VIEW_2D)?
+    let (_, lamp_depth) = k.seen(.Rest, "lamp depth", pe_gpu_abi.ImageDesc { width: 4u32, height: 4u32, layers: 2u32, ..deep }, pe_gpu_abi.VIEW_2D_ARRAY)?
+    let clear = pe_gpu_abi.ImageDesc { width: PICTURE, height: PICTURE, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED }
+    let (_, veil) = k.seen(.Rest, "veil", clear, pe_gpu_abi.VIEW_2D)?
+    let (_, water) = k.seen(.Rest, "water", clear, pe_gpu_abi.VIEW_2D)?
+    let surfaces = [
+        shade(mut k, 10u32, 2u32)?, shade(mut k, 11u32, 2u32)?
+        whole(12u32, k.buffer(.Rest, "layers", 2016u64 * 16u64, gpu.BUF_UNIFORM)?)
+    ].to_vec()
+    if detail {
+        surfaces.push(shade(mut k, 35u32, 2u32)?)
+        surfaces.push(shade(mut k, 36u32, 2u32)?)
+    }
+    pe_render.SpriteReads {
+        scene: [
+            whole(0u32, frame), image_at(2u32, depth), shade(mut k, 3u32, 1u32)?, sampler_at(4u32, tile), image_at(6u32, veil)
+            shade(mut k, 22u32, 1u32)?, sampler_at(23u32, tile)
+        ]
+        water: image_at(5u32, water), surfaces: move surfaces
+        lamps: [
+            whole(13u32, boxes), whole(28u32, k.buffer(.Rest, "lamps", 65536u64, gpu.BUF_STORAGE)?), whole(29u32, k.buffer(.Rest, "cells", 65536u64, gpu.BUF_STORAGE)?)
+            image_at(33u32, lamp_depth), sampler_at(34u32, compares), whole(44u32, k.buffer(.Rest, "book", 65536u64, gpu.BUF_UNIFORM)?)
+            shade(mut k, 45u32, 2u32)?, whole(46u32, k.buffer(.Rest, "tables", 10240u64, gpu.BUF_UNIFORM)?)
+        ]
+    }
+}
+
+/// All programs compile, sixty pictures of every kind of emitter reach the scene and the layer, the
+/// layer comes to lie on the picture as its alpha says, and the last pass of a picture may lay it on
+/// instead (`plugins/vfx/src/particles/laid_tests.rs` compares whole pictures).
+test "particles of every look draw into the scene and into the layer" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let k = pe_render.Keeper.new(64u32, 64u32, 512u64 << 20u64)
+        let programs = pe_render.ParticlePrograms.new(mut k)?
+        let screen = k.dev.create_shader_module("screen", pe_render.linked_text(pe_render.screen_text(), pe_render.TextOptions { lighting: false })?)?
+        let reads = flight_reads(mut k)?
+        let frame_of = reads.frame
+        let layers = pe_render.LayerPrograms.new(mut k, screen, pe_gpu_abi.FMT_RGBA16FLOAT)?
+        let limits = pe_render.FlightLimits { slots: 0xffff_ffffu32, per_emitter: 0xffff_ffffu32, binding: 134217728u64 }
+        let target = pe_gpu_abi.ImageDesc { width: PICTURE, height: PICTURE, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC }
+        let (scene, scene_view) = k.seen(.Rest, "scene", target, pe_gpu_abi.VIEW_2D)?
+        let (_, first) = k.seen(.Rest, "history A", target, pe_gpu_abi.VIEW_2D)?
+        let (second_image, second) = k.seen(.Rest, "history B", target, pe_gpu_abi.VIEW_2D)?
+        let (shown_image, shown) = k.seen(.Rest, "display", target, pe_gpu_abi.VIEW_2D)?
+        let (graded_image, graded) = k.seen(.Rest, "graded apart", target, pe_gpu_abi.VIEW_2D)?
+        let (_, motion) = k.seen(.Rest, "motion", target, pe_gpu_abi.VIEW_2D)?
+        let line = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR })?
+        let exposure = k.buffer(.Rest, "exposure", 4096u64, gpu.BUF_STORAGE)?
+        // The last pass of a picture whose particles were laid on before
+        let present = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "present", vertex: screen, vertex_entry: "fullscreen", fragment: .Some(screen), fragment_entry: "present"
+            targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT }].to_vec()
+        })?
+        let present_group = k.dev.create_bind_group(present.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+            whole(0u32, frame_of), image_at(1u32, second), sampler_at(4u32, line), image_at(6u32, motion), image_at(10u32, motion), whole(15u32, exposure)
+            image_at(19u32, motion), image_at(20u32, motion)
+        ])?
+        let copy_size = PICTURE * PICTURE * 8u32
+        for look in 0u32..6u32 {
+            let wanted = pe_render.SpriteLook { lamps: look % 2u32 == 1u32, films: look >= 2u32, detail: look >= 4u32 }
+            programs.prepare(mut k, wanted)?
+            let show = pe_render.ParticleShow.new(false)
+            if !wanted.films { for s in mut show.sources { if s.emitter.simulation is .Some(c) { let plain = c.clone(); plain.sheet = .None; s.emitter.simulation = .Some(move plain) } } }
+            let f = pe_render.Flights.new(show.sources, limits)
+            f.follow(show.sources, show.book)
+            f.place_films({ _: str => .Some(0u32) })
+            let air = pe_render.Air.new(show.project, show.emitters, limits, f.capacity, true)
+            let card = pe_render.ParticleCard.new(mut k, f, air, limits.binding)?
+            card.read_from(mut k, programs, reads)?
+            let inputs = plain_reads(mut k, reads.frame, reads.boxes, wanted.detail)?
+            let groups = card.sprite_groups(mut k, programs, wanted, inputs)?
+            let layer = pe_render.ParticleLayer.new(mut k, layers, [PICTURE, PICTURE], [PICTURE, PICTURE], pe_render.LayerReads {
+                frame: reads.frame, history: [first, second], motion, sampler: line, bloom: [motion, motion], exposure
+            })?
+            for n in 0u32..60u32 {
+                let now = show.turn(n)
+                let _ = f.enter(1u32, false, [0.0f32; 3])
+                f.prepare(show.book, show.poses, now.flight)
+                let frame = show_frame(now.flight.seconds, [0.0f32; 3])
+                let side = PICTURE.to_f32()
+                frame.row(pe_render.OFF_FRAME_SCREEN, pe_math.vec4(side, side, side, side))
+                frame.row(pe_render.OFF_FRAME_LENS, pe_math.vec4(side / 2.0f32, 0.0f32, 0.0f32, 1.0f32))
+                frame.row(pe_render.OFF_FRAME_SUN, pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 3.0f32))
+                frame.word(pe_render.OFF_FRAME_SETTINGS + 4u64, 1u32)
+                let one = pe_math.vec4(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+                frame.row(pe_render.OFF_FRAME_GRADE, one)
+                let shades = [one.truncate().extend(0.0f32), one, pe_math.vec4(0.0f32, 0.0f32, 0.0f32, 0.45f32), pe_math.vec4(0.0f32, 0.0f32, 0.0f32, 0.0f32), pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 0.0f32)]
+                for row in 0u64..5u64 { frame.row(pe_render.OFF_FRAME_DISPLAY + row * 16u64, shades[row]) }
+                k.dev.queue_write_buffer(reads.frame, 0u32, frame.bytes.view_of())?
+                card.send(mut k, f, air)?
+                let e = pe_gpu_abi.CommandEncoder.new()
+                card.move_on(mut e, programs, mut f, true)
+                card.sort(mut e, programs)
+                let grey = pe_gpu_abi.PassColor { view: scene_view.id, clear: [0.25f32, 0.25f32, 0.25f32, 8.0f32] }
+                e.begin_wide_pass("scene", [grey], .None, pe_gpu_abi.PassExtra {})
+                card.draw(mut e, programs, groups, false)
+                e.end_render_pass()
+                e.begin_wide_pass("resolved", [pe_gpu_abi.PassColor { view: first.id, clear: [0.25f32, 0.25f32, 0.25f32, 8.0f32] }], .None, pe_gpu_abi.PassExtra {})
+                e.end_render_pass()
+                layer.draw(mut e, card, programs, groups, 0u64)
+                let result = layer.lay(mut e, layers, 0u64)
+                assert result == 1u64
+                if n == 59u32 {
+                    layer.present(mut e, layers, shown.id, 0u64)
+                    e.begin_wide_pass("graded apart", [pe_gpu_abi.PassColor { view: graded.id }], .None, pe_gpu_abi.PassExtra {})
+                    e.set_render_pipeline(present)
+                    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, present_group, [])
+                    e.draw(3u32, 1u32, 0u32, 0u32)
+                    e.end_render_pass()
+                    for (i, image) in [(0u32, scene), (1u32, second_image), (2u32, layer.picture()), (3u32, shown_image), (4u32, graded_image)] {
+                        let copy = k.buffer(.Rest, "picture", copy_size.to_u64(), gpu.BUF_MAP_READ)?
+                        e.copy_image(
+                            .Image { image: image.id, mip: 0u32, origin: [0u32, 0u32, 0u32] }, .Texels { buffer: copy.id, offset: 0u32, row_bytes: PICTURE * 8u32, rows: PICTURE }
+                            [PICTURE, PICTURE, 1u32]
+                        )
+                        e.read_later(10u32 + i, copy, 0u32, copy_size)
+                        k.release_buffer(.Rest, copy)
+                    }
+                    ask_words(mut k, mut e, 20u32, card.arguments, 4u64)?
+                }
+                let sent = k.submit(e)?
+                send(ctx, mut k.dev)
+                if n % 16u32 == 0u32 || n == 59u32 { let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 2000u32) }
+                assert k.dev.complete_fence(sent)
+            }
+            let (on_scene, laid, own, last) = (halves(ctx, 10u32, 128u64 * 128u64 * 2u64), halves(ctx, 11u32, 128u64 * 128u64 * 2u64), halves(ctx, 12u32, 128u64 * 128u64 * 2u64), halves(ctx, 13u32, 128u64 * 128u64 * 2u64))
+            let apart = halves(ctx, 14u32, 128u64 * 128u64 * 2u64)
+            let drawn = answer(ctx, 20u32, 4u64)
+            let (touched, covered, wrong, off, most, low, high) = (0u64, 0u64, 0u64, 0u64, 0.0f32, 1.0f32, 0.0f32)
+            for i in 0u64..on_scene.len() / 4u64 {
+                let at = i * 4u64
+                if std.f32.abs(on_scene[at] - 0.25f32) > 0.002f32 { touched += 1u64 }
+                // The distance in alpha is the scene's.
+                assert on_scene[at + 3u64] == 8.0f32
+                if own[at + 3u64] < 0.99f32 { covered += 1u64 }
+                for c in 0u64..3u64 {
+                    let want = 0.25f32 * own[at + 3u64] + own[at + c]
+                    if own[at + 3u64] <= 0.99f32 && std.f32.abs(laid[at + c] - want) > 0.004f32 * (1.0f32 + want) { wrong += 1u64 }
+                }
+                for c in 0u64..3u64 {
+                    let d = std.f32.abs(last[at + c] - apart[at + c])
+                    most = std.num.max(most, d)
+                    if d > 1.0f32 / 255.0f32 { off += 1u64 }
+                    low = std.num.min(low, last[at + c])
+                    high = std.num.max(high, last[at + c])
+                }
+            }
+            assert drawn[1u64] > 500u32 && touched > 500u64 && covered > 500u64
+            assert wrong == 0u64
+            // The last pass lays the particles on as well as a pass of their own does.
+            assert most <= 2.0f32 / 255.0f32 && off == 0u64
+            assert high - low > 0.25f32
+            layer.leave(mut k)
+            card.leave(mut k)
+        }
+    }
+}
