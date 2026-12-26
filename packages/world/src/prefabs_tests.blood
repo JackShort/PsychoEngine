@@ -1,0 +1,149 @@
+/// Prefabs and what they make, against commit 01d63e8e.
+namespace world
+
+priv const BULB: str = "{\"Transform\":{\"translation\":[0,1,0]},\"Visual\":{\"kind\":\"sphere\",\"color\":\"#ffcc88\",\"size\":[0.2,0.2,0.2]},\"Light\":{\"color\":\"#ffeecc\",\"lumens\":300,\"radius\":6},\"Custom\":{\"hp\":3,\"set\":{\"a\":1}}}"
+priv const LAMP: str = "{\"tree\":{\"name\":\"Lamp\",\"tags\":[\"lamp\",\"metal\"],\"components\":{\"Visual\":{\"kind\":\"cylinder\",\"size\":[0.1,3,0.1]}},\"children\":{\"bulb\":{\"prefab\":\"bulb\",\"at\":[0,2,0],\"tags\":[\"hot\"]},\"base\":{\"components\":{\"Transform\":{\"translation\":[0,0.25,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1,0.2,1]}},\"children\":{\"foot\":{\"at\":[0.5,0,0],\"rotation\":[0,0.6,0,0.8],\"components\":{\"Custom\":{\"steel\":true}}}}}}}}"
+priv const STREET: str = "{\"tree\":{\"prefab\":\"lamp\",\"name\":\"Street lamp\",\"tags\":[\"metal\",\"street\"],\"at\":[1,0,1],\"components\":{\"Custom\":{\"watt\":40},\"Transform\":{}},\"children\":{\"bulb\":{\"name\":\"Cold bulb\",\"tags\":[\"hot\",\"cold\"],\"components\":{\"Light\":{\"color\":\"#ffffff\",\"lumens\":800,\"radius\":9},\"Transform\":{\"translation\":[0,2.5,0]}}},\"base\":{\"children\":{\"foot\":{\"scale\":[2,2,2]},\"screw\":{\"prefab\":\"bulb\",\"components\":{\"Visual\":null}}}},\"sign\":{\"components\":{\"Visual\":{\"kind\":\"box\",\"size\":[1,0.5,0.1],\"color\":\"#102030\"}}}},\"overrides\":{\"\":{\"rotation\":[0,1,0,0]},\"bulb\":{\"Light\":{\"lumens\":1200},\"scale\":[0.5,0.5,0.5],\"Custom\":{\"hp\":7,\"set\":{\"b\":2}}},\"base/foot\":{\"Visual\":{\"kind\":\"box\"},\"Custom\":{\"steel\":false}},\"base/screw\":{\"Light\":null,\"at\":[0,0,0.75]}}}}"
+priv const AVENUE: str = "{\"tree\":{\"children\":{\"left\":{\"prefab\":\"street\",\"at\":[-5,0,0]},\"right\":{\"prefab\":\"street\",\"children\":{\"root\":{\"at\":[0,9,0]}},\"overrides\":{\"root\":{\"Custom\":{\"who\":\"child\"}},\"sign\":{\"Visual\":{\"color\":\"#ffffff\"}}}}},\"overrides\":{\"root\":{\"Custom\":{\"who\":\"top\"}},\"left/bulb\":{\"Light\":{\"radius\":12}},\"right/base/foot\":{\"at\":[0,0,0.125]}}}}"
+
+/// A scene with these prefabs, and with more of its own in `rest`.
+priv fn read_prefab_scene(prefabs: str, rest: str) -> (SceneData, str) {
+    let texts = ProjectTexts.new("{\"schema\":1,\"id\":\"t\",\"name\":\"T\",\"scene\":\"main\",\"seed\":7,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{}}")
+    let _ = texts.scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"prefabs\":{${prefabs}}${rest}}")
+    let _ = texts.scripts.insert("game", "")
+    let Reading { project, issues, .. } = read_project(texts)
+    let said = ""
+    for i in 0u64..issues.len() { said = "${said}${issues[i].path}: ${issues[i].message}\n" }
+    let Project { scene, .. } = move project
+    (move scene, move said)
+}
+
+priv const NOBODY: str = ",\"entities\":[]"
+
+priv fn hex_bits(x: f32) -> str {
+    let (left, out) = (x.to_bits(), "")
+    while left > 0u32 || out.is_empty() {
+        let digit = (left & 15u32).to_u64()
+        out = "${"0123456789abcdef"[digit..digit + 1u64]}${out}"
+        left >>= 4u32
+    }
+    out
+}
+
+/// One line for each part: path, parent, name, tags, place, look, lamp and the components of the game.
+priv fn parts_text(s: SceneData, name: str) -> str needs { std.test.Asserts } {
+    let out = "$name\n"
+    let parts = match move s.expand_prefab(name) {
+        .Ok(all) => move all
+        .Err(why) => return why
+    }
+    for p in parts {
+        let issues = Vec.new<Issue>()
+        let e = p.entity("e", "", mut issues)
+        assert issues.is_empty() && e.name == p.name
+        let t = e.transform
+        let place: Vec<str> = []
+        for x in t.translation { place.push(hex_bits(x)) }
+        for x in t.rotation { place.push(hex_bits(x)) }
+        for x in t.scale { place.push(hex_bits(x)) }
+        let look = match e.visual { .Some(v) => "${v.kind} ${v.color} ${v.size[1u64].to_bits()}", .None => "" }
+        let lamp = match e.light { .Some(l) => "${l.lumens.to_bits()} ${l.radius.to_bits()}", .None => "" }
+        let own: Vec<str> = []
+        for i in 0u64..e.custom_json.len() { own.push("${e.custom_json.key_at(i) ?? ""}=${e.custom_json.val_at_view(i) ?? ""}") }
+        out = "$out${p.path}|${p.parent ?? "-"}|${p.name}|${std.text.join(p.tags, ",")}|${std.text.join(place, " ")}|$look|$lamp|${std.text.join(own, ";")}\n"
+    }
+    out
+}
+
+test "prefabs in prefabs make the parts that they made" {
+    let (s, said) = read_prefab_scene("\"bulb\":${BULB},\"lamp\":${LAMP},\"street\":${STREET},\"avenue\":${AVENUE}", NOBODY)
+    assert said == ""
+    let out = ""
+    for name in ["avenue", "bulb", "lamp", "street"] { out = "$out${parts_text(s, name)}" }
+    std.test.assert_eq("parts", pe_codec.digest_str(out)[0u64..16u64].clone(), "9a969173f203e6f3")
+    // The root alone, without what it takes from the lamp
+    let .Some(street) = s.prefabs.get_view("street") else { assert false; return }
+    assert street.tree && street.root.transform.translation == [1.0f32, 0.0f32, 1.0f32] && street.root.visual is .None
+    assert s.prefab_references("avenue", "bulb") && !s.prefab_references("bulb", "avenue") && s.prefab_references("bulb", "bulb")
+    let again = s.clone_scene()
+    assert again.prefabs.get_view("avenue") is .Some(a) && s.prefabs.get_view("avenue") is .Some(b) && a.node == b.node
+}
+
+test "an override finds the colour of a look by both of its names" {
+    let old = "\"a\":{\"Visual\":{\"kind\":\"box\",\"tint\":\"#102030\"}}"
+    let (s, said) = read_prefab_scene("$old,\"b\":{\"tree\":{\"prefab\":\"a\",\"overrides\":{\"\":{\"Visual\":{\"color\":\"#405060\"}}}}}", NOBODY)
+    assert said == ""
+    assert parts_text(s, "b").contains("box #405060")
+}
+
+/// `levels` nodes inside each other around `leaf`
+priv fn nested_nodes(levels: u64, leaf: str) -> str {
+    let out = leaf.clone()
+    for _ in 0u64..levels { out = "{\"children\":{\"n\":$out}}" }
+    out
+}
+
+test "prefabs may be as deep in each other as they say and no deeper" {
+    let deep = SceneData.new("main")
+    let node = PrefabNode {}
+    for _ in 0u64..MAX_PREFAB_DEPTH {
+        let above = PrefabNode {}
+        let _ = above.children.insert("n", move node)
+        node = move above
+    }
+    let put = |mut s: SceneData, name: str, move node: PrefabNode| { let _ = s.prefabs.insert(name.clone(), Prefab { root: Entity.new(name, name), tree: true, node: move node }) }
+    let tall = PrefabNode {}
+    let _ = tall.children.insert("n", node.clone_node())
+    put(mut deep, "tall", move tall)
+    put(mut deep, "p0", move node)
+    for i in 1u64..MAX_PREFAB_DEPTH + 2u64 { put(mut deep, "p$i", PrefabNode { prefab: .Some("p${i - 1u64}") }) }
+    let .Ok(parts) = deep.expand_prefab("p$MAX_PREFAB_DEPTH") else { assert false; return }
+    assert parts.len() == MAX_PREFAB_DEPTH + 1u64
+    for name in ["tall", "p${MAX_PREFAB_DEPTH + 1u64}"] {
+        let .Err(why) = deep.expand_prefab(name) else { assert false; return }
+        assert why.contains("depth exceeds")
+    }
+}
+
+test "a tree of 60 levels can be read" {
+    let (s, said) = read_prefab_scene("\"deep\":{\"tree\":${nested_nodes(60u64, "{\"components\":{\"Visual\":{\"kind\":\"box\"}}}")}}", NOBODY)
+    assert said == ""
+    let .Ok(parts) = s.expand_prefab("deep") else { assert false; return }
+    assert parts.len() == 61u64 && parts[60u64].path.len() == 119u64
+}
+
+test "what is wrong with a prefab is said with its place" {
+    let tree = |inner: str| -> str { "\"a\":{\"tree\":$inner}" }
+    let cases = [
+        (tree("{\"prefab\":\"b\"}"), "a: unknown prefab b")
+        ("${tree("{\"prefab\":\"b\"}")},\"b\":{\"tree\":{\"children\":{\"c\":{\"prefab\":\"a\"}}}}", "a: prefab cycle detected: a -> b -> a\nscenes/main.prefabs.b: prefab cycle detected: b -> a -> b")
+        (tree("{\"children\":{\"b\":{}},\"scale\":[2,1,1]}"), "a: prefab a node \"\": parent node must have unit scale [1,1,1]")
+        (tree("{\"overrides\":{\"b\":{}}}"), "a: unknown prefab override target b")
+        (tree("{\"overrides\":{\"\":3}}"), "a: prefab node override must be a JSON object")
+        (tree("{\"children\":{\"b\":{}},\"overrides\":{\"b\":{\"Visual\":{\"kind\":\"box\",\"wobble\":1}}}}"), "a/b.Visual.wobble: unknown field")
+        (tree("{\"children\":{\"b\":{\"components\":{\"Visual\":{\"kind\":\"box\",\"wobble\":1}}}}}"), "a.tree.children.b.components.Visual.wobble: unknown field")
+        (tree("{\"rotation\":[0,0,0,2]}"), "a.tree.rotation: needs a rotation as a unit quaternion x, y, z, w")
+        (tree("{\"scale\":[1,0,1]}"), "a.tree.scale: needs 3 numbers above 0")
+        (tree("{\"wobble\":1}"), "a.tree.wobble: unknown field")
+        (tree("{\"children\":{\"b c\":{}}}"), "a.tree.children.b c: needs a name of 1 to 96 letters, digits, dots, dashes or underscores\nscenes/main.prefabs.a: invalid prefab child node name b c")
+        ("\"a\":{\"Visual\":{\"kind\":\"box\",\"wobble\":1}}", "a.Visual.wobble: unknown field")
+        ("\"a\":3", "a: needs an object")
+    ]
+    for (prefabs, wanted) in cases {
+        let (_, said) = read_prefab_scene(prefabs, NOBODY)
+        std.test.assert_eq(prefabs, said, "scenes/main.prefabs.$wanted\n")
+    }
+}
+
+test "copies of prefabs name their entities, and recipes stay as they are" {
+    let one = |id: str| -> str { "{\"id\":\"$id\",\"name\":\"\",\"components\":{}}" }
+    let rest = "\"instances\":{\"k\":{\"prefab\":\"lamp\",\"original\":{\"Custom\":{\"a\":1}},\"nodes\":{\"bulb\":\"k--bulb\"},\"removed\":[\"base\"]}},\"recipes\":{\"trees\":{\"spec\":[1,2]}}"
+    let prefabs = "\"bulb\":${BULB},\"lamp\":${LAMP}"
+    let (s, said) = read_prefab_scene(prefabs, ",\"entities\":[${one("k")},${one("k--bulb")}],$rest")
+    assert said == "" && (s.recipes.get_view("trees") ?? "") == "{\"spec\":[1,2]}"
+    let .Some(k) = s.instances.get_view("k") else { assert false; return }
+    assert k.prefab == "lamp" && (k.nodes.get_view("bulb") ?? "") == "k--bulb" && k.original == "{\"Custom\":{\"a\":1}}" && k.removed == ["base"]
+    let (_, faults) = read_prefab_scene("\"bulb\":${BULB}", "$NOBODY,$rest")
+    let own = "scenes/main.instances.k"
+    std.test.assert_eq("faults", faults, "$own: there is no such entity\n$own: there is no prefab 'lamp'\n$own.nodes.bulb: there is no entity 'k--bulb'\n")
+}
