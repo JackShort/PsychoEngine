@@ -161,15 +161,16 @@ The states live inside of the library. So a snapshot of the `Arcade` does not co
 | `run.restore(text) -> Option<str>` | a save of the same scripts |
 | `run.state_of(owner) -> Result<(str, str), str>` | state and streams of one owner, for an inspection. `plan.owner_named("a/move")` gives the number |
 | `run.reload(move plan, move program, move world, mut seen) -> (W, Option<str>)` | changed scripts between two ticks. On `Some(why)` the old ones go on. On `None` every `ScriptKept` from before is void: keep again, because old copies belong to the old library |
+| `run.followed_by(move plan, move program, move world, mut seen) -> (W, Result<ScriptRun, str>)` | the same, but these scripts stay loaded beside the changed ones. A `Run` uses it, since it may go back |
 | `run.close()` | at the end of a game. Dropping a `ScriptRun` does not unload the library |
 
 **A tick that fails** has changed the states inside of the library already. `main` drops its copy of the store then. A `Run` keeps the states before each tick (`ScriptGame.keep`) and forgets those of the tick before. If anything in the tick fails, also after the scripts, they go back as soon as somebody plays or asks for the tick again (`ScriptGame.stand_at`). The small stage for tests keeps a copy every 60 ticks and plays the recorded inputs again.
 
 **Going to another tick** uses texts. `PluginSet.write_scripts` writes the states down and `restore_scripts` reads them. A run does so at its start, for each snapshot of its own, and at the end of `seek`. Only a call into the library can tell the states, and that needs the run as `mut`. So before `digest()`, `snapshot_json()` or `recording()` call `run.write_down()`. Without it their digest or text is empty.
 
-**A branch** needs the library once more: `Run.fork_scripted(tick, program)` takes the same scripts, loaded again. `Run.fork` refuses a game with scripts and says so. `Run.close_scripts` lets go of them.
+**A branch** needs the library once more: `Run.fork_scripted(tick, programs)` takes the same scripts, loaded again. After changes of the scripts it needs each version up to that tick, in the order of `Run.script_versions(tick)`. `Run.fork` refuses a game with scripts and says so. `Run.close_scripts` lets go of all versions.
 
-**Changed scripts** come into a running game with `Run.reload_scripts(project, source, program, drivers, from, to)`. States, digests and the event `module.reloaded` are those of `main`, and the recording gets its epoch. What the world is made of must stay the same, else the answer starts with `restart_required`. After an error the old scripts go on. Unlike `main`, a run cannot go back to a tick before the change, since the old library is gone. `Run.swap_scene` still refuses a game with scripts.
+**Changed scripts** come into a running game with `Run.reload_scripts(project, source, program, drivers, from, to)`. States, digests and the event `module.reloaded` are those of `main`, and the recording gets its epoch. What the world is made of must stay the same, else the answer starts with `restart_required`. After an error the old scripts go on. The change is a turn of the run (`packages/world/src/run_turns.blood`). The old library stays loaded, and its scripts play again when the run goes back to a tick before the change. When the run comes to that tick again, it goes on with the changed ones. A library is let go of as soon as no turn needs it, for example after another change at an earlier tick. A run holds 256 turns at most, `main` 4,096. `Run.swap_scene` still refuses a game with scripts.
 
 ## 7. Known differences from `main`
 

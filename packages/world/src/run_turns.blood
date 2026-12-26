@@ -1,5 +1,6 @@
 /// Changes that somebody makes to a running game from outside: another version of its project
-/// (`Run.change_project`), or a try such as less gravity (`Run.intervene`). On `main` they are in
+/// (`Run.change_project`) or of its scripts (`Run.reload_scripts`), or a try such as less gravity
+/// (`Run.intervene`). On `main` they are in
 /// `crates/world/src/run/reload.rs` and `run/experiment.rs`.
 ///
 /// The run notes each one as a turn, with the state right after it. Whoever goes back and comes by
@@ -9,6 +10,9 @@ namespace world
 /// A turn holds a whole state, and that of another project its scene as well.
 const MAX_TURNS: u64 = 256u64
 
+/// What a change of the scripts is called in the log of a run
+const SCRIPTS_CHANGED: str = "module.reloaded"
+
 pub struct RunTurn<P> {
     pub tick: u32
     /// What the change is called in the log of the run
@@ -17,6 +21,9 @@ pub struct RunTurn<P> {
     /// has none.
     pub from: str
     pub to: str
+    /// The `Run.simulation` before and after it
+    pub source: str
+    pub target: str
     pub mode: Option<PoseMode>
     /// What a try changed, as JSON
     pub changes: str
@@ -30,6 +37,8 @@ pub struct RunTurn<P> {
 /// What a run has from its project and what no state holds
 struct RunScene<P> {
     template: Option<Project>
+    script_code: Vec<u8>
+    simulation: str
     walk: WalkGround
     /// With their tables
     plugins: P
@@ -38,6 +47,8 @@ struct RunScene<P> {
 priv fn RunScene.copy_scene<P: PluginSet>(s: RunScene<P>) -> RunScene<P> {
     RunScene {
         template: match s.template { .Some(p) => .Some(p.clone_project()), .None => .None }
+        script_code: s.script_code.clone()
+        simulation: s.simulation.clone()
         walk: s.walk.duplicate()
         plugins: PluginSet.duplicate(s.plugins)
     }
@@ -53,6 +64,8 @@ priv fn RunTurn.copy_turn<P: PluginSet>(t: RunTurn<P>) -> RunTurn<P> {
         kind: t.kind.clone()
         from: t.from.clone()
         to: t.to.clone()
+        source: t.source.clone()
+        target: t.target.clone()
         mode: t.mode
         changes: t.changes.clone()
         before: t.before.clone()
@@ -62,9 +75,26 @@ priv fn RunTurn.copy_turn<P: PluginSet>(t: RunTurn<P>) -> RunTurn<P> {
     }
 }
 
+/// Whether it changed the scripts of the game
+fn RunTurn.has_scripts<P>(t: RunTurn<P>) -> bool { t.kind == SCRIPTS_CHANGED }
+
+/// The turn as a recording has it, or nothing for a try, which no recording can have
+fn RunTurn.epoch<P>(t: RunTurn<P>) -> Option<RecordingEpoch> {
+    if t.to.is_empty() { return .None }
+    .Some(RecordingEpoch {
+        tick: t.tick, from: t.from.clone(), to: t.to.clone(), source: t.source.clone(), target: t.target.clone()
+        before: t.before.clone(), after: t.after.clone()
+        kind: if t.has_scripts() { Option<str>.None } else { .Some("scene") }, pose_mode: t.mode
+    })
+}
+
 /// The turn as the log of the run tells it. `index` counts from 0.
 priv fn RunTurn.event<P: PluginSet>(t: RunTurn<P>, index: u64) -> SimEvent {
-    let jb = JsonBuf.with_capacity(256u64)
+    let jb = JsonBuf.with_capacity(512u64)
+    if t.has_scripts() && t.epoch() is .Some(epoch) {
+        push_epoch(mut jb, epoch)
+        return SimEvent.new(t.tick, t.kind, jb.into_str())
+    }
     jb.push_raw("{\"index\":"); jb.push_u64(index)
     if !t.to.is_empty() {
         jb.push_raw(",\"from\":"); jb.push_str(t.from)
@@ -76,8 +106,11 @@ priv fn RunTurn.event<P: PluginSet>(t: RunTurn<P>, index: u64) -> SimEvent {
     SimEvent.new(t.tick, t.kind, jb.into_str())
 }
 
-priv fn Run.scene_now<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> RunScene<P> {
-    RunScene { template: r.template(), walk: r.walk.duplicate(), plugins: PluginSet.duplicate(r.plugins) }
+fn Run.scene_now<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> RunScene<P> {
+    RunScene {
+        template: r.template(), script_code: r.script_code.clone(), simulation: r.simulation.clone()
+        walk: r.walk.duplicate(), plugins: PluginSet.duplicate(r.plugins)
+    }
 }
 
 priv fn Run.can_turn<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Result<(), str> {
@@ -114,7 +147,8 @@ pub fn Run.change_project<M: GameplayModule, P: PluginSet>(
     let after = then.digest.clone()
     let scene = r.scene_now()
     r.note_turn(RunTurn {
-        tick: r.state.tick, kind: "scene.swapped", from: from.clone(), to: to.clone(), mode: .Some(mode), changes: "{}"
+        tick: r.state.tick, kind: "scene.swapped", from: from.clone(), to: to.clone()
+        source: r.simulation.clone(), target: r.simulation.clone(), mode: .Some(mode), changes: "{}"
         before, after, then: move then, scene: .Some(move scene)
     })
     r.scene_place = r.turns.len()
@@ -141,13 +175,14 @@ pub fn Run.intervene<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, changes:
     r.module = move rules
     let then = r.save_snapshot()
     r.note_turn(RunTurn {
-        tick: r.state.tick, kind: "experiment.applied", from: "", to: "", mode: .None, changes: changes.clone()
+        tick: r.state.tick, kind: "experiment.applied", from: "", to: ""
+        source: r.simulation.clone(), target: r.simulation.clone(), mode: .None, changes: changes.clone()
         before, after, then: move then, scene: .None
     })
     .Ok(())
 }
 
-priv fn Run.note_turn<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move turn: RunTurn<P>) {
+fn Run.note_turn<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move turn: RunTurn<P>) {
     r.events.push(turn.event(r.turns.len()))
     r.turns.push(move turn)
     // The checkpoint of this very tick has the state from before
@@ -162,17 +197,43 @@ pub fn Run.forget_turns_after<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>,
         at -= 1u64
         if r.turns[at].tick > tick { let _ = (try r.turns.remove(at)).ok() }
     }
+    r.forget_late_scripts()
 }
+
+/// Lets go of the scripts that no turn needs any more.
+priv fn Run.forget_late_scripts<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) {
+    PluginSet.forget_scripts(mut r.plugins, r.version_after(r.turns.len()) + 1u64)
+}
+
+/// Which version of its scripts plays after so many turns, counted from 0
+fn Run.version_after<M, P>(r: Run<M, P>, passed: u64) -> u64 {
+    let n = 0u64
+    for i in 0u64..std.num.min(passed, r.turns.len()) { if r.turns[i].has_scripts() { n += 1u64 } }
+    n
+}
+
+/// The project that a version of the scripts came with
+fn Run.project_of<M: GameplayModule, P: PluginSet>(r: Run<M, P>, version: u64) -> Option<Project> {
+    if r.version_after(r.turns.len()) == 0u64 { return if version == 0u64 { r.template() } else { .None } }
+    if version == 0u64 { return match r.first_scene { .Some(s) => project_in(s), .None => .None } }
+    for i in 0u64..r.turns.len() {
+        if r.turns[i].has_scripts() && r.version_after(i + 1u64) == version { return match r.turns[i].scene { .Some(s) => project_in(s), .None => .None } }
+    }
+    .None
+}
+priv fn project_in<P>(s: RunScene<P>) -> Option<Project> { match s.template { .Some(p) => .Some(p.clone_project()), .None => .None } }
 
 /// Changes the run once more as it was changed at the tick that it has just reached.
 fn Run.pass_turns<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(), str> {
     for i in 0u64..r.turns.len() {
         if r.turns[i].tick != r.state.tick { continue }
+        r.write_down()?
         if r.digest() != r.turns[i].before { return .Err("the run came to tick ${r.state.tick} in another state than the one that was changed there") }
         let rules = r.module.clone_module()
         if rules.restore_state_json(r.turns[i].then.rules) is .Err(e) { return .Err(e.message()) }
-        if r.turns[i].scene is .Some(_) { r.use_scene(i + 1u64) }
         let then = r.turns[i].then.clone_snap()
+        r.restore_scripts(then.scripts, i + 1u64)?
+        if r.turns[i].scene is .Some(_) { r.use_scene(i + 1u64) }
         r.module = move rules
         r.state = then.state.clone_state()
         r.go_back_to(then.plugins)
@@ -192,13 +253,27 @@ fn Run.turns_until<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: u32) -> 
 /// many turns. Its state is there already. What was changed later in this same tick is undone, since
 /// nobody passes it again.
 fn Run.go_before_turn<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, passed: u64) {
-    let place = 0u64
-    for i in 0u64..std.num.min(passed, r.turns.len()) { if r.turns[i].scene is .Some(_) { place = i + 1u64 } }
-    r.use_scene(place)
+    r.use_scene(r.scene_after(passed))
     if passed >= r.turns.len() || r.turns[passed].tick != r.state.tick { return }
     while r.turns.len() > passed { let _ = (try r.turns.remove(r.turns.len() - 1u64)).ok() }
+    r.forget_late_scripts()
     r.horizon = r.state.tick
     r.forget_checkpoints()
+}
+
+/// Whose scene the run has after so many turns: the place of a turn, counted from 1, or 0 for the start
+priv fn Run.scene_after<M, P>(r: Run<M, P>, passed: u64) -> u64 {
+    let place = 0u64
+    for i in 0u64..std.num.min(passed, r.turns.len()) { if r.turns[i].scene is .Some(_) { place = i + 1u64 } }
+    place
+}
+
+/// The `Run.simulation` after so many turns
+fn Run.simulation_after<M, P>(r: Run<M, P>, passed: u64) -> str {
+    let place = r.scene_after(passed)
+    if place == r.scene_place { return r.simulation.clone() }
+    if place > 0u64 { return r.turns[place - 1u64].target.clone() }
+    match r.first_scene { .Some(s) => s.simulation.clone(), .None => r.simulation.clone() }
 }
 
 /// Lets go of the checkpoints from this tick on.
@@ -208,15 +283,19 @@ priv fn Run.forget_checkpoints<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>
     r.cache = move earlier
 }
 
-/// The same by the place of its turn, counted from 1. 0 is what the run started with.
+/// The same by the place of its turn, counted from 1. 0 is what the run started with. The scripts stay.
 fn Run.use_scene<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, place: u64) {
     if place == r.scene_place { return }
     let wanted = if place == 0u64 { copy_of_scene(r.first_scene) } else { copy_of_scene(r.turns[place - 1u64].scene) }
     let .Some(found) = move wanted else { return }
-    let RunScene { template, walk, plugins } = move found
+    let RunScene { template, script_code, simulation, walk, plugins } = move found
     r.template = move template
+    r.script_code = move script_code
+    r.simulation = move simulation
     r.walk = move walk
-    r.plugins = move plugins
+    let next = move plugins
+    PluginSet.move_scripts(mut next, mut r.plugins)
+    r.plugins = move next
     r.scene_place = place
 }
 

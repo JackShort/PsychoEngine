@@ -279,7 +279,7 @@ test "a branch of a game with scripts plays by itself" {
     let end = digest_at(mut r, 100u32)
     // It wants the scripts once more, since their states are in them.
     assert r.fork(60u32) is .Err(why) && why.contains("fork_scripted")
-    let b = match r.fork_scripted(60u32, toy<Yard, YardState, YardMotion>(Yard {})) {
+    let b = match r.fork_scripted(60u32, yards([1u32])) {
         .Ok(x) => move x
         .Err(why) => fail script_fault(why)
     }
@@ -311,6 +311,13 @@ priv const CHANGED_DIGESTS: [(u32, str); 11] = [
 priv const BEFORE_CHANGE: str = "bd1a476f6d854ce038e2ee1d153426a3353d90bb33a05105409aec09a469e952"
 priv const AFTER_CHANGE: str = "ef9e9255ffe351345f7909464b44d1c3e6deb44e8e4b75e65b7a86c4d93a820f"
 
+/// The scripts of the yard, once for each of these versions
+priv fn yards(versions: Vec<u32>) -> Vec<pe.BuiltIn<Toy<Yard, YardState, YardMotion>>> {
+    let all: Vec<pe.BuiltIn<Toy<Yard, YardState, YardMotion>>> = []
+    for version in versions { all.push(toy<Yard, YardState, YardMotion>(Yard { version })) }
+    all
+}
+
 priv fn change_yard(
     mut r: Run<StillModule, Scripted<pe.BuiltIn<Toy<Yard, YardState, YardMotion>>, NoPlugins>>, project: Project, version: u32,
 ) -> str {
@@ -323,7 +330,7 @@ priv fn change_yard(
 test "changed scripts go on with the game as in the Rust engine" {
     let r = yard_run()?
     assert digest_at(mut r, 95u32) == BEFORE_CHANGE
-    let old = r.save_snapshot()
+    let first_version = r.simulation.clone()
     std.test.assert_eq("the change", change_yard(mut r, yard_of(changed_game(), YARD_SCENE), 2u32), "")
     assert digest_at(mut r, 95u32) == AFTER_CHANGE
     for i in 0u64..CHANGED_DIGESTS.len() {
@@ -335,18 +342,79 @@ test "changed scripts go on with the game as in the Rust engine" {
     assert kept.epochs[0].source != kept.epochs[0].target && kept.epochs[0].target == r.simulation
     assert r.count_events("module.reloaded") == 1u64
 
-    // Back to the change, and no further, since the old scripts are gone.
-    assert r.seek(100u32) is .Ok(near) && near == CHANGED_DIGESTS[0u64].1
+    // Back to before the change, where the old scripts play, and past it again. Tick 130 comes from what was
+    // kept at tick 120, all others from the start.
+    let log = log_of(r)
+    let last = CHANGED_DIGESTS.len() - 1u64
+    assert r.seek(130u32) is .Ok(near) && near == CHANGED_DIGESTS[3u64].1
+    assert r.seek(60u32) is .Ok(old) && old == YARD_DIGESTS[9u64].1
+    assert r.simulation == first_version && r.saved_recording().epochs.is_empty()
+    assert digest_at(mut r, 90u32) == YARD_DIGESTS[12u64].1
+    assert digest_at(mut r, 95u32) == AFTER_CHANGE && r.simulation == kept.epochs[0].target
+    assert digest_at(mut r, 200u32) == CHANGED_DIGESTS[last].1 && log_of(r) == log
+    assert r.seek(0u32) is .Ok(start) && start == YARD_DIGESTS[0u64].1
     assert r.seek(95u32) is .Ok(first) && first == AFTER_CHANGE
-    assert r.seek(94u32) is .Err(why) && why.contains("changed at tick 95")
-    assert r.restore_snapshot(old) is .Err(_)
-    assert digest_at(mut r, 95u32) == AFTER_CHANGE
-    let b = match r.fork_scripted(95u32, toy<Yard, YardState, YardMotion>(Yard { version: 2u32 })) {
+}
+
+test "a snapshot from before a change of the scripts plays on with the old ones" {
+    let r = yard_run()?
+    assert digest_at(mut r, 95u32) == BEFORE_CHANGE
+    let old = r.save_snapshot()
+    assert change_yard(mut r, yard_of(changed_game(), YARD_SCENE), 2u32) == ""
+    assert digest_at(mut r, 100u32) == CHANGED_DIGESTS[0u64].1
+    let new = r.save_snapshot()
+    // The change was in this very tick, so nobody passes it again.
+    assert r.restore_snapshot(old) is .Ok(back) && back == BEFORE_CHANGE
+    assert r.turns.is_empty() && r.count_events("module.reloaded") == 0u64
+    assert digest_at(mut r, 100u32) == YARD_DIGESTS[13u64].1
+    // And that one is of a game that is no more.
+    assert r.restore_snapshot(new) is .Err(why) && why.contains("another version")
+    assert digest_at(mut r, 110u32) == YARD_DIGESTS[14u64].1
+}
+
+test "a change of the scripts forgets those that came later" {
+    let r = yard_run()?
+    assert digest_at(mut r, 95u32) == BEFORE_CHANGE
+    assert change_yard(mut r, yard_of(changed_game(), YARD_SCENE), 2u32) == ""
+    assert digest_at(mut r, 150u32) == CHANGED_DIGESTS[5u64].1
+    assert r.seek(40u32) is .Ok(_)
+    // One that cannot be made changes nothing, also not what comes later.
+    let moved = YARD_SCENE.replace("[0,0.25,0]", "[0,0.5,0]")
+    assert change_yard(mut r, yard_of(changed_game(), moved), 2u32) != ""
+    assert r.seek(150u32) is .Ok(late) && late == CHANGED_DIGESTS[5u64].1
+    assert r.seek(40u32) is .Ok(_)
+    assert change_yard(mut r, yard_of(changed_game(), YARD_SCENE), 2u32) == ""
+    assert r.horizon == 40u32 && r.turns.len() == 1u64 && r.turns[0u64].tick == 40u32
+    assert digest_at(mut r, 150u32) != CHANGED_DIGESTS[5u64].1 && r.count_events("module.reloaded") == 1u64
+    // An input before a change undoes it too.
+    assert r.seek(30u32) is .Ok(_)
+    let .Ok(_) = r.input(Command.input("b", 70u32, 0u8, "{\"jump\":1}")) else { fail script_fault("no such control") }
+    let plain = yard_run()?
+    let .Ok(_) = plain.input(Command.input("b", 70u32, 0u8, "{\"jump\":1}")) else { fail script_fault("no such control") }
+    assert r.turns.is_empty() && digest_at(mut r, 100u32) == digest_at(mut plain, 100u32)
+}
+
+test "a branch after a change of the scripts has both versions" {
+    let r = yard_run()?
+    assert digest_at(mut r, 95u32) == BEFORE_CHANGE
+    assert change_yard(mut r, yard_of(changed_game(), YARD_SCENE), 2u32) == ""
+    let end = digest_at(mut r, 140u32)
+    assert r.script_versions(94u32) == [""] && r.script_versions(95u32) == ["r1", "r2"]
+    assert r.fork_scripted(120u32, yards([2u32])) is .Err(why) && why.contains("2 versions")
+    let b = match r.fork_scripted(120u32, yards([1u32, 2u32])) {
         .Ok(x) => move x
         .Err(why) => fail script_fault(why)
     }
+    assert r.state.tick == 140u32 && r.digest() == end
     assert digest_at(mut b, 130u32) == CHANGED_DIGESTS[3u64].1
-    assert b.seek(100u32) is .Ok(again) && again == CHANGED_DIGESTS[0u64].1
+    assert b.seek(60u32) is .Ok(old) && old == YARD_DIGESTS[9u64].1
+    assert digest_at(mut b, 100u32) == CHANGED_DIGESTS[0u64].1
+    // One from before the change needs only the first.
+    let early = match r.fork_scripted(60u32, yards([1u32])) {
+        .Ok(x) => move x
+        .Err(why) => fail script_fault(why)
+    }
+    assert early.turns.is_empty() && digest_at(mut early, 100u32) == YARD_DIGESTS[13u64].1
 }
 
 /// The version of the yard, with another text for one of its scripts

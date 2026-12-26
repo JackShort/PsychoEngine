@@ -165,7 +165,7 @@ test "a game with rules of its own plays as in the Rust engine, back and on agai
     }
 }
 
-test "a library of scripts makes room for a changed one, and a branch loads it again" {
+test "a changed library plays on, the old one plays again before the change, and a branch loads both" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, std.Unsafe } {
         match bell_run() {
             .Err(e) => assert e == ""
@@ -191,22 +191,30 @@ test "a library of scripts makes room for a changed one, and a branch loads it a
                 let _ = bell_digest(mut r, 91u32)
                 assert r.state.play.ui_json == "{\"rung\":10,\"attempts\":1}"
 
-                match bell_library(louder) {
-                    .Err(e) => assert e == ""
-                    .Ok(again) => {
-                        match r.fork_scripted<GameLibrary, world.NoPlugins>(80u32, move again) {
-                            .Err(why) => assert why == ""
-                            .Ok(branch) => {
-                                let b = move branch
-                                let end = bell_digest(mut r, 300u32)
-                                r.close_scripts()
-                                // It has a library of its own, so the other one may be gone.
-                                std.test.assert_eq("the branch", bell_digest(mut b, 145u32) != "", true)
-                                assert b.state.play.ui_json == "{\"rung\":10,\"attempts\":1}"
-                                assert end != ""
-                                b.close_scripts()
-                            }
-                        }
+                // In a run that goes back the bell counts once again, as long as the change is ahead.
+                match r.seek(59u32) { .Ok(_) => {}, .Err(why) => assert why == "" }
+                std.test.assert_eq("on to the change again", bell_digest(mut r, 60u32), before)
+                let _ = bell_digest(mut r, 91u32)
+                assert r.state.play.ui_json == "{\"rung\":10,\"attempts\":1}"
+
+                let both: Vec<GameLibrary> = []
+                for text in [BELL_RULES.clone(), louder.clone()] {
+                    match bell_library(text) { .Ok(library) => both.push(move library), .Err(e) => assert e == "" }
+                }
+                match r.fork_scripted<GameLibrary, world.NoPlugins>(80u32, move both) {
+                    .Err(why) => assert why == ""
+                    .Ok(branch) => {
+                        let b = move branch
+                        let end = bell_digest(mut r, 300u32)
+                        r.close_scripts()
+                        // It has libraries of its own, so the other ones may be gone.
+                        std.test.assert_eq("the branch", bell_digest(mut b, 145u32) != "", true)
+                        assert b.state.play.ui_json == "{\"rung\":10,\"attempts\":1}"
+                        match b.seek(40u32) { .Ok(_) => {}, .Err(why) => assert why == "" }
+                        for (tick, digest) in BELL_RUN_DIGESTS { if tick == 60u32 { std.test.assert_eq("before the change", before, digest) } }
+                        std.test.assert_eq("the branch before the change", bell_digest(mut b, 60u32), before)
+                        assert end != ""
+                        b.close_scripts()
                     }
                 }
             }
