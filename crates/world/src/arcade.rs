@@ -2305,7 +2305,7 @@ impl State{
         game.previous.follow(&game.poses);
         game.joint_layers.advance(&locks);
         if game.locks.is_none(){
-            for pose in game.poses.values_mut(){pose.advance_animation();}
+            game.poses.edit_values(Presentation::advance_animation);
         }else if !locks.has("animation"){
             for (id,pose) in &mut game.poses{if !locks.actors.contains(id){pose.advance_animation();}}
         }

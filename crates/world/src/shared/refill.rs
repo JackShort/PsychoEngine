@@ -36,15 +36,23 @@ impl<T: Clone + PartialEq + Send + Sync> Refill for Lent<T> {
 }
 impl<K: Clone + Ord + Send + Sync, V: Refill> Refill for BTreeMap<K, V> {
     fn refill(&mut self, from: &Self) {
-        if !over(self, from) {
+        if !over(self, from, |_| {}) {
             self.clone_from(from);
         }
     }
 }
 /// Maps with so many rows are copied by several threads.
 const WIDE: usize = 256;
-/// Copy a map over another one, if that has nearly the same keys.
-pub(super) fn over<K: Clone + Ord + Sync, V: Refill>(map: &mut BTreeMap<K, V>, from: &BTreeMap<K, V>) -> bool {
+/// Copy a map over another one, if that has nearly the same keys. Edit each
+/// fresh copy while it is still in cache.
+pub(super) fn over<K: Clone + Ord + Sync, V: Refill>(
+    map: &mut BTreeMap<K, V>, from: &BTreeMap<K, V>, edit: impl Fn(&mut V) + Sync,
+) -> bool {
+    let copy = |to: &mut V, from: &V| {
+        to.refill(from);
+        debug_assert!(*to == *from, "a refill left something out");
+        edit(to);
+    };
     let few = 8 + from.len() / 4;
     let wide = crate::parallel::worker_count(from.len(), WIDE) > 1;
     // Most ticks have the same actors. On a single thread pair them directly,
@@ -57,7 +65,7 @@ pub(super) fn over<K: Clone + Ord + Sync, V: Refill>(map: &mut BTreeMap<K, V>, f
                 first = Some((old, new));
                 break;
             }
-            old.1.refill(new.1);
+            copy(old.1, new.1);
         }
         if first.is_none() { return true }
     }
@@ -71,11 +79,13 @@ pub(super) fn over<K: Clone + Ord + Sync, V: Refill>(map: &mut BTreeMap<K, V>, f
                 Some(Ordering::Less) => gone.extend(have.next().map(|(key, _)| key.clone())),
                 Some(Ordering::Equal) => {
                     let to = have.next().unwrap().1;
-                    if wide { pairs.push((to, v)) } else { to.refill(v) }
+                    if wide { pairs.push((to, v)) } else { copy(to, v) }
                     break;
                 }
                 _ => {
-                    new.push((k.clone(), v.clone()));
+                    let mut value = v.clone();
+                    edit(&mut value);
+                    new.push((k.clone(), value));
                     break;
                 }
             }
@@ -85,7 +95,7 @@ pub(super) fn over<K: Clone + Ord + Sync, V: Refill>(map: &mut BTreeMap<K, V>, f
         }
     }
     gone.extend(have.map(|(key, _)| key.clone()));
-    crate::parallel::par_for_each_mut(&mut pairs, WIDE, |_, (to, from)| to.refill(from));
+    crate::parallel::par_for_each_mut(&mut pairs, WIDE, |_, (to, from)| copy(to, from));
     for key in gone {
         map.remove(&key);
     }

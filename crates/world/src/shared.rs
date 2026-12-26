@@ -69,17 +69,31 @@ impl<V> Deref for Shared<V> {
         &self.map
     }
 }
-impl<V: Refill> DerefMut for Shared<V> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
+impl<V: Refill> Shared<V> {
+    fn reuse(&mut self, edit: impl Fn(&mut V) + Sync) -> bool {
         if Arc::strong_count(&self.map) > 1 {
             let spare = self.spare.lock().ok().and_then(|mut spare| spare.pop());
             if let Some(mut spare) = spare
-                && over(&mut spare, &self.map)
+                && over(&mut spare, &self.map, edit)
             {
-                debug_assert!(spare == *self.map, "a refill left something out");
                 self.map = Arc::new(spare);
+                return true;
             }
         }
+        false
+    }
+    /// A pure edit of each value, folded into copying the map when possible.
+    /// A copy can be discarded if too many keys changed, so the edit must have
+    /// no effects outside its own value.
+    pub(crate) fn edit_values(&mut self, edit: impl Fn(&mut V) + Sync) {
+        if !self.reuse(&edit) {
+            Arc::make_mut(&mut self.map).values_mut().for_each(edit);
+        }
+    }
+}
+impl<V: Refill> DerefMut for Shared<V> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.reuse(|_| {});
         Arc::make_mut(&mut self.map)
     }
 }
@@ -286,6 +300,33 @@ mod tests {
         source.insert("497b".into(), row(11));
         crate::parallel::with_threads(1, || destination.refill(&source));
         assert_eq!(destination, source);
+    }
+    #[test]
+    fn editing_fresh_copies_matches_a_separate_visit_even_when_keys_change() {
+        for threads in [1, 4] {
+            crate::parallel::with_threads(threads, || {
+                for changes in [0, 1, 400] {
+                    let original = map(0..700, 1);
+                    let mut state: Shared<Row> = original.clone().into();
+                    // Return a spare with the same keys, a late mismatch, or enough
+                    // differences to discard the partial refill and copy the map.
+                    let mut spare = state.clone();
+                    for i in 700 - changes..700 {
+                        spare.remove(&format!("{i:03}"));
+                        spare.insert(format!("z{i:03}"), row(i));
+                    }
+                    spare.get_mut("004").unwrap().list.clear();
+                    drop(spare);
+                    let previous = state.clone();
+                    let edit = |row: &mut Row| row.name.push('!');
+                    let mut expected = original.clone();
+                    expected.values_mut().for_each(edit);
+                    state.edit_values(edit);
+                    assert_eq!(*state, expected);
+                    assert_eq!(*previous, original);
+                }
+            });
+        }
     }
     #[test]
     fn a_write_goes_into_the_map_that_nobody_has_any_more() {

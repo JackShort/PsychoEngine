@@ -999,6 +999,13 @@ impl EmitterTrail {
         }
 
         // Maintain a stable thinning period while over capacity so fade-outs never flicker.
+        // The retained samples include every live birth, plus a few ticks of history.
+        // If even that upper bound fits, there is no thinning to start or retire.
+        if self.admit_period == 0 && self.peak_tick == 0
+            && self.total_births.saturating_sub(self.samples[0].births) <= config.capacity
+        {
+            return;
+        }
         // At the sample just appended the end of the live range is already known.
         let expired = self.births_at_or_before(t_cur - f64::from(config.lifetime));
         let requested = self.total_births.saturating_sub(expired.max(self.samples[0].births));
@@ -1853,6 +1860,26 @@ mod tests {
                 .map(|(b, _)| b)
                 .collect();
             assert!(cur.is_subset(&pre_cut), "tick {t} introduced unexpected births during fade-out");
+        }
+    }
+
+    #[test]
+    fn world_trail_crosses_capacity_then_keeps_its_period_until_the_last_birth_expires() {
+        let c = Config { space: Space::World, capacity: 4, lifetime: 0.25, ..Default::default() };
+        let mut trail = EmitterTrail::default();
+        let rotation = [0., 0., 0., 1.];
+        for tick in 0..=24 {
+            let rate = if tick <= 5 { 60. } else { 0. };
+            trail.record(tick, [0.; 3], rotation, [0.; 3], rotation, rate, Scale::default(), [1.; 3], 1., true, &c);
+            let expected = match tick {
+                5..=15 => (15, tick),
+                16..=19 => (15, 15),
+                _ => (0, 0),
+            };
+            assert_eq!((trail.admit_period, trail.peak_tick), expected, "tick {tick}");
+            if matches!(tick, 4 | 16) {
+                trail = serde_json::from_slice(&serde_json::to_vec(&trail).unwrap()).unwrap();
+            }
         }
     }
 
