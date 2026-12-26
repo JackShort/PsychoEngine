@@ -1,0 +1,40 @@
+namespace pe_render
+
+test "soft shadows stand where the Rust renderer puts them" {
+    let s = 0x51_f077u32
+    let all = WordHash {}
+    for compact in [false, true] {
+        let haze = HazeShadow.new(compact)
+        let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+        let renewed = 0u32
+        for case in 0u32..200u32 {
+            let center = pe_math.Vec3.from_array(drawn_three(mut s, -900.0f32, 900.0f32))
+            let a = drawn_three(mut s, -1.0f32, 1.0f32)
+            let sun = pe_math.vec3(a[0u64], std.f32.abs(a[1u64]) + 0.05f32, a[2u64]).normalize()
+            let near = drawn_between(mut s, 1.0f32, 60.0f32)
+            let wide = drawn_between(mut s, 60.0f32, 700.0f32)
+            let far = if dice(mut s) % 2u32 == 0u32 { near } else { wide }
+            let made = HazeView.new(center, sun, far, haze.side)
+            let h = WordHash {}
+            for x in made.frustum.clip.to_cols_array() { h.mix(std.f32.to_bits(x)) }
+            h.mix(std.f32.to_bits(made.width))
+            let view: Option<HazeView> = if dice(mut s) % 4u32 == 0u32 { .None } else { .Some(made) }
+            let drawn = case > 3u32 && dice(mut s) % 3u32 != 0u32
+            let clouds = [1u32, 128u32, 256u32][(dice(mut s) % 3u32).to_u64()]
+            let f = FrameBlock.new()
+            let fresh = haze.prepare(mut k, mut f, view, drawn, clouds)?
+            h.mix_frame(f, OFF_FRAME_HAZE, 16u64)
+            h.mix(if fresh { 1u32 } else { 0u32 })
+            all.mix_wide(h.of)
+            if fresh { renewed += 1u32 }
+            // What a new image replaces is given back.
+            let done = k.submit(pe_gpu_abi.CommandEncoder.new())?
+            assert k.dev.complete_fence(done)
+        }
+        assert renewed > 20u32
+        let size = if haze.clouds < 2u32 { (haze.side + 1u32) * haze.side } else { (haze.side + haze.clouds) * haze.side }
+        assert k.total() == size.to_u64() * 8u64
+    }
+    // From Rust at commit 01d63e8e: the matrix, the width, the rows of the frame and whether the image is new.
+    assert all.of == 16147614599591258522u64
+}

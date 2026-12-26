@@ -1,0 +1,149 @@
+/// Soft shadows of smoke and other see-through pieces that only cast shadows.
+///
+/// A shadow map holds one depth for a texel, so smoke could only enter it as grain. These pieces
+/// go into a square of their own that is turned to the sun: it adds up how much light their layers
+/// take, that times their depth, and that times its square. One read then tells a place how much
+/// of the smoke lies between it and the sun, so a plume shades the ground, what stands in it and
+/// its own far side, and not what is above it.
+///
+/// The map shares an image with the shadow of the clouds, which the same programs read at the same
+/// binding. The image exists from the first such piece on. Which pieces cast into it, and the
+/// program of their material, are the caller's business.
+///
+/// Port of `crates/render/src/haze_shadow.rs`, and of the pass that `record_haze` in `render.rs`
+/// opens.
+namespace pe_render
+
+/// Widths of the square in metres. The first that holds what the camera looks at is taken.
+priv const HAZE_WIDTHS: [f32; 5] = [96.0f32, 192.0f32, 384.0f32, 768.0f32, 1536.0f32]
+/// Depths are kept in this many metres, so that their squares fit half floats.
+priv const HAZE_UNIT: f32 = 64.0f32
+/// Metres over which even a flat card counts as a cloud.
+priv const HAZE_SOFT: f32 = 0.75f32
+
+/// Where the map stands in a frame.
+@derive(Copy)
+pub struct HazeView {
+    rows: [pe_math.Vec4; 3]
+    /// What a piece has to touch to be drawn
+    pub frustum: OrthoFrustum
+    pub width: f32
+}
+
+/// What `cascade_matrix` gives, but for the last bit: it makes a unit of the direction of the sun
+/// once more, which is one already.
+priv fn haze_clip(center: pe_math.Vec3, sun: pe_math.Vec3, width: f32, side: u32, reach: f32) -> pe_math.Mat4 {
+    let up = if std.f32.abs(sun.y) > 0.992f32 { pe_math.Vec3.unit_z() } else { pe_math.Vec3.unit_y() }
+    let ahead = sun.neg()
+    let right = ahead.cross(up).normalize()
+    let above = right.cross(ahead)
+    let basis = pe_math.Mat4.from_cols(
+        pe_math.vec4(right.x, above.x, sun.x, 0.0f32), pe_math.vec4(right.y, above.y, sun.y, 0.0f32), pe_math.vec4(right.z, above.z, sun.z, 0.0f32),
+        pe_math.vec4(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+    )
+    let pitch = width / side.to_f32()
+    let q = basis.transform_point3(center)
+    let eye = pe_math.vec3(std.f32.round(q.x / pitch) * pitch, std.f32.round(q.y / pitch) * pitch, q.z + reach)
+    let half = width * 0.5f32
+    orthographic_rh_zo(-half, half, -half, half, 0.01f32, 2.0f32 * reach + 11.0f32).mul_mat4(pe_math.Mat4.from_translation(eye.neg()).mul_mat4(basis))
+}
+
+/// Around `center`, for an eye `far` metres from what it looks at. `side` is that of the map.
+pub fn HazeView.new(center: pe_math.Vec3, sun: pe_math.Vec3, far: f32, side: u32) -> HazeView {
+    let wanted = far * 2.5f32
+    let width = HAZE_WIDTHS[4u64]
+    for w in HAZE_WIDTHS { if w >= wanted { width = w; break } }
+    let clip = haze_clip(center, sun, width, side, cascade_reach(width))
+    let t = clip.transpose()
+    // From clip space to the share of the square, and to metres behind its centre.
+    let metres = 1.0f32 / t.z_axis.truncate().length()
+    let depth = t.z_axis.truncate().scale(metres)
+    let half = pe_math.vec4(0.0f32, 0.0f32, 0.0f32, 0.5f32)
+    HazeView {
+        rows: [t.x_axis.scale(0.5f32).add(half), t.y_axis.scale(-0.5f32).add(half), depth.extend(-(depth.dot(center))).div(pe_math.Vec4.splat(HAZE_UNIT))]
+        frustum: OrthoFrustum.from_clip(clip), width
+    }
+}
+
+priv struct HazeAtlas { image: pe_gpu_abi.Image, view: pe_gpu_abi.ImageView }
+
+pub struct HazeShadow {
+    /// Texels along an edge of the map
+    pub side: u32
+    atlas: Option<HazeAtlas> = .None
+    /// The same of the clouds' own map
+    clouds: u32 = 0u32
+}
+
+pub fn HazeShadow.new(compact: bool) -> HazeShadow { HazeShadow { side: if compact { 512u32 } else { 1024u32 } } }
+
+/// What the programs that read the shadow of the clouds bind instead of it. `.None` until there
+/// has been smoke.
+pub fn HazeShadow.seen(h: HazeShadow) -> Option<pe_gpu_abi.ImageView> { if h.atlas is .Some(a) { .Some(a.view) } else { .None } }
+
+/// Tells the frame where to look. `view` is `.None` for a frame that draws no shadow maps, `drawn`
+/// says whether any piece is in it, and `clouds` is the edge of the clouds' own map, 1 without
+/// clouds. True if the image is new, and `seen` has to be bound again.
+pub fn HazeShadow.prepare(mut h: HazeShadow, mut k: Keeper, mut f: FrameBlock, view: Option<HazeView>, drawn: bool, clouds: u32) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    let shown = drawn && view is .Some(_)
+    let fresh = shown && (h.atlas is .None || h.clouds != clouds)
+    if fresh {
+        if h.atlas is .Some(old) {
+            k.let_go([old.view.lease])
+            k.release(.Rest, old.image)
+        }
+        let (image, seen) = k.seen(.Rest, "soft shadow", pe_gpu_abi.ImageDesc {
+            width: h.side + clouds, height: std.num.max(h.side, clouds), format: pe_gpu_abi.FMT_RGBA16FLOAT
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+        }, pe_gpu_abi.VIEW_2D)?
+        h.atlas = .Some(HazeAtlas { image, view: seen })
+        h.clouds = clouds
+    }
+    for i in 0u64..3u64 {
+        let row = pe_math.Vec4.zero()
+        if view is .Some(v) { if shown { row = v.rows[i] } }
+        f.row(OFF_FRAME_HAZE + i * 16u64, row)
+    }
+    let made = h.atlas is .Some(_)
+    f.row(OFF_FRAME_HAZE + 48u64, if made {
+        pe_math.vec4(if shown { 1.0f32 } else { 0.0f32 }, h.side.to_f32(), h.clouds.to_f32(), HAZE_SOFT / HAZE_UNIT)
+    } else { pe_math.Vec4.zero() })
+    fresh
+}
+
+/// How a program adds a layer to the map, for materials that draw into it.
+pub fn haze_target() -> pe_gpu_abi.Target {
+    let sum = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE }
+    pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT, blend: .Some(pe_gpu_abi.Blend { color: sum, alpha: sum }) }
+}
+
+/// The program for pieces of one material. `module` is made of `WGSL_CUSTOM_GBUF` with the code of
+/// that material in it.
+pub fn haze_pipeline(mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
+    d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "visual_haze", vertex: module, vertex_entry: "visual_haze", buffers: crowd_layout(), fragment: .Some(module), fragment_entry: "custom_haze_model"
+        targets: [haze_target()]
+    })?
+}
+
+/// Gathers the layers, for a frame whose `OFF_FRAME_HAZE + 48` is not zero. `draw` draws every
+/// piece with the program of its material.
+pub fn HazeShadow.record(h: HazeShadow, mut e: pe_gpu_abi.CommandEncoder, draw: |mut pe_gpu_abi.CommandEncoder| -> ()) {
+    let .Some(atlas) = h.atlas else { return }
+    e.begin_wide_pass("soft shadows", [pe_gpu_abi.PassColor { view: atlas.view.id }], .None, pe_gpu_abi.PassExtra {})
+    e.set_viewport(0.0f32, 0.0f32, h.side.to_f32(), h.side.to_f32(), 0.0f32, 1.0f32)
+    if gpu.DeviceBox.new(0u32, 0u32, h.side, h.side) is .Some(area) { e.set_scissor_rect(area) }
+    draw(mut e)
+    e.end_render_pass()
+}
+
+/// Puts the frame's shadow of the clouds next to it, once both are drawn.
+pub fn HazeShadow.take_clouds(h: HazeShadow, mut e: pe_gpu_abi.CommandEncoder, clouds: pe_gpu_abi.Image) {
+    let .Some(atlas) = h.atlas else { return }
+    if clouds.width != h.clouds { return }
+    e.copy_image(
+        .Image { image: clouds.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+        .Image { image: atlas.image.id, mip: 0u32, origin: [h.side, 0u32, 0u32] },
+        [clouds.width, clouds.height, 1u32],
+    )
+}

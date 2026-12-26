@@ -236,3 +236,100 @@ fn carry(mut f: pe_render.FrameBlock, last: pe_render.FrameBlock) {
     f.word(pe_render.OFF_FRAME_AIR_REACH + 4u64, word_of(last, pe_render.OFF_FRAME_AIR_REACH))
     f.word(pe_render.OFF_FRAME_SETTINGS + 4u64, 0u32)
 }
+
+/// Two flat pieces above the origin that take half of the light each, drawn as a material draws a
+/// piece that only casts a shadow, and what the shaders make of them at places around.
+priv const HAZE_PIECES: str = """
+struct Layer { @builtin(position) at: vec4f, @location(0) p: vec3f }
+@vertex fn visual_haze(@location(6) inst: u32, @builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -> Layer {
+  let corner = array(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0), vec2f(-1.0, 1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0))[i];
+  let p = vec3f(corner.x * 9.0, 10.0 + 8.0 * f32(n), corner.y * 9.0);
+  let at = vec4f(p, 1.0);
+  return Layer(vec4f(dot(f.haze_u, at) * 2.0 - 1.0, 1.0 - dot(f.haze_v, at) * 2.0, 0.5, 1.0), p);
+}
+@fragment fn custom_haze_model(v: Layer) -> @location(0) vec4f {
+  let taken = -log(1.0 - 0.5);
+  let depth = dot(f.haze_z, vec4f(v.p, 1.0));
+  return vec4f(taken, taken * depth, taken * depth * depth, 1.0);
+}
+@fragment fn cloud(@builtin(position) at: vec4f) -> @location(0) vec4f { return vec4f(at.x / 256.0, 1000.0, 2000.0, 1.0); }
+@group(0) @binding(1) var<storage, read_write> out: array<vec4f, 64>;
+@compute @workgroup_size(64) fn look(@builtin(local_invocation_index) i: u32) {
+  let p = vec3f(f32(i % 8u) * 4.0 - 14.0, f32(i / 8u) * 3.0, 1.0);
+  out[i] = vec4f(haze_shadow(p), cloud_shadow(p), p.xy);
+}
+"""
+
+test "smoke shades what lies under it, and clouds share its map" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let k = pe_render.Keeper.new(64u32, 64u32, 256u64 << 20u64)
+        let haze = pe_render.HazeShadow.new(true)
+        let sun = pe_math.vec3(0.36f32, 0.8f32, 0.48f32)
+        let f = pe_render.FrameBlock.new()
+        f.row(pe_render.OFF_FRAME_SUN, sun.extend(2.0f32))
+        f.word(pe_render.OFF_FRAME_CLOUD_SHELL + 84u64, 1u32)
+        // The clouds' own map spans two hundred metres here.
+        f.row(pe_render.OFF_FRAME_CLOUD_SHELL + 96u64, pe_math.vec4(0.005f32, 0.0f32, 0.0f32, 0.5f32))
+        f.row(pe_render.OFF_FRAME_CLOUD_SHELL + 112u64, pe_math.vec4(0.0f32, 0.0f32, 0.005f32, 0.5f32))
+        let looked = pe_render.HazeView.new(pe_math.Vec3.zero(), sun, 30.0f32, haze.side)
+        assert haze.prepare(mut k, mut f, .Some(looked), true, 128u32)?
+        let .Some(map) = haze.seen() else { assert false; return }
+        let frame = k.buffer(.Rest, "frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+        k.dev.queue_write_buffer(frame, 0u32, f.bytes.view_of())?
+        let module = k.dev.create_shader_module("haze pieces", pe_render.linked_text(HAZE_PIECES, pe_render.TextOptions {})?)?
+let pieces = pe_render.haze_pipeline(mut k.dev, module)?
+        let numbers = k.buffer(.Rest, "numbers", 64u64, gpu.BUF_VERTEX)?
+        let group = k.dev.create_bind_group(pieces.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [whole(0u32, frame)])?
+        let (clouds, above) = k.seen(.Rest, "clouds", pe_gpu_abi.ImageDesc {
+            width: 128u32, height: 128u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC
+        }, pe_gpu_abi.VIEW_2D)?
+        let sky = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc { label: "cloud", vertex: module, vertex_entry: "fullscreen", fragment: .Some(module), fragment_entry: "cloud", targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT }] })?
+        let look = k.dev.create_compute_pipeline(0u32, module, "look", false)?
+        let tile = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, mip: pe_gpu_abi.LINEAR, wrap: [pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT] })?
+        let out = k.dev.create_buffer("out", gpu.BufferDesc { size: 1024u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC) })?
+        let read = k.dev.create_buffer("read", gpu.BufferDesc { size: 1024u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST) })?
+        let looks = k.dev.create_bind_group(look.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, frame), whole(1u32, out), pe_gpu_abi.BindGroupEntry { binding: 23u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: tile.id, offset: 0u32, size: 0u32 }
+            pe_gpu_abi.BindGroupEntry { binding: 47u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: map.id, offset: 0u32, size: 0u32 }
+        ])?
+        let e = pe_gpu_abi.CommandEncoder.new()
+        e.begin_wide_pass("cloud", [pe_gpu_abi.PassColor { view: above.id }], .None, pe_gpu_abi.PassExtra {})
+        e.set_render_pipeline(sky)
+        e.draw(3u32, 1u32, 0u32, 0u32)
+        e.end_render_pass()
+        haze.record(mut e, { mut e: pe_gpu_abi.CommandEncoder =>
+            e.set_render_pipeline(pieces)
+            e.set_vertex_buffer(0u32, numbers, 0u32, 0u32)
+            e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
+            e.draw(6u32, 2u32, 0u32, 0u32)
+        })
+        haze.take_clouds(mut e, clouds)
+        e.begin_compute_pass("look")
+        e.set_compute_pipeline(look)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, looks, [])
+        e.dispatch_workgroups(1u32, 1u32, 1u32)
+        e.end_compute_pass()
+        e.copy_buffer_to_buffer(out, 0u32, read, 0u32, 1024u32)
+        e.read_later(1u32, read, 0u32, 1024u32)
+        let _ = k.submit(e)?
+        send(ctx, mut k.dev)
+        let words = answer(ctx, 1u32, 256u64)
+        let seen = floats(words)
+        // Rows of places 6, 12 and 21 m up, as commit 01d63e8e gives them for this frame: under
+        // both pieces, between them and above.
+        let places = [
+            (2u64, [0.50013804f32, 0.2501381f32, 0.2501381f32, 0.2501381f32, 0.2501381f32, 0.50013804f32, 1.0f32, 1.0f32])
+            (4u64, [1.0f32, 0.50013804f32, 0.38575667f32, 0.38555813f32, 0.38611206f32, 0.38591278f32, 1.0f32, 1.0f32])
+            (7u64, [1.0f32, 1.0f32, 1.0f32, 0.9891024f32, 0.9890033f32, 0.9889972f32, 0.98897105f32, 1.0f32])
+        ]
+        for place in places {
+            for x in 0u64..8u64 { assert alike(seen[(place.0 * 8u64 + x) * 4u64], place.1[x]) }
+        }
+        // With the clouds in it as well.
+        for want in [(16u64, 0.107512586f32), (19u64, 0.061282612f32), (22u64, 0.27490234f32), (34u64, 0.09064717f32), (59u64, 0.24232526f32)] {
+            assert alike(seen[want.0 * 4u64 + 1u64], want.1)
+        }
+    }
+}
