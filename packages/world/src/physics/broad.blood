@@ -1,4 +1,4 @@
-/// Deterministic sweep-and-prune broadphase + `QueryFilter` + `MoveAndSlide` character
+/// Deterministic sweep-and-prune broadphase + `MoveAndSlide` character
 /// locomotion controller matching `crates/world/src/physics/{broad.rs, query.rs, controller.rs}`.
 namespace world
 
@@ -253,6 +253,29 @@ pub fn QueryBvh.build(move items: Vec<QueryBvhItem>) -> QueryBvh {
     QueryBvh { items: move items, nodes: move nodes }
 }
 
+/// Adds the bodies whose boxes meet a region.
+fn QueryBvh.collect(b: QueryBvh, region: Bounds, mut out: Vec<u64>) {
+    if b.nodes.is_empty() { return }
+    let stack: [u32; 64] = [0u32; 64]
+    let top: u64 = 1u64
+    while top > 0u64 {
+        top -= 1u64
+        let node = b.nodes[stack[top].to_u64()]
+        if !node.bounds.intersects(region) { continue }
+        let first = node.first.to_u64()
+        let count = node.count.to_u64()
+        if count == 0u64 {
+            stack[top] = node.right
+            stack[top + 1u64] = node.first
+            top += 2u64
+            continue
+        }
+        for k in first..(first + count) {
+            if b.items[k].bounds.intersects(region) { out.push(b.items[k].entry_idx.to_u64()) }
+        }
+    }
+}
+
 @inline(always)
 priv fn entry_in_fixed_bvh(e: BodyEntry) -> bool {
     e.pose.enabled && (e.body.kind is .Static) && (e.target is .None)
@@ -432,9 +455,10 @@ pub fn build_moving_query_bvh(entries: [BodyEntry]) -> QueryBvh {
             entries[i].body.shape, entries[i].mesh_tree,
             vec3_d(entries[i].pose.translation), quat_d(entries[i].pose.rotation),
         )
-        if entries[i].target is .Some((tt, tr)) {
-            let bt = shape_bounds(entries[i].body.shape, entries[i].mesh_tree, vec3_d(tt), quat_d(tr))
-            b = b.union_b(bt)
+        if entries[i].body.kind is .Kinematic {
+            // Who walks asks about where the tick takes it too
+            let (tp, tq) = entries[i].stand(true)
+            b = b.union_b(shape_bounds(entries[i].body.shape, entries[i].mesh_tree, tp, tq))
         }
         items.push(QueryBvhItem { bounds: b, entry_idx: i.to_u32() })
     }
@@ -446,60 +470,6 @@ pub fn build_moving_query_bvh(entries: [BodyEntry]) -> QueryBvh {
 // ---------------------------------------------------------------------------
 
 priv const CTRL_SKIN: f64 = 0.00012
-
-pub struct QueryFilter {
-    pub layer: u32
-    pub mask: u32
-    pub ignore: Option<str>
-    pub sensors: bool
-    pub terrain: bool
-    pub limit: u64
-}
-
-pub fn QueryFilter.default() -> QueryFilter {
-    QueryFilter {
-        layer: 0xffffffffu32
-        mask: 0xffffffffu32
-        ignore: .None
-        sensors: false
-        terrain: true
-        limit: 64u64
-    }
-}
-
-priv fn filter_admits(f: QueryFilter, id: str, body: Body) -> bool {
-    if (body.layer & f.mask) == 0u32 || (body.mask & f.layer) == 0u32 { return false }
-    if !f.sensors && body.sensor { return false }
-    if f.ignore is .Some(ig) {
-        if ig == id { return false }
-    }
-    true
-}
-
-priv fn hit_from_cast(id: str, sensor: bool, move surface: Option<str>, cast: CastHit, travel_len: f64) -> Hit {
-    let dist = cast.fraction * travel_len
-    let pen = pe_math.f64_max(-cast.contact.gap, 0.0)
-    Hit {
-        id: id.clone()
-        sensor: sensor
-        point: arr_f32(cast.contact.p)
-        normal: arr_f32(cast.contact.n)
-        distance: zero_f32(dist.to_f32())
-        fraction: zero_f32(cast.fraction.to_f32())
-        penetration: zero_f32(pen.to_f32())
-        surface: move surface
-        triangle: if cast.feature.triangle == 0xffffffffu32 { .None } else { .Some(cast.feature.triangle) }
-        part: if cast.feature.part == 0xffffffffu32 { .None } else { .Some(cast.feature.part.to_u16()) }
-    }
-}
-
-priv fn hit_better(a: Hit, b: Hit) -> bool {
-    let fa = a.fraction.to_f64()
-    let fb = b.fraction.to_f64()
-    if fa != fb { return fa < fb }
-    if a.penetration != b.penetration { return a.penetration > b.penetration }
-    pe_codec.cmp_str_bytes(a.id, b.id) is .Less
-}
 
 priv fn test_scan_candidate(
     entries: [BodyEntry],
@@ -531,56 +501,20 @@ priv fn test_scan_candidate(
     if ignore_extra is .Some(ig2) {
         if ig2 == entries[ei].id { return }
     }
-    let ep = vec3_d(entries[ei].pose.translation)
-    let eq = quat_d(entries[ei].pose.rotation)
-    let has_target = false
-    if entries[ei].target is .Some((tt, tr)) {
-        has_target = true
-        if use_target {
-            ep = vec3_d(tt)
-            eq = quat_d(tr)
-        }
+    if !from_bvh || entries[ei].body.kind is .Kinematic {
+        let (ep, eq) = entries[ei].stand(use_target)
+        if !sweep_b.intersects(shape_bounds(entries[ei].body.shape, entries[ei].mesh_tree, ep, eq)) { return }
     }
-    if !from_bvh || has_target {
-        let eb = shape_bounds(entries[ei].body.shape, entries[ei].mesh_tree, ep, eq)
-        if !sweep_b.intersects(eb) { return }
-    }
-
-    let ch_opt: Option<CastHit> = if d_zero {
-        let patch = pair_contacts(shape, .None, p, q, entries[ei].body.shape, entries[ei].mesh_tree, ep, eq, 0.0)
-        match patch.deepest_feature() {
-            .Some((c, feat)) => {
-                if (-c.gap) > 0.00001 {
-                    .Some(CastHit { fraction: 0.0, contact: c, feature: feat })
-                } else {
-                    .None
-                }
-            }
-            .None => .None
-        }
+    let found = if d_zero {
+        entries[ei].overlap(shape, p, q, use_target, .Deep)
     } else {
-        match entries[ei].body.shape {
-            .Mesh { .. } => .None
-            _ => {
-                match cast_prim_linear(shape, p, q, d, entries[ei].body.shape, ep, eq) {
-                    .Some(ch) => {
-                        if ch.fraction > 0.0 || d.dot(ch.contact.n) < -1.0e-9 {
-                            .Some(ch)
-                        } else {
-                            .None
-                        }
-                    }
-                    .None => .None
-                }
-            }
-        }
+        entries[ei].cast(shape, p, q, d, use_target, .Against, false)
     }
-    if ch_opt is .Some(ch) {
-        let surf: Option<str> = match entries[ei].body.surface { .Some(s) => .Some(s.clone()), .None => .None }
-        let h = hit_from_cast(entries[ei].id.clone(), entries[ei].body.sensor, move surf, ch, travel_len)
+    if found is .Some(ch) {
+        let h = entries[ei].hit_of(ch, travel_len)
         let take = match best {
             .None => true
-            .Some(old) => hit_better(h, old)
+            .Some(old) => hit_before(h, old)
         }
         if take { best = .Some(move h) }
     }
@@ -674,9 +608,9 @@ pub fn physics_scan_first_indexed(
     if filter_terrain && !(terrain.form is .Void) && (terrain_layer & filter_mask) != 0u32 {
         let skip_g = match ignore_extra { .Some(ig) => ig == GROUND_ID, .None => false }
         if !skip_g {
-            if surface_cast_linear(shape, p, q, d, terrain, d_zero) is .Some(ch) {
-                let surf: Option<str> = match terrain_surface { .Some(s) => .Some(s.clone()), .None => .None }
-                best = .Some(hit_from_cast(GROUND_ID, false, move surf, ch, travel_len))
+            let keep: CastKeep = if d_zero { .Deep } else { .Against }
+            if surface_cast_linear(shape, p, q, d, terrain, keep) is .Some(ch) {
+                best = .Some(ground_hit(terrain_surface, ch, travel_len))
             }
         }
     }

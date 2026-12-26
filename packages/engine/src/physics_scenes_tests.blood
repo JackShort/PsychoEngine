@@ -1,17 +1,17 @@
 /// Small worlds that `main` played too (`tests/fixtures/physics-scenes`), compared with it number
 /// by number: `NAME.json` is the world and what happens in it, `NAME.wanted.json` has the digests
 /// of `main` every few ticks and where its bodies were, `NAME.state.json` its whole state at the
-/// first of them (not for `ship-crowd`, where it is long).
+/// first of them (not for `ship-crowd`, where it is long). The rows of `rays` and `rays-hills` also
+/// have what the questions of the scene found.
 ///
 /// Not here yet, and what each waits for:
 ///
 /// | Scenes | Wait for |
 /// |---|---|
-/// | `ship`, `water-level`, `shape-cylinder`, `shape-cone`, `shape-convex`, `shape-compound`, `pile-of-shapes`, `water` | shapes other than sphere, box, capsule and mesh |
+/// | `ship`, `queries`, `water-level`, `shape-cylinder`, `shape-cone`, `shape-convex`, `shape-compound`, `pile-of-shapes`, `water` | shapes other than sphere, box, capsule and mesh |
 /// | `joints-edited` | joints that change while the game runs |
 /// | `actions` | a cylinder. `actions-boxes` is the same without it |
 /// | `fast` | `ccd` |
-/// | `queries` | rays and sweeps |
 /// | `removed` | bodies that leave |
 /// | `saved` | reading a state back |
 /// | `side-view` | the plane of x and y |
@@ -22,10 +22,11 @@ priv const PHYSICS_SCENES: str = "tests/fixtures/physics-scenes"
 
 /// In the two walks a few contacts have another point than in `main`, since `ccd` does nothing yet.
 /// So they are compared by their bodies alone.
-priv const PLAYED_SCENES: [str; 23] = [
+priv const PLAYED_SCENES: [str; 25] = [
     "settings-gravity", "settings-no-gravity", "settings-one-substep",
     "joints", "joints-wide-angles",
     "actions-boxes", "changes", "mass",
+    "rays", "rays-hills",
     "hills", "water-dry", "water-dug", "water-sleep",
     "water-fault", "water-load", "water-lying", "water-falls",
     "ship-fault", "ship-rest", "ship-doze", "ship-crowd", "ship-dynamic",
@@ -110,6 +111,8 @@ priv struct PhysicsScene {
     terrain: world.Terrain
     water_y: f32
     steps: Vec<SceneStep>
+    /// What is asked after each row
+    queries: Vec<world.PhysicsQuery>
 }
 
 priv fn read_scene_text(file: str) -> str needs { std.sys.Fs } {
@@ -221,8 +224,16 @@ priv fn read_physics_scene(name: str, mut issues: Vec<world.Issue>) -> Option<Ph
         }
         part.end([], mut issues)
     }
-    f.end(["queries"], mut issues)
-    .Some(PhysicsScene { physics: move w, field: move field, terrain: move terrain, water_y: water_y, steps: move steps })
+    let queries = Vec.new<world.PhysicsQuery>()
+    let asked = 0u64
+    for v in move f.list("queries") {
+        if world.PhysicsQuery.from_json(move v, "${name}.queries[${asked}]", mut issues) is .Some(q) { queries.push(move q) }
+        asked += 1u64
+    }
+    f.end([], mut issues)
+    .Some(PhysicsScene {
+        physics: move w, field: move field, terrain: move terrain, water_y: water_y, steps: move steps, queries: move queries
+    })
 }
 
 /// How high the water stands in a tick, if it stood at `before` in the last one.
@@ -315,6 +326,86 @@ priv fn scene_faults(issues: Vec<world.Issue>) -> str {
     out
 }
 
+/// The answers to all questions, a list for each, as `main` writes them. A text says what went
+/// wrong. An index has to give the same answers.
+priv fn scene_answers(w: world.Physics, terrain: world.Terrain, queries: Vec<world.PhysicsQuery>, mut out: Vec<Vec<world.Hit>>) -> str {
+    let index = w.query_index()
+    let narrow = w.query_index_with(|e: world.BodyEntry| -> bool { !(e.body.kind is .Static) })
+    for i in 0u64..queries.len() {
+        let text = answer_text(w.query(terrain, queries[i]))
+        if answer_text(index.query(w, terrain, queries[i])) != text { return "question ${i}: the index finds something else" }
+        if answer_text(narrow.query(w, terrain, queries[i])) != text { return "question ${i}: the index of what moves finds something else" }
+        match w.query(terrain, queries[i]) {
+            .Ok(hits) => out.push(move hits)
+            .Err(why) => return "question ${i}: ${why}"
+        }
+    }
+    ""
+}
+
+priv fn answer_text(answer: Result<Vec<world.Hit>, str>) -> str {
+    match answer { .Ok(hits) => world.hits_json(hits), .Err(why) => why.clone() }
+}
+
+priv fn scene_answers_digest(answers: Vec<Vec<world.Hit>>) -> u64 {
+    let jb = world.JsonBuf.with_capacity(4096u64)
+    jb.push_byte(91u8)
+    for i in 0u64..answers.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(world.hits_json(answers[i]))
+    }
+    jb.push_byte(93u8)
+    world.digest_prefix_u64(jb.blake3_hex())
+}
+
+/// The first hit that is not as in `main`. `found` has the ID, the distance, the penetration, the
+/// point and the normal of each.
+priv fn answers_difference(answers: Vec<Vec<world.Hit>>, found: Vec<std.json.Value>) -> str {
+    if answers.len() != found.len() { return "${answers.len()} questions, in main ${found.len()}" }
+    for i in 0u64..found.len() {
+        let .List { items } = found[i] else { return "question ${i}: main has no list" }
+        for k in 0u64..answers[i].len() {
+            if k >= items.len() { return "question ${i}: ${answers[i][k].id} is not hit in main" }
+            let ours = hit_row(answers[i][k])
+            let theirs = std.json.encode<std.json.Value>(items[k])
+            if !same_hit(answers[i][k], items[k]) { return "question ${i}, hit ${k}: ${ours}, in main ${theirs}" }
+        }
+        if items.len() > answers[i].len() {
+            let theirs = std.json.encode<std.json.Value>(items[answers[i].len()])
+            return "question ${i}: only in main ${theirs}"
+        }
+    }
+    "all places are as in main, but not a surface, a triangle or a fraction"
+}
+
+priv fn hit_numbers(h: world.Hit) -> [f32; 8] {
+    [h.distance, h.penetration, h.point[0u64], h.point[1u64], h.point[2u64], h.normal[0u64], h.normal[1u64], h.normal[2u64]]
+}
+
+priv fn hit_row(h: world.Hit) -> str {
+    let out = h.id.clone()
+    let n = hit_numbers(h)
+    for i in 0u64..8u64 { out = "${out}, ${n[i]}" }
+    out
+}
+
+priv fn same_hit(h: world.Hit, row: std.json.Value) -> bool {
+    let .List { items } = row else { return false }
+    if items.len() != 9u64 { return false }
+    let named = false
+    if items[0u64] is .Str { value } { named = value == h.id }
+    if !named { return false }
+    let n = hit_numbers(h)
+    for i in 0u64..8u64 {
+        let same = false
+        if items[i + 1u64] is .Number { value } {
+            if (try std.num.parse_f64(value.text)) is .Ok(x) { same = x.to_f32() == n[i] }
+        }
+        if !same { return false }
+    }
+    true
+}
+
 /// Where a scene first differs from `main`, or an empty text.
 priv fn scene_difference(name: str) -> str needs { std.sys.Fs } {
     let issues = Vec.new<world.Issue>()
@@ -326,7 +417,7 @@ priv fn scene_difference(name: str) -> str needs { std.sys.Fs } {
     let rows = f.objects("rows")
     f.end([], mut issues)
 
-    let PhysicsScene { physics, field, terrain, water_y, steps } = move s
+    let PhysicsScene { physics, field, terrain, water_y, steps, queries } = move s
     let told = scene_faults(issues)
     let tick = 0u32
     let same_rows = 0u64
@@ -334,6 +425,8 @@ priv fn scene_difference(name: str) -> str needs { std.sys.Fs } {
         let at = row.count("tick", 0u32)
         let poses = world.digest_prefix_u64(row.text("poses", ""))
         let state = row.text("state", "")
+        let hits = row.text("hits", "")
+        let found = row.list("found")
         while told.is_empty() && tick < at {
             tick += 1u32
             water_y = scene_water(steps, tick, water_y)
@@ -355,6 +448,15 @@ priv fn scene_difference(name: str) -> str needs { std.sys.Fs } {
                 let place = world.first_difference(text.trim(), physics.snapshot_json())
                 told = "${told}\n  ${place}"
             }
+        }
+        if told.is_empty() && hits.is_empty() != queries.is_empty() { told = " at tick ${tick}: questions without answers of main" }
+        if told.is_empty() && !queries.is_empty() {
+            let answers = Vec.new<Vec<world.Hit>>()
+            let wrong = scene_answers(physics, terrain, queries, mut answers)
+            if wrong.is_empty() && scene_answers_digest(answers) != world.digest_prefix_u64(hits) {
+                wrong = answers_difference(answers, found)
+            }
+            if !wrong.is_empty() { told = " at tick ${tick}: ${wrong}" }
         }
         if told.is_empty() { same_rows += 1u64 }
         row.leave(mut issues)
