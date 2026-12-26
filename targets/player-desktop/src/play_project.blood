@@ -2,16 +2,14 @@
 ///
 /// Each turn of the loop takes what came from the window and the devices, plays the ticks that are due
 /// with it, lets them be heard, and draws. The game follows the clock and not the pictures: the ticks go
-/// on while the window is minimized or has no image, and only the drawing is left out.
+/// on when the window has no image, and only the drawing is left out. When it waits for its player is in
+/// `play_pause.blood`.
 ///
 /// A project that this version cannot play still shows how it begins. The title of the window says why
 /// it stands still, and the terminal has all the reasons.
 ///
 /// Not compiled yet.
 namespace pe_player_desktop
-
-/// The key that ends a player without a menu, unless the game uses it: Escape
-priv const LEAVE_SCANCODE: i64 = 41i64
 
 /// What a window is called, with the first reason why its game stands still.
 fn play_title(name: str, stops: [str]) -> str {
@@ -66,12 +64,15 @@ struct PlayedGame {
     log: LogReader
     /// What the sound was told last
     phase: sound.SoundPhase
+    /// It waits until somebody goes on with it.
+    paused: bool
 }
 
-/// Whether time goes by in the game
+/// What the sound has to know of it
 fn PlayedGame.phase_now(p: PlayedGame) -> sound.SoundPhase {
     if !p.game.has_started() { return .Menu }
-    if p.game.is_running() { return .Playing }
+    if p.is_playing() { return .Playing }
+    if p.paused { return .Paused }
     if p.game.why_stopped().is_empty() { .Over } else { .Paused }
 }
 
@@ -106,10 +107,11 @@ struct PlayedTurn {
 }
 
 /// Notes that `passed_ns` have gone by. The ticks that are due are played with [[PlayedGame.play_tick]].
-fn PlayedGame.begin_turn(mut p: PlayedGame, passed_ns: u64, mut devices: DeviceInput) -> PlayedTurn {
-    let due = p.game.pass(passed_ns)
+/// `locked` is whether the game has the mouse.
+fn PlayedGame.begin_turn(mut p: PlayedGame, passed_ns: u64, mut devices: DeviceInput, locked: bool) -> PlayedTurn {
+    let due = if p.is_playing() { p.game.pass(passed_ns) } else { 0u32 }
     let offer = if due > 0u32 {
-        devices.offer(true, false, false)
+        devices.offer(true, false, locked)
     } else {
         world.InputOffer { held: pe_codec.SortedMap.new<f64>(), once: pe_codec.SortedMap.new<f64>() }
     }
@@ -176,10 +178,11 @@ needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads, pe.ffi.sdl3.Sdl3Raw, pe.ffi.
     )
 
     let devices = DeviceInput.new(controls_of(read.project), window.seen.flags & pe.ffi.sdl3.SEEN_FOCUSED != 0u32)
-    let played = PlayedGame { name: name.clone(), game: move game, log: LogReader { told: 0u64 }, phase: .Menu }
+    let played = PlayedGame { name: name.clone(), game: move game, log: LogReader { told: 0u64 }, phase: .Menu, paused: false }
+    let hold = MouseHold.new(controls_of(read.project).cursor)
     let speaker = SoundOutput.open(.Device, sounds_of_game(read.project), sound.SoundPrefs.new())
     played.begin(mut speaker)
-    let done = play_until_closed(cli.max_frames, mut window, mut backend, mut shown, mut devices, mut played, mut speaker)
+    let done = play_until_closed(cli.max_frames, mut window, mut backend, mut shown, mut devices, mut hold, mut played, mut speaker)
     // The sound ends before SDL does, whatever became of the game.
     SoundOutput.close(move speaker)
     done
@@ -192,6 +195,7 @@ priv fn play_until_closed(
     mut backend: NativeGpuBackend,
     mut shown: GamePicture,
     mut devices: DeviceInput,
+    mut hold: MouseHold,
     mut played: PlayedGame,
     mut speaker: SoundOutput,
 ) -> Result<u32, str> needs { std.sys.Stdio, pe.ffi.sdl3.Sdl3Raw, pe.ffi.wgpu.WgpuRaw } {
@@ -205,6 +209,7 @@ priv fn play_until_closed(
     let running = true
     let mode_error = ""
     let fault_told = false
+    let pause_told = false
     while running {
         turns += 1u32
         // The screen sets the pace of a frame that is drawn. Without one nobody would.
@@ -215,10 +220,8 @@ priv fn play_until_closed(
             let ev = events[i]
             speaker.hear(ev)
             if closes_player(ev) { running = false }
-            let own = devices.is_bound(ev)
-            if !own && window.takes(ev, now) { continue }
-            devices.hear(ev, window.seen, played.game.is_running(), false)
-            if !own && ev.kind == pe.ffi.sdl3.EV_KEY_DOWN && ev.id_a == LEAVE_SCANCODE { running = false }
+            if !played.owns(ev, devices) && window.takes(ev, now) { continue }
+            if played.hear(ev, mut devices, window.seen, hold.locked) { running = false }
         }
         if !running || pe.ffi.sdl3.Sdl3Raw.is_system_ending() != 0u32 { break }
         window.look(now)
@@ -229,10 +232,19 @@ priv fn play_until_closed(
         // As in `main`, nothing is heard of a window that nobody sees.
         if window.is_hidden() { speaker.pause() } else { speaker.resume() }
         speaker.tend(now)
-        let _ = devices.read_pads(!played.game.is_running())
+        let news = devices.read_pads(!played.is_playing())
+        played.hear_pads(news, mut devices)
+        // A run with a number of turns is for a test, which may have no screen to be seen on.
+        if window.is_hidden() && max_frames == 0u32 { let _ = played.pause(mut devices) }
+        let has_mouse = played.is_playing() && devices.focused && !window.is_hidden() && window.modes.pending() is .None
+        if hold.sync(window.id, has_mouse) is .Some(why) { std.sys.Stdio.eprintln("player-desktop: ${why}") }
+        if played.paused != pause_told {
+            pause_told = played.paused
+            window.set_title(played.title())
+        }
         clock.mark(CPU_EVENTS, std.perf.now_ns())
 
-        let turn = played.begin_turn(now - last, mut devices)
+        let turn = played.begin_turn(now - last, mut devices, hold.locked)
         while played.play_tick(mut turn, mut speaker) {
             if played.game.arcade() is .Some(a) { shown.tick(a) }
         }
@@ -255,6 +267,7 @@ priv fn play_until_closed(
         clock = FrameClock.start(std.perf.now_ns())
         if max_frames > 0u32 && turns >= max_frames { break }
     }
+    let _ = hold.sync(window.id, false)
     let _ = try std.sys.Stdio.write_out(
         "windowed_frames=${pictures} tick=${played.game.tick()} digest=${played.game.digest()} sound=${speaker.state} frame_times=${times.report_json()}\n",
     )

@@ -1,0 +1,121 @@
+/// Writing into a field of the interface of a game, with a keyboard or with an input method that puts
+/// signs together. What comes out are events for `Surface.event`.
+///
+/// Nothing calls it yet: the player has no interface of a game.
+///
+/// Not compiled yet.
+namespace pe_player_desktop
+
+pub struct TextEntry {
+    /// The field that somebody writes in. Empty if there is none
+    field: str
+    /// An input method shows something that is not decided yet
+    composing: bool
+    /// A long text comes in several events.
+    parts: Vec<u8>
+}
+
+/// What a key is while somebody writes
+pub enum FieldKey {
+    /// It moves in the field or changes it.
+    Send { event: std.json.Value }
+    /// The clipboard goes into the field, see [[TextEntry.paste]].
+    Paste
+    /// It is a sign, which comes as a text of its own, or belongs to the input method.
+    Sign
+    /// It is none for the field.
+    Elsewhere
+}
+
+pub fn TextEntry.none() -> TextEntry { TextEntry { field: "", composing: false, parts: Vec.new<u8>() } }
+
+/// Somebody writes in another field, or in none with an empty name. Answers what to tell the system, one
+/// after the other: a new field begins without what was open in the last one.
+fn TextEntry.move_to(mut t: TextEntry, field: str) -> Vec<bool> {
+    let out = Vec.new<bool>()
+    if field == t.field { return out }
+    if !t.field.is_empty() { out.push(false) }
+    if !field.is_empty() { out.push(true) }
+    t.field = field.clone()
+    t.composing = false
+    t.parts.clear()
+    out
+}
+
+/// Once a frame, with the field that the interface has under its caret.
+pub fn TextEntry.sync(mut t: TextEntry, window: u64, field: str) needs { pe.ffi.sdl3.Sdl3Raw } {
+    let steps = t.move_to(field)
+    for i in 0u64..steps.len() { let _ = pe.ffi.sdl3.Sdl3Raw.window_set_ime(window, if steps[i] { 1u32 } else { 0u32 }) }
+}
+
+priv fn TextEntry.event(t: TextEntry, kind: str, name: str, value: str) -> std.json.Value {
+    let e = interface.j_set(interface.j_empty_obj(), "type", interface.j_str(kind))
+    interface.j_set(interface.j_set(e, name, interface.j_str(value)), "node", interface.j_str(t.field))
+}
+
+/// Takes in an event of the window. Answers what it is for the interface, if it is a whole text.
+pub fn TextEntry.hear(mut t: TextEntry, ev: pe.ffi.sdl3.PeSdlEvent) -> Option<std.json.Value> {
+    let open = ev.kind == pe.ffi.sdl3.EV_TEXT_EDIT
+    if (!open && ev.kind != pe.ffi.sdl3.EV_TEXT_INPUT) || t.field.is_empty() { return .None }
+    for i in 0u64..std.num.min<u64>(ev.text_len.to_u64(), 64u64) { t.parts.push(ev.text[i]) }
+    if ev.id_b != 0i64 { return .None }
+    let text = std.text.from_utf8_lossy(t.parts.view_of())
+    t.parts.clear()
+    let was_open = t.composing
+    t.composing = open && !text.is_empty()
+    if open {
+        // The input method closes what it never opened.
+        if text.is_empty() && !was_open { return .None }
+        return .Some(t.event("composition", "text", text))
+    }
+    .Some(t.event(if was_open { "compositionend" } else { "text" }, "text", text))
+}
+
+pub fn TextEntry.paste(t: TextEntry, text: str) -> Option<std.json.Value> {
+    if text.is_empty() || t.field.is_empty() { return .None }
+    .Some(t.event("paste", "text", text))
+}
+
+/// Keys that move in a field or take something out of it
+priv const FIELD_KEYS: [str; 10] = [
+    "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown", "Backspace", "Delete",
+]
+
+/// What a key that goes down is for the field. One that is held does the same again.
+pub fn TextEntry.key(t: TextEntry, ev: pe.ffi.sdl3.PeSdlEvent) -> FieldKey {
+    if t.field.is_empty() || ev.kind != pe.ffi.sdl3.EV_KEY_DOWN { return .Elsewhere }
+    if t.composing { return .Sign }
+    // SDL gives a key without a sign a number with this bit.
+    let is_sign = ev.extra >= 32u32 && ev.extra != 127u32 && ev.extra < 1073741824u32
+    let .Some(code) = pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) else { return if is_sign { .Sign } else { .Elsewhere } }
+    let shift = ev.mods & pe.ffi.sdl3.MOD_SHIFT != 0u32
+    let ctrl = ev.mods & pe.ffi.sdl3.MOD_CTRL != 0u32
+    let alt = ev.mods & pe.ffi.sdl3.MOD_ALT != 0u32
+    let meta = ev.mods & pe.ffi.sdl3.MOD_META != 0u32
+    let chord = ctrl || meta
+
+    // `control` is "by word" for the interface, or "the whole text" with Home and End. Alt is the key for
+    // words on a Mac, and Command with an arrow goes to the end of the line or of the text.
+    let key = code.clone()
+    let control = chord || alt
+    if chord && !alt && code == "KeyV" { return .Paste }
+    if chord && !alt && (code == "KeyC" || code == "KeyX") {
+        control = ctrl
+    } else {
+        let takes = (chord && !alt && code == "KeyA") || (chord && code == "Enter")
+        for i in 0u64..FIELD_KEYS.len() { if code == FIELD_KEYS[i] { takes = true } }
+        if !takes { return if is_sign || (code.starts_with("Numpad") && code != "NumpadEnter") { .Sign } else { .Elsewhere } }
+        if meta && (code == "ArrowLeft" || code == "ArrowUp") {
+            key = "Home"
+            control = code == "ArrowUp"
+        } else if meta && (code == "ArrowRight" || code == "ArrowDown") {
+            key = "End"
+            control = code == "ArrowDown"
+        }
+    }
+    let e = interface.j_set(t.event("key", "key", key), "shift", interface.j_bool(shift))
+    e = interface.j_set(e, "control", interface.j_bool(control))
+    e = interface.j_set(e, "ctrl", interface.j_bool(ctrl))
+    e = interface.j_set(e, "alt", interface.j_bool(alt))
+    .Send { event: interface.j_set(e, "meta", interface.j_bool(meta)) }
+}

@@ -236,6 +236,7 @@ void     pe_sdl_rumble_capability(PeSdlRumbleCap *out);
 
 /* Clipboard & Error Dialog */
 int32_t  pe_sdl_clipboard_write(const uint8_t *text, size_t text_len);
+/* Answers how long the text is, also when it does not fit into out. */
 uint64_t pe_sdl_clipboard_read(uint8_t *out, size_t out_cap);
 int32_t  pe_sdl_error_box(const uint8_t *title, size_t title_len, const uint8_t *msg, size_t msg_len);
 

@@ -1,0 +1,98 @@
+/// A game that waits for its player, without a window.
+///
+/// Not compiled yet.
+namespace pe_player_desktop
+
+priv fn escape_down() -> pe.ffi.sdl3.PeSdlEvent { key_event(pe.ffi.sdl3.EV_KEY_DOWN, 41i64) }
+
+priv fn pad_said(key: str, lost: bool) -> PadNews {
+    let keys = Vec.new<str>()
+    if !key.is_empty() { keys.push(key.clone()) }
+    PadNews { keys: move keys, lost }
+}
+
+test "Escape stops a game and the next one leaves" {
+    provide { std.sys.SystemFs } {
+        let p = first_played()
+        let devices = DeviceInput.new(world.ControlPlan.none(), true)
+        assert p.is_playing()
+        assert !p.hear(escape_down(), mut devices, seen_window(), false) && p.paused && !p.is_playing()
+        assert p.phase_now() == .Paused && p.title().contains("paused")
+        // The key is still held.
+        let again = escape_down()
+        again.id_b = 1i64
+        assert !p.hear(again, mut devices, seen_window(), false) && p.paused
+        // No time goes by.
+        assert p.begin_turn(1000000000u64, mut devices, false).due == 0u32
+        assert p.hear(escape_down(), mut devices, seen_window(), false)
+    }
+}
+
+test "a click goes on and is none for the game" {
+    provide { std.sys.SystemFs } {
+        let p = first_played()
+        let devices = devices_of("{\"actions\":[{\"id\":\"fire\",\"key\":\"Mouse0\"}]}")
+        let click = zero_sdl_event()
+        click.kind = pe.ffi.sdl3.EV_MOUSE_DOWN
+        assert p.pause(mut devices) && !p.pause(mut devices)
+        assert !p.hear(click, mut devices, seen_window(), false) && p.is_playing() && !p.title().contains("paused")
+        assert devices.tick_of("fire") == 0i64
+        assert !p.hear(click, mut devices, seen_window(), false) && devices.tick_of("fire") == 1000i64
+        // Enter does it as well, and what was held before is let go.
+        assert p.pause(mut devices) && devices.tick_of("fire") == 0i64
+        assert !p.hear(key_event(pe.ffi.sdl3.EV_KEY_DOWN, 40i64), mut devices, seen_window(), false) && p.is_playing()
+    }
+}
+
+test "a game that has the mouse stops when the window loses the keyboard" {
+    provide { std.sys.SystemFs } {
+        let p = first_played()
+        let devices = DeviceInput.new(world.ControlPlan.none(), true)
+        let away = key_event(pe.ffi.sdl3.EV_WIN_FOCUS_LOST, 0i64)
+        // Without the mouse the game goes on.
+        assert !p.hear(away, mut devices, seen_window(), false) && p.is_playing() && !devices.focused
+        assert !p.hear(key_event(pe.ffi.sdl3.EV_WIN_FOCUS_GAINED, 0i64), mut devices, seen_window(), false) && devices.focused
+        assert !p.hear(away, mut devices, seen_window(), true) && p.paused && !devices.focused
+    }
+}
+
+test "the window leaves a key alone that the game uses, while it is played" {
+    provide { std.sys.SystemFs } {
+        let p = first_played()
+        let devices = devices_of("{\"actions\":[{\"id\":\"map\",\"key\":\"Alt+Enter\"}]}")
+        let ev = key_event(pe.ffi.sdl3.EV_KEY_DOWN, 40i64)
+        ev.mods = pe.ffi.sdl3.MOD_ALT
+        assert p.owns(ev, devices) && p.pause(mut devices) && !p.owns(ev, devices)
+    }
+}
+
+test "a controller stops the game and goes on with it" {
+    provide { std.sys.SystemFs } {
+        let p = first_played()
+        let devices = DeviceInput.new(world.ControlPlan.none(), true)
+        p.hear_pads(pad_said("Accept", false), mut devices)
+        assert p.is_playing()
+        p.hear_pads(pad_said("Back", false), mut devices)
+        assert p.paused
+        p.hear_pads(pad_said("DPadUp", false), mut devices)
+        assert p.paused
+        p.hear_pads(pad_said("Accept", false), mut devices)
+        assert p.is_playing()
+        // The one that was played with is gone.
+        p.hear_pads(pad_said("", true), mut devices)
+        assert p.paused
+    }
+}
+
+test "a game that has ended is left with one Escape" {
+    provide { std.sys.SystemFs } {
+        let read = read_folder("tests/fixtures/first-game")
+        read.project.game.tick_limit = 1u32
+        let game = pe_project.LiveGame.new()
+        assert game.start_read(read, .None) is .Ok(_)
+        assert game.pass(100000000u64) > 0u32 && game.step()
+        let p = PlayedGame { name: "", game: move game, log: LogReader { told: 0u64 }, phase: .Menu, paused: false }
+        let devices = DeviceInput.new(world.ControlPlan.none(), true)
+        assert !p.is_playing() && p.hear(escape_down(), mut devices, seen_window(), false)
+    }
+}

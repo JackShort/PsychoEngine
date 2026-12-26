@@ -1,0 +1,118 @@
+/// Writing into a field, without a window. What the clipboard of SDL does is in `tests/unit/game_window.c`.
+///
+/// Not compiled yet.
+namespace pe_player_desktop
+
+priv fn typed_event(kind: u32, text: str, more: bool) -> pe.ffi.sdl3.PeSdlEvent {
+    let ev = zero_sdl_event()
+    ev.kind = kind
+    let bytes = std.bytes.of_str(text)
+    for i in 0u64..bytes.len() { ev.text[i] = bytes[i] }
+    ev.text_len = bytes.len().to_u32()
+    ev.id_b = if more { 1i64 } else { 0i64 }
+    ev
+}
+
+/// `type:text` of an event for the interface, and nothing without one
+priv fn told_as(e: Option<std.json.Value>) -> str {
+    let .Some(v) = e else { return "" }
+    let kind = interface.j_get_str(v, "type") ?? "?"
+    let text = interface.j_get_str(v, "text") ?? "?"
+    if interface.j_get_str(v, "node") == .Some("name") { "${kind}:${text}" } else { "no field" }
+}
+
+priv fn writes_in_name() -> TextEntry {
+    let t = TextEntry.none()
+    let _ = t.move_to("name")
+    t
+}
+
+/// A key as `key control shift`, or what else it is
+priv fn key_as(t: TextEntry, scancode: i64, sign: u32, mods: u32) -> str {
+    let ev = key_event(pe.ffi.sdl3.EV_KEY_DOWN, scancode)
+    ev.extra = sign
+    ev.mods = mods
+    match move t.key(ev) {
+        .Send { event } => {
+            let key = interface.j_get_str(event, "key") ?? "?"
+            "${key} ${interface.j_get_flag(event, "control")} ${interface.j_get_flag(event, "shift")}"
+        }
+        .Paste => "paste"
+        .Sign => "sign"
+        .Elsewhere => "elsewhere"
+    }
+}
+
+test "the system hears of a field once" {
+    let t = TextEntry.none()
+    assert t.move_to("").len() == 0u64
+    let first = t.move_to("name")
+    assert first.len() == 1u64 && first[0u64] && t.move_to("name").len() == 0u64
+    // From one field to the next, what was open ends
+    let next = t.move_to("city")
+    assert next.len() == 2u64 && !next[0u64] && next[1u64]
+    let last = t.move_to("")
+    assert last.len() == 1u64 && !last[0u64]
+}
+
+test "a text arrives whole, and only where somebody writes" {
+    let t = writes_in_name()
+    assert told_as(t.hear(typed_event(pe.ffi.sdl3.EV_TEXT_INPUT, "a", false))) == "text:a"
+    assert told_as(t.hear(typed_event(pe.ffi.sdl3.EV_TEXT_INPUT, "one ", true))) == ""
+    assert told_as(t.hear(typed_event(pe.ffi.sdl3.EV_TEXT_INPUT, "two", false))) == "text:one two"
+    assert told_as(t.hear(key_event(pe.ffi.sdl3.EV_KEY_DOWN, 4i64))) == ""
+    let nobody = TextEntry.none()
+    assert told_as(nobody.hear(typed_event(pe.ffi.sdl3.EV_TEXT_INPUT, "a", false))) == ""
+}
+
+test "an input method shows a text before it is decided" {
+    let t = writes_in_name()
+    assert told_as(t.hear(typed_event(pe.ffi.sdl3.EV_TEXT_EDIT, "", false))) == ""
+    assert told_as(t.hear(typed_event(pe.ffi.sdl3.EV_TEXT_EDIT, "に", false))) == "composition:に"
+    // The keys belong to the input method.
+    assert key_as(t, 42i64, 8u32, 0u32) == "sign"
+    assert told_as(t.hear(typed_event(pe.ffi.sdl3.EV_TEXT_INPUT, "日", false))) == "compositionend:日"
+    assert key_as(t, 42i64, 8u32, 0u32) == "Backspace false false"
+    // It may close first and send the text then.
+    assert told_as(t.hear(typed_event(pe.ffi.sdl3.EV_TEXT_EDIT, "に", false))) == "composition:に"
+    assert told_as(t.hear(typed_event(pe.ffi.sdl3.EV_TEXT_EDIT, "", false))) == "composition:"
+    assert told_as(t.hear(typed_event(pe.ffi.sdl3.EV_TEXT_INPUT, "日", false))) == "text:日"
+}
+
+test "keys of a field are those of the system" {
+    let t = writes_in_name()
+    let arrow_left = 1073741904u32
+    let arrow_down = 1073741905u32
+    assert key_as(t, 80i64, arrow_left, 0u32) == "ArrowLeft false false"
+    assert key_as(t, 80i64, arrow_left, pe.ffi.sdl3.MOD_CTRL | pe.ffi.sdl3.MOD_SHIFT) == "ArrowLeft true true"
+    assert key_as(t, 80i64, arrow_left, pe.ffi.sdl3.MOD_ALT) == "ArrowLeft true false"
+    assert key_as(t, 80i64, arrow_left, pe.ffi.sdl3.MOD_META) == "Home false false"
+    assert key_as(t, 81i64, arrow_down, pe.ffi.sdl3.MOD_META) == "End true false"
+    // C, X, V and A
+    assert key_as(t, 6i64, 99u32, pe.ffi.sdl3.MOD_CTRL) == "KeyC true false" && key_as(t, 27i64, 120u32, pe.ffi.sdl3.MOD_META) == "KeyX false false"
+    assert key_as(t, 25i64, 118u32, pe.ffi.sdl3.MOD_CTRL) == "paste" && key_as(t, 4i64, 97u32, pe.ffi.sdl3.MOD_CTRL) == "KeyA true false"
+    // AltGr is Control and Alt on Windows, and some signs need it.
+    assert key_as(t, 25i64, 118u32, pe.ffi.sdl3.MOD_CTRL | pe.ffi.sdl3.MOD_ALT) == "sign"
+    assert key_as(t, 4i64, 97u32, 0u32) == "sign" && key_as(t, 89i64, 1073741913u32, 0u32) == "sign"
+    // Enter ends a field with several lines only with Control. Escape and Tab lead out of any.
+    assert key_as(t, 40i64, 13u32, pe.ffi.sdl3.MOD_CTRL) == "Enter true false" && key_as(t, 40i64, 13u32, 0u32) == "elsewhere"
+    assert key_as(t, 41i64, 27u32, 0u32) == "elsewhere" && key_as(t, 43i64, 9u32, 0u32) == "elsewhere"
+    assert key_as(TextEntry.none(), 80i64, arrow_left, 0u32) == "elsewhere"
+}
+
+test "what the interface wants to have copied" {
+    let data = interface.j_set(interface.j_empty_obj(), "text", interface.j_str("Hello"))
+    let order = interface.j_set(interface.j_set(interface.j_empty_obj(), "kind", interface.j_str("platform")), "name", interface.j_str("clipboard"))
+    assert copied_text(interface.j_set(order, "data", data)) == .Some("Hello")
+    assert copied_text(order) is .None
+    assert copied_text(interface.j_set(order, "name", interface.j_str("rumble"))) is .None
+}
+
+test "a paste needs a text and a field, and a long text ends with a whole sign" {
+    let t = writes_in_name()
+    assert told_as(t.paste("a")) == "paste:a" && told_as(t.paste("")) == ""
+    assert TextEntry.none().paste("a") is .None
+    let bytes = std.bytes.of_str("a日b")
+    assert character_start(bytes, 0u64) == 0u64 && character_start(bytes, 1u64) == 1u64
+    assert character_start(bytes, 2u64) == 1u64 && character_start(bytes, 3u64) == 1u64 && character_start(bytes, 4u64) == 4u64
+}

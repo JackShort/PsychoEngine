@@ -1,0 +1,47 @@
+/// Who has the mouse: the game, or whoever sits in front of it.
+///
+/// A game asks for one of three ways in `play.controls.cursor`. It gets the mouse only while it is
+/// played in a window that has the keyboard, and gives it back at once when that ends.
+///
+/// Not compiled yet.
+namespace pe_player_desktop
+
+pub struct MouseHold {
+    mode: world.CursorMode
+    /// Whether the game may have the mouse now
+    active: bool
+    /// The mouse stands still and only says how it moves
+    pub locked: bool
+    /// Why it cannot be had. Empty if it can
+    pub error: str
+}
+
+pub fn MouseHold.new(mode: world.CursorMode) -> MouseHold { MouseHold { mode, active: false, locked: false, error: "" } }
+
+/// What the system has to be asked for now, if anything. It is asked once each time the game gets the mouse.
+fn MouseHold.follow(mut h: MouseHold, active: bool) -> Option<u32> {
+    if active == h.active { return .None }
+    h.active = active
+    h.locked = active && h.mode == .Captured
+    h.error = ""
+    if !active { return .Some(pe.ffi.sdl3.CURSOR_VISIBLE) }
+    .Some(match h.mode {
+        .Visible => pe.ffi.sdl3.CURSOR_VISIBLE
+        .Hidden => pe.ffi.sdl3.CURSOR_HIDDEN
+        .Captured => pe.ffi.sdl3.CURSOR_CAPTURED
+    })
+}
+
+/// The game goes on with the mouse as it is. The view then turns until the pointer is at the edge.
+fn MouseHold.refused(mut h: MouseHold, why: str) {
+    h.locked = false
+    h.error = why.clone()
+}
+
+/// Once a frame. Answers why the mouse cannot be had, when that is new.
+pub fn MouseHold.sync(mut h: MouseHold, window: u64, active: bool) -> Option<str> needs { pe.ffi.sdl3.Sdl3Raw } {
+    let .Some(mode) = h.follow(active) else { return .None }
+    if pe.ffi.sdl3.Sdl3Raw.window_set_cursor_mode(window, mode) == 0i32 { return .None }
+    h.refused("the mouse cannot be held: ${pe.ffi.sdl3.why_sdl_failed()}")
+    .Some(h.error.clone())
+}

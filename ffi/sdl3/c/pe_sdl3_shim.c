@@ -903,6 +903,10 @@ int32_t pe_sdl_clipboard_write(const uint8_t *text, size_t text_len) {
     if (pe_sdl_was_initialized() == 0u) return -1;
     char *s = dup_cstr(text, text_len);
     if (!s) return -2;
+    /* SDL would end the text at a zero. */
+    size_t n = 0u;
+    for (size_t i = 0u; i < text_len; i++) if (s[i] != '\0') s[n++] = s[i];
+    s[n] = '\0';
     bool ok = SDL_SetClipboardText(s);
     free(s);
     return ok ? 0 : -2;
